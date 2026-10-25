@@ -1,0 +1,618 @@
+//! Source-local M2 torso layering on Myth's existing flat imported skin.
+//! Adapted from pinned benilla model.rs, rig_anim/pose.rs and creature_anim/driver.rs.
+//! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
+//!
+//! The source hierarchy is evaluated BEFORE flattening; a model-space masked
+//! blend would sever the torso from the live pelvis. This late behavior runs
+//! after Myth's clock/animation update and before world matrices and skinning.
+//! Full-body transitions and strafe countertwist share this source pose path.
+//! Transitions retain the pinned Bevy
+//! greedy weight semantics, including redistribution on interrupted fades.
+use anyhow::{bail, ensure, Context, Result};
+use benilla_formats::{
+    parse_m2_animations, parse_m2_global_sequence_bones, parse_m2_skeleton, Chain, GlobalSeqBone,
+    ModelAnimation, Skeleton,
+};
+use myth::{
+    prelude::*,
+    resources::Input,
+    scene::{BehaviorMetadata, BehaviorOwner, BehaviorPhase},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+#[path = "wow_actor_pose/math.rs"]
+mod math;
+use math::{compose, decompose_safe, sample_locals};
+#[path = "wow_actor_pose/transition.rs"]
+mod transition;
+use transition::{BaseSample, BaseTransitions};
+
+const OVERLAY_WEIGHT: f32 = 8.;
+const RELEASE_FADE: f32 = 0.150;
+
+pub struct ActorPoseSource {
+    source: String,
+    skeleton: Skeleton,
+    globals: Vec<GlobalSeqBone>,
+    clips: BTreeMap<String, ModelAnimation>,
+    upper_root: Option<usize>,
+    upper_mask: Vec<bool>,
+}
+
+impl ActorPoseSource {
+    /// Reads the same M2 and selected file sequences recorded by the local exporter.
+    pub fn load(data: &Path, manifest: &Value) -> Result<Arc<Self>> {
+        let model = &manifest["models"]["mage"];
+        let source = model["source_m2"]
+            .as_str()
+            .context("mage source M2 missing")?;
+        let bytes = Chain::open(data)?.read(source)?;
+        let skeleton = parse_m2_skeleton(&bytes)?;
+        let all = parse_m2_animations(&bytes);
+        ensure!(!skeleton.bones.is_empty(), "empty source actor skeleton");
+        for (i, bone) in skeleton.bones.iter().enumerate() {
+            ensure!(
+                bone.parent < 0 || (bone.parent as usize) < i,
+                "actor bone {i} has non-topological parent"
+            );
+            ensure!(
+                bone.billboard.is_none(),
+                "actor bone {i} needs billboard sampling"
+            );
+        }
+        let mut clips = BTreeMap::new();
+        for check in model["validation"]["animations"]
+            .as_array()
+            .context("actor sequence metadata missing")?
+        {
+            let name = check["name"]
+                .as_str()
+                .context("actor animation name missing")?;
+            let sequence = check["sequence_index"]
+                .as_u64()
+                .context("actor sequence slot missing")? as usize;
+            let clip = all
+                .iter()
+                .find(|clip| clip.seq_index == sequence)
+                .with_context(|| format!("source sequence {sequence} for {name} missing"))?;
+            clips.insert(name.to_owned(), clip.clone());
+        }
+        ensure!(clips.contains_key("cast"), "source cast sequence missing");
+        let upper_root = skeleton
+            .bones
+            .iter()
+            .position(|b| b.key_bone == 4)
+            .or_else(|| skeleton.bones.iter().position(|b| b.key_bone == 6));
+        let upper_mask = (0..skeleton.bones.len())
+            .map(|i| upper_root.is_some_and(|root| in_subtree(&skeleton, i, root)))
+            .collect();
+        Ok(Arc::new(Self {
+            source: source.to_owned(),
+            skeleton,
+            globals: parse_m2_global_sequence_bones(&bytes),
+            clips,
+            upper_root,
+            upper_mask,
+        }))
+    }
+
+    pub fn install(
+        self: &Arc<Self>,
+        scene: &mut Scene,
+        root: NodeHandle,
+    ) -> Result<ActorPoseHandle> {
+        let mixer = scene
+            .animation_mixers
+            .get(root)
+            .context("actor mixer missing")?;
+        let mut joints = Vec::with_capacity(self.skeleton.bones.len());
+        for i in 0..self.skeleton.bones.len() {
+            let name = format!("m2_bone_{i}");
+            let node = mixer
+                .rig()
+                .bones
+                .iter()
+                .copied()
+                .find(|&h| scene.name(h) == Some(name.as_str()))
+                .with_context(|| format!("imported actor missing {name}"))?;
+            joints.push(node);
+        }
+        let state = Arc::new(Mutex::new(State {
+            root: Some(root),
+            ..Default::default()
+        }));
+        let mut metadata = BehaviorMetadata::new(format!("wow-actor-pose-{root:?}"));
+        metadata.owner = BehaviorOwner::Node(root);
+        metadata.phase = BehaviorPhase::AfterAnimation;
+        scene.add_behavior(
+            metadata,
+            PoseBehavior {
+                source: Arc::clone(self),
+                root,
+                joints,
+                state: Arc::clone(&state),
+                previous_rotations: vec![Quat::IDENTITY; self.skeleton.bones.len()],
+            },
+        )?;
+        Ok(ActorPoseHandle {
+            source: Arc::clone(self),
+            state,
+        })
+    }
+
+    #[cfg(test)]
+    fn evaluate(&self, base: &str, time: f32, clock: &CastClock) -> Result<(Vec<Mat4>, f32)> {
+        let animation = self
+            .clips
+            .get(base)
+            .with_context(|| format!("unmapped base pose {base}"))?;
+        let mut locals = sample_locals(&self.skeleton, animation, time);
+        let overlays = clock.samples();
+        let base_model = if overlays.is_empty() {
+            None
+        } else {
+            let mut plain = locals.clone();
+            math::apply_globals(&mut plain, &self.globals, clock.time);
+            Some(compose(&self.skeleton, &plain)?)
+        };
+        for (age, weight) in overlays {
+            let cast = &self.clips["cast"];
+            let overlay = sample_locals(&self.skeleton, cast, age.min(cast.duration));
+            for (i, local) in locals.iter_mut().enumerate() {
+                if self.upper_mask[i] {
+                    local.accumulate(&overlay[i], weight);
+                }
+            }
+        }
+        math::apply_globals(&mut locals, &self.globals, clock.time);
+        let model = compose(&self.skeleton, &locals)?;
+        let mut lower_error = 0.0f32;
+        if let Some(base_model) = base_model {
+            for (i, (posed, base)) in model.iter().zip(base_model).enumerate() {
+                if !self.upper_mask[i] {
+                    lower_error = lower_error.max(matrix_error(*posed, base));
+                }
+            }
+        }
+        Ok((model, lower_error))
+    }
+
+    fn evaluate_layers(
+        &self,
+        bases: &[BaseSample],
+        clock: &CastClock,
+        gap: f32,
+        previous: Option<&[math::Local]>,
+    ) -> Result<(Vec<Mat4>, Vec<math::Local>, f32)> {
+        let first = bases.first().context("no weighted base animation")?;
+        let template = sample_locals(&self.skeleton, &self.clips[&first.name], first.time);
+        let mut locals: Vec<_> = template.iter().map(math::Local::empty).collect();
+        // Source graph allocates nodes in sequence order, then full-body and
+        // upper-body twins. Match pose.rs' ascending-node property fold.
+        let mut contributions: Vec<_> = bases
+            .iter()
+            .map(|b| (b.node, false, b.name.as_str(), b.time, b.weight))
+            .collect();
+        for (time, weight) in clock.samples() {
+            contributions.push((self.clips["cast"].seq_index, true, "cast", time, weight));
+        }
+        contributions.sort_by_key(|c| (c.0, c.1));
+        for (_, masked, name, time, weight) in contributions {
+            let clip = self
+                .clips
+                .get(name)
+                .with_context(|| format!("unmapped base {name}"))?;
+            let sampled = sample_locals(&self.skeleton, clip, time.min(clip.duration));
+            for (i, local) in locals.iter_mut().enumerate() {
+                if !masked || self.upper_mask[i] {
+                    local.accumulate(&sampled[i], weight);
+                }
+            }
+        }
+        if let Some(previous) = previous {
+            for (local, previous) in locals.iter_mut().zip(previous) {
+                local.keep_unkeyed(previous);
+            }
+        }
+        math::apply_globals(&mut locals, &self.globals, clock.time);
+        // Save before PosePost: a paused/static key can never accumulate twist.
+        let animated = locals.clone();
+        math::apply_twist(&self.skeleton, &mut locals, gap);
+        let models = compose(&self.skeleton, &locals)?;
+        // Compare untouched lower-body joints against the identical blended base,
+        // not against one of its moving endpoints.
+        let mut plain: Vec<_> = template.iter().map(math::Local::empty).collect();
+        for base in bases {
+            let sampled = sample_locals(&self.skeleton, &self.clips[&base.name], base.time);
+            for (local, sample) in plain.iter_mut().zip(sampled) {
+                local.accumulate(&sample, base.weight);
+            }
+        }
+        if let Some(previous) = previous {
+            for (local, previous) in plain.iter_mut().zip(previous) {
+                local.keep_unkeyed(previous);
+            }
+        }
+        math::apply_globals(&mut plain, &self.globals, clock.time);
+        let plain = compose(&self.skeleton, &plain)?;
+        let lower_error = models
+            .iter()
+            .zip(plain)
+            .enumerate()
+            .filter(|(i, _)| !self.upper_mask[*i])
+            .map(|(_, (a, b))| matrix_error(*a, b))
+            .fold(0., f32::max);
+        Ok((models, animated, lower_error))
+    }
+}
+
+pub struct ActorPoseHandle {
+    source: Arc<ActorPoseSource>,
+    state: Arc<Mutex<State>>,
+}
+
+impl ActorPoseHandle {
+    /// Source Swing-over-Jump/Fall keeps its full-body cast until the special
+    /// changes. This inhibits only an existing cast's locomotion transplant;
+    /// fresh one-shot requests still route from their current movement flags.
+    pub fn hold_airborne_base(&self, held: bool) {
+        let mut state = self.state.lock().expect("actor pose state poisoned");
+        state.clock.hold_airborne_base = held;
+    }
+
+    /// Called before the World replaces/restarts the Myth base action. Source
+    /// blendTime belongs to the incoming clip. Only an airborne exit freezes
+    /// the outgoing source cursor; ordinary cross-fades keep both clocks alive.
+    pub fn prepare_base(
+        &self,
+        scene: &Scene,
+        next: &str,
+        restart: bool,
+        freeze_outgoing: bool,
+    ) -> Result<()> {
+        let mut state = self.state.lock().expect("actor pose state poisoned");
+        if !state.alive {
+            state.transitions.clear();
+            return Ok(());
+        }
+        let target = self
+            .source
+            .clips
+            .get(next)
+            .with_context(|| format!("unmapped base {next}"))?;
+        let root = state.root.context("actor pose owner missing")?;
+        let mixer = scene
+            .animation_mixers
+            .get(root)
+            .context("actor mixer missing")?;
+        let Some(old) = mixer.actions().map(|(_, a)| a).find(|a| a.enabled) else {
+            return Ok(());
+        };
+        if old.clip().name == next && !restart {
+            return Ok(());
+        }
+        let source = self
+            .source
+            .clips
+            .get(&old.clip().name)
+            .with_context(|| format!("unmapped outgoing base {}", old.clip().name))?;
+        state.transitions.arm(
+            BaseSample::from_action(old, source.seq_index),
+            target.seq_index,
+            target.blend_time.max(0.),
+            freeze_outgoing,
+        );
+        Ok(())
+    }
+
+    /// `wrap(aim - rendered root yaw)`, in Myth radians. A stationary paused
+    /// presentation retains its last gap, while death disarms both channels.
+    pub fn set_body_twist(&self, gap: f32) {
+        let mut state = self.state.lock().expect("actor pose state poisoned");
+        if !state.alive {
+            state.yaw_gap = 0.;
+            return;
+        }
+        if state.frame_dt == 0. && state.frames > 0 {
+            return;
+        }
+        use std::f32::consts::{PI, TAU};
+        state.yaw_gap = if gap.is_finite() {
+            PI - (PI - gap).rem_euclid(TAU)
+        } else {
+            0.
+        };
+    }
+
+    /// Once per WorldView update. dt is the existing presentation dt (zero when
+    /// paused); a release is an animation request only and never consumes the FX.
+    /// Returns whether a fresh one-shot was accepted, for the stationary base route.
+    pub fn sync(&self, dt: f32, cast_release: bool, layered: bool, alive: bool) -> bool {
+        let mut state = self.state.lock().expect("actor pose state poisoned");
+        state.frame_dt = if dt.is_finite() {
+            dt.clamp(0., 0.25)
+        } else {
+            0.
+        };
+        state.alive = alive;
+        if !alive {
+            state.transitions.clear();
+            state.yaw_gap = 0.;
+            state.previous_animated = None;
+        }
+        let cast = &self.source.clips["cast"];
+        state.clock.sync(
+            dt,
+            cast_release,
+            layered && self.source.upper_root.is_some(),
+            alive,
+            cast.duration,
+            cast.blend_time,
+        )
+    }
+
+    pub fn stats(&self) -> Value {
+        let state = self.state.lock().expect("actor pose state poisoned");
+        json!({
+            "source":self.source.source,"backend":"M2 local TRS hierarchy -> Myth AfterAnimation flat joints",
+            "upper_root":self.source.upper_root,"upper_bones":self.source.upper_mask.iter().filter(|x|**x).count(),
+            "bones":self.source.skeleton.bones.len(),"base_clip":state.base,
+            "overlay_active":!state.clock.samples().is_empty(),"overlay_samples":state.clock.samples(),
+            "accepted_casts":state.clock.accepted,"deduplicated_casts":state.clock.deduplicated,
+            "transplants":state.clock.transplants,"frames":state.frames,"layered_frames":state.layered_frames,
+            "held_airborne_base":state.clock.hold_airborne_base,
+            "max_lower_body_error":state.lower_error,"max_trs_residual":state.trs_error,
+            "error":state.error,"overlay_weight":OVERLAY_WEIGHT,"release_fade_seconds":RELEASE_FADE,
+            "base_transitions":state.transitions.stats(),"body_yaw_gap":state.yaw_gap,
+            "twist_shares":math::twist_shares(state.yaw_gap),
+            "clock_contract":"WorldView presentation dt once; Myth base action sampled after animation"
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cast {
+    age: f32,
+    masked: bool,
+}
+#[derive(Clone, Copy)]
+struct Fade {
+    outgoing: Option<Cast>,
+    left: f32,
+    total: f32,
+}
+
+#[derive(Default, Clone)]
+struct CastClock {
+    time: f32,
+    live: Option<Cast>,
+    fade: Option<Fade>,
+    accepted: u64,
+    deduplicated: u64,
+    transplants: u64,
+    hold_airborne_base: bool,
+}
+impl CastClock {
+    fn sync(
+        &mut self,
+        dt: f32,
+        release: bool,
+        layered: bool,
+        alive: bool,
+        duration: f32,
+        blend: f32,
+    ) -> bool {
+        let dt = if dt.is_finite() {
+            dt.clamp(0., 0.25)
+        } else {
+            0.
+        };
+        if !alive {
+            self.live = None;
+            self.fade = None;
+            self.hold_airborne_base = false;
+            return false;
+        }
+        self.time += dt;
+        let accepted = release && self.live.is_none();
+        if release && !accepted {
+            self.deduplicated += 1;
+        }
+        if accepted {
+            self.accepted += 1;
+            if layered {
+                // Re-arm the source key-bone with its incoming blendTime. Preserve
+                // a still-dominant outgoing fade, matching op4's lambda > 0.5 guard.
+                if self.fade.is_none_or(|f| fade_lambda(f) <= 0.5) {
+                    self.fade = Some(Fade {
+                        outgoing: None,
+                        left: blend.max(0.),
+                        total: blend.max(0.),
+                    });
+                }
+            }
+            self.live = Some(Cast {
+                age: 0.,
+                masked: layered,
+            });
+        }
+        if let Some(live) = &mut self.live {
+            if layered && !live.masked && !self.hold_airborne_base {
+                // The live full-body clip transfers at its existing cursor; no
+                // restart and no fade on the transplant (`0x5fe919`).
+                live.masked = true;
+                self.fade = None;
+                self.transplants += 1;
+            }
+            live.age += dt;
+            if live.age >= duration {
+                live.age = duration;
+                let outgoing = self.live.take();
+                if outgoing.is_some_and(|c| c.masked) {
+                    self.fade = Some(Fade {
+                        outgoing,
+                        left: RELEASE_FADE,
+                        total: RELEASE_FADE,
+                    });
+                }
+            }
+        }
+        if let Some(fade) = &mut self.fade {
+            fade.left = (fade.left - dt).max(0.);
+            if fade.left <= 0. {
+                self.fade = None;
+            }
+        }
+        accepted
+    }
+
+    fn samples(&self) -> Vec<(f32, f32)> {
+        let live = self.live.filter(|c| c.masked);
+        let mut samples = Vec::with_capacity(2);
+        let lambda = self.fade.map_or(0., fade_lambda);
+        if let Some(out) = self.fade.and_then(|f| f.outgoing).filter(|c| c.masked) {
+            let weight = if live.is_some() {
+                OVERLAY_WEIGHT * lambda
+            } else {
+                OVERLAY_WEIGHT * lambda / (1. + OVERLAY_WEIGHT * (1. - lambda))
+            };
+            if weight > 0. {
+                samples.push((out.age, weight));
+            }
+        }
+        if let Some(live) = live {
+            let weight = OVERLAY_WEIGHT * (1. - lambda);
+            if weight > 0. {
+                samples.push((live.age, weight));
+            }
+        }
+        samples
+    }
+}
+fn fade_lambda(f: Fade) -> f32 {
+    let t = if f.total > 0. {
+        (f.left / f.total).clamp(0., 1.)
+    } else {
+        0.
+    };
+    (3. - 2. * t) * t * t
+}
+
+#[derive(Default)]
+struct State {
+    clock: CastClock,
+    base: String,
+    frames: u64,
+    layered_frames: u64,
+    lower_error: f32,
+    trs_error: f32,
+    error: Option<String>,
+    root: Option<NodeHandle>,
+    alive: bool,
+    frame_dt: f32,
+    transitions: BaseTransitions,
+    yaw_gap: f32,
+    previous_animated: Option<Vec<math::Local>>,
+}
+struct PoseBehavior {
+    source: Arc<ActorPoseSource>,
+    root: NodeHandle,
+    joints: Vec<NodeHandle>,
+    state: Arc<Mutex<State>>,
+    previous_rotations: Vec<Quat>,
+}
+impl SceneLogic for PoseBehavior {
+    fn update(&mut self, scene: &mut Scene, _input: &Input, _dt: f32) {
+        let Some(mixer) = scene.animation_mixers.get(self.root) else {
+            return;
+        };
+        let Some(action) = mixer.actions().map(|(_, a)| a).find(|a| a.enabled) else {
+            return;
+        };
+        let name = action.clip().name.clone();
+        let mut state = self.state.lock().expect("actor pose state poisoned");
+        let clock = state.clock.clone();
+        let result = self
+            .source
+            .clips
+            .get(&name)
+            .context("unmapped current base")
+            .and_then(|clip| {
+                let sample = BaseSample::from_action(action, clip.seq_index);
+                let dt = std::mem::take(&mut state.frame_dt);
+                let bases = state.transitions.samples(sample, dt);
+                let (models, animated, error) = self.source.evaluate_layers(
+                    &bases,
+                    &clock,
+                    state.yaw_gap,
+                    state.previous_animated.as_deref(),
+                )?;
+                state.previous_animated = Some(animated);
+                Ok((models, error))
+            });
+        let (model, lower_error) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                state.error = Some(error.to_string());
+                return;
+            }
+        };
+        let c = math::basis();
+        let ci = c.inverse();
+        for (i, (node, matrix)) in self.joints.iter().zip(model).enumerate() {
+            let matrix = c * matrix * ci;
+            let (scale, rotation, position) = decompose_safe(matrix, self.previous_rotations[i]);
+            if !scale.is_finite() || !rotation.is_finite() || !position.is_finite() {
+                state.error = Some(format!("nonfinite mixed actor bone {i}"));
+                return;
+            }
+            self.previous_rotations[i] = rotation;
+            state.trs_error = state.trs_error.max(matrix_error(
+                matrix,
+                Mat4::from_scale_rotation_translation(scale, rotation, position),
+            ));
+            scene.edit_node_transform(*node, |transform| {
+                transform.position = position;
+                transform.rotation = rotation;
+                transform.scale = scale;
+            });
+        }
+        state.base = name;
+        state.frames += 1;
+        state.layered_frames += u64::from(!clock.samples().is_empty());
+        state.lower_error = state.lower_error.max(lower_error);
+    }
+}
+
+fn in_subtree(skeleton: &Skeleton, mut i: usize, root: usize) -> bool {
+    for _ in 0..skeleton.bones.len() {
+        if i == root {
+            return true;
+        }
+        let Some(parent) = skeleton
+            .bones
+            .get(i)
+            .and_then(|b| usize::try_from(b.parent).ok())
+        else {
+            return false;
+        };
+        i = parent;
+    }
+    false
+}
+fn matrix_error(a: Mat4, b: Mat4) -> f32 {
+    a.to_cols_array()
+        .iter()
+        .zip(b.to_cols_array())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f32::max)
+}
+
+#[cfg(test)]
+#[path = "wow_actor_pose/tests.rs"]
+mod tests;

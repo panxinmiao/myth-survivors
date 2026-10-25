@@ -1,0 +1,28 @@
+[package]
+name = "survivors_client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "myth-survivors"
+path = "src/main.rs"
+
+[dependencies]
+survivors_core.workspace = true
+wow_import = { path = "../wow_import" }
+myth.workspace = true
+winit.workspace = true
+pollster.workspace = true
+image.workspace = true
+serde_json.workspace = true
+env_logger.workspace = true
+benilla-formats.workspace = true
+benilla-m2.workspace = true
+benilla-blp.workspace = true
+benilla-ui.workspace = true
+anyhow.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+fontdue.workspace = true
+

@@ -1,0 +1,1551 @@
+[
+  {
+    "key": "legendary:cleave",
+    "class_key": "warrior",
+    "skill_key": "cleave",
+    "skill_name_zh": "顺劈斩",
+    "name_zh": "剑刃风暴徽章: 顺劈斩",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "Ability_Warrior_Cleave",
+    "description_zh": [
+      "顺劈斩：+4 目标",
+      "顺劈斩：+50% 伤害",
+      "顺劈斩：命中在6秒内额外造成80%持续伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:whirlwind",
+    "class_key": "warrior",
+    "skill_key": "whirlwind",
+    "skill_name_zh": "旋风斩",
+    "name_zh": "撼地者之心: 旋风斩",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Ability_Whirlwind",
+    "description_zh": [
+      "旋风斩：+60% 范围",
+      "旋风斩：+35% 伤害",
+      "旋风斩：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:thunder_clap",
+    "class_key": "warrior",
+    "skill_key": "thunder_clap",
+    "skill_name_zh": "雷霆一击",
+    "name_zh": "撼地者之心: 雷霆一击",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Nature_ThunderClap",
+    "description_zh": [
+      "雷霆一击：+60% 范围",
+      "雷霆一击：+35% 伤害",
+      "雷霆一击：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:mortal_strike",
+    "class_key": "warrior",
+    "skill_key": "mortal_strike",
+    "skill_name_zh": "致死打击",
+    "name_zh": "剑刃风暴徽章: 致死打击",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "Ability_Warrior_SavageBlow",
+    "description_zh": [
+      "致死打击：+4 目标",
+      "致死打击：+50% 伤害",
+      "致死打击：命中在6秒内额外造成80%持续伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:execute",
+    "class_key": "warrior",
+    "skill_key": "execute",
+    "skill_name_zh": "斩杀",
+    "name_zh": "收割者护符: 斩杀",
+    "icon": "INV_Jewelry_Necklace_27Naxxramas",
+    "skill_icon": "INV_Sword_48",
+    "description_zh": [
+      "斩杀：+45% 伤害",
+      "斩杀：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:demo_shout",
+    "class_key": "warrior",
+    "skill_key": "demo_shout",
+    "skill_name_zh": "挫志怒吼",
+    "name_zh": "撼地者之心: 挫志怒吼",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Ability_Warrior_WarCry",
+    "description_zh": [
+      "挫志怒吼：+60% 范围",
+      "挫志怒吼：+35% 伤害",
+      "挫志怒吼：命中有100%几率使敌人昏迷1.5秒",
+      "挫志怒吼：+35% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:battle_shout",
+    "class_key": "warrior",
+    "skill_key": "battle_shout",
+    "skill_name_zh": "战斗怒吼",
+    "name_zh": "永恒护符: 战斗怒吼",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Ability_Warrior_BattleShout",
+    "description_zh": [
+      "战斗怒吼：+100% 持续时间",
+      "战斗怒吼：-35% 冷却时间",
+      "战斗怒吼：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:bloodthirst",
+    "class_key": "warrior",
+    "skill_key": "bloodthirst",
+    "skill_name_zh": "嗜血",
+    "name_zh": "剑刃风暴徽章: 嗜血",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "Spell_Nature_BloodLust",
+    "description_zh": [
+      "嗜血：+4 目标",
+      "嗜血：+50% 伤害",
+      "嗜血：命中在6秒内额外造成80%持续伤害",
+      "嗜血：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:rend",
+    "class_key": "warrior",
+    "skill_key": "rend",
+    "skill_name_zh": "撕裂",
+    "name_zh": "瘟疫坠饰: 撕裂",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Ability_Gouge",
+    "description_zh": [
+      "撕裂：+3 目标",
+      "撕裂：+90% 伤害",
+      "撕裂：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:shield_slam",
+    "class_key": "warrior",
+    "skill_key": "shield_slam",
+    "skill_name_zh": "盾牌猛击",
+    "name_zh": "剑刃风暴徽章: 盾牌猛击",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "INV_Shield_05",
+    "description_zh": [
+      "盾牌猛击：+4 目标",
+      "盾牌猛击：+50% 伤害",
+      "盾牌猛击：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:bloodrage",
+    "class_key": "warrior",
+    "skill_key": "bloodrage",
+    "skill_name_zh": "血性狂暴",
+    "name_zh": "命定时刻护符: 血性狂暴",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Ability_Racial_BloodRage",
+    "description_zh": [
+      "血性狂暴：+60% 伤害",
+      "血性狂暴：+40% 范围",
+      "血性狂暴：+50% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:consecration",
+    "class_key": "paladin",
+    "skill_key": "consecration",
+    "skill_name_zh": "奉献",
+    "name_zh": "炼狱护符: 奉献",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_04",
+    "skill_icon": "Spell_Holy_InnerFire",
+    "description_zh": [
+      "奉献：+50% 范围",
+      "奉献：+100% 持续时间",
+      "奉献：+50% 伤害",
+      "奉献：该法术击杀的敌人时爆炸，对7码内敌人造成其最大生命值的30%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:exorcism",
+    "class_key": "paladin",
+    "skill_key": "exorcism",
+    "skill_name_zh": "驱邪术",
+    "name_zh": "裂空之眼: 驱邪术",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Holy_Excorcism_02",
+    "description_zh": [
+      "驱邪术：+1 目标",
+      "驱邪术：+20% 伤害",
+      "驱邪术：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:hammer_of_wrath",
+    "class_key": "paladin",
+    "skill_key": "hammer_of_wrath",
+    "skill_name_zh": "愤怒之锤",
+    "name_zh": "裂空之眼: 愤怒之锤",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Ability_ThunderClap",
+    "description_zh": [
+      "愤怒之锤：+1 目标",
+      "愤怒之锤：+20% 伤害",
+      "愤怒之锤：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:holy_shock",
+    "class_key": "paladin",
+    "skill_key": "holy_shock",
+    "skill_name_zh": "神圣震击",
+    "name_zh": "唤暴者护符: 神圣震击",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_02",
+    "skill_icon": "Spell_Holy_SearingLight",
+    "description_zh": [
+      "神圣震击：+4 目标",
+      "神圣震击：+20% 伤害",
+      "神圣震击：30%几率额外打击同一目标1次，每次造成100%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:holy_wrath",
+    "class_key": "paladin",
+    "skill_key": "holy_wrath",
+    "skill_name_zh": "神圣愤怒",
+    "name_zh": "撼地者之心: 神圣愤怒",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Holy_Excorcism",
+    "description_zh": [
+      "神圣愤怒：+60% 范围",
+      "神圣愤怒：+35% 伤害",
+      "神圣愤怒：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:judgement",
+    "class_key": "paladin",
+    "skill_key": "judgement",
+    "skill_name_zh": "审判",
+    "name_zh": "裂空之眼: 审判",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Holy_RighteousFury",
+    "description_zh": [
+      "审判：+1 目标",
+      "审判：+20% 伤害",
+      "审判：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:hammer_of_justice",
+    "class_key": "paladin",
+    "skill_key": "hammer_of_justice",
+    "skill_name_zh": "制裁之锤",
+    "name_zh": "裂空之眼: 制裁之锤",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Holy_SealOfMight",
+    "description_zh": [
+      "制裁之锤：+1 目标",
+      "制裁之锤：+20% 伤害",
+      "制裁之锤：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:holy_light",
+    "class_key": "paladin",
+    "skill_key": "holy_light",
+    "skill_name_zh": "圣光术",
+    "name_zh": "永恒护符: 圣光术",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Holy_HolyBolt",
+    "description_zh": [
+      "圣光术：+60% 伤害",
+      "圣光术：-35% 冷却时间",
+      "圣光术：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:divine_shield",
+    "class_key": "paladin",
+    "skill_key": "divine_shield",
+    "skill_name_zh": "圣盾术",
+    "name_zh": "永恒护符: 圣盾术",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Holy_DivineIntervention",
+    "description_zh": [
+      "圣盾术：+100% 持续时间",
+      "圣盾术：-35% 冷却时间",
+      "圣盾术：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:holy_shield",
+    "class_key": "paladin",
+    "skill_key": "holy_shield",
+    "skill_name_zh": "神圣之盾",
+    "name_zh": "永恒护符: 神圣之盾",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Holy_BlessingOfProtection",
+    "description_zh": [
+      "神圣之盾：+100% 持续时间",
+      "神圣之盾：+60% 伤害",
+      "神圣之盾：-35% 冷却时间",
+      "神圣之盾：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:redemption",
+    "class_key": "paladin",
+    "skill_key": "redemption",
+    "skill_name_zh": "救赎",
+    "name_zh": "命定时刻护符: 救赎",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Holy_Resurrection",
+    "description_zh": [
+      "救赎：+60% 伤害",
+      "救赎：+40% 范围",
+      "救赎：+50% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:auto_shot",
+    "class_key": "hunter",
+    "skill_key": "auto_shot",
+    "skill_name_zh": "自动射击",
+    "name_zh": "裂空之眼: 自动射击",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Ability_Whirlwind",
+    "description_zh": [
+      "自动射击：+1 目标",
+      "自动射击：+20% 伤害",
+      "自动射击：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:arcane_shot",
+    "class_key": "hunter",
+    "skill_key": "arcane_shot",
+    "skill_name_zh": "奥术射击",
+    "name_zh": "裂空之眼: 奥术射击",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Ability_ImpalingBolt",
+    "description_zh": [
+      "奥术射击：+1 目标",
+      "奥术射击：+20% 伤害",
+      "奥术射击：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:multi_shot",
+    "class_key": "hunter",
+    "skill_key": "multi_shot",
+    "skill_name_zh": "多重射击",
+    "name_zh": "裂空之眼: 多重射击",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Ability_UpgradeMoonGlaive",
+    "description_zh": [
+      "多重射击：+1 目标",
+      "多重射击：+20% 伤害",
+      "多重射击：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:serpent_sting",
+    "class_key": "hunter",
+    "skill_key": "serpent_sting",
+    "skill_name_zh": "毒蛇钉刺",
+    "name_zh": "瘟疫坠饰: 毒蛇钉刺",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Ability_Hunter_Quickshot",
+    "description_zh": [
+      "毒蛇钉刺：+3 目标",
+      "毒蛇钉刺：+90% 伤害",
+      "毒蛇钉刺：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:volley",
+    "class_key": "hunter",
+    "skill_key": "volley",
+    "skill_name_zh": "乱射",
+    "name_zh": "炼狱护符: 乱射",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_04",
+    "skill_icon": "Ability_Marksmanship",
+    "description_zh": [
+      "乱射：+50% 范围",
+      "乱射：+100% 持续时间",
+      "乱射：+50% 伤害",
+      "乱射：该法术击杀的敌人时爆炸，对7码内敌人造成其最大生命值的30%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:explosive_trap",
+    "class_key": "hunter",
+    "skill_key": "explosive_trap",
+    "skill_name_zh": "爆炸陷阱",
+    "name_zh": "撼地者之心: 爆炸陷阱",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Fire_SelfDestruct",
+    "description_zh": [
+      "爆炸陷阱：+60% 范围",
+      "爆炸陷阱：+35% 伤害",
+      "爆炸陷阱：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:concussive_shot",
+    "class_key": "hunter",
+    "skill_key": "concussive_shot",
+    "skill_name_zh": "震荡射击",
+    "name_zh": "裂空之眼: 震荡射击",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Frost_Stun",
+    "description_zh": [
+      "震荡射击：+1 目标",
+      "震荡射击：+20% 伤害",
+      "震荡射击：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:aimed_shot",
+    "class_key": "hunter",
+    "skill_key": "aimed_shot",
+    "skill_name_zh": "瞄准射击",
+    "name_zh": "裂空之眼: 瞄准射击",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "INV_Spear_07",
+    "description_zh": [
+      "瞄准射击：+1 目标",
+      "瞄准射击：+20% 伤害",
+      "瞄准射击：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:immolation_trap",
+    "class_key": "hunter",
+    "skill_key": "immolation_trap",
+    "skill_name_zh": "献祭陷阱",
+    "name_zh": "炼狱护符: 献祭陷阱",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_04",
+    "skill_icon": "Spell_Fire_FlameShock",
+    "description_zh": [
+      "献祭陷阱：+50% 范围",
+      "献祭陷阱：+100% 持续时间",
+      "献祭陷阱：+50% 伤害",
+      "献祭陷阱：该法术击杀的敌人时爆炸，对7码内敌人造成其最大生命值的30%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:frost_trap",
+    "class_key": "hunter",
+    "skill_key": "frost_trap",
+    "skill_name_zh": "冰霜陷阱",
+    "name_zh": "炼狱护符: 冰霜陷阱",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_04",
+    "skill_icon": "Spell_Frost_FreezingBreath",
+    "description_zh": [
+      "冰霜陷阱：+50% 范围",
+      "冰霜陷阱：+100% 持续时间",
+      "冰霜陷阱：+50% 伤害",
+      "冰霜陷阱：该法术击杀的敌人时爆炸，对7码内敌人造成其最大生命值的30%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:hunters_mark",
+    "class_key": "hunter",
+    "skill_key": "hunters_mark",
+    "skill_name_zh": "猎人印记",
+    "name_zh": "命定时刻护符: 猎人印记",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Ability_Hunter_SniperShot",
+    "description_zh": [
+      "猎人印记：+60% 伤害",
+      "猎人印记：+40% 范围"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:sinister_strike",
+    "class_key": "rogue",
+    "skill_key": "sinister_strike",
+    "skill_name_zh": "邪恶攻击",
+    "name_zh": "剑刃风暴徽章: 邪恶攻击",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "Spell_Shadow_RitualOfSacrifice",
+    "description_zh": [
+      "邪恶攻击：+4 目标",
+      "邪恶攻击：+50% 伤害",
+      "邪恶攻击：命中在6秒内额外造成80%持续伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:eviscerate",
+    "class_key": "rogue",
+    "skill_key": "eviscerate",
+    "skill_name_zh": "剔骨",
+    "name_zh": "收割者护符: 剔骨",
+    "icon": "INV_Jewelry_Necklace_27Naxxramas",
+    "skill_icon": "Ability_Rogue_Eviscerate",
+    "description_zh": [
+      "剔骨：+45% 伤害",
+      "剔骨：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:blade_flurry",
+    "class_key": "rogue",
+    "skill_key": "blade_flurry",
+    "skill_name_zh": "剑刃乱舞",
+    "name_zh": "撼地者之心: 剑刃乱舞",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Ability_Warrior_PunishingBlow",
+    "description_zh": [
+      "剑刃乱舞：+60% 范围",
+      "剑刃乱舞：+35% 伤害",
+      "剑刃乱舞：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:rupture",
+    "class_key": "rogue",
+    "skill_key": "rupture",
+    "skill_name_zh": "割裂",
+    "name_zh": "瘟疫坠饰: 割裂",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Ability_Rogue_Rupture",
+    "description_zh": [
+      "割裂：+3 目标",
+      "割裂：+90% 伤害",
+      "割裂：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:kidney_shot",
+    "class_key": "rogue",
+    "skill_key": "kidney_shot",
+    "skill_name_zh": "肾击",
+    "name_zh": "剑刃风暴徽章: 肾击",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "Ability_Rogue_KidneyShot",
+    "description_zh": [
+      "肾击：+4 目标",
+      "肾击：+50% 伤害",
+      "肾击：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:gouge",
+    "class_key": "rogue",
+    "skill_key": "gouge",
+    "skill_name_zh": "凿击",
+    "name_zh": "剑刃风暴徽章: 凿击",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "Ability_Gouge",
+    "description_zh": [
+      "凿击：+4 目标",
+      "凿击：+50% 伤害",
+      "凿击：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:ghostly_strike",
+    "class_key": "rogue",
+    "skill_key": "ghostly_strike",
+    "skill_name_zh": "鬼魅攻击",
+    "name_zh": "剑刃风暴徽章: 鬼魅攻击",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "Spell_Shadow_Curse",
+    "description_zh": [
+      "鬼魅攻击：+4 目标",
+      "鬼魅攻击：+50% 伤害",
+      "鬼魅攻击：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:adrenaline_rush",
+    "class_key": "rogue",
+    "skill_key": "adrenaline_rush",
+    "skill_name_zh": "冲动",
+    "name_zh": "永恒护符: 冲动",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Shadow_ShadowWordDominate",
+    "description_zh": [
+      "冲动：+100% 持续时间",
+      "冲动：-35% 冷却时间",
+      "冲动：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:backstab",
+    "class_key": "rogue",
+    "skill_key": "backstab",
+    "skill_name_zh": "背刺",
+    "name_zh": "收割者护符: 背刺",
+    "icon": "INV_Jewelry_Necklace_27Naxxramas",
+    "skill_icon": "Ability_BackStab",
+    "description_zh": [
+      "背刺：+45% 伤害",
+      "背刺：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:slice_and_dice",
+    "class_key": "rogue",
+    "skill_key": "slice_and_dice",
+    "skill_name_zh": "切割",
+    "name_zh": "永恒护符: 切割",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Ability_Rogue_SliceDice",
+    "description_zh": [
+      "切割：+100% 持续时间",
+      "切割：-35% 冷却时间",
+      "切割：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:seal_fate",
+    "class_key": "rogue",
+    "skill_key": "seal_fate",
+    "skill_name_zh": "封印命运",
+    "name_zh": "命定时刻护符: 封印命运",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Shadow_ChillTouch",
+    "description_zh": [
+      "封印命运：+60% 伤害",
+      "封印命运：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:smite",
+    "class_key": "priest",
+    "skill_key": "smite",
+    "skill_name_zh": "惩击",
+    "name_zh": "裂空之眼: 惩击",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Holy_HolySmite",
+    "description_zh": [
+      "惩击：+1 目标",
+      "惩击：+20% 伤害",
+      "惩击：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:sw_pain",
+    "class_key": "priest",
+    "skill_key": "sw_pain",
+    "skill_name_zh": "暗言术：痛",
+    "name_zh": "瘟疫坠饰: 暗言术：痛",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Shadow_ShadowWordPain",
+    "description_zh": [
+      "暗言术：痛：+3 目标",
+      "暗言术：痛：+90% 伤害",
+      "暗言术：痛：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:mind_blast",
+    "class_key": "priest",
+    "skill_key": "mind_blast",
+    "skill_name_zh": "心灵震爆",
+    "name_zh": "裂空之眼: 心灵震爆",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Shadow_UnholyFrenzy",
+    "description_zh": [
+      "心灵震爆：+1 目标",
+      "心灵震爆：+20% 伤害",
+      "心灵震爆：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:holy_nova",
+    "class_key": "priest",
+    "skill_key": "holy_nova",
+    "skill_name_zh": "神圣新星",
+    "name_zh": "撼地者之心: 神圣新星",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Holy_HolyNova",
+    "description_zh": [
+      "神圣新星：+60% 范围",
+      "神圣新星：+35% 伤害",
+      "神圣新星：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:pw_shield",
+    "class_key": "priest",
+    "skill_key": "pw_shield",
+    "skill_name_zh": "真言术：盾",
+    "name_zh": "永恒护符: 真言术：盾",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Holy_PowerWordShield",
+    "description_zh": [
+      "真言术：盾：+60% 伤害",
+      "真言术：盾：-35% 冷却时间",
+      "真言术：盾：护盾破碎时对10码内敌人爆发，造成护盾吸收量的50%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:renew",
+    "class_key": "priest",
+    "skill_key": "renew",
+    "skill_name_zh": "恢复",
+    "name_zh": "永恒护符: 恢复",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Holy_Renew",
+    "description_zh": [
+      "恢复：+60% 伤害",
+      "恢复：-35% 冷却时间",
+      "恢复：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:holy_fire",
+    "class_key": "priest",
+    "skill_key": "holy_fire",
+    "skill_name_zh": "神圣之火",
+    "name_zh": "裂空之眼: 神圣之火",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Holy_SearingLight",
+    "description_zh": [
+      "神圣之火：+1 目标",
+      "神圣之火：+20% 伤害",
+      "神圣之火：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:mind_flay",
+    "class_key": "priest",
+    "skill_key": "mind_flay",
+    "skill_name_zh": "精神鞭笞",
+    "name_zh": "黑龙之息: 精神鞭笞",
+    "icon": "INV_Jewelry_Necklace_19",
+    "skill_icon": "Spell_Shadow_SiphonMana",
+    "description_zh": [
+      "精神鞭笞：+60% 范围",
+      "精神鞭笞：+30% 伤害",
+      "精神鞭笞：命中在4秒内额外造成50%持续伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:psychic_scream",
+    "class_key": "priest",
+    "skill_key": "psychic_scream",
+    "skill_name_zh": "心灵尖啸",
+    "name_zh": "撼地者之心: 心灵尖啸",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Shadow_PsychicScream",
+    "description_zh": [
+      "心灵尖啸：+60% 范围",
+      "心灵尖啸：+35% 伤害",
+      "心灵尖啸：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:devouring_plague",
+    "class_key": "priest",
+    "skill_key": "devouring_plague",
+    "skill_name_zh": "噬灵瘟疫",
+    "name_zh": "瘟疫坠饰: 噬灵瘟疫",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Shadow_BlackPlague",
+    "description_zh": [
+      "噬灵瘟疫：+3 目标",
+      "噬灵瘟疫：+90% 伤害",
+      "噬灵瘟疫：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:lightwell",
+    "class_key": "priest",
+    "skill_key": "lightwell",
+    "skill_name_zh": "光束泉",
+    "name_zh": "命定时刻护符: 光束泉",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Holy_SummonLightwell",
+    "description_zh": [
+      "光束泉：+60% 伤害",
+      "光束泉：命中跳向另外3个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:lightning_bolt",
+    "class_key": "shaman",
+    "skill_key": "lightning_bolt",
+    "skill_name_zh": "闪电箭",
+    "name_zh": "裂空之眼: 闪电箭",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Nature_Lightning",
+    "description_zh": [
+      "闪电箭：+1 目标",
+      "闪电箭：+20% 伤害",
+      "闪电箭：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:chain_lightning",
+    "class_key": "shaman",
+    "skill_key": "chain_lightning",
+    "skill_name_zh": "闪电链",
+    "name_zh": "暴风护符: 闪电链",
+    "icon": "INV_Jewelry_Necklace_30Naxxramas",
+    "skill_icon": "Spell_Nature_ChainLightning",
+    "description_zh": [
+      "闪电链：+4 目标",
+      "闪电链：+20% 伤害",
+      "闪电链：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:earth_shock",
+    "class_key": "shaman",
+    "skill_key": "earth_shock",
+    "skill_name_zh": "地震术",
+    "name_zh": "裂空之眼: 地震术",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Nature_EarthShock",
+    "description_zh": [
+      "地震术：+1 目标",
+      "地震术：+20% 伤害",
+      "地震术：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:flame_shock",
+    "class_key": "shaman",
+    "skill_key": "flame_shock",
+    "skill_name_zh": "烈焰震击",
+    "name_zh": "瘟疫坠饰: 烈焰震击",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Fire_FlameShock",
+    "description_zh": [
+      "烈焰震击：+3 目标",
+      "烈焰震击：+90% 伤害",
+      "烈焰震击：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:frost_shock",
+    "class_key": "shaman",
+    "skill_key": "frost_shock",
+    "skill_name_zh": "冰霜震击",
+    "name_zh": "裂空之眼: 冰霜震击",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Frost_FrostShock",
+    "description_zh": [
+      "冰霜震击：+1 目标",
+      "冰霜震击：+20% 伤害",
+      "冰霜震击：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:lightning_shield",
+    "class_key": "shaman",
+    "skill_key": "lightning_shield",
+    "skill_name_zh": "闪电之盾",
+    "name_zh": "永恒护符: 闪电之盾",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Nature_LightningShield",
+    "description_zh": [
+      "闪电之盾：+60% 伤害",
+      "闪电之盾：受到近战攻击时有25%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:magma_totem",
+    "class_key": "shaman",
+    "skill_key": "magma_totem",
+    "skill_name_zh": "熔岩图腾",
+    "name_zh": "先祖护符: 熔岩图腾",
+    "icon": "INV_Jewelry_Necklace_23",
+    "skill_icon": "Spell_Fire_SelfDestruct",
+    "description_zh": [
+      "熔岩图腾：+100% 持续时间",
+      "熔岩图腾：+50% 范围",
+      "熔岩图腾：+50% 伤害",
+      "熔岩图腾：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:searing_totem",
+    "class_key": "shaman",
+    "skill_key": "searing_totem",
+    "skill_name_zh": "灼热图腾",
+    "name_zh": "先祖护符: 灼热图腾",
+    "icon": "INV_Jewelry_Necklace_23",
+    "skill_icon": "Spell_Fire_SearingTotem",
+    "description_zh": [
+      "灼热图腾：+100% 持续时间",
+      "灼热图腾：+50% 伤害",
+      "灼热图腾：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:fire_nova",
+    "class_key": "shaman",
+    "skill_key": "fire_nova",
+    "skill_name_zh": "火焰新星",
+    "name_zh": "撼地者之心: 火焰新星",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Fire_SealOfFire",
+    "description_zh": [
+      "火焰新星：+60% 范围",
+      "火焰新星：+35% 伤害",
+      "火焰新星：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:healing_wave",
+    "class_key": "shaman",
+    "skill_key": "healing_wave",
+    "skill_name_zh": "治疗波",
+    "name_zh": "永恒护符: 治疗波",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Nature_MagicImmunity",
+    "description_zh": [
+      "治疗波：+60% 伤害",
+      "治疗波：-35% 冷却时间",
+      "治疗波：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:call_of_flame",
+    "class_key": "shaman",
+    "skill_key": "call_of_flame",
+    "skill_name_zh": "火焰召唤",
+    "name_zh": "命定时刻护符: 火焰召唤",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Fire_Immolation",
+    "description_zh": [
+      "火焰召唤：+60% 伤害",
+      "火焰召唤：+40% 范围",
+      "火焰召唤：会再次爆炸，造成其伤害的50%"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:fireball",
+    "class_key": "mage",
+    "skill_key": "fireball",
+    "skill_name_zh": "火球术",
+    "name_zh": "裂空之眼: 火球术",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Fire_FlameBolt",
+    "description_zh": [
+      "火球术：+1 目标",
+      "火球术：+20% 伤害",
+      "火球术：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:frostbolt",
+    "class_key": "mage",
+    "skill_key": "frostbolt",
+    "skill_name_zh": "寒冰箭",
+    "name_zh": "裂空之眼: 寒冰箭",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Frost_FrostBolt02",
+    "description_zh": [
+      "寒冰箭：+1 目标",
+      "寒冰箭：+20% 伤害",
+      "寒冰箭：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:arcane_missiles",
+    "class_key": "mage",
+    "skill_key": "arcane_missiles",
+    "skill_name_zh": "奥术飞弹",
+    "name_zh": "唤暴者护符: 奥术飞弹",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_02",
+    "skill_icon": "Spell_Nature_StarFall",
+    "description_zh": [
+      "奥术飞弹：+4 目标",
+      "奥术飞弹：+20% 伤害",
+      "奥术飞弹：30%几率额外打击同一目标1次，每次造成100%伤害"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:frost_nova",
+    "class_key": "mage",
+    "skill_key": "frost_nova",
+    "skill_name_zh": "冰霜新星",
+    "name_zh": "撼地者之心: 冰霜新星",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Frost_FrostNova",
+    "description_zh": [
+      "冰霜新星：+60% 范围",
+      "冰霜新星：+35% 伤害",
+      "冰霜新星：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:arcane_explosion",
+    "class_key": "mage",
+    "skill_key": "arcane_explosion",
+    "skill_name_zh": "魔爆术",
+    "name_zh": "撼地者之心: 魔爆术",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Nature_WispSplode",
+    "description_zh": [
+      "魔爆术：+60% 范围",
+      "魔爆术：+35% 伤害",
+      "魔爆术：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:blizzard",
+    "class_key": "mage",
+    "skill_key": "blizzard",
+    "skill_name_zh": "暴风雪",
+    "name_zh": "炼狱护符: 暴风雪",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_04",
+    "skill_icon": "Spell_Frost_IceStorm",
+    "description_zh": [
+      "暴风雪：+50% 范围",
+      "暴风雪：+100% 持续时间",
+      "暴风雪：+50% 伤害",
+      "暴风雪：该法术击杀的敌人时爆炸，对7码内敌人造成其最大生命值的30%伤害，每秒最多2次"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:flamestrike",
+    "class_key": "mage",
+    "skill_key": "flamestrike",
+    "skill_name_zh": "烈焰风暴",
+    "name_zh": "炼狱护符: 烈焰风暴",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_04",
+    "skill_icon": "Spell_Fire_SelfDestruct",
+    "description_zh": [
+      "烈焰风暴：+50% 范围",
+      "烈焰风暴：+100% 持续时间",
+      "烈焰风暴：+50% 伤害",
+      "烈焰风暴：该法术击杀的敌人时爆炸，对7码内敌人造成其最大生命值的30%伤害，每秒最多2次"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:fire_blast",
+    "class_key": "mage",
+    "skill_key": "fire_blast",
+    "skill_name_zh": "火焰冲击",
+    "name_zh": "唤暴者护符: 火焰冲击",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_02",
+    "skill_icon": "Spell_Fire_Fireball",
+    "description_zh": [
+      "火焰冲击：+4 目标",
+      "火焰冲击：+20% 伤害",
+      "火焰冲击：30%几率额外打击同一目标1次，每次造成100%伤害"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:cone_of_cold",
+    "class_key": "mage",
+    "skill_key": "cone_of_cold",
+    "skill_name_zh": "冰锥术",
+    "name_zh": "黑龙之息: 冰锥术",
+    "icon": "INV_Jewelry_Necklace_19",
+    "skill_icon": "Spell_Frost_Glacier",
+    "description_zh": [
+      "冰锥术：+60% 范围",
+      "冰锥术：+30% 伤害",
+      "冰锥术：命中在4秒内额外造成50%持续伤害"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:blast_wave",
+    "class_key": "mage",
+    "skill_key": "blast_wave",
+    "skill_name_zh": "冲击波",
+    "name_zh": "撼地者之心: 冲击波",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Holy_Excorcism_02",
+    "description_zh": [
+      "冲击波：+60% 范围",
+      "冲击波：+35% 伤害",
+      "冲击波：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:pyroblast",
+    "class_key": "mage",
+    "skill_key": "pyroblast",
+    "skill_name_zh": "炎爆术",
+    "name_zh": "裂空之眼: 炎爆术",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Fire_Fireball02",
+    "description_zh": [
+      "炎爆术：+1 目标",
+      "炎爆术：+20% 伤害",
+      "炎爆术：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:ice_barrier",
+    "class_key": "mage",
+    "skill_key": "ice_barrier",
+    "skill_name_zh": "寒冰护体",
+    "name_zh": "永恒护符: 寒冰护体",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Ice_Lament",
+    "description_zh": [
+      "寒冰护体：+60% 伤害",
+      "寒冰护体：-35% 冷却时间",
+      "寒冰护体：+100% 效果强度",
+      "寒冰护体：护盾破碎时对10码内敌人爆发，造成护盾吸收量的50%伤害"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:polymorph",
+    "class_key": "mage",
+    "skill_key": "polymorph",
+    "skill_name_zh": "变形术",
+    "name_zh": "命定时刻护符: 变形术",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Nature_Polymorph",
+    "description_zh": [
+      "变形术：+60% 伤害",
+      "变形术：+40% 范围",
+      "变形术：会再次爆炸，造成其伤害的50%"
+    ],
+    "playable": true
+  },
+  {
+    "key": "legendary:shadow_bolt",
+    "class_key": "warlock",
+    "skill_key": "shadow_bolt",
+    "skill_name_zh": "暗影箭",
+    "name_zh": "裂空之眼: 暗影箭",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Shadow_ShadowBolt",
+    "description_zh": [
+      "暗影箭：+1 目标",
+      "暗影箭：+20% 伤害",
+      "暗影箭：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:corruption",
+    "class_key": "warlock",
+    "skill_key": "corruption",
+    "skill_name_zh": "腐蚀术",
+    "name_zh": "瘟疫坠饰: 腐蚀术",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Shadow_AbominationExplosion",
+    "description_zh": [
+      "腐蚀术：+3 目标",
+      "腐蚀术：+90% 伤害",
+      "腐蚀术：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:immolate",
+    "class_key": "warlock",
+    "skill_key": "immolate",
+    "skill_name_zh": "献祭",
+    "name_zh": "瘟疫坠饰: 献祭",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Fire_Immolation",
+    "description_zh": [
+      "献祭：+3 目标",
+      "献祭：+90% 伤害",
+      "献祭：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:curse_of_agony",
+    "class_key": "warlock",
+    "skill_key": "curse_of_agony",
+    "skill_name_zh": "痛苦诅咒",
+    "name_zh": "瘟疫坠饰: 痛苦诅咒",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Shadow_CurseOfSargeras",
+    "description_zh": [
+      "痛苦诅咒：+3 目标",
+      "痛苦诅咒：+90% 伤害",
+      "痛苦诅咒：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:rain_of_fire",
+    "class_key": "warlock",
+    "skill_key": "rain_of_fire",
+    "skill_name_zh": "火焰之雨",
+    "name_zh": "炼狱护符: 火焰之雨",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_04",
+    "skill_icon": "Spell_Shadow_RainOfFire",
+    "description_zh": [
+      "火焰之雨：+50% 范围",
+      "火焰之雨：+100% 持续时间",
+      "火焰之雨：+50% 伤害",
+      "火焰之雨：该法术击杀的敌人时爆炸，对7码内敌人造成其最大生命值的30%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:hellfire",
+    "class_key": "warlock",
+    "skill_key": "hellfire",
+    "skill_name_zh": "地狱烈焰",
+    "name_zh": "撼地者之心: 地狱烈焰",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "Spell_Fire_Incinerate",
+    "description_zh": [
+      "地狱烈焰：+60% 范围",
+      "地狱烈焰：+35% 伤害",
+      "地狱烈焰：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:death_coil",
+    "class_key": "warlock",
+    "skill_key": "death_coil",
+    "skill_name_zh": "死亡缠绕",
+    "name_zh": "裂空之眼: 死亡缠绕",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Shadow_DeathCoil",
+    "description_zh": [
+      "死亡缠绕：+1 目标",
+      "死亡缠绕：+20% 伤害",
+      "死亡缠绕：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:searing_pain",
+    "class_key": "warlock",
+    "skill_key": "searing_pain",
+    "skill_name_zh": "灼热之痛",
+    "name_zh": "唤暴者护符: 灼热之痛",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_02",
+    "skill_icon": "Spell_Fire_SoulBurn",
+    "description_zh": [
+      "灼热之痛：+4 目标",
+      "灼热之痛：+20% 伤害",
+      "灼热之痛：30%几率额外打击同一目标1次，每次造成100%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:drain_life",
+    "class_key": "warlock",
+    "skill_key": "drain_life",
+    "skill_name_zh": "吸取生命",
+    "name_zh": "瘟疫坠饰: 吸取生命",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Shadow_LifeDrain02",
+    "description_zh": [
+      "吸取生命：+3 目标",
+      "吸取生命：+90% 伤害",
+      "吸取生命：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:fear",
+    "class_key": "warlock",
+    "skill_key": "fear",
+    "skill_name_zh": "恐惧术",
+    "name_zh": "裂空之眼: 恐惧术",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Shadow_Possession",
+    "description_zh": [
+      "恐惧术：+1 目标",
+      "恐惧术：+20% 伤害",
+      "恐惧术：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:soul_fire",
+    "class_key": "warlock",
+    "skill_key": "soul_fire",
+    "skill_name_zh": "灵魂之火",
+    "name_zh": "命定时刻护符: 灵魂之火",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Fire_Fireball02",
+    "description_zh": [
+      "灵魂之火：+60% 伤害",
+      "灵魂之火：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:demonic_empowerment",
+    "class_key": "warlock",
+    "skill_key": "demonic_empowerment",
+    "skill_name_zh": "恶魔增效",
+    "name_zh": "军团领主徽章: 恶魔增效",
+    "icon": "INV_Jewelry_Necklace_13",
+    "skill_icon": "Spell_Nature_RemoveCurse",
+    "description_zh": [
+      "恶魔增效：+100% 持续时间",
+      "恶魔增效：-35% 冷却时间",
+      "恶魔增效：+100% 效果强度"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:wrath",
+    "class_key": "druid",
+    "skill_key": "wrath",
+    "skill_name_zh": "愤怒",
+    "name_zh": "裂空之眼: 愤怒",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Nature_AbolishMagic",
+    "description_zh": [
+      "愤怒：+1 目标",
+      "愤怒：+20% 伤害",
+      "愤怒：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:moonfire",
+    "class_key": "druid",
+    "skill_key": "moonfire",
+    "skill_name_zh": "月火术",
+    "name_zh": "瘟疫坠饰: 月火术",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Nature_StarFall",
+    "description_zh": [
+      "月火术：+3 目标",
+      "月火术：+90% 伤害",
+      "月火术：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:starfire",
+    "class_key": "druid",
+    "skill_key": "starfire",
+    "skill_name_zh": "星火术",
+    "name_zh": "裂空之眼: 星火术",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Arcane_StarFire",
+    "description_zh": [
+      "星火术：+1 目标",
+      "星火术：+20% 伤害",
+      "星火术：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:hurricane",
+    "class_key": "druid",
+    "skill_key": "hurricane",
+    "skill_name_zh": "飓风",
+    "name_zh": "炼狱护符: 飓风",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_04",
+    "skill_icon": "Spell_Nature_Cyclone",
+    "description_zh": [
+      "飓风：+50% 范围",
+      "飓风：+100% 持续时间",
+      "飓风：+50% 伤害",
+      "飓风：该法术击杀的敌人时爆炸，对7码内敌人造成其最大生命值的30%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:insect_swarm",
+    "class_key": "druid",
+    "skill_key": "insect_swarm",
+    "skill_name_zh": "虫群",
+    "name_zh": "瘟疫坠饰: 虫群",
+    "icon": "INV_Jewelry_Necklace_28Naxxramas",
+    "skill_icon": "Spell_Nature_InsectSwarm",
+    "description_zh": [
+      "虫群：+3 目标",
+      "虫群：+90% 伤害",
+      "虫群：携带该法术持续效果的敌人死亡时爆炸，对7码内敌人造成其最大生命值的20%伤害，每秒最多2次"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:entangling_roots",
+    "class_key": "druid",
+    "skill_key": "entangling_roots",
+    "skill_name_zh": "纠缠根须",
+    "name_zh": "裂空之眼: 纠缠根须",
+    "icon": "INV_Jewelry_Necklace_16",
+    "skill_icon": "Spell_Nature_StrangleVines",
+    "description_zh": [
+      "纠缠根须：+1 目标",
+      "纠缠根须：+20% 伤害",
+      "纠缠根须：命中跳向另外2个敌人，造成30%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:rejuvenation",
+    "class_key": "druid",
+    "skill_key": "rejuvenation",
+    "skill_name_zh": "回春术",
+    "name_zh": "永恒护符: 回春术",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Nature_Rejuvenation",
+    "description_zh": [
+      "回春术：+60% 伤害",
+      "回春术：-35% 冷却时间",
+      "回春术：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:regrowth",
+    "class_key": "druid",
+    "skill_key": "regrowth",
+    "skill_name_zh": "愈合",
+    "name_zh": "永恒护符: 愈合",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Nature_ResistNature",
+    "description_zh": [
+      "愈合：+60% 伤害",
+      "愈合：-35% 冷却时间",
+      "愈合：该项链另有专属效果，当前尚未还原。"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:thorns",
+    "class_key": "druid",
+    "skill_key": "thorns",
+    "skill_name_zh": "荆棘术",
+    "name_zh": "永恒护符: 荆棘术",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Nature_Thorns",
+    "description_zh": [
+      "荆棘术：+60% 伤害",
+      "荆棘术：受到近战攻击时有25%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:swipe",
+    "class_key": "druid",
+    "skill_key": "swipe",
+    "skill_name_zh": "挥击",
+    "name_zh": "撼地者之心: 挥击",
+    "icon": "INV_Jewelry_Necklace_AhnQiraj_03",
+    "skill_icon": "INV_Misc_MonsterClaw_03",
+    "description_zh": [
+      "挥击：+60% 范围",
+      "挥击：+35% 伤害",
+      "挥击：命中有100%几率使敌人昏迷1.5秒"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:shred",
+    "class_key": "druid",
+    "skill_key": "shred",
+    "skill_name_zh": "撕碎",
+    "name_zh": "剑刃风暴徽章: 撕碎",
+    "icon": "INV_Jewelry_Necklace_18",
+    "skill_icon": "Spell_Shadow_VampiricAura",
+    "description_zh": [
+      "撕碎：+4 目标",
+      "撕碎：+50% 伤害",
+      "撕碎：命中跳向另外2个敌人，造成50%伤害"
+    ],
+    "playable": false
+  },
+  {
+    "key": "legendary:faerie_fire",
+    "class_key": "druid",
+    "skill_key": "faerie_fire",
+    "skill_name_zh": "精灵之火",
+    "name_zh": "命定时刻护符: 精灵之火",
+    "icon": "INV_Jewelry_Necklace_21",
+    "skill_icon": "Spell_Nature_FaerieFire",
+    "description_zh": [
+      "精灵之火：+60% 伤害",
+      "精灵之火：+40% 范围",
+      "精灵之火：会再次爆炸，造成其伤害的50%"
+    ],
+    "playable": false
+  }
+]

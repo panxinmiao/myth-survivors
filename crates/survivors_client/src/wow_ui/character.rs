@@ -1,0 +1,291 @@
+//! Original WoW paper doll. Host snapshots supply items; FrameXML owns the frame.
+use super::*;
+use benilla_ui::script::{InvSlotView, InventorySlots, ItemSpellLine, ItemTemplateView};
+
+impl WowUi {
+    pub fn take_panel_request(&mut self) -> Option<String> {
+        match self.script.eval::<Option<String>>("local request=MythSurvivorsPanelRequest; MythSurvivorsPanelRequest=nil; return request") {
+            Ok(value)=>value,
+            Err(error)=>{self.errors.push(error.to_string());None}
+        }
+    }
+    pub fn character_rect(&self) -> Option<egui::Rect> {
+        self.character_rect
+    }
+    pub fn character_facing(&self) -> f32 {
+        self.script.model_pane_facing("CharacterModelFrame")
+    }
+    pub fn toggle_character(&mut self) {
+        if let Err(e) = self.script.hosted(&mut self.host, |s| {
+            s.run("ToggleCharacter('PaperDollFrame')")
+        }) {
+            self.errors.push(e.to_string());
+        }
+        self.script.resolve();
+        self.rebuild();
+    }
+    pub(super) fn sync_character(&mut self, state: &Snapshot) {
+        let mut slots: InventorySlots = Default::default();
+        for id in state.gear.equipped.iter().flatten() {
+            let def = id.definition();
+            let slot = def.inventory_slot as usize + 1;
+            let name = id.display_name_zh();
+            let inventory_type = gear_inventory_type(id.slot_index());
+            let quality = gear_quality(id.quality());
+            let icon = self.gear_icons.get(&def.display_id).cloned();
+            self.script.set_item_template(
+                id.raw(),
+                ItemTemplateView {
+                    name: name.clone(),
+                    quality,
+                    inventory_type,
+                    class: if id.slot_index() == 8 { 2 } else { 4 },
+                    subclass: if id.slot_index() == 8 { 10 } else { 1 },
+                    bonding: 1,
+                    stackable: 1,
+                    icon: icon.clone(),
+                    sub_class_display: Some(
+                        if id.slot_index() == 8 {
+                            "法杖"
+                        } else {
+                            "布甲"
+                        }
+                        .into(),
+                    ),
+                    spell_lines: effect_lines(&gear_effect_description(*id)),
+                    ..Default::default()
+                },
+            );
+            slots[slot] = Some(InvSlotView {
+                item_id: id.raw(),
+                name: Some(name.clone()),
+                icon,
+                count: 1,
+                quality: quality as i32,
+                inventory_type: Some(inventory_type),
+                bonding: 1,
+                link: Some(format!("|Hitem:{}:0:0:0|h[{}]|h", id.raw(), name)),
+                equip_slots: vec![slot as u8],
+                ..Default::default()
+            });
+        }
+        let mut ring = 11;
+        let mut trinket = 13;
+        for item in &state.equipment.items {
+            let def = item.id.definition();
+            let slot = match def.kind {
+                survivors_core::JewelryKind::Ring => {
+                    let s = ring;
+                    ring += 1;
+                    s
+                }
+                survivors_core::JewelryKind::Trinket => {
+                    let s = trinket;
+                    trinket += 1;
+                    s
+                }
+                _ => 2,
+            };
+            let item_id = 900000 + item.id.index() as u32;
+            let inventory_type = match def.kind {
+                survivors_core::JewelryKind::Ring => 11,
+                survivors_core::JewelryKind::Trinket => 12,
+                _ => 2,
+            };
+            let icon = Some(format!("Interface\\Icons\\{}", def.icon));
+            let quality = u32::from(item.quality.min(4)) + 1;
+            self.script.set_item_template(
+                item_id,
+                ItemTemplateView {
+                    name: def.name_zh.into(),
+                    quality,
+                    inventory_type,
+                    class: 4,
+                    hide_subclass: true,
+                    bonding: 1,
+                    stackable: 1,
+                    icon: icon.clone(),
+                    spell_lines: effect_lines(&crate::equipment_ui::item_description(*item)),
+                    ..Default::default()
+                },
+            );
+            slots[slot] = Some(InvSlotView {
+                item_id,
+                name: Some(def.name_zh.into()),
+                icon,
+                count: 1,
+                quality: quality as i32,
+                inventory_type: Some(inventory_type),
+                bonding: 1,
+                link: Some(format!("|Hitem:{item_id}:0:0:0|h[{}]|h", def.name_zh)),
+                equip_slots: vec![slot as u8],
+                ..Default::default()
+            });
+        }
+        if self.inventory != slots {
+            self.script.hosted(&mut self.host, |s| {
+                s.set_inventory_slots(slots.clone());
+                s.fire_event(
+                    "UNIT_INVENTORY_CHANGED",
+                    vec![ScriptValue::Str("player".into())],
+                );
+            });
+            self.inventory = slots;
+        }
+        let bonus = state
+            .equipment
+            .bonuses
+            .combined(
+                survivors_core::GearProfile::from_snapshot(state.gear.clone())
+                    .expect("validated core gear")
+                    .bonuses()
+                    .stats,
+            )
+            .combined(
+                survivors_core::TalentProfile::from_snapshot(state.talents.profile.clone())
+                    .expect("validated talents")
+                    .bonuses()
+                    .stats,
+            )
+            .combined(state.racial.stats);
+        let stats = [
+            ("生命值", format!("{:.0}", state.hero.max_hp)),
+            (
+                "伤害",
+                format!(
+                    "+{:.0}%",
+                    (0.03 * state.hero.level.saturating_sub(1) as f32 + bonus.damage) * 100.
+                ),
+            ),
+            ("急速", format!("+{:.0}%", bonus.cooldown_haste * 100.)),
+            ("暴击", format!("{:.1}%", (0.05 + bonus.crit_chance) * 100.)),
+            (
+                "暴击伤害",
+                format!("{:.0}%", (2. + bonus.crit_damage) * 100.),
+            ),
+            (
+                "护甲",
+                format!("{:.0}%", bonus.damage_reduction.min(0.6) * 100.),
+            ),
+            ("范围", format!("+{:.0}%", bonus.area * 100.)),
+            ("目标数", format!("+{}", bonus.extra_targets)),
+            ("回响", format!("{:.0}%", bonus.double_cast * 100.)),
+            ("速度", format!("+{:.0}%", bonus.movement_speed * 100.)),
+            (
+                "回复",
+                format!(
+                    "{:.1}",
+                    0.8 + 0.08 * state.hero.level.saturating_sub(1) as f32 + bonus.regeneration
+                ),
+            ),
+            ("拾取", format!("{:.0}码", 9. * bonus.pickup_multiplier)),
+        ];
+        let args = stats
+            .iter()
+            .flat_map(|(name, value)| {
+                [
+                    serde_json::to_string(name).unwrap(),
+                    serde_json::to_string(value).unwrap(),
+                ]
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Err(e) = self.script.hosted(&mut self.host, |s| {
+            s.run(&format!("MythSurvivorsCharacterStats({args})"))
+        }) {
+            self.errors.push(e.to_string());
+        }
+        let adventure = [
+            ("生命偷取", format!("{:.1}%", bonus.lifesteal * 100.)),
+            ("击杀治疗", format!("{:.1}", bonus.heal_on_kill)),
+            ("荆棘", format!("{:.0}%", bonus.melee_reflect * 100.)),
+            ("生命数", state.equipment.revivals.to_string()),
+            ("经验值", format!("+{:.0}%", bonus.experience * 100.)),
+            ("金币", format!("+{:.0}%", bonus.gold * 100.)),
+            ("幸运", format!("+{:.0}%", bonus.luck * 100.)),
+            ("增益强度", format!("+{:.0}%", bonus.buff_strength * 100.)),
+            ("持续伤害急速", format!("+{:.0}%", bonus.dot_haste * 100.)),
+        ];
+        let args = adventure
+            .iter()
+            .flat_map(|(name, value)| {
+                [
+                    serde_json::to_string(name).unwrap(),
+                    serde_json::to_string(value).unwrap(),
+                ]
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Err(e) = self.script.hosted(&mut self.host, |s| {
+            s.run(&format!("MythSurvivorsAdventureStats({args})"))
+        }) {
+            self.errors.push(e.to_string());
+        }
+    }
+}
+
+// WoW inventory type values are not paper-doll slot numbers (e.g. 16 is cloak,
+// while the main-hand paper-doll slot is 16 and a two-hand staff has type 17).
+fn gear_inventory_type(slot: usize) -> u32 {
+    [1, 3, 20, 6, 7, 8, 9, 10, 17][slot]
+}
+fn gear_quality(tier: u8) -> u32 {
+    if tier == 5 {
+        4
+    } else {
+        u32::from(tier.min(4)) + 1
+    }
+}
+fn effect_lines(description: &str) -> Vec<ItemSpellLine> {
+    description
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| ItemSpellLine {
+            trigger: 1,
+            text: line.into(),
+            ..Default::default()
+        })
+        .collect()
+}
+fn gear_effect_description(id: survivors_core::GearId) -> String {
+    id.modifiers()
+        .iter()
+        .map(|m| {
+            let names = [
+                "伤害",
+                "急速",
+                "最大生命值",
+                "暴击几率",
+                "暴击伤害",
+                "移动速度",
+                "伤害减免",
+                "每秒生命回复",
+                "拾取范围",
+                "金币获取",
+                "法术范围",
+                "目标数",
+                "回响几率",
+            ];
+            let value = m.value
+                * if matches!(m.tag, 2 | 7 | 11) {
+                    1.
+                } else {
+                    100.
+                };
+            let value = if (value - value.round()).abs() < 0.0001 {
+                format!("{value:.0}")
+            } else {
+                format!("{value:.2}")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_owned()
+            };
+            format!(
+                "+{value}{} {}",
+                if matches!(m.tag, 2 | 7 | 11) { "" } else { "%" },
+                names[m.tag as usize]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

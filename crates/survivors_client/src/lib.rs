@@ -1,0 +1,1921 @@
+mod appearance_runtime;
+mod armory_ui;
+mod azeroth_verify;
+mod benilla_effects;
+mod benilla_view;
+mod camera;
+mod camera_controls;
+mod capture_ui;
+mod character_preview;
+mod combat_text;
+mod equipment_profile;
+mod equipment_ui;
+mod locomotion_controls;
+mod locomotion_verify;
+mod motion_verify;
+mod survivors_ui;
+mod ui;
+mod unit_portrait;
+mod verify;
+mod wow_actor_pose;
+mod wow_assets;
+mod wow_attachments;
+mod wow_effect_pass;
+mod wow_ui;
+mod wow_world;
+
+use std::{
+    any::Any,
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, OnceLock,
+    },
+    time::Instant,
+};
+
+use myth::{
+    egui::{UiPass, UiPassNode},
+    prelude::*,
+    renderer::{
+        core::{FrameReadbackPixelFormat, FrameReadbackRequestId},
+        graph::core::{GraphBlackboard, HookStage},
+    },
+};
+use survivors_core::{Command, Phase, Simulation, Vec2 as RuleVec2};
+
+#[derive(Clone, Default)]
+struct Options {
+    seed: u64,
+    smoke: Option<PathBuf>,
+    smoke_speed: f32,
+    verify: Option<PathBuf>,
+    verify_level: Option<PathBuf>,
+    capture: Option<PathBuf>,
+    capture_seconds: f32,
+    size: (u32, u32),
+    assets: PathBuf,
+    package: Option<Arc<wow_assets::WowPackage>>,
+    inspect: Option<String>,
+    pose: String,
+    pose_time: f32,
+    camera_yaw: f32,
+    camera_pitch: f32,
+    camera_distance: f32,
+    data: PathBuf,
+    effect: Option<survivors_core::SkillId>,
+    motion_scenario: Option<String>,
+    capture_frames: Option<PathBuf>,
+    input_lab: bool,
+    capture_ui: Option<String>,
+    capture_ui_motion: Option<String>,
+    capture_ui_time: f32,
+    fall_lab: bool,
+    profile_directory: Option<PathBuf>,
+}
+
+static OPTIONS: OnceLock<Options> = OnceLock::new();
+static SMOKE_STATUS: AtomicU8 = AtomicU8::new(0);
+
+fn native(window: &dyn Window) -> &winit::window::Window {
+    window.as_any().downcast_ref().expect("Myth winit window")
+}
+
+fn resize_ui(ui: &mut UiPass, engine: &Engine, window: &dyn Window) {
+    let (width, height) = engine.size();
+    let logical_width = window.inner_size().x / window.scale_factor().max(0.01);
+    ui.resize(width, height, width as f32 / logical_width.max(1.0));
+}
+
+/// A single asset-backed presentation. Validation fixtures share this same path.
+struct SceneView(wow_world::WowWorld);
+
+impl SceneView {
+    fn new(
+        engine: &mut Engine,
+        state: &survivors_core::Snapshot,
+        options: &Options,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let package = options
+            .package
+            .as_ref()
+            .ok_or("asset package was not loaded")?;
+        let mut world = wow_world::WowWorld::new(engine, state, package.clone(), &options.data)?;
+        world.set_camera_orbit(
+            options.camera_yaw,
+            options.camera_pitch,
+            options.camera_distance,
+        );
+        if options.fall_lab {
+            let p = package.config.start_position;
+            let y = package
+                .config
+                .ground_triangles
+                .last()
+                .expect("fixture platform")[0][1];
+            let geometry = engine
+                .assets
+                .geometries
+                .add(Geometry::new_box(6., 0.35, 6.));
+            let material = engine
+                .assets
+                .materials
+                .add(PhysicalMaterial::new(Vec4::new(0.18, 0.30, 0.36, 1.)).with_roughness(0.9));
+            if let Some(scene) = engine.scene_manager.active_scene_mut() {
+                let node = scene.add_mesh(Mesh::new(geometry, material));
+                scene.edit_node(node).set_position(p.x, y - 0.175, p.z);
+            }
+        }
+        Ok(Self(world))
+    }
+}
+impl std::ops::Deref for SceneView {
+    type Target = wow_world::WowWorld;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for SceneView {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+fn simulation(options: &Options) -> Simulation {
+    let package = options
+        .package
+        .as_ref()
+        .expect("asset package was not loaded");
+    Simulation::with_config(options.seed, package.config.clone())
+}
+
+struct Game {
+    simulation: Simulation,
+    profile_store: Option<equipment_profile::ProfileStore>,
+    saved_gear: survivors_core::GearProfileSnapshot,
+    saved_talents: survivors_core::TalentProfileSnapshot,
+    discovered_jewelry: Vec<survivors_core::JewelryId>,
+    saved_discoveries: Vec<survivors_core::JewelryId>,
+    profile_warning: Option<String>,
+    world: SceneView,
+    ui: UiPass,
+    survivors_ui: survivors_ui::SurvivorsUi,
+    benilla: benilla_view::BenillaView,
+    character_preview: character_preview::CharacterPreview,
+    target_portrait: unit_portrait::UnitPortrait,
+    appearance: appearance_runtime::AppearanceRuntime,
+    camera_controls: camera_controls::CameraControls,
+    locomotion_controls: locomotion_controls::LocomotionControls,
+    options: Options,
+    phase: Phase,
+    phase_age: f32,
+    started: Instant,
+    exit: bool,
+    capture_errors: usize,
+    captured: BTreeSet<String>,
+    pending: Option<(FrameReadbackRequestId, PathBuf)>,
+    last_log_second: u32,
+    motion_trace: motion_verify::MotionTrace,
+    smoke_accumulator: f32,
+    encounter_trace: Vec<serde_json::Value>,
+}
+
+impl Game {
+    fn submit(&mut self, command: Command) {
+        if let Err(error) = self.simulation.command(command) {
+            eprintln!("command rejected: {error}");
+        }
+    }
+
+    fn capture_scene(&mut self, engine: &mut Engine, label: &str) {
+        let Some(directory) = self.options.smoke.as_ref() else {
+            return;
+        };
+        if self.pending.is_some() || self.captured.contains(label) {
+            return;
+        }
+        match engine.request_frame_readback() {
+            Ok(id) => {
+                self.pending = Some((id, directory.join(format!("scene-{label}.png"))));
+            }
+            Err(error) => eprintln!("capture request: {error}"),
+        }
+    }
+
+    fn finish_capture(&mut self, engine: &mut Engine) {
+        let Some((request, path)) = self.pending.as_ref() else {
+            return;
+        };
+        engine.poll_device();
+        match engine.try_take_frame_readback(*request) {
+            Ok(Some(mut frame)) => {
+                if frame.pixel_format == FrameReadbackPixelFormat::Bgra8 {
+                    for pixel in frame.pixels.as_chunks_mut::<4>().0 {
+                        pixel.swap(0, 2);
+                    }
+                }
+                if let Err(error) = image::save_buffer(
+                    path,
+                    &frame.pixels,
+                    frame.width,
+                    frame.height,
+                    image::ColorType::Rgba8,
+                ) {
+                    eprintln!("capture save: {error}");
+                    self.capture_errors += 1;
+                } else if let Some(label) = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("scene-"))
+                {
+                    self.captured.insert(label.to_owned());
+                }
+                self.pending = None;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("capture readback: {error}");
+                self.capture_errors += 1;
+                self.pending = None;
+            }
+        }
+    }
+
+    fn finish_smoke(&mut self, won: bool) {
+        let before = self.simulation.snapshot();
+        let outcome_state_hash = self.simulation.state_hash();
+        self.submit(Command::Restart);
+        let after = self.simulation.snapshot();
+        let restarted = after.phase == Phase::Playing
+            && after.run_id > before.run_id
+            && after.elapsed == 0.0
+            && after.kills == 0
+            && after.waiting_for_movement
+            && after.skills.len() == 1
+            && after.skills[0].id == survivors_core::SkillId::Fireball
+            && after.skills[0].level == 1
+            && after.skills[0].damage_bonus == 0.;
+        let captures_passed = self.capture_errors == 0
+            && ["menu", "upgrade", "combat", "boss", "victory"]
+                .iter()
+                .all(|label| self.captured.contains(*label));
+        let boss_captures = before
+            .bosses
+            .iter()
+            .all(|boss| self.captured.contains(&format!("boss-{}", boss.id.key())));
+        let mut passed = won && restarted && captures_passed && boss_captures;
+        if let Some(directory) = &self.options.smoke {
+            let report = serde_json::json!({
+                "coverage":"native Myth rendering + injected public commands; not OS input",
+                "default_config":false,"unmodified_imported_level_balance":true,"simulation_limit_seconds":1800,"client":"myth-survivors","scene":self.world.stats(),"seed":self.options.seed,"outcome":format!("{:?}",before.phase),
+                "won":won,"restart_passed":restarted,"elapsed":before.elapsed,"level":before.hero.level,
+                "smoke_speed":self.options.smoke_speed,"encounter_trace":self.encounter_trace,
+                "all_boss_captures_passed":boss_captures,
+                "bosses":before.bosses.iter().map(|b|serde_json::json!({"id":b.id.original_id(),"name":b.id.name(),"scheduled_seconds":b.spawn_seconds,"spawned":b.spawned,"defeated":b.defeated})).collect::<Vec<_>>(),
+                "kills":before.kills,"boss_spawned":before.boss_spawned,"boss_defeated":before.boss_defeated,
+                "skills":before.skills.iter().map(|v|serde_json::json!({"id":v.id.name(),"level":v.level,"damage":v.damage,"rarity":v.rarity.label_zh(),"damage_bonus":v.damage_bonus})).collect::<Vec<_>>(),
+                "outcome_state_hash":format!("{outcome_state_hash:016x}"),"restart_state_hash":format!("{:016x}",self.simulation.state_hash()),"scene_captures":self.captured,
+                "captures_passed":captures_passed,"capture_errors":self.capture_errors,
+                "capture_scope":"Engine final LDR scene before terminal passes; benilla effects, stock UI and egui excluded. See full-surface headless and OS captures.",
+                "benilla":self.benilla.stats(),
+                "motion":self.motion_trace.stats(),
+            });
+            if let Err(error) = std::fs::write(
+                directory.join("native-smoke.json"),
+                serde_json::to_vec_pretty(&report).unwrap(),
+            ) {
+                eprintln!("smoke report save: {error}");
+                passed = false;
+            }
+        }
+        SMOKE_STATUS.store(if passed { 1 } else { 2 }, Ordering::Relaxed);
+        self.exit = true;
+    }
+}
+
+impl AppHandler for Game {
+    fn init(engine: &mut Engine, window: &dyn Window) -> Self {
+        native(window).set_min_inner_size(Some(winit::dpi::LogicalSize::new(960.0, 640.0)));
+        let options = OPTIONS.get().expect("startup options").clone();
+        if options.input_lab {
+            println!("input_lab=true: native OS-input fixture; no spawns, no combat acceptance");
+        }
+        let mut simulation = simulation(&options);
+        let mut profile_store =
+            if options.smoke.is_none() && !options.input_lab && !options.fall_lab {
+                Some(
+                    options
+                        .profile_directory
+                        .as_ref()
+                        .map_or_else(equipment_profile::ProfileStore::project_default, |path| {
+                            equipment_profile::ProfileStore::in_directory(path)
+                        }),
+                )
+            } else {
+                None
+            };
+        let mut profile_warning = None;
+        let mut discovered_jewelry = Vec::new();
+        if let Some(store) = &profile_store {
+            match store.load() {
+                Ok(loaded) => {
+                    discovered_jewelry = loaded.discovered_jewelry;
+                    simulation
+                        .restore_gear(loaded.profile)
+                        .expect("validated equipment profile");
+                    simulation
+                        .restore_talents(loaded.talents)
+                        .expect("validated talent profile");
+                    println!("equipment_profile_loaded={}", store.path().display());
+                    if loaded.recovered_from_backup {
+                        profile_warning =
+                            Some("装备存档损坏，已从备份读取；本次进度暂不覆盖原文件。".into());
+                        profile_store = None;
+                    }
+                }
+                Err(error) => {
+                    profile_warning =
+                        Some(format!("装备存档读取失败：{error}。本次不会覆盖存档。"));
+                    profile_store = None;
+                }
+            }
+        }
+        let saved_gear = simulation.snapshot().gear;
+        let saved_talents = simulation.snapshot().talents.profile;
+        let snapshot = simulation.snapshot();
+        let mut world =
+            SceneView::new(engine, &snapshot, &options).expect("Creating asset-backed scene");
+        let (width, height) = engine.size();
+        world.resize(engine, width as f32 / height.max(1) as f32);
+        let gpu = engine.renderer.wgpu_ctx().expect("Myth GPU");
+        let mut ui = UiPass::new(&gpu.device, gpu.surface_view_format, native(window));
+        resize_ui(&mut ui, engine, window);
+        ui::configure(ui.context());
+        let mut survivors_ui = survivors_ui::SurvivorsUi::new(ui.context(), &options.data)
+            .expect("survivors UI assets");
+        let portrait = options.assets.join("ui/portrait.png");
+        if portrait.is_file() {
+            survivors_ui
+                .set_portrait(ui.context(), &portrait)
+                .expect("same-hero portrait");
+        }
+        let mut benilla = benilla_view::BenillaView::new(
+            &options.data,
+            options.package.as_ref().unwrap(),
+            engine.size(),
+        )
+        .expect("Loading pinned benilla UI and effects");
+        benilla
+            .combat_text
+            .install_font(ui.context(), &options.data)
+            .expect("original damage font");
+        let target_portrait = unit_portrait::UnitPortrait::new(
+            engine,
+            options.package.as_ref().unwrap(),
+            &options.data,
+        )
+        .expect("target portrait");
+        benilla
+            .ui
+            .set_target_portrait(target_portrait.texture_view());
+        println!("benilla_boot={}", benilla.stats());
+        let character_preview =
+            character_preview::CharacterPreview::new(engine, options.package.as_ref().unwrap())
+                .expect("live character preview");
+        benilla
+            .ui
+            .set_character_preview(character_preview.texture_view());
+        let preview_id = ui.register_native_texture(
+            &gpu.device,
+            &character_preview.texture_view(),
+            wgpu::FilterMode::Linear,
+        );
+        survivors_ui.set_preview(preview_id);
+        survivors_ui.set_discoveries(&discovered_jewelry);
+        let mut appearance = appearance_runtime::AppearanceRuntime::new(
+            options.data.clone(),
+            options.assets.join("wardrobe"),
+        );
+        appearance.request(&saved_gear.equipped);
+        if let Some(directory) = &options.smoke {
+            std::fs::create_dir_all(directory).expect("smoke directory");
+        }
+        Self {
+            simulation,
+            profile_store,
+            saved_gear,
+            saved_talents,
+            saved_discoveries: discovered_jewelry.clone(),
+            discovered_jewelry,
+            profile_warning,
+            world,
+            ui,
+            survivors_ui,
+            benilla,
+            character_preview,
+            target_portrait,
+            appearance,
+            camera_controls: camera_controls::CameraControls::default(),
+            locomotion_controls: locomotion_controls::LocomotionControls::default(),
+            options,
+            phase: Phase::Menu,
+            phase_age: 0.0,
+            started: Instant::now(),
+            exit: false,
+            capture_errors: 0,
+            captured: BTreeSet::new(),
+            pending: None,
+            last_log_second: u32::MAX,
+            motion_trace: motion_verify::MotionTrace::default(),
+            smoke_accumulator: 0.,
+            encounter_trace: Vec::new(),
+        }
+    }
+
+    fn on_event(&mut self, engine: &mut Engine, window: &dyn Window, event: &dyn Any) -> bool {
+        let Some(event) = event.downcast_ref::<winit::event::WindowEvent>() else {
+            return false;
+        };
+        // egui-winit unconditionally consumes Tab to focus its first widget.
+        // Reserve it for targeting while playing with no existing UI focus;
+        // do not enqueue that Tab in egui or it would focus the Pause button.
+        let target_tab = matches!(event,
+            winit::event::WindowEvent::KeyboardInput { event, .. }
+            if event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Tab)
+                && self.simulation.snapshot().phase == Phase::Playing
+                && !self.ui.context().egui_wants_keyboard_input());
+        let consumed = !target_tab && self.ui.handle_input(native(window), event);
+        let stock_consumed = self.simulation.snapshot().phase == Phase::Playing
+            && self
+                .benilla
+                .ui
+                .on_event(event, window.scale_factor() as f64);
+        let camera_enabled = matches!(
+            self.simulation.snapshot().phase,
+            Phase::Menu | Phase::Playing
+        );
+        let camera_consumed =
+            self.camera_controls
+                .event(event, camera_enabled, window.scale_factor() as f64);
+        if let Some(point) = self.camera_controls.take_click() {
+            if self.simulation.snapshot().phase == Phase::Playing && !stock_consumed && !consumed {
+                let scale = window.scale_factor();
+                let target = self.world.pick_enemy(
+                    engine,
+                    [point.x * scale, point.y * scale],
+                    engine.size(),
+                );
+                self.benilla.ui.select_target(target);
+                println!("selected_target={target:?}");
+            }
+        }
+        match event {
+            winit::event::WindowEvent::Resized(_)
+            | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                resize_ui(&mut self.ui, engine, window);
+                let (width, height) = engine.size();
+                self.world
+                    .resize(engine, width as f32 / height.max(1) as f32);
+            }
+            winit::event::WindowEvent::Focused(false) if self.options.smoke.is_none() => {
+                if self.simulation.snapshot().phase == Phase::Playing {
+                    self.submit(Command::TogglePause);
+                }
+                self.submit(Command::Move(RuleVec2::ZERO));
+                self.camera_controls.cancel();
+                self.locomotion_controls.cancel();
+            }
+            // Egui sees every key, while Myth receives held movement and invalidates it on focus loss.
+            winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                let s = self.simulation.snapshot();
+                self.locomotion_controls.sync_run(s.run_id);
+                if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
+                    if code == winit::keyboard::KeyCode::Tab
+                        && event.state == winit::event::ElementState::Pressed
+                        && !event.repeat
+                        && s.phase == Phase::Playing
+                        && !consumed
+                        && !stock_consumed
+                        && !self.ui.context().egui_wants_keyboard_input()
+                    {
+                        let mut enemies =
+                            s.enemies.iter().filter(|e| e.hp > 0.).collect::<Vec<_>>();
+                        enemies.sort_by(|a, b| {
+                            (a.position - s.hero.position)
+                                .length_squared()
+                                .total_cmp(&(b.position - s.hero.position).length_squared())
+                        });
+                        let current = self.benilla.ui.selected_target();
+                        let next = enemies
+                            .iter()
+                            .position(|e| Some(e.id) == current)
+                            .map_or(0, |i| i + 1);
+                        let selected = if enemies.is_empty() {
+                            None
+                        } else {
+                            Some(enemies[next % enemies.len()].id)
+                        };
+                        self.benilla.ui.select_target(selected);
+                        println!("selected_target={selected:?}");
+                        return true;
+                    }
+                    if self.locomotion_controls.key(
+                        code,
+                        event.state,
+                        event.repeat,
+                        s.phase == Phase::Playing && !consumed && !stock_consumed,
+                    ) {
+                        // The encounter gate consumes a valid movement press edge.
+                        // A press and release may both precede the next rendered
+                        // frame; sampling only held keys would lose that intent.
+                        if s.phase == Phase::Playing
+                            && s.waiting_for_movement
+                            && event.state == winit::event::ElementState::Pressed
+                            && !event.repeat
+                            && !consumed
+                            && !stock_consumed
+                        {
+                            let input = self.locomotion_controls.movement(
+                                self.camera_controls.mouse_look(),
+                                self.camera_controls.dual_button_forward(),
+                                self.world.camera_facing_yaw(),
+                            );
+                            if input.forward != 0. || input.strafe != 0. {
+                                self.submit(Command::Locomotion(input));
+                            }
+                        }
+                        return true;
+                    }
+                }
+                if camera_enabled
+                    && event.state == winit::event::ElementState::Pressed
+                    && !event.repeat
+                    && (event.physical_key
+                        == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Home)
+                        || event.logical_key
+                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Home))
+                {
+                    self.camera_controls.reset();
+                    return true;
+                }
+                return false;
+            }
+            _ => {}
+        }
+        consumed || stock_consumed || camera_consumed
+    }
+
+    fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        self.finish_capture(engine);
+        if let Some(error) = self.world.error(engine) {
+            eprintln!("WoW asset loading failed: {error}");
+            SMOKE_STATUS.store(2, Ordering::Relaxed);
+            self.exit = true;
+            return;
+        }
+        if !self.world.ready(engine) {
+            let snapshot = self.simulation.snapshot();
+            self.world.sync(engine, &snapshot, &[], 0.0);
+            let input = self.ui.begin_frame(native(window));
+            let (_, output) = input.run(|root| {
+                root.centered_and_justified(|ui| {
+                    ui.heading("正在加载艾尔文森林…");
+                });
+            });
+            self.ui.end_frame(native(window), output);
+            if self.started.elapsed().as_secs_f32() > 90.0 {
+                eprintln!("Asset loading timed out");
+                SMOKE_STATUS.store(2, Ordering::Relaxed);
+                self.exit = true;
+            }
+            return;
+        }
+        if self.benilla.ui.take_panel_request().as_deref() == Some("talents") {
+            if self.simulation.snapshot().phase == Phase::Playing {
+                self.submit(Command::TogglePause);
+                self.survivors_ui.open_run_talents();
+            } else if self.simulation.snapshot().phase == Phase::Menu {
+                self.survivors_ui.open_armory(4);
+            }
+        }
+        let before = self.simulation.snapshot();
+        self.appearance.request(&before.gear.equipped);
+        if let Some(ready) = self.appearance.poll() {
+            let result = self
+                .world
+                .queue_mage_appearance(engine, &ready.world)
+                .and_then(|_| {
+                    self.character_preview
+                        .queue_appearance(engine, &ready.preview)
+                });
+            if let Err(error) = result {
+                eprintln!("appearance_queue_failed={error}");
+            }
+            println!(
+                "character_appearance={}",
+                serde_json::json!({"displays":ready.display_ids,"worker":self.appearance.stats()})
+            );
+        }
+        self.locomotion_controls.sync_run(before.run_id);
+        if before.phase != Phase::Playing {
+            self.locomotion_controls.cancel();
+        }
+        if before.phase != self.phase {
+            self.phase = before.phase;
+            self.phase_age = 0.0;
+        }
+        self.phase_age += frame.dt;
+        let camera_action = if matches!(before.phase, Phase::Menu | Phase::Playing) {
+            let action = self.camera_controls.take();
+            self.world.camera_input(action);
+            (action != camera::CameraInput::default()).then_some(action)
+        } else {
+            self.camera_controls.cancel();
+            None
+        };
+        let smoke = self.options.smoke.is_some();
+        let mut locomotion_input_changed = false;
+        if smoke {
+            let label = match before.phase {
+                Phase::Menu => "menu",
+                Phase::LevelUp => "upgrade",
+                Phase::Won => "victory",
+                Phase::Lost => "defeat",
+                _ => "",
+            };
+            if self.phase_age > 0.16 && !label.is_empty() {
+                self.capture_scene(engine, label);
+            }
+            if before.phase == Phase::Playing && before.elapsed > 15.0 {
+                self.capture_scene(engine, "combat");
+            }
+            if before.enemies.iter().any(|enemy| enemy.boss) {
+                self.capture_scene(engine, "boss");
+                for boss in &before.bosses {
+                    if boss.spawned && !boss.defeated {
+                        self.capture_scene(engine, &format!("boss-{}", boss.id.key()));
+                    }
+                }
+            }
+            match before.phase {
+                Phase::Menu if self.phase_age > 1.0 => verify::autopilot(&mut self.simulation),
+                Phase::Playing => verify::autopilot(&mut self.simulation),
+                Phase::LevelUp | Phase::EquipmentChoice if self.phase_age > 0.35 => {
+                    verify::autopilot(&mut self.simulation)
+                }
+                Phase::Won | Phase::Lost if self.phase_age > 0.8 && self.pending.is_none() => {
+                    self.finish_smoke(before.phase == Phase::Won)
+                }
+                _ => {}
+            }
+            if (before.elapsed >= 1800.
+                || self.started.elapsed().as_secs_f32()
+                    > (before.victory_seconds + 900.) / self.options.smoke_speed + 240.)
+                && !self.exit
+            {
+                self.finish_smoke(false);
+            }
+        } else if before.phase == Phase::Playing {
+            let input = self.locomotion_controls.movement(
+                self.camera_controls.mouse_look(),
+                self.camera_controls.dual_button_forward(),
+                self.world.camera_facing_yaw(),
+            );
+            self.submit(Command::Locomotion(input));
+            if self.locomotion_controls.take_jump() && !before.hero.jump.airborne {
+                self.submit(Command::Jump);
+            }
+            let old = before.hero.locomotion;
+            if (
+                input.forward,
+                input.strafe,
+                input.turn,
+                input.walking,
+                input.facing.is_some(),
+            ) != (
+                old.forward,
+                old.strafe,
+                old.turn,
+                old.walking,
+                old.turning && old.turn == 0.,
+            ) {
+                locomotion_input_changed = true;
+                println!("locomotion_input={}", locomotion_verify::input_json(input));
+            }
+        }
+        if smoke && self.simulation.snapshot().phase == Phase::Playing {
+            // Accelerated validation still submits ordinary input before every
+            // fixed step; no encounter timestamps or damage are skipped/patched.
+            self.smoke_accumulator += (frame.dt * self.options.smoke_speed).min(0.25);
+            while self.smoke_accumulator >= survivors_core::FIXED_DT {
+                locomotion_verify::autopilot(&mut self.simulation);
+                self.simulation.step(survivors_core::FIXED_DT);
+                self.smoke_accumulator -= survivors_core::FIXED_DT;
+                if self.simulation.snapshot().phase != Phase::Playing {
+                    self.smoke_accumulator = 0.;
+                    break;
+                }
+            }
+        } else {
+            self.smoke_accumulator = 0.;
+            self.simulation.step(frame.dt);
+        }
+        let snapshot = self.simulation.snapshot();
+        let events = self.simulation.drain_events();
+        for event in &events {
+            match event {
+                survivors_core::Event::BossSpawned { boss_id, .. } => {
+                    self.encounter_trace.push(serde_json::json!({"event":"spawn","id":boss_id.original_id(),"name":boss_id.name(),"observed_seconds":snapshot.elapsed}));
+                }
+                survivors_core::Event::EnemyDied {
+                    boss_id: Some(boss),
+                    ..
+                } => {
+                    self.encounter_trace.push(serde_json::json!({"event":"defeated","id":boss.original_id(),"name":boss.name(),"observed_seconds":snapshot.elapsed}));
+                }
+                _ => {}
+            }
+        }
+        let presentation_dt = if smoke {
+            (snapshot.elapsed - before.elapsed).max(0.)
+        } else {
+            frame.dt
+        };
+        if before.phase == Phase::Playing
+            && snapshot.run_id == before.run_id
+            && !self.camera_controls.dragging()
+            && snapshot.hero.locomotion.turn != 0.
+        {
+            let delta = locomotion_verify::wrap(
+                snapshot.hero.locomotion.facing - before.hero.locomotion.facing,
+            );
+            self.world.turn_camera(delta);
+        }
+        self.motion_trace.record(&snapshot, &events);
+        self.world.camera_follow(camera::CameraFollowInput {
+            facing: snapshot.hero.locomotion.facing,
+            command: self.locomotion_controls.camera_command()
+                | self.camera_controls.follow_command(),
+            look_held: self.camera_controls.dragging(),
+            enabled: snapshot.phase == Phase::Playing,
+        });
+        self.world.sync(engine, &snapshot, &events, presentation_dt);
+        if locomotion_input_changed {
+            println!(
+                "locomotion_state={}",
+                serde_json::json!({
+                "time":snapshot.elapsed,"position":[snapshot.hero.position.x,snapshot.hero.position.z],
+                "rules":locomotion_verify::snapshot(&snapshot),"camera":self.world.stats()["camera"]})
+            );
+        }
+        self.benilla
+            .queue(&snapshot, &events, presentation_dt, engine.size());
+        if let Some(action) = camera_action {
+            println!(
+                "camera_input={} camera={} phase={:?} hero=({:.3},{:.3})",
+                serde_json::json!({"drag_pixels":action.drag_pixels,"zoom_steps":action.zoom_steps,"reset":action.reset}),
+                self.world.stats()["camera"],
+                snapshot.phase,
+                snapshot.hero.position.x,
+                snapshot.hero.position.z
+            );
+        }
+        self.survivors_ui
+            .set_character_rect(self.benilla.ui.character_rect().map(|r| {
+                myth::egui::egui::Rect::from_min_max(
+                    r.min / window.scale_factor(),
+                    r.max / window.scale_factor(),
+                )
+            }));
+        let input = self.ui.begin_frame(native(window));
+        let (intent, output) = input.run(|root| {
+            self.benilla
+                .draw_combat_text(root.ctx(), engine, &self.world);
+            let mut intent = self.survivors_ui.draw(root, &snapshot);
+            if let Some(error) = self
+                .appearance
+                .error()
+                .or(self.world.mage_appearance_error())
+            {
+                myth::egui::egui::Window::new("角色外观加载提示").show(root.ctx(), |ui| {
+                    ui.label(error);
+                });
+            }
+            if let Some(warning) = &self.profile_warning {
+                if let Some(window) =
+                    myth::egui::egui::Window::new("装备存档提示").show(root.ctx(), |ui| {
+                        ui.label(warning);
+                    })
+                {
+                    intent.pointer_regions.push(window.response.rect);
+                }
+            }
+            intent
+        });
+        self.ui.end_frame(native(window), output);
+        let mut regions = intent.pointer_regions;
+        {
+            let benilla = &self.benilla;
+            let scale = window.scale_factor().max(0.01);
+            regions.extend(
+                benilla
+                    .ui
+                    .pointer_regions()
+                    .into_iter()
+                    .map(|r| myth::egui::egui::Rect::from_min_max(r.min / scale, r.max / scale)),
+            );
+        }
+        self.camera_controls.set_regions(regions);
+        if let Some(command) = intent.command {
+            let before_ui = self.simulation.snapshot();
+            let name = format!("{command:?}");
+            self.submit(command);
+            let after = self.simulation.snapshot();
+            println!(
+                "survivors_ui_input={}",
+                serde_json::json!({"command":name,"before_phase":format!("{:?}",before_ui.phase),"after_phase":format!("{:?}",after.phase),"before_revision":before_ui.offer.as_ref().map(|o|o.revision),"after_revision":after.offer.as_ref().map(|o|o.revision),"rerolls":after.rerolls_remaining,"layout":self.survivors_ui.stats()})
+            );
+        }
+        let gear = self.simulation.snapshot().gear;
+        let talents = self.simulation.snapshot().talents.profile;
+        // Original Game+0x6a8 drains every generated offer into Profile.seen.
+        // Record both the drawn offer and any newly rerolled one, independently of selection.
+        for equipment in [&snapshot.equipment, &self.simulation.snapshot().equipment] {
+            let offered = equipment
+                .offer
+                .iter()
+                .flat_map(|o| o.choices.iter().map(|c| c.id));
+            for id in equipment.items.iter().map(|i| i.id).chain(offered) {
+                if !self.discovered_jewelry.contains(&id) {
+                    self.discovered_jewelry.push(id);
+                }
+            }
+        }
+        self.survivors_ui.set_discoveries(&self.discovered_jewelry);
+        if gear != self.saved_gear
+            || talents != self.saved_talents
+            || self.discovered_jewelry != self.saved_discoveries
+        {
+            if let Some(store) = &self.profile_store {
+                if let Err(error) =
+                    store.save_full_with_discoveries(&gear, &talents, &self.discovered_jewelry)
+                {
+                    eprintln!("equipment_profile_save_failed={error}");
+                    self.profile_warning = Some(format!(
+                        "装备进度保存失败：{error}。请保留游戏窗口以免丢失本次进度。"
+                    ));
+                } else {
+                    self.saved_gear = gear;
+                    self.saved_talents = talents;
+                    self.saved_discoveries = self.discovered_jewelry.clone();
+                }
+            }
+        }
+        self.exit |= intent.quit;
+        let second = snapshot.elapsed as u32;
+        if second / 10 != self.last_log_second / 10 || snapshot.phase != before.phase {
+            println!("phase={:?} t={:.2} level={} hp={:.1} kills={} enemies={} x={:.2} z={:.2} hash={:016x}",
+                snapshot.phase, snapshot.elapsed, snapshot.hero.level, snapshot.hero.hp, snapshot.kills,
+                snapshot.enemies.len(), snapshot.hero.position.x, snapshot.hero.position.z, self.simulation.state_hash());
+            self.last_log_second = second;
+        }
+    }
+
+    fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
+        self.benilla.after_animation(engine, &self.world);
+        self.target_portrait.request(
+            self.benilla
+                .ui
+                .selected_target()
+                .and_then(|id| self.world.enemy_portrait_role(id)),
+        );
+        self.target_portrait.render(engine);
+        self.benilla
+            .ui
+            .set_target_portrait_ready(self.target_portrait.ready());
+        if self.survivors_ui.preview_visible() || !self.character_preview.ready() {
+            let rotation = if self.benilla.ui.character_rect().is_some() {
+                self.benilla.ui.character_facing()
+            } else {
+                self.survivors_ui.preview_rotation()
+            };
+            self.character_preview.render(engine, rotation, 1. / 60.);
+        }
+        let Some(composer) = engine.compose_frame() else {
+            return;
+        };
+        self.ui
+            .resolve_textures(composer.device(), composer.resource_manager());
+        let ui = &mut self.ui;
+        let benilla = &mut self.benilla;
+        let world = &self.world;
+        composer
+            .add_custom_pass(HookStage::BeforePostProcess, move |graph, bb| {
+                world.wire_haze(graph, bb)
+            })
+            .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
+                let blackboard = benilla.wire(graph, blackboard);
+                let surface_out = graph.add_pass("Survivors HUD", |builder| {
+                    let target =
+                        builder.mutate_texture(blackboard.surface_out, "Survivors HUD Output");
+                    (
+                        UiPassNode {
+                            pass: ui,
+                            target_tex: target,
+                        },
+                        target,
+                    )
+                });
+                GraphBlackboard {
+                    surface_out,
+                    ..blackboard
+                }
+            })
+            .render();
+    }
+
+    fn should_exit(&self) -> bool {
+        self.exit
+    }
+}
+
+fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
+    let path = options.capture.as_ref().unwrap();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut simulation = simulation(options);
+    let mut engine = Engine::new(RendererInitConfig::default(), renderer_settings());
+    pollster::block_on(engine.init_headless(options.size.0, options.size.1, None))?;
+    let mut world = SceneView::new(&mut engine, &simulation.snapshot(), options)?;
+    let mut benilla = if options.inspect.is_none() {
+        Some(benilla_view::BenillaView::new(
+            &options.data,
+            options.package.as_ref().unwrap(),
+            options.size,
+        )?)
+    } else {
+        None
+    };
+    // Asset inspections must expose the inspected model without a Menu overlay.
+    let mut capture_ui = options
+        .inspect
+        .is_none()
+        .then(|| capture_ui::CaptureUi::new(&engine, options.size));
+    let mut survivors_ui = if let Some(ui) = &capture_ui {
+        ui::configure(&ui.context);
+        let mut game_ui = survivors_ui::SurvivorsUi::new(&ui.context, &options.data)?;
+        let portrait = options.assets.join("ui/portrait.png");
+        if portrait.is_file() {
+            game_ui.set_portrait(&ui.context, &portrait)?;
+        }
+        if let Some(view) = &mut benilla {
+            view.combat_text.install_font(&ui.context, &options.data)?;
+        }
+        Some(game_ui)
+    } else {
+        None
+    };
+    let mut target_portrait = if let Some(view) = &mut benilla {
+        let portrait = unit_portrait::UnitPortrait::new(
+            &engine,
+            options.package.as_ref().unwrap(),
+            &options.data,
+        )?;
+        view.ui.set_target_portrait(portrait.texture_view());
+        Some(portrait)
+    } else {
+        None
+    };
+    world.resize(&mut engine, options.size.0 as f32 / options.size.1 as f32);
+    let loading = Instant::now();
+    loop {
+        world.sync(&mut engine, &simulation.snapshot(), &[], 0.0);
+        engine.update(0.0);
+        if let Some(error) = world.error(&engine) {
+            return Err(error.into());
+        }
+        if !engine.render_active_scene() {
+            return Err("Myth scene render failed".into());
+        }
+        if world.ready(&engine) {
+            break;
+        }
+        if loading.elapsed().as_secs() > 90 {
+            return Err("Asset loading timeout".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut preview_state = None;
+    let mut character_preview = if matches!(
+        options.capture_ui.as_deref(),
+        Some("armory" | "talents" | "character" | "collection" | "drops" | "codex")
+    ) {
+        let preview =
+            character_preview::CharacterPreview::new(&engine, options.package.as_ref().unwrap())?;
+        benilla
+            .as_mut()
+            .unwrap()
+            .ui
+            .set_character_preview(preview.texture_view());
+        let id = capture_ui
+            .as_mut()
+            .unwrap()
+            .register_preview(&engine, &preview.texture_view());
+        survivors_ui.as_mut().unwrap().set_preview(id);
+        Some(preview)
+    } else {
+        None
+    };
+    if matches!(
+        options.capture_ui.as_deref(),
+        Some("armory" | "talents" | "character" | "victory" | "collection" | "drops" | "codex")
+    ) {
+        // Explicit presentation fixtures, never restored into the user's profile.
+        let owned = (0..9)
+            .filter_map(|s| survivors_core::GearId::from_parts(s, if s < 2 { 1 } else { 0 }))
+            .collect::<Vec<_>>();
+        simulation.restore_gear(survivors_core::GearProfileSnapshot {
+            equipped: std::array::from_fn(|i| Some(owned[i])),
+            owned,
+        })?;
+        let mut profile =
+            survivors_core::TalentProfile::from_snapshot(survivors_core::TalentProfileSnapshot {
+                total_xp: (0..34).map(|i| 80 + 15 * i).sum::<u32>() + 339,
+                ..Default::default()
+            })
+            .unwrap();
+        for (index, rank) in [
+            (1, 5),
+            (13, 5),
+            (14, 5),
+            (15, 2),
+            (17, 1),
+            (18, 2),
+            (19, 2),
+            (20, 3),
+            (21, 1),
+            (22, 5),
+            (24, 1),
+        ] {
+            for _ in 0..rank {
+                profile.learn(index).unwrap();
+            }
+        }
+        simulation.restore_talents(profile.snapshot())?;
+        if let Some(preview) = &mut character_preview {
+            let display_ids = simulation
+                .snapshot()
+                .gear
+                .equipped
+                .map(|id| id.map_or(0, |v| v.definition().display_id));
+            let request = wow_import::MageAppearanceRequest {
+                display_ids,
+                weapon_sheathed: false,
+            };
+            let appearance = wow_import::export_mage_appearance(
+                &options.data,
+                &options.assets.join("wardrobe"),
+                request,
+            )?;
+            preview.queue_appearance(&engine, &appearance)?;
+            let world_appearance = wow_import::export_mage_appearance(
+                &options.data,
+                &options.assets.join("wardrobe"),
+                wow_import::MageAppearanceRequest {
+                    display_ids,
+                    weapon_sheathed: true,
+                },
+            )?;
+            world.queue_mage_appearance(&engine, &world_appearance)?;
+            let loading = Instant::now();
+            while !preview.ready()
+                || world.mage_appearance_key() != Some(world_appearance.key.as_str())
+            {
+                engine.update(0.);
+                world.sync(&mut engine, &simulation.snapshot(), &[], 0.);
+                preview.render(&engine, 0.4, 1. / 60.);
+                if let Some(error) = world.mage_appearance_error() {
+                    return Err(error.into());
+                }
+                if loading.elapsed().as_secs() > 60 {
+                    return Err("appearance fixture load timed out".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if matches!(options.capture_ui.as_deref(), Some("character" | "victory")) {
+            simulation.command(Command::Start)?;
+        }
+        let mut state = simulation.snapshot();
+        if options.capture_ui.as_deref() == Some("victory") {
+            state.phase = Phase::Won;
+            state.elapsed = 964.;
+            state.kills = 5770;
+            state.hero.level = 53;
+            state.damage_done = 12_870_012.;
+            state.guardians.kills = 18;
+            state.loot.gold_earned = 5513;
+            state.loot.caches_opened = 14;
+            state.loot.gear_drops = [0, 1, 2]
+                .into_iter()
+                .filter_map(|s| survivors_core::GearId::from_parts(s, 0))
+                .collect();
+            state.result = Some(survivors_core::RunResult {
+                won: true,
+                elapsed: 964.,
+                level: 53,
+                kills: 5770,
+                damage_done: 12_870_012.,
+                damage_taken: 1414.,
+                elite_kills: 40,
+                guardian_kills: 18,
+                gold_earned: 5513,
+                caches_opened: 14,
+                gear_drops: state.loot.gear_drops.clone(),
+                new_gear_drops: vec![],
+                boss_defeated: true,
+                bosses_defeated: 5,
+                bosses_total: 5,
+            });
+            state.talents.settlement = Some(survivors_core::TalentSettlement {
+                points_before: 32,
+                points_after: 34,
+                points_gained: 2,
+                ..survivors_core::TalentSettlement::from_run(964., 5770, 5, true, 1., 0)
+            });
+            for boss in &mut state.bosses {
+                boss.spawned = true;
+                boss.defeated = true;
+            }
+        }
+        world.sync(&mut engine, &state, &[], 0.);
+        engine.update(0.);
+        if let Some(view) = &mut benilla {
+            view.queue(&state, &[], 0., options.size);
+            view.after_animation(&engine, &world);
+            if options.capture_ui.as_deref() == Some("character") {
+                view.ui.toggle_character();
+                survivors_ui
+                    .as_mut()
+                    .unwrap()
+                    .set_character_rect(view.ui.character_rect());
+                view.ui.update(&state, 0., options.size);
+            }
+        }
+        if matches!(
+            options.capture_ui.as_deref(),
+            Some("armory" | "talents" | "collection" | "drops" | "codex")
+        ) {
+            survivors_ui
+                .as_mut()
+                .unwrap()
+                .open_armory(match options.capture_ui.as_deref() {
+                    Some("talents") => 4,
+                    Some("collection") => 1,
+                    Some("drops") => 2,
+                    Some("codex") => 3,
+                    _ => 0,
+                });
+        }
+        if let Some(preview) = &mut character_preview {
+            for _ in 0..4 {
+                preview.render(&engine, 0.4, 1. / 60.);
+            }
+        }
+        preview_state = Some(state);
+    } else if let Some(role) = &options.inspect {
+        world.inspect(&mut engine, role, &options.pose, options.pose_time)?;
+    } else if let Some(skill) = options.effect {
+        if benilla.is_none() {
+            return Err("--effect cannot be combined with --inspect".into());
+        }
+        simulation.command(Command::Start)?;
+        let base = simulation.snapshot();
+        let frames = (options.capture_seconds * 60.).round() as usize;
+        for frame in 0..=frames {
+            let (state, events) = benilla_effects::preview_step(&base, skill, frame as f32 / 60.);
+            world.sync(&mut engine, &state, &events, survivors_core::FIXED_DT);
+            engine.update(survivors_core::FIXED_DT);
+            if let Some(benilla) = &mut benilla {
+                benilla.queue(&state, &events, survivors_core::FIXED_DT, options.size);
+                benilla.after_animation(&engine, &world);
+            }
+            preview_state = Some(state);
+        }
+    } else if matches!(
+        options.capture_ui.as_deref(),
+        Some("guardian" | "bosscast" | "castfx")
+    ) {
+        simulation.command(Command::Start)?;
+        simulation.command(Command::Move(RuleVec2::new(1., 0.)))?;
+        for _ in 0..120 {
+            simulation.step(survivors_core::FIXED_DT);
+        }
+        let mut state = simulation.snapshot();
+        state.phase = Phase::Playing;
+        let mut enemy = state
+            .enemies
+            .first()
+            .ok_or("guardian fixture needs source spawn")?
+            .clone();
+        enemy.archetype_id = 609;
+        enemy.elite = true;
+        enemy.hp = 2400.;
+        enemy.max_hp = 4000.;
+        enemy.position = state.hero.position + RuleVec2::new(0., -9.);
+        state.guardians.lairs = vec![survivors_core::GuardianLairSnapshot {
+            index: 0,
+            archetype_id: 609,
+            position: enemy.position,
+            entity_id: Some(enemy.id),
+            status: survivors_core::GuardianStatus::Awake,
+            respawn_seconds: 0.,
+            casting_remaining: 0.,
+        }];
+        state.enemies = vec![enemy.clone()];
+        if matches!(options.capture_ui.as_deref(), Some("bosscast" | "castfx")) {
+            let fire = options.capture_ui.as_deref() == Some("castfx");
+            state.enemy_hazards = vec![survivors_core::EnemyHazardSnapshot {
+                id: 90_100,
+                owner: enemy.id,
+                boss_id: None,
+                spell_id: if fire { 133 } else { 100 },
+                position: if fire {
+                    state.hero.position
+                } else {
+                    enemy.position
+                },
+                direction: RuleVec2::new(0., 1.),
+                shape: if fire {
+                    survivors_core::HazardShape::Circle { radius: 3.5 }
+                } else {
+                    survivors_core::HazardShape::Line {
+                        length: 13.,
+                        width: 4.,
+                    }
+                },
+                remaining: 1.6,
+                cast_time: 1.6,
+                active: false,
+                damage: 0.,
+            }];
+        }
+        for _ in 0..60 {
+            world.sync(&mut engine, &state, &[], 1. / 60.);
+            engine.update(1. / 60.);
+        }
+        if let Some(view) = &mut benilla {
+            view.queue(&state, &[], 0., options.size);
+            view.ui.select_target(Some(enemy.id));
+            view.ui.update(&state, 0., options.size);
+            view.after_animation(&engine, &world);
+        }
+        preview_state = Some(state);
+    } else if matches!(options.capture_ui.as_deref(), Some("markers" | "decals")) {
+        // Presentation-only fixture: no command or simulation-state mutation.
+        let (mut state, events) =
+            wow_world::WowWorld::markers_presentation_fixture(&simulation.snapshot());
+        if options.capture_ui.as_deref() == Some("decals") {
+            for hazard in &mut state.enemy_hazards {
+                hazard.active = false;
+                hazard.remaining = 2.;
+                hazard.cast_time = 2.;
+            }
+        }
+        world.sync(&mut engine, &state, &events, 0.);
+        engine.update(0.);
+        if let Some(benilla) = &mut benilla {
+            benilla.queue(&state, &events, 0., options.size);
+            benilla.after_animation(&engine, &world);
+        }
+        preview_state = Some(state);
+    } else if options.capture_ui.as_deref() == Some("equipment") {
+        simulation.command(Command::Start)?;
+        let mut state = simulation.snapshot();
+        let mut equipment = survivors_core::EquipmentState::default();
+        let picks = [("accuria", 1), ("quick_strike", 2), ("lifegiving", 3)]
+            .map(|(key, q)| (survivors_core::JewelryId::from_key(key).unwrap(), q));
+        equipment
+            .open_offer(survivors_core::EquipmentSource::Cache, &picks)
+            .expect("source equipment preview");
+        state.phase = Phase::EquipmentChoice;
+        state.equipment = equipment.snapshot();
+        world.sync(&mut engine, &state, &[], 0.0);
+        engine.update(0.0);
+        if let Some(benilla) = &mut benilla {
+            benilla.queue(&state, &[], 0.0, options.size);
+            benilla.after_animation(&engine, &world);
+        }
+        preview_state = Some(state);
+    } else if matches!(
+        options.capture_ui.as_deref(),
+        Some("ready" | "buffs" | "pause")
+    ) {
+        simulation.command(Command::Start)?;
+        // Observe the actual pre-movement gate, without scripted combat input.
+        simulation.step(0.25);
+        if options.capture_ui.as_deref() == Some("pause") {
+            simulation.command(Command::TogglePause)?;
+        }
+        let mut state = simulation.snapshot();
+        if options.capture_ui.as_deref() == Some("buffs") {
+            state.hero.shield = 156.;
+            state.racial.active_remaining = 6.;
+            state.racial.duration = 10.;
+            state.racial.damage_bonus = 0.15;
+            state.waiting_for_movement = false;
+        }
+        world.sync(&mut engine, &state, &simulation.drain_events(), 0.);
+        if let Some(benilla) = &mut benilla {
+            benilla.queue(&state, &[], 0., options.size);
+            benilla.after_animation(&engine, &world);
+        }
+        preview_state = Some(state);
+    } else if options.capture_ui.as_deref() != Some("menu") {
+        simulation.command(Command::Start)?;
+        let mut sequence_records = Vec::new();
+        for frame in 0..(options.capture_seconds * 60.0 + 2000.0) as usize {
+            if let Some(scenario) = &options.motion_scenario {
+                if matches!(scenario.as_str(), "fall" | "jump-fall" | "camera-follow") {
+                    let (input, action) =
+                        azeroth_verify::drive(&mut simulation, scenario, world.camera_facing_yaw());
+                    world.camera_input(action);
+                    world.camera_follow(input);
+                } else {
+                    locomotion_verify::drive(&mut simulation, scenario);
+                }
+            } else {
+                verify::autopilot(&mut simulation);
+                locomotion_verify::autopilot(&mut simulation);
+            }
+            simulation.step(survivors_core::FIXED_DT);
+            let events = simulation.drain_events();
+            let state = simulation.snapshot();
+            world.sync(&mut engine, &state, &events, survivors_core::FIXED_DT);
+            engine.update(survivors_core::FIXED_DT);
+            if let Some(benilla) = &mut benilla {
+                benilla.queue(&state, &events, survivors_core::FIXED_DT, options.size);
+                benilla.after_animation(&engine, &world);
+            }
+            if frame % 3 == 0 {
+                if let Some(directory) = options
+                    .capture_frames
+                    .as_ref()
+                    .filter(|_| options.motion_scenario.is_some())
+                {
+                    std::fs::create_dir_all(directory)?;
+                    if let (Some(ui), Some(game_ui)) = (&mut capture_ui, &mut survivors_ui) {
+                        ui.frame(state.elapsed as f64, vec![], |root| {
+                            game_ui.draw(root, &state)
+                        });
+                    }
+                    render_capture_frame(&mut engine, &world, &mut benilla, capture_ui.as_mut())?;
+                    let file = directory.join(format!("frame-{:04}.png", sequence_records.len()));
+                    image::save_buffer(
+                        &file,
+                        &engine.readback_pixels()?,
+                        options.size.0,
+                        options.size.1,
+                        image::ColorType::Rgba8,
+                    )?;
+                    world.refresh_animation_readback(&engine);
+                    sequence_records.push(serde_json::json!({"file":file,"time":state.elapsed,
+                        "hero":[state.hero.position.x,state.hero.position.z],
+                        "motion":motion_verify::snapshot(&state),"scene":world.stats()}));
+                }
+            }
+            if (state.phase == Phase::LevelUp
+                && options
+                    .capture_ui
+                    .as_deref()
+                    .is_some_and(|s| matches!(s, "upgrade" | "reroll")))
+                || state.elapsed >= options.capture_seconds
+                || matches!(state.phase, Phase::Won | Phase::Lost)
+            {
+                break;
+            }
+        }
+        if let Some(directory) = options
+            .capture_frames
+            .as_ref()
+            .filter(|_| options.motion_scenario.is_some())
+        {
+            std::fs::write(
+                directory.join("frames.json"),
+                serde_json::to_vec_pretty(&sequence_records)?,
+            )?;
+        }
+    }
+    let state = preview_state.unwrap_or_else(|| simulation.snapshot());
+    if options
+        .capture_ui
+        .as_deref()
+        .is_some_and(|s| matches!(s, "upgrade" | "reroll"))
+        && state.phase != Phase::LevelUp
+    {
+        return Err("capture did not reach a real upgrade offer".into());
+    }
+    let mut state = state;
+    if matches!(options.capture_ui.as_deref(), Some("target" | "combat")) {
+        if let Some(view) = &mut benilla {
+            let id = state
+                .enemies
+                .iter()
+                .min_by(|a, b| {
+                    (a.position - state.hero.position)
+                        .length_squared()
+                        .total_cmp(&(b.position - state.hero.position).length_squared())
+                })
+                .map(|e| e.id);
+            view.ui.select_target(id);
+            view.ui.update(&state, 0., options.size);
+        }
+    }
+    let mut ui_interaction = serde_json::Value::Null;
+    let mut ui_sequence = Vec::new();
+    let ui_frames = if capture_ui.is_some() {
+        (options.capture_ui_time * 60.).round() as usize + 1
+    } else {
+        8
+    };
+    let ui_start = state.elapsed as f64;
+    let visual_start = state.clone();
+    for frame in 0..ui_frames {
+        let presentation_time = frame as f32 / 60.;
+        if matches!(
+            options.capture_ui.as_deref(),
+            Some("markers" | "decals" | "bosscast" | "castfx")
+        ) {
+            // Isolated presentation sampling. Gameplay never sees these cloned times.
+            // Decal acceptance includes a paused interval and explicit despawn.
+            // This mutates only the cloned render fixture, never core time/rules.
+            let sample_time = if options.capture_ui.as_deref() == Some("decals") {
+                if presentation_time < 1. {
+                    presentation_time
+                } else if presentation_time < 1.6 {
+                    1.
+                } else {
+                    presentation_time - 0.6
+                }
+            } else {
+                presentation_time
+            };
+            state.elapsed = visual_start.elapsed + sample_time;
+            for (hazard, initial) in state
+                .enemy_hazards
+                .iter_mut()
+                .zip(&visual_start.enemy_hazards)
+            {
+                hazard.remaining = (initial.remaining - sample_time).max(0.);
+                hazard.active = initial.active || hazard.remaining == 0.;
+            }
+            if options.capture_ui.as_deref() == Some("decals") && sample_time >= 2.4 {
+                state.enemy_hazards.clear();
+            }
+            let cast_events = if frame == 0 && options.capture_ui.as_deref() == Some("castfx") {
+                state
+                    .enemies
+                    .first()
+                    .map(|enemy| survivors_core::Event::EnemyCastStarted {
+                        id: enemy.id,
+                        spell_id: 133,
+                        position: enemy.position,
+                        target: state.hero.position,
+                        cast_time: 1.6,
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                vec![]
+            };
+            world.sync(&mut engine, &state, &cast_events, 0.);
+            if let Some(view) = &mut benilla {
+                view.queue(&state, &cast_events, survivors_core::FIXED_DT, options.size);
+            }
+        }
+        engine.update(0.0);
+        if let (Some(portrait), Some(view)) = (&mut target_portrait, &mut benilla) {
+            portrait.request(
+                view.ui
+                    .selected_target()
+                    .and_then(|id| world.enemy_portrait_role(id)),
+            );
+            portrait.render(&engine);
+            view.ui.set_target_portrait_ready(portrait.ready());
+        }
+        if let Some(benilla) = &mut benilla {
+            benilla.after_animation(&engine, &world);
+        }
+        if let (Some(ui), Some(game_ui)) = (&mut capture_ui, &mut survivors_ui) {
+            let action = options
+                .capture_ui_motion
+                .as_deref()
+                .or_else(|| (options.capture_ui.as_deref() == Some("reroll")).then_some("reroll"));
+            let events = if frame == 60 && matches!(action, Some("reroll" | "select")) {
+                vec![myth::egui::egui::Event::Key {
+                    key: if action == Some("select") {
+                        myth::egui::egui::Key::Num1
+                    } else {
+                        myth::egui::egui::Key::R
+                    },
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }]
+            } else {
+                vec![]
+            };
+            let mut events = events;
+            if matches!(action, Some("hover" | "hover-cycle")) && frame >= 48 {
+                // Follow reported spell-card bounds; equipment's symmetric
+                // three-card fixture uses its left/right quarter centers.
+                let stats = game_ui.stats();
+                let cycle = if action == Some("hover-cycle") {
+                    ((frame - 48) / 36) % 4
+                } else {
+                    0
+                };
+                let card_index = if cycle == 2 { 2 } else { 0 };
+                let rect = &stats["layout"]["cards"][card_index];
+                let position = if cycle == 1 {
+                    myth::egui::egui::pos2(20., options.size.1 as f32 * 0.45)
+                } else if let Some(r) = rect.as_array().filter(|r| r.len() == 4) {
+                    myth::egui::egui::pos2(
+                        ((r[0].as_f64().unwrap() + r[2].as_f64().unwrap()) * 0.5) as f32,
+                        ((r[1].as_f64().unwrap() + r[3].as_f64().unwrap()) * 0.5) as f32,
+                    )
+                } else {
+                    myth::egui::egui::pos2(
+                        options.size.0 as f32 * if card_index == 2 { 0.75 } else { 0.25 },
+                        options.size.1 as f32 * 0.5,
+                    )
+                };
+                events.push(myth::egui::egui::Event::PointerMoved(position));
+            }
+            let intent = ui.frame(ui_start + frame as f64 / 60., events, |root| {
+                if let Some(view) = &mut benilla {
+                    view.draw_combat_text(root.ctx(), &engine, &world);
+                }
+                game_ui.draw(root, &state)
+            });
+            if let Some(command) = intent.command {
+                let before = state.clone();
+                simulation.command(command)?;
+                state = simulation.snapshot();
+                ui_interaction = serde_json::json!({"source":"headless egui key -> animated UI intent -> core command","presentation_time":presentation_time,"before_phase":format!("{:?}",before.phase),"after_phase":format!("{:?}",state.phase),"before_revision":before.offer.as_ref().map(|o|o.revision),"after_revision":state.offer.as_ref().map(|o|o.revision),"before_rerolls":before.rerolls_remaining,"after_rerolls":state.rerolls_remaining});
+            }
+        }
+        render_capture_frame(&mut engine, &world, &mut benilla, capture_ui.as_mut())?;
+        if frame % 3 == 0 {
+            if let Some(directory) = options
+                .capture_frames
+                .as_ref()
+                .filter(|_| options.capture_ui.is_some() && options.motion_scenario.is_none())
+            {
+                std::fs::create_dir_all(directory)?;
+                let file = directory.join(format!("frame-{:04}.png", ui_sequence.len()));
+                image::save_buffer(
+                    &file,
+                    &engine.readback_pixels()?,
+                    options.size.0,
+                    options.size.1,
+                    image::ColorType::Rgba8,
+                )?;
+                ui_sequence.push(serde_json::json!({"file":file,"presentation_time":presentation_time,"gameplay_elapsed":simulation.snapshot().elapsed,"phase":format!("{:?}",state.phase),"ui":survivors_ui.as_ref().map(|ui|ui.stats()),"stock_ui":benilla.as_ref().map(|b|b.stats()),"scene":world.stats()}));
+            }
+        }
+    }
+    if let Some(directory) = options
+        .capture_frames
+        .as_ref()
+        .filter(|_| options.capture_ui.is_some() && options.motion_scenario.is_none())
+    {
+        std::fs::write(
+            directory.join("frames.json"),
+            serde_json::to_vec_pretty(&ui_sequence)?,
+        )?;
+    }
+    world.refresh_animation_readback(&engine);
+    let picking_probe = if options.capture_ui.as_deref() == Some("guardian") {
+        // Fixed guardian composition: this pixel is on the visible torso, not
+        // a projection calculated by the picking code itself. Exercise the
+        // same unprojection/terrain/AABB path used by native mouse releases.
+        let pixel = [options.size.0 as f32 * 0.5, options.size.1 as f32 / 3.0];
+        let actual = world.pick_enemy(&engine, pixel, options.size);
+        let expected = state.enemies.first().map(|e| e.id);
+        if actual != expected || actual.is_none() {
+            return Err(format!(
+                "guardian visible torso picking failed: {actual:?} != {expected:?}"
+            )
+            .into());
+        }
+        serde_json::json!({"pixel":pixel,"actual":actual,"expected":expected,"scope":"same native ray path; fixed GPU guardian scene, no OS mouse injection"})
+    } else {
+        serde_json::Value::Null
+    };
+    std::fs::write(
+        path.with_extension("json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "client":"myth-survivors","elapsed":state.elapsed,"inspect":options.inspect,"pose":options.pose,"pose_time":options.pose_time,
+            "hero":[state.hero.position.x,state.hero.position.z],"scene":world.stats(),"picking_probe":picking_probe,
+            "motion":motion_verify::snapshot(&state),"motion_scenario":options.motion_scenario,
+            "benilla":benilla.as_ref().map(|b|b.stats()),"target_portrait":target_portrait.as_ref().map(|p|p.stats()),
+            "fixture":if matches!(options.capture_ui.as_deref(),Some("guardian"|"bosscast"|"castfx")) {Some("presentation-only guardian HP, position and awake fixture; optional cloned cast/hazard timer and source event; no gameplay damage; actual source target portrait and FrameXML".to_owned())} else if options.capture_ui.as_deref()==Some("buffs") {Some("presentation-only shield156 and Perception6/10sec snapshot; original BuffFrame reads same native feed".to_owned())} else if options.capture_ui.as_deref()==Some("equipment") {Some("presentation-only frozen original equipment offer; real core UI command transactions tested separately".to_owned())} else if matches!(options.capture_ui.as_deref(), Some("markers"|"decals")) {Some("presentation-only synthetic four hazard shapes and three pickup kinds; no rule mutation or native interaction acceptance".to_owned())} else if options.fall_lab {Some("explicit 20-yard triangle platform above imported ground; real core contacts, no snapshot edits".to_owned())} else {options.effect.map(|s|format!("presentation-only synthetic {s:?}; no rule mutation"))},
+            "phase":format!("{:?}",state.phase),"presentation_seconds":options.capture_ui_time,"ui_motion":options.capture_ui_motion,"ui_interaction":ui_interaction,"survivors_ui":survivors_ui.as_ref().map(|ui|ui.stats()),
+            "capture_scope":if capture_ui.is_some(){"Myth full final surface: world, spells, stock FrameXML HUD and real survivors egui dialogs"}else if benilla.is_some(){"Myth final surface with benilla effects and stock FrameXML UI; no egui survivors dialogs"}else{"Myth GPU final LDR scene; no egui overlays"}
+        }))?,
+    )?;
+    let pixels = engine.readback_pixels()?;
+    image::save_buffer(
+        path,
+        &pixels,
+        options.size.0,
+        options.size.1,
+        image::ColorType::Rgba8,
+    )?;
+    println!(
+        "Captured current client at {:.2}s: {} (see JSON for complete surface scope)",
+        state.elapsed,
+        path.display()
+    );
+    Ok(())
+}
+
+fn render_capture_frame(
+    engine: &mut Engine,
+    world: &SceneView,
+    benilla: &mut Option<benilla_view::BenillaView>,
+    mut ui: Option<&mut capture_ui::CaptureUi>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(ui) = ui.as_mut() {
+        ui.upload(engine);
+    }
+    engine
+        .compose_frame()
+        .ok_or("Myth frame unavailable")?
+        .add_custom_pass(HookStage::BeforePostProcess, |graph, bb| {
+            world.wire_haze(graph, bb)
+        })
+        .add_custom_pass(HookStage::AfterPostProcess, |graph, bb| {
+            let bb = if let Some(benilla) = benilla {
+                benilla.wire(graph, bb)
+            } else {
+                bb
+            };
+            if let Some(ui) = ui {
+                ui.wire(graph, bb)
+            } else {
+                bb
+            }
+        })
+        .render();
+
+    Ok(())
+}
+
+fn renderer_settings() -> RendererSettings {
+    RendererSettings {
+        path: RenderPath::HighFidelity,
+        ..Default::default()
+    }
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let mut options = Options {
+        seed: 42,
+        assets: PathBuf::from("cache/original-client"),
+        data: std::env::var_os("WOW_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"Data")),
+        camera_yaw: camera::DEFAULT_YAW_DEGREES,
+        camera_pitch: camera::DEFAULT_PITCH_DEGREES,
+        camera_distance: camera::DEFAULT_DISTANCE,
+        pose: "idle".into(),
+        pose_time: 0.35,
+        size: (1440, 900),
+        capture_seconds: 20.0,
+        capture_ui_time: 2.0,
+        smoke_speed: 1.,
+        ..Default::default()
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(argument) = args.next() {
+        if argument == "--help" {
+            println!("Myth Survivors — one current client\n  --assets DIR --data WOW_DATA_DIR\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU rules acceptance, no assets)\n  --verify-level DIR (CPU imported level acceptance)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
+            return Ok(());
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| format!("Missing value for {argument}"))?;
+        match argument.as_str() {
+            "--capture-ui" => options.capture_ui = Some(value),
+            "--capture-ui-motion" => options.capture_ui_motion = Some(value),
+            "--capture-ui-time" => options.capture_ui_time = value.parse()?,
+            "--fall-lab" => options.fall_lab = value.parse()?,
+            "--input-lab" => options.input_lab = value.parse()?,
+            "--assets" => options.assets = value.into(),
+            "--data" => options.data = value.into(),
+            "--inspect" => options.inspect = Some(value),
+            "--pose" => options.pose = value,
+            "--pose-time" => options.pose_time = value.parse()?,
+            "--profile-dir" => options.profile_directory = Some(PathBuf::from(value)),
+            "--seed" => options.seed = value.parse()?,
+            "--camera-yaw" => options.camera_yaw = value.parse()?,
+            "--camera-pitch" => options.camera_pitch = value.parse()?,
+            "--camera-distance" => options.camera_distance = value.parse()?,
+            "--smoke-dir" => options.smoke = Some(value.into()),
+            "--smoke-speed" => options.smoke_speed = value.parse()?,
+            "--verify-core" => options.verify = Some(value.into()),
+            "--verify-level" => options.verify_level = Some(value.into()),
+            "--capture" => options.capture = Some(value.into()),
+            "--capture-seconds" => options.capture_seconds = value.parse()?,
+            "--capture-frames" => options.capture_frames = Some(value.into()),
+            "--effect" => options.effect = Some(match value.as_str() {
+                "frostbolt" => survivors_core::SkillId::Frostbolt,
+                "nova" => survivors_core::SkillId::FrostNova,
+                "blizzard" => survivors_core::SkillId::Blizzard,
+                "fireball" => survivors_core::SkillId::Fireball,
+                "fireblast" => survivors_core::SkillId::FireBlast,
+                "flamestrike" => survivors_core::SkillId::Flamestrike,
+                "arcane_missiles" => survivors_core::SkillId::ArcaneMissiles,
+                "arcane_explosion" => survivors_core::SkillId::ArcaneExplosion,
+                "cone_of_cold" => survivors_core::SkillId::ConeOfCold,
+                "blast_wave" => survivors_core::SkillId::BlastWave,
+                "pyroblast" => survivors_core::SkillId::Pyroblast,
+                "ice_barrier" => survivors_core::SkillId::IceBarrier,
+                "polymorph" => survivors_core::SkillId::Polymorph,
+                _ => return Err(
+                    "Effect must be frostbolt, nova, blizzard, fireball, fireblast or flamestrike"
+                        .into(),
+                ),
+            }),
+            "--motion-scenario" => {
+                if !matches!(
+                    value.as_str(),
+                    "run-cast"
+                        | "standing-jump"
+                        | "running-jump"
+                        | "strafe-left"
+                        | "strafe-right"
+                        | "backpedal"
+                        | "turn"
+                        | "transitions"
+                        | "fall"
+                        | "jump-fall"
+                        | "camera-follow"
+                ) {
+                    return Err("Unknown motion scenario; see --help".into());
+                }
+                options.motion_scenario = Some(value);
+            }
+            "--size" => {
+                let (w, h) = value.split_once('x').ok_or("Size must be WIDTHxHEIGHT")?;
+                options.size = (w.parse()?, h.parse()?);
+            }
+            _ => return Err(format!("Unknown argument: {argument}").into()),
+        }
+    }
+    if options.size.0 < 640
+        || options.size.1 < 480
+        || !options.capture_seconds.is_finite()
+        || options.capture_seconds < 0.0
+        || !options.pose_time.is_finite()
+        || options.pose_time < 0.0
+        || !options.camera_yaw.is_finite()
+        || !options.camera_pitch.is_finite()
+        || !options.camera_distance.is_finite()
+    {
+        return Err("Invalid size or capture time".into());
+    }
+    if !options.smoke_speed.is_finite()
+        || !(1. ..=8.).contains(&options.smoke_speed)
+        || (options.smoke_speed != 1. && options.smoke.is_none())
+    {
+        return Err(
+            "--smoke-speed 1..8 requires --smoke-dir; ordinary play always runs at real time"
+                .into(),
+        );
+    }
+    if options.capture.is_none() && (options.size.0 < 960 || options.size.1 < 640) {
+        return Err("The native window requires at least 960x640".into());
+    }
+    if options.motion_scenario.is_some() && options.capture.is_none() {
+        return Err("--motion-scenario requires --capture".into());
+    }
+    if options.capture_frames.is_some()
+        && (options.capture.is_none()
+            || (options.motion_scenario.is_none() && options.capture_ui.is_none()))
+    {
+        return Err(
+            "--capture-frames requires --capture and --motion-scenario or --capture-ui".into(),
+        );
+    }
+    if options.capture_ui.is_some()
+        && (options.capture.is_none()
+            || !matches!(
+                options.capture_ui.as_deref(),
+                Some(
+                    "menu"
+                        | "ready"
+                        | "upgrade"
+                        | "reroll"
+                        | "equipment"
+                        | "markers"
+                        | "decals"
+                        | "armory"
+                        | "talents"
+                        | "character"
+                        | "victory"
+                        | "target"
+                        | "guardian"
+                        | "combat"
+                        | "collection"
+                        | "drops"
+                        | "codex"
+                        | "buffs"
+                        | "bosscast"
+                        | "castfx"
+                        | "pause"
+                )
+            ))
+    {
+        return Err(
+            "--capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause requires --capture".into(),
+        );
+    }
+    if !options.capture_ui_time.is_finite() || !(0.0..=10.0).contains(&options.capture_ui_time) {
+        return Err("--capture-ui-time must be within 0..10 seconds".into());
+    }
+    if options
+        .capture_ui_motion
+        .as_deref()
+        .is_some_and(|m| !matches!(m, "reveal" | "hover" | "hover-cycle" | "select" | "reroll"))
+        || (options.capture_ui_motion.is_some() && options.capture_ui.is_none())
+    {
+        return Err(
+            "--capture-ui-motion reveal|hover|hover-cycle|select|reroll requires --capture-ui"
+                .into(),
+        );
+    }
+    if options
+        .motion_scenario
+        .as_deref()
+        .is_some_and(|s| matches!(s, "fall" | "jump-fall"))
+        && !options.fall_lab
+    {
+        return Err("fall captures require explicit --fall-lab true geometry fixture".into());
+    }
+    if let Some(directory) = &options.verify {
+        return verify::run(directory);
+    }
+    if options.input_lab && (options.capture.is_some() || options.smoke.is_some()) {
+        return Err("--input-lab is only a standalone native locomotion input fixture".into());
+    }
+    let mut package = wow_assets::WowPackage::load(&options.assets)?;
+    package.config.hero_speed = 7.;
+    if options.input_lab {
+        package.config.max_enemies = 0;
+        package.config.bosses.clear();
+        package.config.victory_seconds = 3600.;
+    }
+    if options.fall_lab {
+        azeroth_verify::configure_fall_lab(&mut package.config);
+    }
+    options.package = Some(Arc::new(package));
+    if let Some(directory) = &options.verify_level {
+        let config = options
+            .package
+            .as_ref()
+            .map(|package| package.config.clone())
+            .unwrap_or_default();
+        return verify::run_level(directory, &config);
+    }
+    if options.capture.is_some() {
+        return capture(&options);
+    }
+    let size = options.size;
+    let smoke = options.smoke.is_some();
+    let title = if options.fall_lab {
+        "Myth Survivors — 长坠落验证平台"
+    } else if options.input_lab {
+        "Myth Survivors — 移动输入验证场"
+    } else {
+        "Myth Survivors — 艾泽拉斯生存者"
+    };
+    OPTIONS.set(options).map_err(|_| "Duplicate startup")?;
+    App::new()
+        .with_title(title)
+        .with_inner_size(size.0, size.1)
+        .with_settings(renderer_settings())
+        .run::<Game>()?;
+    if smoke && SMOKE_STATUS.load(Ordering::Relaxed) != 1 {
+        return Err(
+            "Native smoke did not complete a victory and restart; see native-smoke.json".into(),
+        );
+    }
+    Ok(())
+}

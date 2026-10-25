@@ -1,0 +1,388 @@
+//! Snapshot-to-FrameXML feeds. Buff expiry and cast progress never advance here.
+use super::*;
+use benilla_ui::script::{AuraKey, AuraState, AuraTooltipView};
+
+#[derive(Clone, Debug)]
+struct PlayerAura {
+    state: AuraState,
+    description: String,
+}
+
+fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
+    if s.phase == Phase::Menu || s.hero.hp <= 0. {
+        return Vec::new();
+    }
+    let level = s.hero.level.min(u8::MAX as u32) as u8;
+    let mut auras = Vec::new();
+    if s.hero.shield > 0. {
+        let def = SkillId::IceBarrier.definition();
+        auras.push(PlayerAura {
+            state: AuraState {
+                spell_id: def.spell_id,
+                name: Some(def.name_zh.into()),
+                icon: Some(format!(r"Interface\Icons\{}", def.icon)),
+                count: 1,
+                level,
+                helpful: true,
+                // The current core shield ends by absorption, not a timer.
+                until_cancelled: true,
+                ..Default::default()
+            },
+            description: format!(
+                "吸收接下来的 {:.0} 点伤害。护盾破碎后再次施放。",
+                s.hero.shield
+            ),
+        });
+    }
+    let racial = s.racial;
+    if racial.active_remaining > 0. {
+        auras.push(PlayerAura {
+            state: AuraState {
+                spell_id: racial.definition.spell_id,
+                name: Some(racial.definition.name_zh.into()),
+                icon: Some(format!(r"Interface\Icons\{}", racial.definition.icon)),
+                count: 1,
+                level,
+                helpful: true,
+                duration: racial.duration.into(),
+                expiration_time: now + f64::from(racial.active_remaining),
+                ..Default::default()
+            },
+            description: format!("造成的伤害提高 {:.0}%。", racial.damage_bonus * 100.),
+        });
+    }
+    auras
+}
+
+#[derive(Clone, Debug)]
+struct CastDisplay {
+    owner: u64,
+    spell: u32,
+    remaining: f32,
+    total: f32,
+    owner_name: String,
+    priority: u8,
+    distance: f32,
+}
+
+fn current_cast(s: &Snapshot, selected: Option<u64>) -> Option<CastDisplay> {
+    if s.phase == Phase::Menu || s.hero.hp <= 0. {
+        return None;
+    }
+    let mut casts = Vec::new();
+    for enemy in s.enemies.iter().filter(|e| e.hp > 0.) {
+        let guardian = s.guardians.lairs.iter().any(|lair| {
+            lair.entity_id == Some(enemy.id) && lair.status == survivors_core::GuardianStatus::Awake
+        });
+        let priority = if enemy.boss {
+            0
+        } else if guardian {
+            1
+        } else if selected == Some(enemy.id) {
+            2
+        } else {
+            3
+        };
+        let mut push = |spell, remaining: f32, total: f32| {
+            if remaining > 0. && total > 0. && remaining.is_finite() && total.is_finite() {
+                casts.push(CastDisplay {
+                    owner: enemy.id,
+                    spell,
+                    remaining: remaining.min(total),
+                    total,
+                    owner_name: enemy_name(enemy),
+                    priority,
+                    distance: enemy.position.distance(s.hero.position),
+                });
+            }
+        };
+        if enemy.boss || guardian {
+            for hazard in s
+                .enemy_hazards
+                .iter()
+                .filter(|h| h.owner == enemy.id && !h.active)
+            {
+                push(hazard.spell_id, hazard.remaining, hazard.cast_time);
+            }
+        }
+        if let Some(cast) = enemy.casting {
+            push(cast.spell_id, cast.remaining, cast.total);
+        }
+    }
+    casts.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then(a.distance.total_cmp(&b.distance))
+            .then(a.remaining.total_cmp(&b.remaining))
+            .then(a.spell.cmp(&b.spell))
+    });
+    casts.into_iter().next()
+}
+
+pub(super) struct StatusFeed {
+    spells: benilla_formats::SpellCatalog,
+    names: HashMap<String, String>,
+    aura_ids: Vec<u32>,
+    auras: Vec<PlayerAura>,
+    cast: Option<CastDisplay>,
+}
+
+impl StatusFeed {
+    pub(super) fn new(data: &Path) -> UiResult<Self> {
+        Ok(Self {
+            spells: benilla_formats::load_spell_catalog(&mut Chain::open(data)?)?,
+            names: serde_json::from_str(include_str!("cast-names-zh-CN.json"))?,
+            aura_ids: Vec::new(),
+            auras: Vec::new(),
+            cast: None,
+        })
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        script: &mut UiScript,
+        host: &mut OfflineHost,
+        s: &Snapshot,
+        selected: Option<u64>,
+        errors: &mut Vec<String>,
+    ) {
+        // Feed after the one normal UiScript tick: expiry equals the current
+        // snapshot remainder exactly, including pause, level-up and capture.
+        self.auras = player_auras(s, script.now());
+        let aura_ids: Vec<_> = self.auras.iter().map(|a| a.state.spell_id).collect();
+        let changed = aura_ids != self.aura_ids;
+        self.aura_ids = aura_ids;
+        script.set_player_auras(self.auras.iter().map(|a| a.state.clone()).collect());
+        script.set_unit_auras(
+            1,
+            Some(
+                self.auras
+                    .iter()
+                    .map(|a| a.state.clone())
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        for aura in &self.auras {
+            script.set_aura_tooltip(
+                AuraKey {
+                    spell_id: aura.state.spell_id,
+                    level: aura.state.level,
+                    stack: 1,
+                },
+                AuraTooltipView {
+                    name: aura.state.name.clone().unwrap_or_default(),
+                    description: aura.description.clone().into(),
+                    ..Default::default()
+                },
+            );
+        }
+        self.cast = current_cast(s, selected);
+        let command = match &self.cast {
+            Some(cast) => {
+                let spell = self.spells.get(cast.spell);
+                let name = spell.map_or("施法", |spell| {
+                    self.names
+                        .get(&spell.name)
+                        .map_or(spell.name.as_str(), String::as_str)
+                });
+                let icon = spell
+                    .and_then(|spell| spell.icon.as_deref())
+                    .unwrap_or(r"Interface\Icons\INV_Misc_QuestionMark");
+                format!(
+                    "MythSurvivorsCast({}, {}, {}, {}, {})",
+                    serde_json::to_string(&cast.owner_name).unwrap(),
+                    serde_json::to_string(name).unwrap(),
+                    serde_json::to_string(icon).unwrap(),
+                    cast.remaining,
+                    cast.total
+                )
+            }
+            None => "MythSurvivorsCast(nil,nil,nil,0,1)".into(),
+        };
+        script.hosted(host, |script| {
+            if changed {
+                script.fire_event("PLAYER_AURAS_CHANGED", vec![]);
+            }
+            if let Err(error) =
+                script.run(&format!("MythSurvivorsRefreshBuffDurations(); {command}"))
+            {
+                errors.push(error.to_string());
+            }
+        });
+    }
+
+    pub(super) fn stats(&self) -> Value {
+        json!({"buff_backend":"original BuffFrame.xml/lua and GetPlayerBuff API", "buffs":self.auras.iter().map(|a| json!({"spell":a.state.spell_id,"name":a.state.name,"timed":a.state.duration>0.,"duration":a.state.duration})).collect::<Vec<_>>(), "cast":self.cast.as_ref().map(|c|json!({"owner":c.owner,"spell":c.spell,"remaining":c.remaining,"total":c.total,"fraction":1.-c.remaining/c.total})),"clock":"core snapshot remaining; no presentation countdown","shield_duration":"until shield breaks; no invented expiry"})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn snapshot() -> Snapshot {
+        let mut sim = survivors_core::Simulation::new(42);
+        sim.command(survivors_core::Command::Start).unwrap();
+        sim.snapshot()
+    }
+    #[test]
+    fn aura_feed_uses_real_duration_and_does_not_invent_shield_expiry() {
+        let mut s = snapshot();
+        s.hero.shield = 156.;
+        s.racial.active_remaining = 6.;
+        s.racial.duration = 10.;
+        s.racial.damage_bonus = 0.15;
+        let auras = player_auras(&s, 40.);
+        assert_eq!(auras.len(), 2);
+        assert!(auras[0].state.until_cancelled);
+        assert_eq!(auras[0].state.duration, 0.);
+        assert_eq!(auras[1].state.expiration_time, 46.);
+        s.phase = Phase::Paused;
+        assert_eq!(player_auras(&s, 40.)[1].state.expiration_time, 46.);
+        s.hero.shield = 0.;
+        s.racial.active_remaining = 0.;
+        assert!(player_auras(&s, 40.).is_empty());
+        s.phase = Phase::Menu;
+        s.hero.shield = 156.;
+        assert!(player_auras(&s, 40.).is_empty());
+    }
+    #[test]
+    fn cast_feed_uses_hazard_clock_and_clears_active_dead_or_removed_owners() {
+        let mut sim = survivors_core::Simulation::new(42);
+        sim.command(survivors_core::Command::Start).unwrap();
+        sim.command(survivors_core::Command::Move(survivors_core::Vec2::new(
+            1., 0.,
+        )))
+        .unwrap();
+        for _ in 0..120 {
+            sim.step(survivors_core::FIXED_DT);
+        }
+        let mut s = sim.snapshot();
+        let enemy = s.enemies.first_mut().unwrap();
+        enemy.boss = true;
+        let id = enemy.id;
+        s.enemy_hazards.push(survivors_core::EnemyHazardSnapshot {
+            id: 9000,
+            owner: id,
+            boss_id: None,
+            spell_id: 6524,
+            position: enemy.position,
+            direction: survivors_core::Vec2::new(0., 1.),
+            shape: survivors_core::HazardShape::Circle { radius: 5. },
+            remaining: 0.8,
+            cast_time: 1.6,
+            active: false,
+            damage: 10.,
+        });
+        let cast = current_cast(&s, None).unwrap();
+        assert_eq!(cast.spell, 6524);
+        assert_eq!(cast.remaining / cast.total, 0.5);
+        s.phase = Phase::Paused;
+        assert_eq!(current_cast(&s, None).unwrap().remaining, 0.8);
+        s.enemy_hazards[0].active = true;
+        assert!(current_cast(&s, None).is_none());
+        s.enemy_hazards[0].active = false;
+        s.enemies[0].hp = 0.;
+        assert!(current_cast(&s, None).is_none());
+        s.enemies.clear();
+        assert!(current_cast(&s, None).is_none());
+    }
+    #[test]
+    #[ignore = "reads installed original FrameXML and local fonts"]
+    fn stock_buff_widgets_show_tooltips_and_freeze_duration_while_paused() {
+        let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
+        let mut s = snapshot();
+        s.hero.shield = 156.;
+        s.racial.active_remaining = 6.;
+        s.racial.duration = 10.;
+        ui.update(&s, 0., (1600, 900));
+        // Inspect the actual GPU draw list before Lua GetTop(), whose lazy
+        // layout query would mask a missing host resolve-before-extract.
+        let icon = ui.texture_ids[&format!(
+            r"interface\icons\{}",
+            s.racial.definition.icon.to_lowercase()
+        )];
+        let top = ui
+            .draws
+            .iter()
+            .filter(|draw| draw.texture == icon)
+            .map(|draw| {
+                draw.corners
+                    .iter()
+                    .map(|p| p[1])
+                    .fold(f32::INFINITY, f32::min)
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (top - 35. * 900. / 768.).abs() < 0.01,
+            "GPU buff top was {top}"
+        );
+        assert!(ui.script.eval::<bool>("return BuffFrame:IsShown() and BuffButton0:IsShown() and BuffButton1:IsShown() and not BuffButton2:IsShown()").unwrap());
+        assert!(ui
+            .script
+            .eval::<bool>(
+                "return not BuffButton0Duration:IsShown() and BuffButton1Duration:IsShown()"
+            )
+            .unwrap());
+        assert_eq!(
+            ui.script
+                .eval::<f64>("return GetPlayerBuffTimeLeft(1)")
+                .unwrap(),
+            6.
+        );
+        assert!(
+            (ui.script
+                .eval::<f64>("return BuffButton0:GetTop()")
+                .unwrap()
+                - 733.)
+                .abs()
+                < 0.01
+        );
+        ui.script.hosted(&mut ui.host, |script| {
+            script.fire_event("UNIT_LEVEL", vec![ScriptValue::Str("target".into())]);
+            script.run("TemporaryEnchantFrame:ClearAllPoints(); TemporaryEnchantFrame:SetPoint('TOPRIGHT',UIParent,'TOPRIGHT',-175,-13)").unwrap();
+        });
+        // The source level-10 gate must not hide the cross-run talent entrance.
+        assert!(!ui
+            .script
+            .eval::<bool>("return TalentMicroButton:IsShown()")
+            .unwrap());
+        ui.update(&s, 0., (1600, 900));
+        assert!(ui
+            .script
+            .eval::<bool>("return TalentMicroButton:IsShown()")
+            .unwrap());
+        assert!(
+            (ui.script
+                .eval::<f64>("return BuffButton0:GetTop()")
+                .unwrap()
+                - 733.)
+                .abs()
+                < 0.01
+        );
+        ui.script.run("GameTooltip:SetOwner(BuffButton0, 'ANCHOR_BOTTOMLEFT'); GameTooltip:SetPlayerBuff(0)").unwrap();
+        assert!(ui
+            .script
+            .eval::<String>("return GameTooltipTextLeft2:GetText()")
+            .unwrap()
+            .contains("156"));
+        s.phase = Phase::Paused;
+        for _ in 0..4 {
+            ui.update(&s, 0.25, (1600, 900));
+        }
+        assert_eq!(
+            ui.script
+                .eval::<f64>("return GetPlayerBuffTimeLeft(1)")
+                .unwrap(),
+            6.
+        );
+        s.hero.shield = 0.;
+        s.racial.active_remaining = 0.;
+        ui.update(&s, 0., (1600, 900));
+        assert!(ui
+            .script
+            .eval::<bool>("return not BuffButton0:IsShown() and not BuffButton1:IsShown()")
+            .unwrap());
+        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+    }
+}

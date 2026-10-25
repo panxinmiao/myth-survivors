@@ -1,0 +1,41 @@
+[workspace]
+members = ["crates/survivors_core", "crates/survivors_client", "crates/wow_import"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+survivors_core = { path = "crates/survivors_core" }
+myth = { package = "myth-engine", path = "../myth-engine", default-features = false, features = ["winit", "egui", "gltf"] }
+winit = "0.30.13"
+pollster = "0.4"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde_json = "1.0"
+env_logger = "0.11"
+anyhow = "1.0.102"
+glam = "0.32.1"
+# Read-only upstream checkout pinned by BENILLA.lock.json and survivors_client/build.rs.
+benilla-formats = { path = "../benilla-myth-reference/crates/benilla-formats", default-features = false }
+benilla-m2 = { path = "../benilla-myth-reference/crates/benilla-m2" }
+benilla-blp = { path = "../benilla-myth-reference/crates/benilla-blp" }
+benilla-adt = { path = "../benilla-myth-reference/crates/benilla-adt" }
+benilla-wmo = { path = "../benilla-myth-reference/crates/benilla-wmo" }
+benilla-dbc = { path = "../benilla-myth-reference/crates/benilla-dbc" }
+benilla-ui = { path = "../benilla-myth-reference/crates/benilla-ui" }
+wgpu = "29.0.4"
+bytemuck = { version = "1", features = ["derive"] }
+fontdue = "0.9"
+
+[profile.dev]
+debug = 0
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = 0
+
