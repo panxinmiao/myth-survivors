@@ -122,38 +122,41 @@ impl EquipmentUi {
             let width = 265.0 * s;
             let gap = 28.0 * s;
             let count = offer.choices.len();
-            let left =
-                center.x - (count as f32 * width + count.saturating_sub(1) as f32 * gap) * 0.5;
-            let mut choice_index = None;
+            let cards = crate::survivors_ui::native_cards::row(
+                Rect::from_min_size(
+                    Pos2::new(screen.left(), center.y - 164.0 * s),
+                    Vec2::new(screen.width(), 408.0 * s),
+                ),
+                Vec2::new(width, 408.0 * s),
+                gap,
+                count,
+            );
+            let input_ready = self.motion.input_ready(now);
+            let card_input = self.motion.interact(ui, &cards, s, now, None);
+            let mut choice_index = card_input.clicked;
             for (i, choice) in offer.choices.iter().enumerate() {
-                let rect = Rect::from_min_size(
-                    Pos2::new(left + i as f32 * (width + gap), center.y - 164.0 * s),
-                    Vec2::new(width, 408.0 * s),
-                );
-                let response = ui.interact(
+                let rect = cards[i];
+                ui.interact(
                     rect,
                     egui::Id::new(("equipment-card", offer.revision, i)),
-                    if self.motion.busy() {
+                    if !input_ready {
                         Sense::hover()
                     } else {
                         Sense::click()
                     },
                 );
-                let hover = self.motion.hover(i, response.hovered(), now);
-                let motion = self.motion.card(i, rect, s, hover, now);
+                let hovered = card_input.hovered == Some(i);
+                let motion = self.motion.prepared_card(i);
                 choice_motion::paint_card(
                     ui.painter(),
                     egui::Id::new(("equipment-motion", i)),
                     motion,
                     quality_color(choice.quality),
-                    |p, base| self.card(p, choice, i, base, s, response.hovered()),
+                    |p, base| self.card(p, choice, i, base, s, hovered),
                 );
-                if response.clicked_by(egui::PointerButton::Primary) {
-                    choice_index = Some(i);
-                }
             }
             let frame = ui.ctx().cumulative_frame_nr();
-            if self.input_frame != frame {
+            if input_ready && self.input_frame != frame {
                 for (i, key) in [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3]
                     .into_iter()
                     .enumerate()
@@ -776,8 +779,20 @@ mod tests {
             .revision;
         snapshot.phase = Phase::EquipmentChoice;
         snapshot.equipment = equipment.snapshot();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.),
+                ..Default::default()
+            },
+            |root| {
+                ui_state.draw(root, &snapshot);
+            },
+        );
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+            screen_rect: Some(screen),
+            time: Some(1.),
             events: vec![egui::Event::Key {
                 key: egui::Key::Num2,
                 physical_key: Some(egui::Key::Num2),
@@ -802,7 +817,8 @@ mod tests {
         );
         let _ = ctx.run_ui(
             egui::RawInput {
-                time: Some(0.35),
+                screen_rect: Some(screen),
+                time: Some(1.35),
                 ..Default::default()
             },
             |ui| {

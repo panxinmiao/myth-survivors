@@ -1,0 +1,18 @@
+[package]
+name = "myth_audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Game-independent audio voices, buses and lifecycle with a Kira mixer"
+
+[features]
+default = ["device"]
+device = ["dep:cpal"]
+
+[dependencies]
+# Preserve the pinned reference's legacy-WAV / streaming-EOF / spatial fixes.
+# Kira's optional CPAL 0.18 backend is deliberately not enabled; output.rs uses
+# the same cached CPAL 0.17 generation as the reference's custom output adapter.
+kira = { path = "../../../benilla-myth-reference/third_party/kira", default-features = false, features = ["wav", "pcm", "mp3", "adpcm"] }
+cpal = { version = "=0.17.3", optional = true }
+mint = "0.5.9"

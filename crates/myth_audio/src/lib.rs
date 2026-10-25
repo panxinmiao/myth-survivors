@@ -1,0 +1,583 @@
+//! Small game-independent audio runtime. Gameplay supplies bytes and committed
+//! events; this crate never opens game archives or consumes a gameplay RNG.
+mod output;
+
+use kira::{
+    listener::ListenerHandle,
+    sound::{
+        static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
+        PlaybackState,
+    },
+    track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle},
+    AudioManager, AudioManagerSettings, Capacities, Decibels, Frame, Tween,
+};
+use std::{collections::HashMap, fmt, io::Cursor, sync::atomic::Ordering, time::Duration};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClipId(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VoiceId(u64);
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClipInfo {
+    pub sample_rate: u32,
+    pub duration_seconds: f64,
+    pub frames: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Bus {
+    Ui,
+    Sfx,
+    Ambience,
+    Music,
+}
+impl Bus {
+    const ALL: [Self; 4] = [Self::Ui, Self::Sfx, Self::Ambience, Self::Music];
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioConfig {
+    pub max_voices: usize,
+    pub max_clips: usize,
+    pub max_decoded_bytes: usize,
+    pub sample_rate: u32,
+    pub master_volume: f32,
+}
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            max_voices: 64,
+            max_clips: 512,
+            max_decoded_bytes: 128 * 1024 * 1024,
+            sample_rate: 48_000,
+            master_volume: 0.65,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Playback {
+    pub bus: Bus,
+    pub owner: Option<u64>,
+    /// Linear amplitude; limited to 0..=4 to protect the mix from bad content.
+    pub volume: f32,
+    pub looped: bool,
+    pub position: Option<[f32; 3]>,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub playback_rate: f32,
+}
+impl Default for Playback {
+    fn default() -> Self {
+        Self {
+            bus: Bus::Sfx,
+            owner: None,
+            volume: 1.0,
+            looped: false,
+            position: None,
+            min_distance: 5.0,
+            max_distance: 60.0,
+            playback_rate: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioError {
+    Device(String),
+    Decode(String),
+    InvalidInput(&'static str),
+    UnknownClip,
+    VoiceLimit,
+    ClipLimit,
+    DecodedBudget,
+    Backend(String),
+    NotOffline,
+}
+impl fmt::Display for AudioError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for AudioError {}
+
+#[derive(Clone, Debug)]
+pub struct AudioStatus {
+    pub device_active: bool,
+    pub device_name: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub sample_rate: u32,
+    pub stream_errors: u64,
+    pub output_frames: u64,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioStats {
+    pub active_voices: usize,
+    pub loaded_clips: usize,
+    pub decoded_bytes: usize,
+    pub played: u64,
+    pub rejected: u64,
+    pub finished: u64,
+    pub stopped: u64,
+}
+
+struct Voice {
+    clip: ClipId,
+    handle: StaticSoundHandle,
+    spatial: Option<SpatialTrackHandle>,
+    bus: Bus,
+    owner: Option<u64>,
+    stopping: bool,
+}
+
+pub struct AudioEngine {
+    manager: AudioManager<output::Output>,
+    listener: ListenerHandle,
+    buses: Vec<TrackHandle>,
+    clips: HashMap<ClipId, StaticSoundData>,
+    voices: HashMap<VoiceId, Voice>,
+    serial: u64,
+    config: AudioConfig,
+    stats: AudioStats,
+    status: AudioStatus,
+    offline_fraction: f64,
+    world_paused: bool,
+}
+
+fn ramp() -> Tween {
+    Tween {
+        duration: Duration::from_millis(15),
+        ..Default::default()
+    }
+}
+fn snap() -> Tween {
+    Tween {
+        duration: Duration::ZERO,
+        ..Default::default()
+    }
+}
+fn gain(value: f32) -> Decibels {
+    if value <= 0.0001 {
+        Decibels::SILENCE
+    } else {
+        Decibels(20.0 * value.log10())
+    }
+}
+fn point(v: [f32; 3]) -> mint::Vector3<f32> {
+    mint::Vector3 {
+        x: v[0],
+        y: v[1],
+        z: v[2],
+    }
+}
+
+impl AudioEngine {
+    /// Try the default output device. Call `default_or_silent` for non-fatal
+    /// startup; explicit `new` preserves the device error for acceptance tools.
+    pub fn new(config: AudioConfig) -> Result<Self, AudioError> {
+        Self::create(config, true)
+    }
+
+    pub fn silent(config: AudioConfig) -> Self {
+        // Normalize caller-provided capacities exactly as device creation does;
+        // this path has no fallible OS operation or game resource dependency.
+        Self::create(config, false).expect("offline mixer resources are reserved at creation")
+    }
+
+    pub fn default_or_silent(config: AudioConfig) -> Self {
+        match Self::new(config.clone()) {
+            Ok(engine) => engine,
+            Err(error) => {
+                let mut engine = Self::silent(config);
+                engine.status.fallback_reason = Some(error.to_string());
+                engine
+            }
+        }
+    }
+
+    fn create(mut config: AudioConfig, device: bool) -> Result<Self, AudioError> {
+        config.max_voices = config.max_voices.clamp(1, 512);
+        config.max_clips = config.max_clips.max(1);
+        config.sample_rate = config.sample_rate.clamp(8000, 192000);
+        if !config.master_volume.is_finite() {
+            config.master_volume = 0.65;
+        }
+        config.master_volume = config.master_volume.clamp(0.0, 1.0);
+        let settings = AudioManagerSettings::<output::Output> {
+            backend_settings: output::Settings {
+                device,
+                sample_rate: config.sample_rate,
+            },
+            capacities: Capacities {
+                sub_track_capacity: 4,
+                listener_capacity: 1,
+                ..Default::default()
+            },
+            internal_buffer_size: 256,
+            main_track_builder: kira::track::MainTrackBuilder::new()
+                .volume(gain(config.master_volume)),
+        };
+        let mut manager = AudioManager::new(settings)?;
+        let listener = manager
+            .add_listener(
+                point([0.0; 3]),
+                mint::Quaternion {
+                    v: point([0.0; 3]),
+                    s: 1.0,
+                },
+            )
+            .map_err(|e| AudioError::Backend(e.to_string()))?;
+        let mut buses = vec![];
+        for _ in Bus::ALL {
+            buses.push(
+                manager
+                    .add_sub_track(
+                        TrackBuilder::new()
+                            // The logical voice cap is enforced before playback.
+                            // Allow one callback's retired handles to remain in
+                            // Kira's asynchronous resource queue until it drains.
+                            .sound_capacity(config.max_voices * 2)
+                            .sub_track_capacity(config.max_voices * 2),
+                    )
+                    .map_err(|e| AudioError::Backend(e.to_string()))?,
+            );
+        }
+        let backend = manager.backend_mut();
+        let status = AudioStatus {
+            device_active: device,
+            device_name: backend.device_name.clone(),
+            fallback_reason: None,
+            sample_rate: backend.sample_rate,
+            stream_errors: 0,
+            output_frames: 0,
+        };
+        Ok(Self {
+            manager,
+            listener,
+            buses,
+            clips: HashMap::new(),
+            voices: HashMap::new(),
+            serial: 0,
+            config,
+            stats: AudioStats::default(),
+            status,
+            offline_fraction: 0.0,
+            world_paused: false,
+        })
+    }
+
+    /// Decode a short sound once. Encoded resource lookup and cache keys belong
+    /// to the host; the returned clip can be shared by independent voices.
+    pub fn load_clip(&mut self, bytes: &[u8]) -> Result<ClipId, AudioError> {
+        if self.clips.len() >= self.config.max_clips {
+            return Err(AudioError::ClipLimit);
+        }
+        let data = StaticSoundData::from_cursor(Cursor::new(bytes.to_vec()))
+            .map_err(|e| AudioError::Decode(e.to_string()))?;
+        self.insert_clip(data)
+    }
+
+    pub fn load_pcm(
+        &mut self,
+        frames: &[[f32; 2]],
+        sample_rate: u32,
+    ) -> Result<ClipId, AudioError> {
+        if !(8000..=192000).contains(&sample_rate)
+            || frames.iter().flatten().any(|n| !n.is_finite())
+        {
+            return Err(AudioError::InvalidInput("PCM format"));
+        }
+        self.insert_clip(StaticSoundData {
+            sample_rate,
+            frames: frames
+                .iter()
+                .map(|f| Frame::new(f[0], f[1]))
+                .collect::<Vec<_>>()
+                .into(),
+            settings: StaticSoundSettings::default(),
+            slice: None,
+        })
+    }
+
+    fn insert_clip(&mut self, data: StaticSoundData) -> Result<ClipId, AudioError> {
+        if self.clips.len() >= self.config.max_clips {
+            return Err(AudioError::ClipLimit);
+        }
+        if data.frames.is_empty() {
+            return Err(AudioError::InvalidInput("empty clip"));
+        }
+        let bytes = std::mem::size_of_val(data.frames.as_ref());
+        if self.stats.decoded_bytes.saturating_add(bytes) > self.config.max_decoded_bytes {
+            return Err(AudioError::DecodedBudget);
+        }
+        self.serial += 1;
+        let id = ClipId(self.serial);
+        self.clips.insert(id, data);
+        self.stats.decoded_bytes += bytes;
+        self.stats.loaded_clips = self.clips.len();
+        Ok(id)
+    }
+
+    pub fn clip_duration(&self, clip: ClipId) -> Option<f64> {
+        self.clips
+            .get(&clip)
+            .map(|data| data.duration().as_secs_f64())
+    }
+    pub fn clip_info(&self, clip: ClipId) -> Option<ClipInfo> {
+        self.clips.get(&clip).map(|data| ClipInfo {
+            sample_rate: data.sample_rate,
+            duration_seconds: data.duration().as_secs_f64(),
+            frames: data.frames.len(),
+        })
+    }
+
+    pub fn unload_clip(&mut self, clip: ClipId) -> bool {
+        self.reap();
+        if self.voices.values().any(|voice| voice.clip == clip) {
+            return false;
+        }
+        if let Some(data) = self.clips.remove(&clip) {
+            self.stats.decoded_bytes -= std::mem::size_of_val(data.frames.as_ref());
+            self.stats.loaded_clips = self.clips.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn play(&mut self, clip: ClipId, playback: Playback) -> Result<VoiceId, AudioError> {
+        let result = self.play_inner(clip, playback);
+        if result.is_err() {
+            self.stats.rejected += 1;
+        }
+        result
+    }
+
+    fn play_inner(&mut self, clip: ClipId, p: Playback) -> Result<VoiceId, AudioError> {
+        self.reap();
+        if !p.volume.is_finite()
+            || !(0.0..=4.0).contains(&p.volume)
+            || !p.playback_rate.is_finite()
+            || !(0.25..=4.0).contains(&p.playback_rate)
+            || p.position.is_some_and(|v| v.iter().any(|n| !n.is_finite()))
+            || !p.min_distance.is_finite()
+            || !p.max_distance.is_finite()
+            || p.min_distance < 0.0
+            || p.max_distance <= p.min_distance
+        {
+            return Err(AudioError::InvalidInput("playback parameters"));
+        }
+        if self.voices.len() >= self.config.max_voices {
+            return Err(AudioError::VoiceLimit);
+        }
+        let mut data = self
+            .clips
+            .get(&clip)
+            .ok_or(AudioError::UnknownClip)?
+            .volume(gain(p.volume))
+            .playback_rate(p.playback_rate as f64);
+        if p.looped {
+            data = data.loop_region(..).fade_in_tween(ramp());
+        }
+        let bus = &mut self.buses[p.bus as usize];
+        let (mut handle, spatial) = if let Some(position) = p.position {
+            let mut track = bus
+                .add_spatial_sub_track(
+                    self.listener.id(),
+                    point(position),
+                    SpatialTrackBuilder::new()
+                        .sound_capacity(1)
+                        .sub_track_capacity(0)
+                        .distances(p.min_distance..=p.max_distance),
+                )
+                .map_err(|e| AudioError::Backend(e.to_string()))?;
+            let handle = track
+                .play(data)
+                .map_err(|e| AudioError::Backend(e.to_string()))?;
+            (handle, Some(track))
+        } else {
+            (
+                bus.play(data)
+                    .map_err(|e| AudioError::Backend(e.to_string()))?,
+                None,
+            )
+        };
+        if self.world_paused && matches!(p.bus, Bus::Sfx | Bus::Ambience) {
+            handle.pause(snap());
+        }
+        self.serial += 1;
+        let id = VoiceId(self.serial);
+        self.voices.insert(
+            id,
+            Voice {
+                clip,
+                handle,
+                spatial,
+                bus: p.bus,
+                owner: p.owner,
+                stopping: false,
+            },
+        );
+        self.stats.played += 1;
+        self.stats.active_voices = self.voices.len();
+        Ok(id)
+    }
+
+    pub fn stop_voice(&mut self, id: VoiceId) {
+        if let Some(v) = self.voices.get_mut(&id) {
+            if !v.stopping {
+                v.handle.stop(ramp());
+                v.stopping = true;
+                self.stats.stopped += 1;
+            }
+        }
+    }
+    pub fn stop_owner(&mut self, owner: u64) {
+        let ids: Vec<_> = self
+            .voices
+            .iter()
+            .filter(|(_, v)| v.owner == Some(owner))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.stop_voice(id);
+        }
+    }
+    pub fn stop_bus(&mut self, bus: Bus) {
+        let ids: Vec<_> = self
+            .voices
+            .iter()
+            .filter(|(_, v)| v.bus == bus)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.stop_voice(id);
+        }
+    }
+    pub fn stop_all(&mut self) {
+        let ids: Vec<_> = self.voices.keys().copied().collect();
+        for id in ids {
+            self.stop_voice(id);
+        }
+    }
+    pub fn is_playing(&self, id: VoiceId) -> bool {
+        self.voices
+            .get(&id)
+            .is_some_and(|v| !v.stopping && v.handle.state() != PlaybackState::Stopped)
+    }
+
+    pub fn set_position(&mut self, id: VoiceId, position: [f32; 3]) {
+        if position.iter().any(|n| !n.is_finite()) {
+            return;
+        }
+        if let Some(track) = self.voices.get_mut(&id).and_then(|v| v.spatial.as_mut()) {
+            track.set_position(point(position), ramp());
+        }
+    }
+    pub fn set_listener(&mut self, position: [f32; 3], orientation_xyzw: [f32; 4]) {
+        if position
+            .iter()
+            .chain(orientation_xyzw.iter())
+            .any(|n| !n.is_finite())
+        {
+            return;
+        }
+        let length = orientation_xyzw.iter().map(|n| n * n).sum::<f32>().sqrt();
+        if length < 0.0001 {
+            return;
+        }
+        self.listener.set_position(point(position), ramp());
+        self.listener.set_orientation(
+            mint::Quaternion {
+                v: point([
+                    orientation_xyzw[0] / length,
+                    orientation_xyzw[1] / length,
+                    orientation_xyzw[2] / length,
+                ]),
+                s: orientation_xyzw[3] / length,
+            },
+            ramp(),
+        );
+    }
+    pub fn set_bus_volume(&mut self, bus: Bus, volume: f32) {
+        if volume.is_finite() {
+            self.buses[bus as usize].set_volume(gain(volume.clamp(0.0, 1.0)), ramp());
+        }
+    }
+    pub fn set_master_volume(&mut self, volume: f32) {
+        if volume.is_finite() {
+            self.manager
+                .main_track()
+                .set_volume(gain(volume.clamp(0.0, 1.0)), ramp());
+        }
+    }
+    pub fn pause_world(&mut self, paused: bool) {
+        if self.world_paused == paused {
+            return;
+        }
+        self.world_paused = paused;
+        // Pause individual sounds, not their parent mixer tracks: a paused
+        // parent would freeze the stop fade and retain old-run loops forever.
+        for voice in self
+            .voices
+            .values_mut()
+            .filter(|v| matches!(v.bus, Bus::Sfx | Bus::Ambience) && !v.stopping)
+        {
+            if paused {
+                voice.handle.pause(ramp());
+            } else {
+                voice.handle.resume(ramp());
+            }
+        }
+    }
+    pub fn update(&mut self, delta_seconds: f32) {
+        if self.manager.backend_mut().offline() && delta_seconds.is_finite() && delta_seconds > 0.0
+        {
+            let frames = f64::from(delta_seconds.min(1.0)) * f64::from(self.status.sample_rate)
+                + self.offline_fraction;
+            self.offline_fraction = frames.fract();
+            self.manager.backend_mut().advance(frames as usize);
+        }
+        self.reap();
+        let backend = self.manager.backend_mut();
+        self.status.stream_errors = backend.errors.load(Ordering::Relaxed);
+        self.status.output_frames = backend.frames.load(Ordering::Relaxed);
+    }
+    fn reap(&mut self) {
+        let previous = self.voices.len();
+        self.voices
+            .retain(|_, v| v.handle.state() != PlaybackState::Stopped);
+        self.stats.finished += (previous - self.voices.len()) as u64;
+        self.stats.active_voices = self.voices.len();
+    }
+    pub fn render_offline_frames(&mut self, frames: usize) -> Result<Vec<[f32; 2]>, AudioError> {
+        if frames > self.status.sample_rate as usize * 60 {
+            return Err(AudioError::InvalidInput(
+                "offline capture exceeds 60 seconds",
+            ));
+        }
+        let mut pcm = vec![0.0; frames * 2];
+        self.manager.backend_mut().render(&mut pcm)?;
+        self.update(0.0);
+        Ok(pcm.as_chunks::<2>().0.to_vec())
+    }
+    pub fn status(&self) -> AudioStatus {
+        self.status.clone()
+    }
+    pub fn stats(&self) -> AudioStats {
+        self.stats
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        for voice in self.voices.values_mut() {
+            voice.handle.stop(snap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

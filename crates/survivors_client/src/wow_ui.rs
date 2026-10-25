@@ -152,6 +152,14 @@ pub struct WowUi {
 }
 
 impl WowUi {
+    pub fn take_sounds(&mut self) -> Vec<benilla_ui::script::SoundRequest> {
+        self.script.take_sounds()
+    }
+
+    pub fn take_music(&mut self) -> Vec<benilla_ui::script::MusicRequest> {
+        self.script.take_music()
+    }
+
     pub fn new(data: &Path, size: (u32, u32)) -> UiResult<Self> {
         let chain = Chain::open(data)?;
         let mut script = UiScript::new()?;

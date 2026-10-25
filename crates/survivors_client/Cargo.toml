@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 survivors_core.workspace = true
+myth_audio.workspace = true
+myth_ui_native.workspace = true
 wow_import = { path = "../wow_import" }
 myth.workspace = true
 winit.workspace = true

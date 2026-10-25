@@ -2,7 +2,8 @@
 param(
     [UInt64]$Seed = 42,
     [ValidatePattern('^\d+x\d+$')][string]$Size = '1440x900',
-    [string]$Data = (Join-Path $PSScriptRoot '../Data')
+    [string]$Data = (Join-Path $PSScriptRoot '../Data'),
+    [bool]$Audio = $true
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -17,7 +18,7 @@ New-Item -ItemType Directory -Force -Path $taskLogs | Out-Null
 $taskStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 # Player-facing interactive game, not a background helper.
 $taskProcess = Start-Process -FilePath $taskExe -WorkingDirectory $taskRoot -WindowStyle Normal -PassThru `
-    -ArgumentList @('--seed', $Seed.ToString(), '--size', $Size, '--data', ('"' + $Data + '"')) `
+    -ArgumentList @('--seed', $Seed.ToString(), '--size', $Size, '--data', ('"' + $Data + '"'), '--audio', $Audio.ToString().ToLowerInvariant()) `
     -RedirectStandardOutput (Join-Path $taskLogs "$taskStamp.stdout.log") `
     -RedirectStandardError (Join-Path $taskLogs "$taskStamp.stderr.log")
 Write-Output "Myth Survivors PID: $($taskProcess.Id)"

@@ -5,6 +5,7 @@
 #[cfg(test)]
 use myth::egui::egui::Pos2;
 use myth::egui::egui::{self, Color32, Rect, Vec2};
+use myth_ui_native::{Approach, Easing};
 use std::sync::Arc;
 use survivors_core::Command;
 
@@ -12,6 +13,7 @@ const FIRST_DELAY: f64 = 0.08;
 const STAGGER: f64 = 0.11;
 const REVEAL: f64 = 0.55;
 const CHOOSE: f64 = 0.32;
+const INPUT_DELAY: f64 = 0.45;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Action {
@@ -25,7 +27,10 @@ pub(crate) struct ChoiceMotion {
     key: Option<(u64, u64)>,
     entered: f64,
     pending: Option<(Action, Command, f64)>,
-    hover: Vec<(f32, f64)>,
+    hover: Vec<Approach>,
+    native_cards: super::native_cards::NativeCards,
+    motion_frame: Option<u64>,
+    prepared: Vec<CardMotion>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -50,11 +55,18 @@ impl ChoiceMotion {
             self.entered = now;
             self.pending = None;
             self.hover.clear();
+            self.native_cards.reset();
+            self.motion_frame = None;
+            self.prepared.clear();
         }
     }
 
     pub fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn input_ready(&self, now: f64) -> bool {
+        now - self.entered >= INPUT_DELAY && !self.busy()
     }
 
     pub fn request(&mut self, action: Action, command: Command, now: f64) {
@@ -80,16 +92,68 @@ impl ChoiceMotion {
 
     pub fn hover(&mut self, index: usize, focused: bool, now: f64) -> f32 {
         if self.hover.len() <= index {
-            self.hover.resize(index + 1, (0., self.entered));
+            self.hover
+                .resize(index + 1, Approach::new(0., self.entered));
         }
         let can_hover = now - self.entered >= FIRST_DELAY + index as f64 * STAGGER + REVEAL
             && !matches!(self.pending, Some((Action::Choose(_), _, _)));
-        let (value, last_time) = &mut self.hover[index];
         let target = if focused && can_hover { 1. } else { 0. };
-        // Same-time egui layout passes must not advance the smoothing twice.
-        *value += (target - *value) * ((now - *last_time).max(0.) as f32 * 14.).min(1.);
-        *last_time = now;
-        *value
+        self.hover[index].step(target, 14., now)
+    }
+
+    pub fn interact(
+        &mut self,
+        ui: &egui::Ui,
+        rects: &[Rect],
+        scale: f32,
+        now: f64,
+        keyboard_focus: Option<usize>,
+    ) -> super::native_cards::CardInput {
+        let frame = ui.ctx().cumulative_frame_nr();
+        if self.motion_frame != Some(frame) {
+            let previous: Vec<_> = rects
+                .iter()
+                .enumerate()
+                .map(|(index, rect)| {
+                    self.card(
+                        index,
+                        *rect,
+                        scale,
+                        self.hover.get(index).map_or(0., |h| h.value()),
+                        now,
+                    )
+                })
+                .collect();
+            let hovered = self.native_cards.probe(ui, &previous);
+            for index in 0..rects.len() {
+                self.hover(
+                    index,
+                    hovered == Some(index) || keyboard_focus == Some(index),
+                    now,
+                );
+            }
+            self.prepared = rects
+                .iter()
+                .enumerate()
+                .map(|(index, rect)| {
+                    self.card(
+                        index,
+                        *rect,
+                        scale,
+                        self.hover.get(index).map_or(0., |h| h.value()),
+                        now,
+                    )
+                })
+                .collect();
+            self.motion_frame = Some(frame);
+        }
+        let enabled = self.input_ready(now);
+        self.native_cards.interact(ui, &self.prepared, enabled)
+    }
+
+    /// Rendering and picking use this exact same per-input-frame geometry.
+    pub fn prepared_card(&self, index: usize) -> CardMotion {
+        self.prepared[index]
     }
 
     pub fn card(&self, index: usize, rect: Rect, s: f32, hover: f32, now: f64) -> CardMotion {
@@ -141,16 +205,13 @@ impl ChoiceMotion {
             "action":self.pending.as_ref().map(|(a,_,_)|format!("{a:?}")),
             "action_age":self.pending.as_ref().map(|(_,_,at)|(now-at).max(0.)),
             "entry_seconds":REVEAL,"first_delay_seconds":FIRST_DELAY,"stagger_seconds":STAGGER,
-            "choose_seconds":CHOOSE,"reroll_seconds":0.,"source":"original-exe:0258b8a43d9ba317"})
+            "choose_seconds":CHOOSE,"input_delay_seconds":INPUT_DELAY,"reroll_seconds":0.,"source":"original-exe:0258b8a43d9ba317",
+            "layout_input_motion":"myth_ui_native","paint_backend":"egui-transition-adapter"})
     }
 }
 
 fn ease_out_back(t: f32) -> f32 {
-    if t <= 0. {
-        0.
-    } else {
-        1. + 2.4 * (t - 1.).powi(3) + 1.4 * (t - 1.).powi(2)
-    }
+    Easing::EaseOutBack { overshoot: 1.4 }.sample(t)
 }
 
 /// Lay out at the viewport's fixed UI scale, then transform the whole card.

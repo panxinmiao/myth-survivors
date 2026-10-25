@@ -10,6 +10,7 @@ use survivors_core::{
 };
 
 pub(crate) mod choice_motion;
+pub(crate) mod native_cards;
 pub(crate) mod texts;
 use choice_motion::{Action as ChoiceAction, ChoiceMotion};
 use texts::{original as tr, slice, substitute};
@@ -460,6 +461,14 @@ impl SurvivorsUi {
         let now = ui.input(|i| i.time);
         self.motion.sync(state.run_id, offer.revision, now);
         self.motion.animate(ui.ctx(), offer.choices.len(), now);
+        let input_ready = self.motion.input_ready(now);
+        let card_input = self.motion.interact(
+            ui,
+            &layout.cards,
+            s,
+            now,
+            self.keyboard_focus.then_some(self.focus),
+        );
         // Only actual motion can transfer keyboard focus to the pointer.
         // Resolve it before painting so a move produces one highlighted card.
         if ui.ctx().input(|i| {
@@ -467,11 +476,7 @@ impl SurvivorsUi {
                 .iter()
                 .any(|e| matches!(e, egui::Event::PointerMoved(_)))
         }) {
-            if let Some(index) = ui
-                .ctx()
-                .input(|i| i.pointer.hover_pos())
-                .and_then(|pointer| layout.cards.iter().position(|r| r.contains(pointer)))
-            {
+            if let Some(index) = card_input.hovered {
                 self.focus = index;
                 self.keyboard_focus = false;
             }
@@ -492,22 +497,22 @@ impl SurvivorsUi {
             19. * s,
             MUTED,
         );
-        let mut picked = None;
+        let mut picked = card_input.clicked;
         for (index, (choice, rect)) in offer.choices.iter().zip(layout.cards.iter()).enumerate() {
             let response = ui
                 .interact(
                     *rect,
                     egui::Id::new(("azeroth_choice", offer.revision, index)),
-                    if self.motion.busy() {
+                    if !input_ready {
                         Sense::hover()
                     } else {
                         Sense::click()
                     },
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let focused = response.hovered() || (self.keyboard_focus && self.focus == index);
-            let hover = self.motion.hover(index, focused, now);
-            let motion = self.motion.card(index, *rect, s, hover, now);
+            let focused =
+                card_input.hovered == Some(index) || (self.keyboard_focus && self.focus == index);
+            let motion = self.motion.prepared_card(index);
             choice_motion::paint_card(
                 &p,
                 egui::Id::new(("spell-motion", index)),
@@ -524,9 +529,6 @@ impl SurvivorsUi {
                     )
                 },
             );
-            if response.clicked_by(egui::PointerButton::Primary) {
-                picked = Some(index);
-            }
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, choice_title(choice))
             });
@@ -536,11 +538,16 @@ impl SurvivorsUi {
             .iter()
             .enumerate()
         {
-            if picked.is_none() && index < offer.choices.len() && pressed(ui.ctx(), *key) {
+            if input_ready
+                && picked.is_none()
+                && index < offer.choices.len()
+                && pressed(ui.ctx(), *key)
+            {
                 picked = Some(index);
             }
         }
-        if picked.is_none()
+        if input_ready
+            && picked.is_none()
             && pressed(ui.ctx(), egui::Key::Enter)
             && self.focus < offer.choices.len()
         {
@@ -1474,16 +1481,15 @@ fn card_text_layout(p: &egui::Painter, card: Rect, label: &str, scale: f32) -> C
 impl UpgradeLayout {
     fn new(screen: Rect, s: f32, count: usize) -> Self {
         let top = screen.center().y - 450. * s;
-        let width = count as f32 * 300. + count.saturating_sub(1) as f32 * 32.;
-        let left = screen.center().x - width * s * 0.5;
-        let cards = (0..count)
-            .map(|i| {
-                Rect::from_min_size(
-                    Pos2::new(left + i as f32 * 332. * s, top + 270. * s),
-                    Vec2::new(300., 464.) * s,
-                )
-            })
-            .collect();
+        let cards = native_cards::row(
+            Rect::from_min_size(
+                Pos2::new(screen.left(), top + 270. * s),
+                Vec2::new(screen.width(), 464. * s),
+            ),
+            Vec2::new(300., 464.) * s,
+            32. * s,
+            count,
+        );
         let spells = Rect::from_center_size(
             Pos2::new(screen.center().x, top + 780. * s),
             Vec2::new(502., 50.) * s,
@@ -1889,6 +1895,35 @@ mod tests {
         repeat: bool,
         discard: bool,
     ) -> UiIntents {
+        // Interaction tests act on a presented offer. The separate entry-gate
+        // regression checks early presses; don't accidentally test final card
+        // coordinates while the original reveal still has zero width.
+        if state.phase == Phase::LevelUp && !matches!(key, egui::Key::R | egui::Key::Escape) {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
+            let now = ctx.input(|input| input.time);
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |root| {
+                    ui.draw(root, state);
+                },
+            );
+            if !ui.motion.input_ready(now) && !ui.motion.busy() {
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(now + 1.),
+                        ..Default::default()
+                    },
+                    |root| {
+                        ui.draw(root, state);
+                    },
+                );
+            }
+        }
         let mut first = None;
         let mut passes = 0;
         let key_event = |pressed| egui::Event::Key {
@@ -2155,16 +2190,19 @@ mod tests {
         let mut ui = test_ui(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 640.));
         let position = UpgradeLayout::new(screen, 0.6, 3).cards[2].center();
+        let mut presentation_time = 0.0;
         let mut draw = |events| {
             let mut intent = UiIntents::default();
             let _ = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
+                    time: Some(presentation_time),
                     events,
                     ..Default::default()
                 },
                 |root| intent = ui.draw(root, &state),
             );
+            presentation_time += 0.5;
             intent
         };
         for _ in 0..3 {
@@ -2198,6 +2236,67 @@ mod tests {
         let hash = sim.state_hash();
         assert!(sim.command(expected).is_err());
         assert_eq!(sim.state_hash(), hash);
+    }
+
+    #[test]
+    fn original_entry_gate_blocks_pointer_and_keyboard_without_buffering_choice() {
+        for pointer in [false, true] {
+            let sim = natural_offer();
+            let state = sim.snapshot();
+            let revision = state.offer.as_ref().unwrap().revision;
+            let ctx = egui::Context::default();
+            let mut ui = test_ui(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
+            let point = UpgradeLayout::new(screen, 0.8, 3).cards[0].center();
+            let event = |pressed| {
+                if pointer {
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }
+                } else {
+                    egui::Event::Key {
+                        key: egui::Key::Num1,
+                        physical_key: Some(egui::Key::Num1),
+                        pressed,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    }
+                }
+            };
+            let mut draw = |time, events| {
+                let mut result = UiIntents::default();
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |root| result = ui.draw(root, &state),
+                );
+                result.command
+            };
+            assert!(draw(0., vec![]).is_none());
+            assert!(draw(0.1, vec![egui::Event::PointerMoved(point), event(true)]).is_none());
+            assert!(draw(0.12, vec![event(false)]).is_none());
+            assert!(
+                draw(0.5, vec![]).is_none(),
+                "early input must not be buffered until the gate opens"
+            );
+            assert!(draw(0.9, vec![event(true)]).is_none());
+            assert!(draw(1., vec![event(false)]).is_none());
+            assert_eq!(
+                draw(1.35, vec![]),
+                Some(Command::ChooseUpgrade {
+                    index: 0,
+                    offer_revision: revision
+                })
+            );
+            assert_eq!(sim.snapshot(), state);
+        }
     }
 
     #[test]
@@ -2287,6 +2386,17 @@ mod tests {
         let _ = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
+                time: Some(0.),
+                ..Default::default()
+            },
+            |root| {
+                ui.draw(root, &state);
+            },
+        );
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.),
                 events: vec![egui::Event::PointerMoved(pointer)],
                 ..Default::default()
             },

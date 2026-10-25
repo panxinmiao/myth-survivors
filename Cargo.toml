@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/survivors_core", "crates/survivors_client", "crates/wow_import"]
+members = ["crates/survivors_core", "crates/survivors_client", "crates/wow_import", "crates/myth_audio", "crates/myth_ui_native"]
 resolver = "2"
 
 [workspace.package]
@@ -9,6 +9,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 survivors_core = { path = "crates/survivors_core" }
+myth_audio = { path = "crates/myth_audio" }
+myth_ui_native = { path = "crates/myth_ui_native" }
 myth = { package = "myth-engine", path = "../myth-engine", default-features = false, features = ["winit", "egui", "gltf"] }
 winit = "0.30.13"
 pollster = "0.4"

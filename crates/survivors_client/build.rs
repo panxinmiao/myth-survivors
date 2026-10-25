@@ -9,6 +9,10 @@ fn main() {
         root.join(".git/HEAD").display()
     );
     println!("cargo:rerun-if-changed={}", root.join("crates").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("third_party/kira").display()
+    );
     let output = Command::new("git")
         .arg("-C")
         .arg(&root)

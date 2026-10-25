@@ -20,6 +20,7 @@ mod verify;
 mod wow_actor_pose;
 mod wow_assets;
 mod wow_attachments;
+mod wow_audio;
 mod wow_effect_pass;
 mod wow_ui;
 mod wow_world;
@@ -52,6 +53,8 @@ struct Options {
     smoke_speed: f32,
     verify: Option<PathBuf>,
     verify_level: Option<PathBuf>,
+    verify_audio: Option<PathBuf>,
+    audio_enabled: bool,
     capture: Option<PathBuf>,
     capture_seconds: f32,
     size: (u32, u32),
@@ -162,6 +165,7 @@ struct Game {
     ui: UiPass,
     survivors_ui: survivors_ui::SurvivorsUi,
     benilla: benilla_view::BenillaView,
+    audio: Option<wow_audio::WowAudio>,
     character_preview: character_preview::CharacterPreview,
     target_portrait: unit_portrait::UnitPortrait,
     appearance: appearance_runtime::AppearanceRuntime,
@@ -183,8 +187,13 @@ struct Game {
 
 impl Game {
     fn submit(&mut self, command: Command) {
-        if let Err(error) = self.simulation.command(command) {
-            eprintln!("command rejected: {error}");
+        match self.simulation.command(command.clone()) {
+            Ok(()) => {
+                if let Some(audio) = &mut self.audio {
+                    audio.accepted_command(&command);
+                }
+            }
+            Err(error) => eprintln!("command rejected: {error}"),
         }
     }
 
@@ -401,6 +410,20 @@ impl AppHandler for Game {
         if let Some(directory) = &options.smoke {
             std::fs::create_dir_all(directory).expect("smoke directory");
         }
+        let audio = match wow_audio::WowAudio::new(
+            &options.data,
+            &options.package.as_ref().unwrap().manifest,
+            options.audio_enabled,
+        ) {
+            Ok(audio) => {
+                println!("audio_boot={}", audio.evidence());
+                Some(audio)
+            }
+            Err(error) => {
+                eprintln!("Audio unavailable; continuing without sound: {error:#}");
+                None
+            }
+        };
         Self {
             simulation,
             profile_store,
@@ -413,6 +436,7 @@ impl AppHandler for Game {
             ui,
             survivors_ui,
             benilla,
+            audio,
             character_preview,
             target_portrait,
             appearance,
@@ -761,6 +785,22 @@ impl AppHandler for Game {
             enabled: snapshot.phase == Phase::Playing,
         });
         self.world.sync(engine, &snapshot, &events, presentation_dt);
+        if let Some(audio) = &mut self.audio {
+            let (eye, target, _) = self.world.view_frame(engine);
+            let orientation = Quat::from_mat4(&Mat4::look_at_rh(eye, target, Vec3::Y).inverse());
+            // Hero-centered listener, oriented with the freely orbiting camera.
+            audio.sync(
+                &snapshot,
+                &events,
+                presentation_dt,
+                [
+                    snapshot.hero.position.x,
+                    snapshot.hero.ground_y + 1.6,
+                    snapshot.hero.position.z,
+                ],
+                orientation.to_array(),
+            );
+        }
         if locomotion_input_changed {
             println!(
                 "locomotion_state={}",
@@ -771,6 +811,14 @@ impl AppHandler for Game {
         }
         self.benilla
             .queue(&snapshot, &events, presentation_dt, engine.size());
+        // Drain even if audio initialization failed: FrameXML queues belong to
+        // this frame and must never accumulate or replay after a later action.
+        let sounds = self.benilla.ui.take_sounds();
+        let music = self.benilla.ui.take_music();
+        if let Some(audio) = &mut self.audio {
+            audio.ui_requests(sounds);
+            audio.music_requests(music);
+        }
         if let Some(action) = camera_action {
             println!(
                 "camera_input={} camera={} phase={:?} hero=({:.3},{:.3})",
@@ -1700,12 +1748,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         capture_seconds: 20.0,
         capture_ui_time: 2.0,
         smoke_speed: 1.,
+        audio_enabled: true,
         ..Default::default()
     };
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--help" {
-            println!("Myth Survivors — one current client\n  --assets DIR --data WOW_DATA_DIR\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU rules acceptance, no assets)\n  --verify-level DIR (CPU imported level acceptance)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
+            println!("Myth Survivors — one current client\n  --assets DIR --data WOW_DATA_DIR\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU rules acceptance, no assets)\n  --verify-level DIR (CPU imported level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
             return Ok(());
         }
         let value = args
@@ -1731,6 +1780,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--smoke-speed" => options.smoke_speed = value.parse()?,
             "--verify-core" => options.verify = Some(value.into()),
             "--verify-level" => options.verify_level = Some(value.into()),
+            "--verify-audio" => options.verify_audio = Some(value.into()),
+            "--audio" => options.audio_enabled = value.parse()?,
             "--capture" => options.capture = Some(value.into()),
             "--capture-seconds" => options.capture_seconds = value.parse()?,
             "--capture-frames" => options.capture_frames = Some(value.into()),
@@ -1896,6 +1947,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if options.capture.is_some() {
         return capture(&options);
+    }
+    if let Some(directory) = &options.verify_audio {
+        wow_audio::verify(
+            &options.data,
+            &options.package.as_ref().unwrap().manifest,
+            directory,
+            options.audio_enabled,
+        )?;
+        return Ok(());
     }
     let size = options.size;
     let smoke = options.smoke.is_some();
