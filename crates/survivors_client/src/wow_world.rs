@@ -1636,6 +1636,43 @@ impl WowWorld {
         self.pose_readback = json!({"mage":self.hero.as_ref().map(|a|read_pose(scene,a.root,&a.clip,&self.mage_asset.clips)),"monster":self.enemies.values().next().map(|a|read_pose(scene,a.root,&a.clip,&self.enemy_assets.get(&a.role).unwrap_or(&self.monster_asset).clips)),"inspection":self.inspection.map(|root|read_pose(scene,root,"",&BTreeMap::new()))});
     }
 
+    /// Read the base action after Myth has sampled its clock and pose this frame.
+    pub fn hero_animation_sample(&self, engine: &Engine) -> Option<(&str, f32)> {
+        let hero = self.hero.as_ref()?;
+        let mixer = engine
+            .scene_manager
+            .active_scene()?
+            .animation_mixers
+            .get(hero.root)?;
+        let action = mixer.get_action(self.mage_asset.clips.get(&hero.clip)?)?;
+        Some((&hero.clip, action.time))
+    }
+
+    /// Offset is already converted from M2 model space relative to this bone's
+    /// pivot, exactly like the spell attachment adapter. Never resample a pose.
+    pub fn hero_sound_event_point(
+        &self,
+        engine: &Engine,
+        bone: u16,
+        offset: [f32; 3],
+    ) -> Option<[f32; 3]> {
+        let scene = engine.scene_manager.active_scene()?;
+        let root = self.hero.as_ref()?.root;
+        let mixer = scene.animation_mixers.get(root)?;
+        let name = format!("m2_bone_{bone}");
+        let node = mixer
+            .rig()
+            .bones
+            .iter()
+            .copied()
+            .find(|h| scene.name(*h) == Some(name.as_str()))?;
+        Some(
+            Mat4::from(*scene.node(node)?.world_matrix())
+                .transform_point3(Vec3::from_array(offset))
+                .to_array(),
+        )
+    }
+
     pub fn attachment_frame(
         &self,
         engine: &Engine,

@@ -85,7 +85,7 @@ impl Backend for Output {
                 other => {
                     return Err(AudioError::Device(format!(
                         "unsupported device sample format {other:?}"
-                    )))
+                    )));
                 }
             }?;
             stream

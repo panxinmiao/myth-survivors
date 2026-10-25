@@ -196,3 +196,143 @@ fn legacy_stereo_wav_with_mono_block_align_keeps_actual_frame_count() {
     assert!(pcm.iter().any(|f| f[0] > 0.1 && f[1] < -0.1));
     assert!(energy(&pcm[200..]) < 0.00001);
 }
+
+fn stream_tone_bytes(frames: u32) -> Arc<[u8]> {
+    let mut bytes = Vec::with_capacity(44 + frames as usize * 4);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&2_u16.to_le_bytes());
+    bytes.extend_from_slice(&48000_u32.to_le_bytes());
+    bytes.extend_from_slice(&192000_u32.to_le_bytes());
+    bytes.extend_from_slice(&4_u16.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(frames * 4).to_le_bytes());
+    for i in 0..frames {
+        let v = ((i as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin() * 6000.0) as i16;
+        bytes.extend_from_slice(&v.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes.into()
+}
+
+// Stream decoding runs on a real worker. Give it bounded opportunities to fill
+// its PCM ring instead of consuming minutes of virtual audio in one CPU burst.
+fn stream_capture(engine: &mut AudioEngine, frames: usize) -> Vec<[f32; 2]> {
+    let mut pcm = Vec::with_capacity(frames);
+    std::thread::sleep(Duration::from_millis(10));
+    while pcm.len() < frames {
+        std::thread::sleep(Duration::from_millis(1));
+        pcm.extend(
+            engine
+                .render_offline_frames((frames - pcm.len()).min(256))
+                .unwrap(),
+        );
+    }
+    pcm
+}
+
+#[test]
+fn stream_uses_real_pcm_without_static_cache_and_releases_at_eof() {
+    let mut engine = engine();
+    let bytes = stream_tone_bytes(4800);
+    let stream = PreparedStream::from_bytes(Arc::clone(&bytes)).unwrap();
+    assert_eq!(stream.encoded_bytes(), bytes.len());
+    assert!((stream.duration_seconds() - 0.1).abs() < 1e-6);
+    let voice = engine
+        .play_stream(
+            stream,
+            Playback {
+                bus: Bus::Music,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(engine.stats().decoded_bytes, 0);
+    assert_eq!(engine.stats().loaded_clips, 0);
+    assert_eq!(engine.stats().active_streams, 1);
+    assert_eq!(engine.stats().stream_encoded_bytes, bytes.len());
+    let pcm = stream_capture(&mut engine, 24000);
+    assert!(energy(&pcm[..7000]) > 10.0);
+    assert!(energy(&pcm[12000..]) < 1e-6);
+    assert!(!engine.is_playing(voice));
+    assert_eq!(engine.stats().active_streams, 0);
+    assert_eq!(engine.stats().stream_encoded_bytes, 0);
+    assert_eq!(engine.stats().stream_decode_errors, 0);
+}
+
+#[test]
+fn music_stream_survives_world_pause_and_explicit_fade_is_not_reset() {
+    let mut engine = engine();
+    engine.pause_world(true);
+    let voice = engine
+        .play_stream(
+            PreparedStream::from_bytes(stream_tone_bytes(48000)).unwrap(),
+            Playback {
+                bus: Bus::Music,
+                looped: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(energy(&stream_capture(&mut engine, 2400)) > 1.0);
+    engine.stop_voice_fade(voice, Duration::from_millis(200));
+    let initial = stream_capture(&mut engine, 2400);
+    assert!(
+        energy(&initial) > 0.001,
+        "authored fade must not collapse to the 15 ms default"
+    );
+    for _ in 0..5 {
+        engine.stop_voice_fade(voice, Duration::from_millis(200));
+        stream_capture(&mut engine, 2400);
+    }
+    assert_eq!(
+        engine.stats().active_streams,
+        0,
+        "idempotent repeated stop cannot extend the fade"
+    );
+    assert_eq!(engine.stats().stopped, 1);
+    assert!(energy(&stream_capture(&mut engine, 2400)) < 1e-6);
+}
+
+#[test]
+fn stream_encoded_budget_and_shared_voice_cap_preserve_existing_audio() {
+    let bytes = stream_tone_bytes(4800);
+    let mut engine = AudioEngine::silent(AudioConfig {
+        max_voices: 1,
+        max_stream_encoded_bytes: bytes.len() - 1,
+        ..Default::default()
+    });
+    assert_eq!(
+        engine.play_stream(
+            PreparedStream::from_bytes(Arc::clone(&bytes)).unwrap(),
+            Playback::default()
+        ),
+        Err(AudioError::StreamBudget)
+    );
+    assert_eq!(engine.stats().active_voices, 0);
+    let clip = tone(&mut engine);
+    let old = engine
+        .play(
+            clip,
+            Playback {
+                looped: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        engine.play_stream(
+            PreparedStream::from_bytes(bytes).unwrap(),
+            Playback::default()
+        ),
+        Err(AudioError::VoiceLimit)
+    );
+    assert!(engine.is_playing(old));
+    assert!(energy(&engine.render_offline_frames(2400).unwrap()) > 1.0);
+    assert_eq!(engine.stats().rejected, 2);
+    assert!(PreparedStream::from_bytes(Arc::from(b"not audio".as_slice())).is_err());
+}

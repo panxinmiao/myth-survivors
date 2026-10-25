@@ -6,17 +6,49 @@ use kira::{
     listener::ListenerHandle,
     sound::{
         static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
-        PlaybackState,
+        streaming::{StreamingSoundData, StreamingSoundHandle},
+        FromFileError, PlaybackState,
     },
     track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle},
     AudioManager, AudioManagerSettings, Capacities, Decibels, Frame, Tween,
 };
-use std::{collections::HashMap, fmt, io::Cursor, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    io::Cursor,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClipId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VoiceId(u64);
+
+/// A ready decoder, not a fully decoded long sound. Build it off the frame thread
+/// when archive I/O or header parsing may block; Kira decodes the remaining PCM
+/// on its worker during playback. No archive or backend type leaks into hosts.
+pub struct PreparedStream {
+    data: StreamingSoundData<FromFileError>,
+    encoded_bytes: usize,
+}
+impl PreparedStream {
+    pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self, AudioError> {
+        let encoded_bytes = bytes.len();
+        let data = StreamingSoundData::from_cursor(Cursor::new(bytes))
+            .map_err(|error| AudioError::Decode(error.to_string()))?;
+        Ok(Self {
+            data,
+            encoded_bytes,
+        })
+    }
+    pub fn duration_seconds(&self) -> f64 {
+        self.data.duration().as_secs_f64()
+    }
+    pub fn encoded_bytes(&self) -> usize {
+        self.encoded_bytes
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ClipInfo {
@@ -42,6 +74,8 @@ pub struct AudioConfig {
     pub max_voices: usize,
     pub max_clips: usize,
     pub max_decoded_bytes: usize,
+    /// Conservative sum of encoded buffers retained by playing streams.
+    pub max_stream_encoded_bytes: usize,
     pub sample_rate: u32,
     pub master_volume: f32,
 }
@@ -51,6 +85,7 @@ impl Default for AudioConfig {
             max_voices: 64,
             max_clips: 512,
             max_decoded_bytes: 128 * 1024 * 1024,
+            max_stream_encoded_bytes: 32 * 1024 * 1024,
             sample_rate: 48_000,
             master_volume: 0.65,
         }
@@ -93,6 +128,7 @@ pub enum AudioError {
     VoiceLimit,
     ClipLimit,
     DecodedBudget,
+    StreamBudget,
     Backend(String),
     NotOffline,
 }
@@ -117,19 +153,60 @@ pub struct AudioStats {
     pub active_voices: usize,
     pub loaded_clips: usize,
     pub decoded_bytes: usize,
+    pub active_streams: usize,
+    pub stream_encoded_bytes: usize,
+    pub stream_decode_errors: u64,
     pub played: u64,
     pub rejected: u64,
     pub finished: u64,
     pub stopped: u64,
 }
 
+enum VoiceHandle {
+    Static(StaticSoundHandle),
+    Stream(StreamingSoundHandle<FromFileError>),
+}
+impl VoiceHandle {
+    fn state(&self) -> PlaybackState {
+        match self {
+            Self::Static(h) => h.state(),
+            Self::Stream(h) => h.state(),
+        }
+    }
+    fn stop(&mut self, tween: Tween) {
+        match self {
+            Self::Static(h) => h.stop(tween),
+            Self::Stream(h) => h.stop(tween),
+        }
+    }
+    fn pause(&mut self, tween: Tween) {
+        match self {
+            Self::Static(h) => h.pause(tween),
+            Self::Stream(h) => h.pause(tween),
+        }
+    }
+    fn resume(&mut self, tween: Tween) {
+        match self {
+            Self::Static(h) => h.resume(tween),
+            Self::Stream(h) => h.resume(tween),
+        }
+    }
+    fn decode_failed(&mut self) -> bool {
+        match self {
+            Self::Static(_) => false,
+            Self::Stream(h) => h.pop_error().is_some(),
+        }
+    }
+}
 struct Voice {
-    clip: ClipId,
-    handle: StaticSoundHandle,
+    clip: Option<ClipId>,
+    handle: VoiceHandle,
+    encoded_bytes: usize,
     spatial: Option<SpatialTrackHandle>,
     bus: Bus,
     owner: Option<u64>,
     stopping: bool,
+    stop_fade: Duration,
 }
 
 pub struct AudioEngine {
@@ -335,7 +412,7 @@ impl AudioEngine {
 
     pub fn unload_clip(&mut self, clip: ClipId) -> bool {
         self.reap();
-        if self.voices.values().any(|voice| voice.clip == clip) {
+        if self.voices.values().any(|voice| voice.clip == Some(clip)) {
             return false;
         }
         if let Some(data) = self.clips.remove(&clip) {
@@ -412,12 +489,14 @@ impl AudioEngine {
         self.voices.insert(
             id,
             Voice {
-                clip,
-                handle,
+                clip: Some(clip),
+                handle: VoiceHandle::Static(handle),
+                encoded_bytes: 0,
                 spatial,
                 bus: p.bus,
                 owner: p.owner,
                 stopping: false,
+                stop_fade: Duration::MAX,
             },
         );
         self.stats.played += 1;
@@ -425,13 +504,127 @@ impl AudioEngine {
         Ok(id)
     }
 
+    /// Play a long sound without retaining its entire decoded PCM. Streams use
+    /// the same voice budget, buses, listener and ownership as short sounds.
+    /// They start at full volume; an authored fade-out is explicit.
+    pub fn play_stream(
+        &mut self,
+        stream: PreparedStream,
+        p: Playback,
+    ) -> Result<VoiceId, AudioError> {
+        let result = self.play_stream_inner(stream, p);
+        if result.is_err() {
+            self.stats.rejected += 1;
+        }
+        result
+    }
+
+    fn play_stream_inner(
+        &mut self,
+        stream: PreparedStream,
+        p: Playback,
+    ) -> Result<VoiceId, AudioError> {
+        self.reap();
+        if !p.volume.is_finite()
+            || !(0.0..=4.0).contains(&p.volume)
+            || !p.playback_rate.is_finite()
+            || !(0.25..=4.0).contains(&p.playback_rate)
+            || p.position.is_some_and(|v| v.iter().any(|n| !n.is_finite()))
+            || !p.min_distance.is_finite()
+            || !p.max_distance.is_finite()
+            || p.min_distance < 0.0
+            || p.max_distance <= p.min_distance
+        {
+            return Err(AudioError::InvalidInput("playback parameters"));
+        }
+        if self.voices.len() >= self.config.max_voices {
+            return Err(AudioError::VoiceLimit);
+        }
+        if self
+            .stats
+            .stream_encoded_bytes
+            .saturating_add(stream.encoded_bytes)
+            > self.config.max_stream_encoded_bytes
+        {
+            return Err(AudioError::StreamBudget);
+        }
+        let encoded_bytes = stream.encoded_bytes;
+        let mut data = stream
+            .data
+            .volume(gain(p.volume))
+            .playback_rate(p.playback_rate as f64);
+        if p.looped {
+            data = data.loop_region(..);
+        }
+        let bus = &mut self.buses[p.bus as usize];
+        let (mut handle, spatial) = if let Some(position) = p.position {
+            let mut track = bus
+                .add_spatial_sub_track(
+                    self.listener.id(),
+                    point(position),
+                    SpatialTrackBuilder::new()
+                        .sound_capacity(1)
+                        .sub_track_capacity(0)
+                        .distances(p.min_distance..=p.max_distance),
+                )
+                .map_err(|e| AudioError::Backend(e.to_string()))?;
+            let handle = track
+                .play(data)
+                .map_err(|e| AudioError::Backend(e.to_string()))?;
+            (handle, Some(track))
+        } else {
+            (
+                bus.play(data)
+                    .map_err(|e| AudioError::Backend(e.to_string()))?,
+                None,
+            )
+        };
+        if self.world_paused && matches!(p.bus, Bus::Sfx | Bus::Ambience) {
+            handle.pause(snap());
+        }
+        self.serial += 1;
+        let id = VoiceId(self.serial);
+        self.voices.insert(
+            id,
+            Voice {
+                clip: None,
+                handle: VoiceHandle::Stream(handle),
+                encoded_bytes,
+                spatial,
+                bus: p.bus,
+                owner: p.owner,
+                stopping: false,
+                stop_fade: Duration::MAX,
+            },
+        );
+        self.stats.played += 1;
+        self.stats.active_voices = self.voices.len();
+        self.stats.active_streams += 1;
+        self.stats.stream_encoded_bytes += encoded_bytes;
+        Ok(id)
+    }
+
     pub fn stop_voice(&mut self, id: VoiceId) {
+        self.stop_voice_fade(id, Duration::from_millis(15));
+    }
+    /// Stop over an explicit duration, e.g. a source-authored music crossfade.
+    /// A later shorter stop (return to menu/restart) can shorten an existing fade.
+    pub fn stop_voice_fade(&mut self, id: VoiceId, duration: Duration) {
         if let Some(v) = self.voices.get_mut(&id) {
+            let duration = duration.min(Duration::from_secs(60));
+            // Repeated lifecycle commands must not keep restarting a fade.
+            if v.stopping && duration >= v.stop_fade {
+                return;
+            }
             if !v.stopping {
-                v.handle.stop(ramp());
-                v.stopping = true;
                 self.stats.stopped += 1;
             }
+            v.handle.stop(Tween {
+                duration,
+                ..Default::default()
+            });
+            v.stopping = true;
+            v.stop_fade = duration;
         }
     }
     pub fn stop_owner(&mut self, owner: u64) {
@@ -547,10 +740,17 @@ impl AudioEngine {
     }
     fn reap(&mut self) {
         let previous = self.voices.len();
+        for voice in self.voices.values_mut() {
+            if voice.handle.decode_failed() {
+                self.stats.stream_decode_errors += 1;
+            }
+        }
         self.voices
             .retain(|_, v| v.handle.state() != PlaybackState::Stopped);
         self.stats.finished += (previous - self.voices.len()) as u64;
         self.stats.active_voices = self.voices.len();
+        self.stats.active_streams = self.voices.values().filter(|v| v.clip.is_none()).count();
+        self.stats.stream_encoded_bytes = self.voices.values().map(|v| v.encoded_bytes).sum();
     }
     pub fn render_offline_frames(&mut self, frames: usize) -> Result<Vec<[f32; 2]>, AudioError> {
         if frames > self.status.sample_rate as usize * 60 {

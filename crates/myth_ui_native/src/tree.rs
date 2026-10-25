@@ -38,6 +38,16 @@ pub enum Justify {
     SpaceBetween,
 }
 
+/// When a captured primary-pointer interaction activates its widget.
+/// Menus normally confirm on release; source UIs that acknowledge a press can
+/// opt in without changing all other widgets' cancellation behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Activation {
+    #[default]
+    Release,
+    Press,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edges {
     pub left: f32,
@@ -89,6 +99,7 @@ pub struct Style {
     pub enabled: bool,
     pub interactive: bool,
     pub focusable: bool,
+    pub activation: Activation,
     pub clip: bool,
     /// Paint order among siblings; insertion order is the stable tie-breaker.
     pub z_index: i32,
@@ -110,6 +121,7 @@ impl Default for Style {
             enabled: true,
             interactive: false,
             focusable: false,
+            activation: Activation::Release,
             clip: false,
             z_index: 0,
         }
@@ -296,6 +308,7 @@ pub struct UiTree {
     hover: Option<UiId>,
     focus: Option<UiId>,
     captured: Option<UiId>,
+    captured_activation: Activation,
     pointer_frame: Option<u64>,
     activation_frame: Option<u64>,
 }
@@ -438,8 +451,9 @@ impl UiTree {
         })
     }
 
-    /// One pointer transaction per input frame. Press captures the hit node;
-    /// release clicks only that same node, when still enabled and under pointer.
+    /// One pointer transaction per input frame. Press captures the hit node.
+    /// The captured activation policy is stable throughout that interaction:
+    /// a press-activated widget cannot also activate when the pointer releases.
     pub fn handle_pointer(&mut self, input: PointerFrame) -> Vec<UiEvent> {
         if self.pointer_frame.is_some_and(|frame| input.frame <= frame) {
             return vec![];
@@ -461,15 +475,28 @@ impl UiTree {
         }
         if input.pressed {
             self.captured = hit;
+            self.captured_activation = hit
+                .map(|id| self.nodes[&id].style.activation)
+                .unwrap_or_default();
             let focus = hit.filter(|id| self.can_focus(*id));
             if focus != self.focus {
                 self.focus = focus;
                 events.push(UiEvent::FocusChanged(focus));
             }
+            if self.captured_activation == Activation::Press {
+                if let Some(id) = hit {
+                    if self.activation_frame.is_none_or(|last| input.frame > last) {
+                        self.activation_frame = Some(input.frame);
+                        events.push(UiEvent::Clicked(id));
+                    }
+                }
+            }
         }
         if input.released {
             if let Some(captured) = self.captured.take().filter(|id| Some(*id) == hit) {
-                if self.activation_frame.is_none_or(|last| input.frame > last) {
+                if self.captured_activation == Activation::Release
+                    && self.activation_frame.is_none_or(|last| input.frame > last)
+                {
                     self.activation_frame = Some(input.frame);
                     events.push(UiEvent::Clicked(captured));
                 }

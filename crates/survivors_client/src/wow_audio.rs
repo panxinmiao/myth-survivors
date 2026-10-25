@@ -3,8 +3,11 @@
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
 //!
 //! The simulation owns every event. Audio has an independent variation RNG and
-//! never submits commands or modifies snapshots. Long music streaming, footsteps
-//! and the full legacy sound-bus/EAX model are intentionally outside this slice.
+//! never submits commands or modifies snapshots. Source audio tables, M2 step
+//! events and area music scheduling stay separate from the neutral mixer.
+
+mod footsteps;
+mod music;
 
 use anyhow::{Context, Result};
 use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
@@ -20,7 +23,11 @@ use survivors_core::{Command, Event, Phase, SkillId, Snapshot, Vec2};
 const HERO_OWNER: u64 = u64::MAX;
 const AMBIENCE_OWNER: u64 = u64::MAX - 1;
 const MAX_ENCODED_BYTES: usize = 16 * 1024 * 1024;
-const SAME_KIT_VOICES: usize = 4;
+// Pinned kit.rs's bus 3 (PlaySoundFile), distinct from the uncapped default
+// lane. Do not import its extra SAME_KIT_MAX=2: that is a documented benilla
+// deviation, not a SoundEntries rule. Myth's 64-voice ceiling stays explicit.
+const SOUND_FILE_VOICES: usize = 2;
+const FOOTSTEP_VOICES: usize = 6;
 const UI_NAMES: &[&str] = &[
     "igMainMenuOptionCheckBoxOn",
     "igMainMenuOpen",
@@ -65,16 +72,52 @@ struct LoopVoice {
     until: f32,
     follow: Option<u64>,
 }
-struct ShotVoice {
-    kit: u32,
+struct ChannelVoice {
     path: String,
     voice: VoiceId,
+    lane: VoiceLane,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoiceLane {
+    Default,
+    File,
+    Footstep,
+}
+
+struct MissileFlight {
+    skill: SkillId,
+    position: Vec2,
+    target: u64,
+    target_position: Vec2,
+    remaining: f32,
+}
+
+impl MissileFlight {
+    fn advance(&mut self, dt: f32) {
+        let step = if self.remaining <= 0. {
+            1.
+        } else {
+            (dt / self.remaining.max(0.001)).clamp(0., 1.)
+        };
+        self.position = self.position + (self.target_position - self.position) * step;
+        self.remaining = (self.remaining - dt).max(0.);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChoiceAck {
+    run: u64,
+    revision: u64,
+    equipment: bool,
 }
 
 /// Host-side adapter. Construct once after asset loading; call sync exactly once
 /// with the drained event batch, and UI methods only after accepted interaction.
 pub(crate) struct WowAudio {
     engine: AudioEngine,
+    music: music::MusicController,
+    footsteps: footsteps::Footsteps,
     chain: Chain,
     kits: SoundKitCatalog,
     spells: HashMap<u32, SpellSounds>,
@@ -85,11 +128,15 @@ pub(crate) struct WowAudio {
     rng: u64,
     run: Option<u64>,
     phase: Phase,
+    world_running: bool,
     now: f32,
     listener: [f32; 3],
     loops: HashMap<LoopKey, LoopVoice>,
-    shots: Vec<ShotVoice>,
+    channels: Vec<ChannelVoice>,
+    visual_flights: HashMap<u64, MissileFlight>,
     seen_missiles: HashMap<u64, f32>,
+    choice_ack: Option<ChoiceAck>,
+    choice_sound_pending: bool,
     ambience: u32,
     plays: BTreeMap<String, u64>,
     rejected: u64,
@@ -162,6 +209,8 @@ impl WowAudio {
         };
         let mut out = Self {
             engine,
+            music: music::MusicController::new(data)?,
+            footsteps: footsteps::Footsteps::new(data, manifest)?,
             chain,
             kits,
             spells,
@@ -172,11 +221,15 @@ impl WowAudio {
             rng: 0x4d59_5448_4155_4449,
             run: None,
             phase: Phase::Menu,
+            world_running: false,
             now: 0.,
             listener: [0.; 3],
             loops: HashMap::new(),
-            shots: Vec::new(),
+            channels: Vec::new(),
+            visual_flights: HashMap::new(),
             seen_missiles: HashMap::new(),
+            choice_ack: None,
+            choice_sound_pending: false,
             ambience,
             plays: BTreeMap::new(),
             rejected: 0,
@@ -197,6 +250,7 @@ impl WowAudio {
             ids.extend([s.aggro, s.death]);
         }
         ids.insert(ambience);
+        ids.extend(out.footsteps.kit_ids());
         for name in UI_NAMES {
             if let Some(kit) = out.kits.interface_sound(name) {
                 ids.insert(kit.id);
@@ -211,10 +265,11 @@ impl WowAudio {
     }
 
     fn clip(&mut self, path: &str) -> Option<ClipId> {
-        if let Some(&clip) = self.clips.get(path) {
+        let key = sound_path_key(path);
+        if let Some(&clip) = self.clips.get(&key) {
             return Some(clip);
         }
-        if self.failures.contains_key(path) {
+        if self.failures.contains_key(&key) {
             return None;
         }
         let result = (|| -> Result<ClipId> {
@@ -230,11 +285,11 @@ impl WowAudio {
         })();
         match result {
             Ok(clip) => {
-                self.clips.insert(path.to_owned(), clip);
+                self.clips.insert(key, clip);
                 Some(clip)
             }
             Err(error) => {
-                self.failures.insert(path.to_owned(), format!("{error:#}"));
+                self.failures.insert(key, format!("{error:#}"));
                 None
             }
         }
@@ -257,10 +312,23 @@ impl WowAudio {
         owner: Option<u64>,
         looped: bool,
     ) -> Option<VoiceId> {
+        self.play_kit_in_lane(id, position, bus, owner, looped, VoiceLane::Default)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_kit_in_lane(
+        &mut self,
+        id: u32,
+        position: Option<[f32; 3]>,
+        bus: Bus,
+        owner: Option<u64>,
+        looped: bool,
+        lane: VoiceLane,
+    ) -> Option<VoiceId> {
         if id == 0 {
             return None;
         }
-        self.shots.retain(|s| self.engine.is_playing(s.voice));
+        self.channels.retain(|s| self.engine.is_playing(s.voice));
         let kit = self.kits.get(id)?;
         if kit.files.is_empty() {
             return None;
@@ -279,9 +347,11 @@ impl WowAudio {
         let weights: Vec<_> = kit.files.iter().map(|(_, w)| *w).collect();
         let index = choose_variation(remaining, &weights, &mut self.rng);
         let (path, _) = &kit.files[index];
-        if (kit.flags & sound_kit_flags::NO_DUPLICATES != 0
-            && self.shots.iter().any(|s| s.path == *path))
-            || (!looped && self.shots.iter().filter(|s| s.kit == id).count() >= SAME_KIT_VOICES)
+        let key = sound_path_key(path);
+        if (lane == VoiceLane::Footstep
+            && self.channels.iter().filter(|s| s.lane == lane).count() >= FOOTSTEP_VOICES)
+            || (kit.flags & sound_kit_flags::NO_DUPLICATES != 0
+                && self.channels.iter().any(|s| s.path == key))
         {
             self.rejected += 1;
             return None;
@@ -293,6 +363,7 @@ impl WowAudio {
             kit.min_distance,
             kit.distance_cutoff,
         );
+        let looped = looped || flags & sound_kit_flags::LOOPING != 0;
         let clip = self.clip(&path)?;
         if flags & sound_kit_flags::VARY_VOLUME != 0 {
             volume = (volume + (draw31(&mut self.rng) as f32 - 15.) * 0.01).clamp(0., 1.);
@@ -317,13 +388,13 @@ impl WowAudio {
         match self.engine.play(clip, playback) {
             Ok(voice) => {
                 *self.plays.entry(id.to_string()).or_default() += 1;
-                if !looped {
-                    self.shots.push(ShotVoice {
-                        kit: id,
-                        path,
-                        voice,
-                    });
-                }
+                // NO_DUPLICATES walks every live file channel, including
+                // looping missiles and PlaySoundFile, not only one-shots.
+                self.channels.push(ChannelVoice {
+                    path: sound_path_key(&path),
+                    voice,
+                    lane,
+                });
                 Some(voice)
             }
             Err(_) => {
@@ -398,6 +469,67 @@ impl WowAudio {
         }
     }
 
+    /// Accepted pointer press feedback precedes the card's exit animation.
+    /// Stable stamps also suppress repeated egui sizing/layout passes.
+    pub(crate) fn choice_pressed(&mut self, run: u64, revision: u64, equipment: bool) {
+        let ack = ChoiceAck {
+            run,
+            revision,
+            equipment,
+        };
+        if self.choice_ack != Some(ack) {
+            self.ui("igMainMenuOptionCheckBoxOn");
+            self.choice_ack = Some(ack);
+            self.choice_sound_pending = true;
+        }
+    }
+
+    pub(crate) fn cancel_choice_ack(&mut self) {
+        self.choice_sound_pending = false;
+    }
+
+    fn choice_committed(&mut self, equipment: bool) {
+        if self.choice_sound_pending
+            && self
+                .choice_ack
+                .is_some_and(|a| Some(a.run) == self.run && a.equipment == equipment)
+        {
+            self.choice_sound_pending = false;
+        } else {
+            self.ui("igMainMenuOptionCheckBoxOn");
+        }
+    }
+
+    fn play_file(&mut self, path: &str) {
+        self.channels.retain(|s| self.engine.is_playing(s.voice));
+        if self
+            .channels
+            .iter()
+            .filter(|s| s.lane == VoiceLane::File)
+            .count()
+            >= SOUND_FILE_VOICES
+        {
+            self.rejected += 1;
+            return;
+        }
+        if let Some(clip) = self.clip(path) {
+            match self.engine.play(
+                clip,
+                Playback {
+                    bus: Bus::Ui,
+                    ..Default::default()
+                },
+            ) {
+                Ok(voice) => self.channels.push(ChannelVoice {
+                    path: sound_path_key(path),
+                    voice,
+                    lane: VoiceLane::File,
+                }),
+                Err(_) => self.rejected += 1,
+            }
+        }
+    }
+
     pub(crate) fn accepted_command(&mut self, command: &Command) {
         match command {
             // Choices themselves have core events; don't sound twice here.
@@ -422,36 +554,57 @@ impl WowAudio {
         for request in requests {
             match request {
                 SoundRequest::KitName(name) => self.ui(&name),
-                SoundRequest::File(path) => {
-                    if let Some(clip) = self.clip(&path) {
-                        let _ = self.engine.play(
-                            clip,
-                            Playback {
-                                bus: Bus::Ui,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
+                SoundRequest::File(path) => self.play_file(&path),
             }
         }
     }
 
     pub(crate) fn music_requests(&mut self, requests: Vec<MusicRequest>) {
         for request in requests {
-            self.engine.stop_bus(Bus::Music);
-            if let MusicRequest::Play(path) = request {
-                if let Some(clip) = self.clip(&path) {
-                    let _ = self.engine.play(
-                        clip,
-                        Playback {
-                            bus: Bus::Music,
-                            looped: true,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
+            self.music.lua_request(&mut self.engine, request);
+        }
+    }
+
+    /// Sample the actual posed M2 animation after the host advanced it. This
+    /// reads authored $FSD keys; it does not infer cadence from velocity.
+    pub(crate) fn animation_sample(
+        &mut self,
+        snapshot: &Snapshot,
+        clip: &str,
+        time: f32,
+        point: impl FnMut(u16, [f32; 3]) -> Option<[f32; 3]>,
+    ) {
+        // UI commands commit after sync but before render. Do not use the old
+        // playing flag for a late footfall after Pause/Restart/ReturnToMenu.
+        if self.run != Some(snapshot.run_id) {
+            self.footsteps.reset_cursor();
+            return;
+        }
+        let hero = &snapshot.hero;
+        let cues = self.footsteps.sample(
+            snapshot.run_id,
+            clip,
+            time,
+            self.world_running
+                && snapshot.phase == Phase::Playing
+                && !snapshot.waiting_for_movement,
+            !hero.jump.airborne,
+            [
+                hero.position.x,
+                hero.ground_y + hero.jump.height,
+                hero.position.z,
+            ],
+            point,
+        );
+        for cue in cues {
+            self.play_kit_in_lane(
+                cue.kit,
+                Some(cue.position),
+                Bus::Sfx,
+                Some(HERO_OWNER),
+                false,
+                VoiceLane::Footstep,
+            );
         }
     }
 
@@ -467,8 +620,11 @@ impl WowAudio {
             self.stopped_on_reset += self.loops.len() as u64;
             self.engine.stop_all();
             self.loops.clear();
-            self.shots.clear();
+            self.channels.clear();
+            self.visual_flights.clear();
             self.seen_missiles.clear();
+            self.choice_ack = None;
+            self.choice_sound_pending = false;
             self.run = Some(snapshot.run_id);
         }
         self.now = snapshot.elapsed;
@@ -479,9 +635,11 @@ impl WowAudio {
             self.engine.stop_bus(Bus::Sfx);
             self.engine.stop_bus(Bus::Ambience);
             self.loops.clear();
+            self.visual_flights.clear();
             self.seen_missiles.clear();
         }
         self.phase = snapshot.phase;
+        self.world_running = snapshot.phase == Phase::Playing && !snapshot.waiting_for_movement;
         // A terminal batch can still contain the killing impact and a death
         // voice. Stop old held sources above, but let these final one-shots
         // finish rather than creating permanently paused voices on Won/Lost.
@@ -489,13 +647,96 @@ impl WowAudio {
             !ended && (snapshot.phase != Phase::Playing || snapshot.waiting_for_movement),
         );
         self.engine.update(dt.max(0.));
-        self.shots.retain(|s| self.engine.is_playing(s.voice));
+        let area = self.footsteps.zone_area([
+            snapshot.hero.position.x,
+            snapshot.hero.ground_y,
+            snapshot.hero.position.z,
+        ]);
+        // The scene currently renders fixed daylight; do not claim that wall
+        // clock or run elapsed time is an authored in-game day/night clock.
+        self.music.update(
+            &mut self.engine,
+            snapshot.run_id,
+            area,
+            720,
+            snapshot.phase != Phase::Menu,
+            dt,
+        );
+        self.channels.retain(|s| self.engine.is_playing(s.voice));
         self.seen_missiles.retain(|_, until| *until > self.now);
         let y = snapshot.hero.ground_y + 1.;
         let point = |p: Vec2| [p.x, y, p.z];
         let hero = point(snapshot.hero.position);
         let mut desired = HashSet::new();
         if !ended && !snapshot.waiting_for_movement {
+            // Arcane's GO packets all launch immediately. Their .12 s index
+            // offset belongs only to core damage, not the visible/audio flight.
+            // Match benilla_effects' independent VolleyFlight clock and target
+            // tracking, and stop the missile sound at that visual arrival.
+            for event in events {
+                if let Event::MissileVisual {
+                    id,
+                    skill,
+                    origin,
+                    target,
+                    target_position,
+                    duration,
+                } = *event
+                {
+                    if skill == SkillId::ArcaneMissiles
+                        && self
+                            .seen_missiles
+                            .insert(id, self.now + duration + 3.)
+                            .is_none()
+                    {
+                        self.visual_flights.insert(
+                            id,
+                            MissileFlight {
+                                skill,
+                                position: origin,
+                                target,
+                                target_position,
+                                remaining: duration,
+                            },
+                        );
+                        self.start_loop(
+                            LoopKey::Missile(id),
+                            self.spell(skill.definition().spell_id).missile,
+                            Some(point(origin)),
+                            f32::INFINITY,
+                            None,
+                        );
+                    }
+                }
+            }
+            let step = if snapshot.phase == Phase::Playing && dt.is_finite() {
+                dt.clamp(0., 0.1)
+            } else {
+                0.
+            };
+            let mut arrivals = Vec::new();
+            for (&id, flight) in &mut self.visual_flights {
+                if let Some(enemy) = snapshot.enemies.iter().find(|e| e.id == flight.target) {
+                    flight.target_position = enemy.position;
+                }
+                flight.advance(step);
+                if let Some(voice) = self.loops.get(&LoopKey::Missile(id)) {
+                    self.engine
+                        .set_position(voice.voice, point(flight.position));
+                }
+                if flight.remaining <= 0. {
+                    arrivals.push((id, flight.skill, flight.target_position));
+                }
+            }
+            for (id, skill, position) in arrivals {
+                self.visual_flights.remove(&id);
+                self.stop_loop(LoopKey::Missile(id));
+                self.once(
+                    self.spell(skill.definition().spell_id).impact,
+                    point(position),
+                    None,
+                );
+            }
             desired.insert(LoopKey::Ambience);
             self.start_loop(
                 LoopKey::Ambience,
@@ -526,6 +767,9 @@ impl WowAudio {
                 );
             }
             for projectile in &snapshot.projectiles {
+                if projectile.skill == SkillId::ArcaneMissiles {
+                    continue;
+                }
                 if !self.seen_missiles.contains_key(&projectile.id) {
                     self.seen_missiles
                         .insert(projectile.id, self.now + projectile.remaining + 3.);
@@ -583,37 +827,17 @@ impl WowAudio {
                     // pre-cast charging loop that extends their rule timing.
                     self.once(sounds.cast, point(origin), Some(HERO_OWNER));
                 }
-                Event::MissileVisual {
-                    id,
-                    skill,
-                    origin,
-                    duration,
-                    ..
-                } if !ended => {
-                    if self
-                        .seen_missiles
-                        .insert(id, self.now + duration + 3.)
-                        .is_none()
-                    {
-                        self.start_loop(
-                            LoopKey::Missile(id),
-                            self.spell(skill.definition().spell_id).missile,
-                            Some(point(origin)),
-                            self.now + duration,
-                            None,
-                        );
-                    }
-                }
                 Event::Hit {
                     skill, position, ..
-                } if snapshot.phase != Phase::Menu => self.once(
-                    self.spell(skill.definition().spell_id).impact,
-                    point(position),
-                    // A killing hit emits EnemyDied in the same batch. Only
-                    // held sources belong to that actor; its impact one-shot
-                    // must survive the actor cleanup to remain audible.
-                    None,
-                ),
+                } if snapshot.phase != Phase::Menu && skill != SkillId::ArcaneMissiles => self
+                    .once(
+                        self.spell(skill.definition().spell_id).impact,
+                        point(position),
+                        // A killing hit emits EnemyDied in the same batch. Only
+                        // held sources belong to that actor; its impact one-shot
+                        // must survive the actor cleanup to remain audible.
+                        None,
+                    ),
                 Event::SpellBurst {
                     skill, position, ..
                 } if !ended => self.once(
@@ -719,9 +943,8 @@ impl WowAudio {
                     self.play_kit(sound, Some(point(position)), Bus::Sfx, None, false);
                 }
                 Event::LevelUp { .. } => self.ui("LevelUp"),
-                Event::UpgradeChosen { .. } | Event::EquipmentEquipped { .. } => {
-                    self.ui("igMainMenuOptionCheckBoxOn")
-                }
+                Event::UpgradeChosen { .. } => self.choice_committed(false),
+                Event::EquipmentEquipped { .. } => self.choice_committed(true),
                 Event::CacheOpened { .. } => self.ui("LOOTWINDOWCOINSOUND"),
                 Event::EquipmentOffered { .. } => self.ui("igSpellBookOpen"),
                 Event::RunEnded { won: true } => self.ui("QUESTCOMPLETED"),
@@ -757,11 +980,20 @@ impl WowAudio {
             .collect();
         json!({"backend":format!("{:?}",self.engine.status()),"stats":format!("{:?}",self.engine.stats()),
             "loaded_clips":self.clips.len(),"failed_files":self.failures,"active_loops":self.loops.len(),
+            "music":self.music.evidence(),"footsteps":self.footsteps.evidence(),
+            "active_visual_flights":self.visual_flights.len(),
             "spell_stage_kits":bindings,"decoded_resources":clips,"ambience_kit":self.ambience,
             "queued_by_kit":self.plays,"rejected_by_adapter":self.rejected,"stopped_loops_on_reset":self.stopped_on_reset,
-            "source":"SoundEntries + Spell.dbc/SpellVisualKit + CreatureSoundData + AreaTable(12 day)",
-            "scope":"static decoded SFX and ambience; no automatic zone music, footsteps, EAX or full legacy bus model"})
+            "source":"SoundEntries + Spell.dbc/SpellVisualKit + CreatureSoundData + AreaTable + M2 $FSD",
+            "concurrency":{"no_duplicates":"all live file channels, ASCII case/slash folded", "same_kit_cap":null,
+                "play_sound_file_cap":SOUND_FILE_VOICES,"footstep_cap":FOOTSTEP_VOICES,
+                "global_voice_cap":64,"global_cap_provenance":"Myth adapter budget; not asserted as the original executable setting"},
+            "scope":"static SFX; original area music schedules with streaming; outdoor dry authored footsteps; no EAX or full legacy bus model"})
     }
+}
+
+fn sound_path_key(path: &str) -> String {
+    path.replace('/', "\\").to_ascii_lowercase()
 }
 
 fn random_word(state: &mut u64) -> u32 {
@@ -824,6 +1056,8 @@ fn choose_variation(pool: &mut Vec<u32>, weights: &[u32], rng: &mut u64) -> usiz
 pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool) -> Result<()> {
     std::fs::create_dir_all(output)?;
     let mut audio = WowAudio::new(data, manifest, false)?;
+    // Background music must never make a missing SFX route appear audible.
+    audio.music.set_automatic_enabled(&mut audio.engine, false);
     let mut sim = survivors_core::Simulation::new(42);
     let initial = sim.snapshot();
     audio.sync(&initial, &[], 0., [0.; 3], [0., 0., 0., 1.]);
@@ -836,6 +1070,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     sim.step(survivors_core::FIXED_DT);
     let snapshot = sim.snapshot();
     let immutable = snapshot.clone();
+    let source_behavior = verify_source_behavior(&mut audio, &snapshot, output)?;
     let ambience = audio.ambience;
     // Isolate every route: a background bed must not make a missing spell pass.
     audio.ambience = 0;
@@ -851,7 +1086,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     ] {
         audio.engine.stop_all();
         audio.loops.clear();
-        audio.shots.clear();
+        audio.channels.clear();
         audio.engine.render_offline_frames(2400)?;
         let mut fixture = snapshot.clone();
         fixture.projectiles.clear();
@@ -867,7 +1102,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
                 duration: 4.,
             });
         }
-        let events = [
+        let mut events = vec![
             Event::Cast {
                 skill,
                 origin: Vec2::ZERO,
@@ -883,6 +1118,16 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
                 critical: false,
             },
         ];
+        if skill == SkillId::ArcaneMissiles {
+            events.push(Event::MissileVisual {
+                id: 99011,
+                skill,
+                origin: Vec2::ZERO,
+                target: 9001,
+                target_position: Vec2::new(0., -3.),
+                duration: 0.,
+            });
+        }
         audio.sync(&fixture, &events, 0., [0.; 3], [0., 0., 0., 1.]);
         let pcm = audio.engine.render_offline_frames(48_000)?;
         let sounds = audio.spell(skill.definition().spell_id);
@@ -900,7 +1145,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     anyhow::ensure!(snapshot == immutable, "audio changed the supplied snapshot");
     audio.engine.stop_all();
     audio.loops.clear();
-    audio.shots.clear();
+    audio.channels.clear();
     audio.engine.render_offline_frames(2400)?;
     let guardian = [609, 610, 611]
         .into_iter()
@@ -944,7 +1189,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
 
     audio.engine.stop_all();
     audio.loops.clear();
-    audio.shots.clear();
+    audio.channels.clear();
     audio.engine.render_offline_frames(2400)?;
     audio.ambience = ambience;
     audio.sync(&snapshot, &[], 0., [0.; 3], [0., 0., 0., 1.]);
@@ -1043,6 +1288,25 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         .filter(|path| !audio.chain.contains(path))
         .count();
     let read_or_decode_failures = audio.failures.len() - missing_source_files;
+    let source_file_audit: Vec<_> = audio
+        .failures
+        .keys()
+        .map(|path| {
+            let stem = path
+                .rsplit_once('.')
+                .map_or(path.as_str(), |(stem, _)| stem);
+            let alternate_extensions: BTreeMap<_, _> = ["wav", "mp3", "ogg"]
+                .into_iter()
+                .map(|ext| {
+                    let name = format!("{stem}.{ext}");
+                    (name.clone(), audio.chain.contains(&name))
+                })
+                .collect();
+            json!({"path":path,"exact_exists":audio.chain.contains(path),
+            "uppercase_exists":audio.chain.contains(&path.to_ascii_uppercase()),
+            "alternate_extensions":alternate_extensions})
+        })
+        .collect();
     let full_source_coverage = audio.failures.is_empty() && guardian_aggro_available;
     let supported_routes_passed = ui_peak > 0.0001
         && spell_passed
@@ -1060,6 +1324,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         && terminal_death_peak > 0.0001
         && terminal_finished;
     let report = json!({"supported_routes_passed":supported_routes_passed,
+        "source_behavior":source_behavior,"missing_path_audit":source_file_audit,
         "full_source_coverage":full_source_coverage,"missing_source_files":missing_source_files,
         "read_or_decode_failures":read_or_decode_failures,
         "coverage":"read-only MPQ decode + Kira offline PCM; optional bounded device exercise",
@@ -1083,6 +1348,197 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         "supported audio routes or requested device failed; inspect audio-acceptance.json"
     );
     Ok(())
+}
+
+fn verify_source_behavior(
+    audio: &mut WowAudio,
+    snapshot: &Snapshot,
+    output: &Path,
+) -> Result<Value> {
+    let ambience = audio.ambience;
+    audio.ambience = 0;
+    let mut fixture = snapshot.clone();
+    fixture.projectiles.clear();
+    fixture.areas.clear();
+    fixture.enemies.clear();
+    fixture.hero.shield = 0.;
+    fixture.run_id = fixture.run_id.wrapping_add(20);
+    let reset = |audio: &mut WowAudio, fixture: &mut Snapshot| -> Result<()> {
+        fixture.run_id = fixture.run_id.wrapping_add(1);
+        audio.sync(fixture, &[], 0., [0.; 3], [0., 0., 0., 1.]);
+        audio.engine.render_offline_frames(2400)?;
+        Ok(())
+    };
+    reset(audio, &mut fixture)?;
+    let ui = audio
+        .kits
+        .interface_sound("igMainMenuOptionCheckBoxOn")
+        .context("original confirmation kit missing")?;
+    let ui_id = ui.id;
+    let path = ui
+        .files
+        .first()
+        .context("confirmation file missing")?
+        .0
+        .clone();
+    let original = audio
+        .clip(&path)
+        .context("original confirmation PCM missing")?;
+    let alternate = path.to_ascii_uppercase().replace('\\', "/");
+    let normalized_cache = audio.clip(&alternate) == Some(original);
+    let before_file = audio.engine.stats().played;
+    for _ in 0..3 {
+        audio.play_file(&path);
+    }
+    let file_two_slot_gate = audio.engine.stats().played - before_file == 2;
+    let before_file_duplicate = audio.engine.stats().played;
+    audio.ui("igMainMenuOptionCheckBoxOn");
+    let file_blocks_flagged_kit = audio.engine.stats().played == before_file_duplicate;
+    reset(audio, &mut fixture)?;
+    // Force a held voice solely to exercise the all-live-channels duplicate
+    // gate with a real original file; this is not an in-game looping UI cue.
+    let loop_voice = audio.play_kit(ui_id, None, Bus::Ui, None, true);
+    let before_loop_duplicate = audio.engine.stats().played;
+    audio.ui("igMainMenuOptionCheckBoxOn");
+    let loop_blocks_flagged_kit =
+        loop_voice.is_some() && audio.engine.stats().played == before_loop_duplicate;
+    reset(audio, &mut fixture)?;
+    // Source flags decide duplicate suppression; there is no extra per-kit 4 cap.
+    let ordinary_kit = audio
+        .spell(SkillId::ArcaneMissiles.definition().spell_id)
+        .impact
+        .context("original ordinary impact kit missing")?;
+    anyhow::ensure!(
+        audio
+            .kits
+            .get(ordinary_kit)
+            .is_some_and(|k| k.flags & sound_kit_flags::NO_DUPLICATES == 0),
+        "ordinary-kit fixture must allow duplicates"
+    );
+    let before_same = audio.engine.stats().played;
+    for _ in 0..5 {
+        audio.play_kit(ordinary_kit, None, Bus::Sfx, None, false);
+    }
+    let ordinary_kit_voices = audio.engine.stats().played - before_same;
+    let expected_same = 5;
+    let ordinary_kit_gate = ordinary_kit_voices == expected_same;
+    reset(audio, &mut fixture)?;
+    let before_choice = audio.engine.stats().played;
+    audio.choice_pressed(fixture.run_id, 17, false);
+    audio.choice_pressed(fixture.run_id, 17, false);
+    audio.choice_committed(false);
+    let choice_exactly_once = audio.engine.stats().played - before_choice == 1;
+    reset(audio, &mut fixture)?;
+
+    let skill = SkillId::ArcaneMissiles;
+    let sounds = audio.spell(skill.definition().spell_id);
+    let impact_key = sounds
+        .impact
+        .context("Arcane impact sound missing")?
+        .to_string();
+    let before_impact = audio.plays.get(&impact_key).copied().unwrap_or(0);
+    let events: Vec<_> = (0..4)
+        .map(|i| Event::MissileVisual {
+            id: 99100 + i,
+            skill,
+            origin: Vec2::ZERO,
+            target: 99200 + i,
+            target_position: Vec2::new(i as f32, -3.),
+            duration: 0.3,
+        })
+        .collect();
+    audio.sync(&fixture, &events, 0., [0.; 3], [0., 0., 0., 1.]);
+    let simultaneous_launch = audio.visual_flights.len() == 4;
+    fixture.phase = Phase::Paused;
+    audio.sync(&fixture, &[], 0.1, [0.; 3], [0., 0., 0., 1.]);
+    let paused_flight = audio.visual_flights.values().all(|f| f.remaining == 0.3);
+    fixture.phase = Phase::Playing;
+    for _ in 0..4 {
+        fixture.elapsed += 0.1;
+        audio.sync(&fixture, &[], 0.1, [0.; 3], [0., 0., 0., 1.]);
+    }
+    let visual_arrival = audio.visual_flights.is_empty()
+        && !(99100..99104).any(|id| audio.loops.contains_key(&LoopKey::Missile(id)));
+    let impact_count = audio.plays.get(&impact_key).copied().unwrap_or(0) - before_impact;
+    let impact_pcm = audio.engine.render_offline_frames(48_000)?;
+    write_wav(&output.join("arcane-visual-arrival.wav"), &impact_pcm)?;
+    // A late released core projectile and delayed Hit must not restart/re-hit.
+    fixture
+        .projectiles
+        .push(survivors_core::ProjectileSnapshot {
+            id: 99103,
+            skill,
+            position: Vec2::ZERO,
+            target_position: Vec2::new(3., -3.),
+            remaining: 0.3,
+        });
+    let before_late = audio.engine.stats().played;
+    audio.sync(
+        &fixture,
+        &[Event::Hit {
+            skill,
+            target: 99203,
+            position: Vec2::new(3., -3.),
+            damage: 1.,
+            critical: false,
+        }],
+        0.,
+        [0.; 3],
+        [0., 0., 0., 1.],
+    );
+    let no_late_replay = before_late == audio.engine.stats().played
+        && !audio.loops.contains_key(&LoopKey::Missile(99103));
+    fixture.projectiles.clear();
+    reset(audio, &mut fixture)?;
+    let step_kit = audio.footsteps.kit_ids().into_iter().find(|id| {
+        audio
+            .kits
+            .get(*id)
+            .is_some_and(|kit| kit.files.iter().any(|(p, _)| audio.chain.contains(p)))
+    });
+    anyhow::ensure!(step_kit.is_some(), "original outdoor footstep kit missing");
+    audio.play_kit_in_lane(
+        step_kit.unwrap(),
+        Some([0.; 3]),
+        Bus::Sfx,
+        Some(HERO_OWNER),
+        false,
+        VoiceLane::Footstep,
+    );
+    let step_pcm = audio.engine.render_offline_frames(48_000)?;
+    write_wav(&output.join("authored-footstep-kit.wav"), &step_pcm)?;
+    let passed = normalized_cache
+        && file_two_slot_gate
+        && file_blocks_flagged_kit
+        && loop_blocks_flagged_kit
+        && ordinary_kit_gate
+        && choice_exactly_once
+        && simultaneous_launch
+        && paused_flight
+        && visual_arrival
+        && impact_count == 4
+        && peak(&impact_pcm) > 0.0001
+        && no_late_replay
+        && peak(&step_pcm) > 0.0001;
+    let report = json!({"passed":passed,"cache_case_slash_normalized":normalized_cache,
+        "play_sound_file_two_slots":file_two_slot_gate,"ordinary_kit_voices":ordinary_kit_voices,
+        "no_duplicates_includes_file_lane":file_blocks_flagged_kit,
+        "no_duplicates_includes_loops":loop_blocks_flagged_kit,"ordinary_kit":ordinary_kit,
+        "ordinary_kit_expected_by_flags":expected_same,"choice_press_commit_one_sound":choice_exactly_once,
+        "arcane_simultaneous_visual_launch":simultaneous_launch,"arcane_pause_holds_flight":paused_flight,
+        "arcane_visual_arrival_clears_flight":visual_arrival,"arcane_arrival_impact_count":impact_count,
+        "arcane_arrival_pcm_peak":peak(&impact_pcm),"arcane_late_damage_no_replay":no_late_replay,
+        "arcane_full_scale_samples":impact_pcm.iter().flatten().filter(|s| s.abs() >= 1.).count(),
+        "arcane_total_channel_samples":impact_pcm.len() * 2,
+        "footstep_kit":step_kit,"footstep_pcm_peak":peak(&step_pcm)});
+    std::fs::write(
+        output.join("sfx-source-behavior.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    anyhow::ensure!(passed, "source SFX behavior failed: {report}");
+    reset(audio, &mut fixture)?;
+    audio.ambience = ambience;
+    Ok(report)
 }
 
 fn peak(frames: &[[f32; 2]]) -> f32 {
@@ -1114,6 +1570,39 @@ fn write_wav(path: &Path, frames: &[[f32; 2]]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sound_file_identity_folds_case_and_slashes_without_changing_extensions() {
+        assert_eq!(
+            sound_path_key("Sound/Spells/Arcane.wav"),
+            sound_path_key("SOUND\\SPELLS\\ARCANE.WAV")
+        );
+        assert_ne!(
+            sound_path_key("Sound/Spells/Arcane.wav"),
+            sound_path_key("Sound/Spells/Arcane.mp3")
+        );
+    }
+
+    #[test]
+    fn visual_flight_tracks_moving_target_and_arrives_without_damage_delay() {
+        let mut flight = MissileFlight {
+            skill: SkillId::ArcaneMissiles,
+            position: Vec2::ZERO,
+            target: 17,
+            target_position: Vec2::new(3., 0.),
+            remaining: 0.3,
+        };
+        flight.advance(0.1);
+        assert!((flight.position.x - 1.).abs() < 0.0001);
+        flight.advance(0.);
+        assert!((flight.remaining - 0.2).abs() < 0.0001);
+        flight.target_position = Vec2::new(5., 0.);
+        // A render sample crosses arrival; do not demand exact cancellation
+        // of the binary f32 representations of 0.3 - 0.1 - 0.2.
+        flight.advance(0.201);
+        assert!((flight.position.x - 5.).abs() < 0.0001);
+        assert_eq!(flight.remaining, 0.);
+    }
+
     #[test]
     fn independent_weighted_bag_depletes_and_refills_without_early_repeats() {
         let mut rng = 12345;

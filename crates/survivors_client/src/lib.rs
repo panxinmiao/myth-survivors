@@ -193,7 +193,12 @@ impl Game {
                     audio.accepted_command(&command);
                 }
             }
-            Err(error) => eprintln!("command rejected: {error}"),
+            Err(error) => {
+                if let Some(audio) = &mut self.audio {
+                    audio.cancel_choice_ack();
+                }
+                eprintln!("command rejected: {error}");
+            }
         }
     }
 
@@ -875,6 +880,29 @@ impl AppHandler for Game {
             );
         }
         self.camera_controls.set_regions(regions);
+        if let Some(command) = intent.choice_acknowledgement {
+            let current = self.simulation.snapshot();
+            let stamp = match command {
+                Command::ChooseUpgrade {
+                    index,
+                    offer_revision,
+                } => current
+                    .offer
+                    .as_ref()
+                    .filter(|o| o.revision == offer_revision && index < o.choices.len())
+                    .map(|_| (offer_revision, false)),
+                Command::ChooseEquipment { index, revision } => current
+                    .equipment
+                    .offer
+                    .as_ref()
+                    .filter(|o| o.revision == revision && index < o.choices.len())
+                    .map(|_| (revision, true)),
+                _ => None,
+            };
+            if let (Some((revision, equipment)), Some(audio)) = (stamp, &mut self.audio) {
+                audio.choice_pressed(current.run_id, revision, equipment);
+            }
+        }
         if let Some(command) = intent.command {
             let before_ui = self.simulation.snapshot();
             let name = format!("{command:?}");
@@ -932,6 +960,13 @@ impl AppHandler for Game {
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         self.benilla.after_animation(engine, &self.world);
+        if let (Some(audio), Some((clip, time))) =
+            (&mut self.audio, self.world.hero_animation_sample(engine))
+        {
+            audio.animation_sample(&self.simulation.snapshot(), clip, time, |bone, offset| {
+                self.world.hero_sound_event_point(engine, bone, offset)
+            });
+        }
         self.target_portrait.request(
             self.benilla
                 .ui

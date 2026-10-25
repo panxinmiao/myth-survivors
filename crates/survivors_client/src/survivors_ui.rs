@@ -469,13 +469,9 @@ impl SurvivorsUi {
             now,
             self.keyboard_focus.then_some(self.focus),
         );
-        // Only actual motion can transfer keyboard focus to the pointer.
-        // Resolve it before painting so a move produces one highlighted card.
-        if ui.ctx().input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::PointerMoved(_)))
-        }) {
+        // Only new pointer activity transfers keyboard focus. A parked cursor
+        // cannot leave two cards highlighted after arrow navigation.
+        if choice_motion::pointer_took_focus(ui.ctx()) {
             if let Some(index) = card_input.hovered {
                 self.focus = index;
                 self.keyboard_focus = false;
@@ -510,8 +506,11 @@ impl SurvivorsUi {
                     },
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let focused =
-                card_input.hovered == Some(index) || (self.keyboard_focus && self.focus == index);
+            let focused = if self.keyboard_focus {
+                self.focus == index
+            } else {
+                card_input.hovered == Some(index)
+            };
             let motion = self.motion.prepared_card(index);
             choice_motion::paint_card(
                 &p,
@@ -596,6 +595,7 @@ impl SurvivorsUi {
             self.motion.request(action, command, now);
             ui.ctx().request_repaint();
         }
+        intent.choice_acknowledgement = self.motion.acknowledgement(now);
         intent.command = self.motion.intent(now);
         self.evidence = serde_json::json!({"phase":"LevelUp","screen":[screen.width(),screen.height()],"scale":s,
             "offer_revision":offer.revision,"rerolls_remaining":state.rerolls_remaining,"motion":self.motion.evidence(now),
@@ -831,7 +831,7 @@ impl SurvivorsUi {
             egui::StrokeKind::Inside,
         );
         text(ui.painter(), keycap.center(), "R", 12. * s, MUTED);
-        response.clicked()
+        source_button_pressed(ui, &response)
     }
 
     fn playing(&mut self, root: &mut egui::Ui, state: &Snapshot, s: f32, intent: &mut UiIntents) {
@@ -1616,6 +1616,13 @@ fn paragraph_geometry(
     );
     (position, galley)
 }
+/// Source cards.rs processes reroll on Interaction::Pressed. Limit this policy
+/// to the recovered card controls; ordinary menu buttons still cancel on drag.
+pub(crate) fn source_button_pressed(ui: &egui::Ui, response: &egui::Response) -> bool {
+    response.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+}
+
 fn gold_button(
     ui: &mut egui::Ui,
     r: Rect,
@@ -1719,8 +1726,11 @@ fn backdrop(ctx: &egui::Context, screen: Rect, rays: bool) {
     }
     let center = Pos2::new(screen.center().x, screen.top() + screen.height() * 0.59);
     let radius = screen.width().max(screen.height()) * 0.95;
+    let rotation = choice_motion::rays_angle(ctx.input(|i| i.time));
+    ctx.request_repaint();
     for i in 0..28 {
-        let angle = i as f32 * std::f32::consts::TAU / 28. + 0.045 * (i as f32 * 2.7).sin();
+        let angle =
+            rotation + i as f32 * std::f32::consts::TAU / 28. + 0.045 * (i as f32 * 2.7).sin();
         let width = 0.03 + 0.026 * (i as f32 * 1.3).sin().abs();
         let mut mesh = egui::Mesh::default();
         // Both angular edges fade to zero at every radius. A triangle fan with
@@ -2183,15 +2193,14 @@ mod tests {
     }
 
     #[test]
-    fn actual_pointer_click_selects_card_at_compact_size_with_current_revision() {
+    fn actual_pointer_press_acknowledges_then_commits_even_while_held() {
         let mut sim = natural_offer();
         let state = sim.snapshot();
         let ctx = egui::Context::default();
         let mut ui = test_ui(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960., 640.));
         let position = UpgradeLayout::new(screen, 0.6, 3).cards[2].center();
-        let mut presentation_time = 0.0;
-        let mut draw = |events| {
+        let mut draw = |presentation_time, events| {
             let mut intent = UiIntents::default();
             let _ = ctx.run_ui(
                 egui::RawInput {
@@ -2202,11 +2211,10 @@ mod tests {
                 },
                 |root| intent = ui.draw(root, &state),
             );
-            presentation_time += 0.5;
             intent
         };
-        for _ in 0..3 {
-            assert!(draw(vec![]).command.is_none());
+        for now in [0., 0.5, 1.] {
+            assert!(draw(now, vec![]).command.is_none());
         }
         let button = |pressed| egui::Event::PointerButton {
             pos: position,
@@ -2214,28 +2222,75 @@ mod tests {
             pressed,
             modifiers: Default::default(),
         };
-        assert!(
-            draw(vec![egui::Event::PointerMoved(position), button(true)])
-                .command
-                .is_none()
-        );
-        let mut release = draw(vec![button(false)]);
-        assert!(release.command.is_none(), "selection flash precedes commit");
-        for _ in 0..20 {
-            release = draw(vec![]);
-            if release.command.is_some() {
-                break;
-            }
-        }
         let expected = Command::ChooseUpgrade {
             index: 2,
             offer_revision: state.offer.as_ref().unwrap().revision,
         };
-        assert_eq!(release.command, Some(expected.clone()));
+        let pressed = draw(1.1, vec![egui::Event::PointerMoved(position), button(true)]);
+        assert!(
+            pressed.command.is_none(),
+            "selection flash precedes core commit"
+        );
+        assert_eq!(pressed.choice_acknowledgement, Some(expected.clone()));
+        let held = draw(1.2, vec![]);
+        assert!(held.command.is_none());
+        assert!(
+            held.choice_acknowledgement.is_none(),
+            "holding must not replay acknowledgement"
+        );
+        let finished = draw(1.43, vec![]);
+        assert_eq!(
+            finished.command,
+            Some(expected.clone()),
+            "hold duration cannot postpone the source choose transition"
+        );
+        assert!(finished.choice_acknowledgement.is_none());
+        let released = draw(1.44, vec![button(false)]);
+        assert!(
+            released.choice_acknowledgement.is_none(),
+            "release must not acknowledge a second time"
+        );
         sim.command(expected.clone()).unwrap();
         let hash = sim.state_hash();
         assert!(sim.command(expected).is_err());
         assert_eq!(sim.state_hash(), hash);
+    }
+
+    #[test]
+    fn source_reroll_button_activates_on_press_without_waiting_for_release() {
+        let ctx = egui::Context::default();
+        let r = Rect::from_min_size(Pos2::new(100., 100.), Vec2::new(160., 50.));
+        let draw = |events| {
+            let mut pressed = false;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    let response = gold_button(root, r, "Reroll", 1., true, "source-reroll-test");
+                    pressed = source_button_pressed(root, &response);
+                },
+            );
+            pressed
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: r.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        assert!(!draw(vec![]));
+        assert!(draw(vec![
+            egui::Event::PointerMoved(r.center()),
+            button(true)
+        ]));
+        assert!(!draw(vec![]), "holding must not reroll again");
+        assert!(
+            !draw(vec![button(false)]),
+            "release is not another source press"
+        );
     }
 
     #[test]
@@ -2413,6 +2468,23 @@ mod tests {
         assert_eq!(
             ui.focus, 1,
             "stationary pointer must not reset the arrow selection"
+        );
+        let settled_time = ctx.input(|i| i.time) + 1.;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(settled_time),
+                ..Default::default()
+            },
+            |root| {
+                ui.draw(root, &state);
+            },
+        );
+        assert_eq!(ui.motion.prepared_card(1).glow, 1.);
+        assert_eq!(
+            ui.motion.prepared_card(2).glow,
+            0.,
+            "parked pointer cannot keep a second card highlighted"
         );
         let enter = key_frame(&ctx, &mut ui, &state, egui::Key::Enter, false, false);
         assert_eq!(

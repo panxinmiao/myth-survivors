@@ -16,7 +16,7 @@ mod tree;
 pub use geometry::{Affine2, Rect, Vec2};
 pub use motion::{Approach, Easing, Tween};
 pub use tree::{
-    Align, Clip, Color, Edges, FontId, Justify, Layout, Length, Paint, PaintItem, PaintList,
-    PointerFrame, Stroke, Style, TextMeasure, TextureId, TreeError, UiEvent, UiId, UiTree,
-    VisualTransform,
+    Activation, Align, Clip, Color, Edges, FontId, Justify, Layout, Length, Paint, PaintItem,
+    PaintList, PointerFrame, Stroke, Style, TextMeasure, TextureId, TreeError, UiEvent, UiId,
+    UiTree, VisualTransform,
 };

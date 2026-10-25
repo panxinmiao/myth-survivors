@@ -266,6 +266,99 @@ fn screen_replacement_cannot_inherit_capture_or_replay_one_input_frame() {
 }
 
 #[test]
+fn press_activation_is_immediate_and_never_replayed_on_release_or_layout() {
+    let mut tree = UiTree::new();
+    tree.upsert(
+        UiId(1),
+        None,
+        Style {
+            activation: Activation::Press,
+            ..button(100.0, 100.0)
+        },
+        vec![],
+    )
+    .unwrap();
+    tree.layout(screen(), &mut no_text);
+    let press = PointerFrame {
+        frame: 1,
+        position: Some(Vec2::new(50.0, 50.0)),
+        pressed: true,
+        ..Default::default()
+    };
+    assert!(tree
+        .handle_pointer(press)
+        .contains(&UiEvent::Clicked(UiId(1))));
+    assert!(tree.handle_pointer(press).is_empty());
+    assert_eq!(
+        tree.activate_focused(1),
+        None,
+        "Enter cannot duplicate a pointer acknowledgement"
+    );
+    // Rebuilding the same node with another policy cannot convert its held
+    // press into a second click on release.
+    tree.upsert(UiId(1), None, button(100.0, 100.0), vec![])
+        .unwrap();
+    assert!(!tree
+        .handle_pointer(PointerFrame {
+            frame: 2,
+            pressed: false,
+            released: true,
+            ..press
+        })
+        .iter()
+        .any(|event| matches!(event, UiEvent::Clicked(_))));
+    assert_eq!(tree.captured(), None);
+}
+
+#[test]
+fn press_activation_cannot_be_inherited_by_entering_or_replacing_a_widget() {
+    let mut tree = UiTree::new();
+    let style = Style {
+        activation: Activation::Press,
+        ..button(100., 100.)
+    };
+    tree.upsert(UiId(1), None, style.clone(), vec![]).unwrap();
+    tree.layout(screen(), &mut no_text);
+    tree.handle_pointer(PointerFrame {
+        frame: 1,
+        position: Some(Vec2::new(150., 150.)),
+        pressed: true,
+        ..Default::default()
+    });
+    assert!(!tree
+        .handle_pointer(PointerFrame {
+            frame: 2,
+            position: Some(Vec2::new(50., 50.)),
+            released: true,
+            ..Default::default()
+        })
+        .iter()
+        .any(|event| matches!(event, UiEvent::Clicked(_))));
+    let press = PointerFrame {
+        frame: 3,
+        position: Some(Vec2::new(50., 50.)),
+        pressed: true,
+        ..Default::default()
+    };
+    assert!(tree
+        .handle_pointer(press)
+        .contains(&UiEvent::Clicked(UiId(1))));
+    tree.clear();
+    tree.upsert(UiId(2), None, style, vec![]).unwrap();
+    tree.layout(screen(), &mut no_text);
+    assert!(tree.handle_pointer(press).is_empty());
+    assert!(!tree
+        .handle_pointer(PointerFrame {
+            frame: 4,
+            pressed: false,
+            released: true,
+            ..press
+        })
+        .iter()
+        .any(|event| matches!(event, UiEvent::Clicked(_))));
+}
+
+#[test]
 fn invalid_parent_is_atomic_and_hidden_ancestor_removes_focus() {
     let mut tree = UiTree::new();
     tree.upsert(UiId(1), None, Style::default(), vec![])

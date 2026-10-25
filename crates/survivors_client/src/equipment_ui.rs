@@ -81,7 +81,7 @@ impl EquipmentUi {
             let p = ui.painter();
             p.rect_filled(screen, 0.0, Color32::from_black_alpha(222));
             let center = screen.center() - Vec2::new(0., 12. * s);
-            rays(p, screen, Pos2::new(center.x, center.y - 238.0 * s));
+            rays(p, screen, Pos2::new(center.x, center.y - 238.0 * s), now);
             let badge = Rect::from_center_size(
                 Pos2::new(center.x, center.y - 293.0 * s),
                 Vec2::new(92.0 * s, 23.0 * s),
@@ -210,7 +210,8 @@ impl EquipmentUi {
             } else {
                 format!("重抽 {} 金币  R", state.reroll_cost)
             };
-            let reroll_click = loot_button(ui, reroll_rect, &reroll_text, s, can_reroll);
+            let reroll_response = loot_button(ui, reroll_rect, &reroll_text, s, can_reroll);
+            let reroll_click = crate::survivors_ui::source_button_pressed(ui, &reroll_response);
             let reroll_key =
                 self.input_frame != frame && crate::survivors_ui::pressed(ui.ctx(), egui::Key::R);
             if intent.command.is_none() && can_reroll && (reroll_click || reroll_key) {
@@ -224,7 +225,7 @@ impl EquipmentUi {
                     Pos2::new(center.x + 59.0 * s, center.y + 283.0 * s),
                     Vec2::new(138.0 * s, 40.0 * s),
                 );
-                if loot_button(ui, r, &format!("跳过 +{gold} 金币"), s, true)
+                if loot_button(ui, r, &format!("跳过 +{gold} 金币"), s, true).clicked()
                     && intent.command.is_none()
                 {
                     self.input_frame = frame;
@@ -242,6 +243,7 @@ impl EquipmentUi {
                 self.motion.request(action, command, now);
                 ui.ctx().request_repaint();
             }
+            intent.choice_acknowledgement = self.motion.acknowledgement(now);
             intent.command = self.motion.intent(now);
             intent.pointer_regions.push(screen);
             return intent;
@@ -478,10 +480,12 @@ fn kind_name(kind: JewelryKind) -> &'static str {
         JewelryKind::Amulet => "项链",
     }
 }
-fn rays(p: &egui::Painter, screen: Rect, center: Pos2) {
+fn rays(p: &egui::Painter, screen: Rect, center: Pos2, now: f64) {
     let radius = screen.width().hypot(screen.height());
+    let rotation = choice_motion::rays_angle(now);
+    p.ctx().request_repaint();
     for i in 0..28 {
-        let angle = i as f32 * std::f32::consts::TAU / 28.0;
+        let angle = rotation + i as f32 * std::f32::consts::TAU / 28.0;
         let a = center + Vec2::angled(angle) * radius;
         let b = center + Vec2::angled(angle + 0.045) * radius;
         let mut mesh = egui::Mesh::default();
@@ -593,7 +597,7 @@ pub fn item_description(item: EquippedJewelry) -> String {
     }
 }
 
-fn loot_button(ui: &egui::Ui, r: Rect, text: &str, s: f32, enabled: bool) -> bool {
+fn loot_button(ui: &egui::Ui, r: Rect, text: &str, s: f32, enabled: bool) -> egui::Response {
     let response = ui.interact(
         r,
         egui::Id::new(("loot-action", text)),
@@ -634,7 +638,7 @@ fn loot_button(ui: &egui::Ui, r: Rect, text: &str, s: f32, enabled: bool) -> boo
             Color32::from_gray(100)
         },
     );
-    enabled && response.clicked()
+    response
 }
 
 #[cfg(test)]
@@ -803,14 +807,19 @@ mod tests {
             ..Default::default()
         };
         let mut commands = Vec::new();
+        let mut acknowledgements = Vec::new();
         let _ = ctx.run_ui(input, |ui| {
-            if let Some(command) = ui_state.draw(ui, &snapshot).command {
-                commands.push(command);
-            }
-            if let Some(command) = ui_state.draw(ui, &snapshot).command {
-                commands.push(command);
+            for _ in 0..2 {
+                let intent = ui_state.draw(ui, &snapshot);
+                commands.extend(intent.command);
+                acknowledgements.extend(intent.choice_acknowledgement);
             }
         });
+        assert_eq!(
+            acknowledgements,
+            vec![Command::ChooseEquipment { index: 1, revision }; 2],
+            "keyboard choice acknowledges immediately and every layout returns the same cue"
+        );
         assert!(
             commands.is_empty(),
             "choice flash must be visible before commit"
@@ -822,7 +831,9 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let first = ui_state.draw(ui, &snapshot).command;
+                let intent = ui_state.draw(ui, &snapshot);
+                assert!(intent.choice_acknowledgement.is_none());
+                let first = intent.command;
                 let repeated = ui_state.draw(ui, &snapshot).command;
                 assert_eq!(
                     first, repeated,

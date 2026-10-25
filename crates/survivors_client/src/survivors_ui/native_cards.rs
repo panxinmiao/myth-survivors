@@ -2,7 +2,8 @@
 //! Game content and revision-bound commands stay outside the generic UI crate.
 use myth::egui::egui::{self, Pos2, Rect, Vec2};
 use myth_ui_native::{
-    Justify, Layout, Length, PointerFrame, Style, UiEvent, UiId, UiTree, VisualTransform,
+    Activation, Justify, Layout, Length, PointerFrame, Style, UiEvent, UiId, UiTree,
+    VisualTransform,
 };
 
 fn native_point(p: Pos2) -> myth_ui_native::Vec2 {
@@ -148,6 +149,10 @@ impl NativeCards {
                         ),
                         interactive: true,
                         focusable: true,
+                        // Original cards.rs handles Bevy Interaction::Pressed.
+                        // Waiting for release delays both acknowledgement and
+                        // the 320 ms choose transition by the mouse hold time.
+                        activation: Activation::Press,
                         enabled,
                         ..Default::default()
                     },
@@ -219,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn transformed_card_click_uses_painted_geometry_and_survives_repeated_pass() {
+    fn transformed_card_press_uses_painted_geometry_and_survives_repeated_pass() {
         let ctx = egui::Context::default();
         let mut cards = NativeCards::default();
         let motions = [motion()];
@@ -235,13 +240,16 @@ mod tests {
             vec![egui::Event::PointerMoved(point), button(point, true)],
             true,
         );
-        assert!(pressed
-            .iter()
-            .all(|output| output.hovered == Some(0) && output.clicked.is_none()));
+        assert!(
+            pressed
+                .iter()
+                .all(|output| output.hovered == Some(0) && output.clicked == Some(0)),
+            "press acknowledges immediately and repeated layout retains its intent"
+        );
         let released = draw(&ctx, &mut cards, &motions, vec![button(point, false)], true);
         assert!(
-            released.iter().all(|output| output.clicked == Some(0)),
-            "a second layout pass must retain the first click intent"
+            released.iter().all(|output| output.clicked.is_none()),
+            "release must not select the card a second time"
         );
         assert!(draw(&ctx, &mut cards, &motions, vec![], true)
             .iter()

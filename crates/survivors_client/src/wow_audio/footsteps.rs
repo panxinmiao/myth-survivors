@@ -1,0 +1,350 @@
+//! Authored M2 `$FSD` events -> ADT ground effect -> FootstepTerrainLookup.
+//! Adapted from pinned benilla creature_anim/events.rs and sound/footsteps.rs.
+//! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
+//!
+//! The current player wears cloth (silent armor foley). WMO room claims and
+//! swimming are not available to this adapter: uncertain floors/wet cells are
+//! silent rather than pretending the terrain underneath is the walked surface.
+use anyhow::{Context, Result};
+use benilla_formats::{self as bf, Chain, ChunkMesh, FootstepCatalog};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Clone)]
+struct Key {
+    time: f32,
+    bone: u16,
+    offset: [f32; 3],
+}
+struct Clip {
+    duration: f32,
+    keys: Vec<Key>,
+}
+
+#[derive(Default)]
+struct Cursor {
+    last: Option<(u64, String, f32, bool)>,
+}
+impl Cursor {
+    // Source arming/head/wrap rules. Read an already advanced animation clock;
+    // do not invent a walking cadence or advance a second animation clock.
+    fn interval(&mut self, run: u64, clip: &str, time: f32) -> Option<f32> {
+        let previous = self
+            .last
+            .take()
+            .filter(|(r, c, _, _)| *r == run && c == clip);
+        self.last = Some((run, clip.to_owned(), time, previous.is_none()));
+        previous.map(|(_, _, seek, armed)| if armed && seek <= 0.25 { -1. } else { seek })
+    }
+}
+fn crossed(time: f32, previous: f32, current: f32, duration: f32) -> bool {
+    current != previous
+        && if current >= previous {
+            time > previous && time <= current
+        } else {
+            (time > previous && time <= duration) || (time >= 0. && time <= current)
+        }
+}
+
+pub(super) struct StepCue {
+    pub kit: u32,
+    pub position: [f32; 3],
+}
+
+pub(super) struct Footsteps {
+    clips: BTreeMap<String, Clip>,
+    chunks: Vec<ChunkMesh>,
+    catalog: FootstepCatalog,
+    class: u32,
+    center: [f32; 3],
+    cursor: Cursor,
+    emitted: u64,
+    unknown_surface: u64,
+    missing_tiles: Vec<String>,
+}
+impl Footsteps {
+    pub(super) fn reset_cursor(&mut self) {
+        self.cursor = Cursor::default();
+    }
+
+    pub(super) fn new(data: &Path, manifest: &Value) -> Result<Self> {
+        let mut chain = Chain::open(data)?;
+        let model = &manifest["models"]["mage"];
+        let source = model["source_m2"]
+            .as_str()
+            .context("mage source M2 missing")?;
+        let bytes = chain.read(source)?;
+        let all = bf::parse_m2_animations(&bytes);
+        let skeleton = bf::parse_m2_skeleton(&bytes)?;
+        let mut clips = BTreeMap::new();
+        for entry in model["validation"]["animations"]
+            .as_array()
+            .context("mage animation metadata missing")?
+        {
+            let name = entry["name"].as_str().context("clip name missing")?;
+            let sequence = entry["sequence_index"]
+                .as_u64()
+                .context("sequence missing")?;
+            let animation = all
+                .iter()
+                .find(|a| a.seq_index == sequence as usize)
+                .context("authored animation missing")?;
+            let keys = animation
+                .events
+                .iter()
+                .filter(|e| e.ident == *b"$FSD")
+                .filter_map(|e| {
+                    let pivot = skeleton.bones.get(e.bone as usize)?.pivot;
+                    let [x, y, z] = std::array::from_fn(|i| e.position[i] - pivot[i]);
+                    Some(Key {
+                        time: e.time,
+                        bone: e.bone,
+                        offset: [-y, z, -x],
+                    })
+                })
+                .collect();
+            clips.insert(
+                name.to_owned(),
+                Clip {
+                    duration: animation.duration,
+                    keys,
+                },
+            );
+        }
+        let voices = bf::load_creature_voice_catalog(&mut chain)?;
+        let class = model["display_id"]
+            .as_u64()
+            .and_then(|d| voices.for_display(d as u32))
+            .map_or(0, |v| v.footstep_class);
+        let catalog = bf::load_footstep_catalog(&mut chain)?;
+        let center = serde_json::from_value(manifest["region"]["center_wow"].clone())?;
+        let mut chunks = Vec::new();
+        let mut missing_tiles = Vec::new();
+        for path in manifest["region"]["adts"]
+            .as_array()
+            .context("region ADTs missing")?
+        {
+            let path = path.as_str().context("ADT path missing")?;
+            match chain.read(path).and_then(|b| bf::adt_to_tile_mesh(&b)) {
+                Ok(tile) => {
+                    for mut chunk in tile.chunks {
+                        // Keep only query data, not another set of render textures/meshes.
+                        chunk.normals.clear();
+                        chunk.uvs.clear();
+                        chunk.indices.clear();
+                        chunk.alpha_map = None;
+                        chunk.shadow = None;
+                        chunk.base_texture = None;
+                        chunk.layer_textures.clear();
+                        chunks.push(chunk);
+                    }
+                }
+                Err(e) => missing_tiles.push(format!("{path}: {e:#}")),
+            }
+        }
+        Ok(Self {
+            clips,
+            chunks,
+            catalog,
+            class,
+            center,
+            cursor: Cursor::default(),
+            emitted: 0,
+            unknown_surface: 0,
+            missing_tiles,
+        })
+    }
+
+    fn wow(&self, position: [f32; 3]) -> [f32; 3] {
+        [
+            self.center[0] - position[2],
+            self.center[1] - position[0],
+            self.center[2] + position[1],
+        ]
+    }
+
+    pub(super) fn zone_area(&self, position: [f32; 3]) -> Option<u32> {
+        bf::area_id_at(&self.chunks, self.wow(position))
+    }
+
+    fn surface_kit(&self, position: [f32; 3]) -> Option<u32> {
+        let wow = self.wow(position);
+        let chunk = self.chunks.iter().find(|c| c.area_at(wow).is_some())?;
+        // No hole or upper WMO/doodad floor fallback to outdoor grass. The
+        // tolerance accounts for our imported triangle collision quantization.
+        if (chunk.height_at(wow)? - wow[2]).abs() > 0.7 || wet_at(chunk, wow) {
+            return None;
+        }
+        self.catalog
+            .resolve(self.class, chunk.ground_effect_at(wow))
+            .map(|(dry, _)| dry)
+            .filter(|id| *id != 0)
+    }
+
+    pub(super) fn kit_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<_> = self
+            .chunks
+            .iter()
+            .flat_map(|c| &c.layer_effect_ids)
+            .filter_map(|effect| self.catalog.resolve(self.class, Some(*effect)))
+            .map(|(dry, _)| dry)
+            .filter(|id| *id != 0)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample(
+        &mut self,
+        run: u64,
+        clip: &str,
+        time: f32,
+        playing: bool,
+        grounded: bool,
+        position: [f32; 3],
+        mut point: impl FnMut(u16, [f32; 3]) -> Option<[f32; 3]>,
+    ) -> Vec<StepCue> {
+        let previous = self.cursor.interval(run, clip, time);
+        if !playing || !grounded || !time.is_finite() {
+            return Vec::new();
+        }
+        let Some((previous, animation)) = previous.zip(self.clips.get(clip)) else {
+            return Vec::new();
+        };
+        let keys: Vec<_> = animation
+            .keys
+            .iter()
+            .filter(|key| crossed(key.time, previous, time, animation.duration))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let Some(kit) = self.surface_kit(position) else {
+            self.unknown_surface += keys.len() as u64;
+            return Vec::new();
+        };
+        self.emitted += keys.len() as u64;
+        keys.into_iter()
+            .map(|key| StepCue {
+                kit,
+                position: point(key.bone, key.offset).unwrap_or(position),
+            })
+            .collect()
+    }
+
+    pub(super) fn evidence(&self) -> Value {
+        json!({"source":"M2 $FSD / GroundEffectTexture / TerrainType / FootstepTerrainLookup",
+            "clock":"post-animation Myth base action", "footstep_class":self.class,
+            "chunks":self.chunks.len(), "preloaded_kits":self.kit_ids(),
+            "clips":self.clips.iter().map(|(name,c)| (name, json!({"duration":c.duration,
+                "keys":c.keys.iter().map(|k|k.time).collect::<Vec<_>>()}))).collect::<BTreeMap<_,_>>(),
+            "emitted":self.emitted,"unknown_surface":self.unknown_surface,
+            "missing_tiles":self.missing_tiles,
+            "limitations":["outdoor ADT floors only; WMO room ownership not ported",
+                "wet cells silent until swimming/wading is represented", "player only; cloth foley silent"]})
+    }
+}
+
+fn wet_at(chunk: &ChunkMesh, wow: [f32; 3]) -> bool {
+    chunk.liquids.iter().any(|liquid| {
+        let [cols, rows] = liquid.grid;
+        if cols < 2 || rows < 2 || liquid.positions.len() != (cols * rows) as usize {
+            return false;
+        }
+        let nw = liquid.positions[0];
+        let se = liquid.positions[(cols * rows - 1) as usize];
+        let row = (nw[0] - wow[0]) / (nw[0] - se[0]) * (rows - 1) as f32;
+        let col = (nw[1] - wow[1]) / (nw[1] - se[1]) * (cols - 1) as f32;
+        if !(0. ..(rows - 1) as f32).contains(&row) || !(0. ..(cols - 1) as f32).contains(&col) {
+            return false;
+        }
+        liquid
+            .wet
+            .get(row as usize * (cols - 1) as usize + col as usize)
+            .copied()
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn source_arm_head_wrap_and_no_duplicate() {
+        let mut c = Cursor::default();
+        assert_eq!(c.interval(1, "run", 0.), None);
+        let p = c.interval(1, "run", 0.1).unwrap();
+        assert!(crossed(0., p, 0.1, 1.));
+        assert_eq!(c.interval(1, "run", 0.1), Some(0.1));
+        assert!(!crossed(0.1, 0.1, 0.1, 1.));
+        assert!(crossed(0.9, 0.8, 0.1, 1.));
+        assert!(crossed(0., 0.8, 0.1, 1.));
+        assert!(!crossed(0.5, 0.8, 0.1, 1.));
+        assert_eq!(c.interval(1, "walk", 0.7), None);
+        assert_eq!(c.interval(1, "walk", 0.8), Some(0.7));
+        assert_eq!(c.interval(2, "walk", 0.), None);
+    }
+
+    #[test]
+    #[ignore = "requires installed original MPQs and imported manifest"]
+    fn real_animation_keys_resolve_original_terrain_kits() {
+        let manifest: Value = serde_json::from_slice(
+            &std::fs::read("../../cache/original-client/manifest.json").unwrap(),
+        )
+        .unwrap();
+        let mut steps = Footsteps::new(Path::new("Data"), &manifest).unwrap();
+        assert_eq!(steps.class, 7);
+        assert!(steps.missing_tiles.is_empty(), "{}", steps.evidence());
+        assert!(!steps.kit_ids().is_empty());
+        let (clip_name, duration, keys) = steps
+            .clips
+            .iter()
+            .find(|(name, c)| name.as_str() == "run" && !c.keys.is_empty())
+            .map(|(n, c)| (n.clone(), c.duration, c.keys.len()))
+            .expect("authored run footfalls");
+        let chunk = steps
+            .chunks
+            .iter()
+            .find(|c| {
+                c.layer_effect_ids
+                    .iter()
+                    .any(|e| steps.catalog.resolve(steps.class, Some(*e)).is_some())
+            })
+            .unwrap();
+        let nw = chunk.positions[0];
+        let wow = [
+            nw[0] - 1.,
+            nw[1] - 1.,
+            chunk.height_at([nw[0] - 1., nw[1] - 1., 0.]).unwrap(),
+        ];
+        let pos = [
+            steps.center[1] - wow[1],
+            wow[2] - steps.center[2],
+            steps.center[0] - wow[0],
+        ];
+        assert!(steps.zone_area(pos).is_some());
+        assert!(steps
+            .sample(1, &clip_name, 0., true, true, pos, |_, _| None)
+            .is_empty());
+        let cues = steps.sample(1, &clip_name, duration, true, true, pos, |_, _| {
+            Some([1., 2., 3.])
+        });
+        assert_eq!(cues.len(), keys, "{}", steps.evidence());
+        assert!(cues
+            .iter()
+            .all(|s| s.kit != 0 && s.position == [1., 2., 3.]));
+        assert!(steps
+            .sample(1, &clip_name, duration, true, true, pos, |_, _| None)
+            .is_empty());
+        assert!(steps
+            .sample(1, &clip_name, 0.1, true, false, pos, |_, _| None)
+            .is_empty());
+        assert!(steps
+            .sample(1, &clip_name, 0.2, false, true, pos, |_, _| None)
+            .is_empty());
+        println!("{}", steps.evidence());
+    }
+}

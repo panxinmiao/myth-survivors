@@ -8,6 +8,9 @@ const PAPER: Color32 = Color32::from_rgb(233, 239, 244);
 #[derive(Default)]
 pub struct Intent {
     pub command: Option<Command>,
+    /// Presentation acknowledgement on the accepted press edge. The choice's
+    /// authoritative command is submitted after its selection animation.
+    pub choice_acknowledgement: Option<Command>,
     pub quit: bool,
     /// Logical screen rectangles actually occupied by the current HUD. The
     /// native camera routes world drags around these, never around egui's

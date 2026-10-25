@@ -77,6 +77,15 @@ impl ChoiceMotion {
         }
     }
 
+    /// The source acknowledges a new choice at press time, before the .32 s
+    /// rebuild delay. Repeated egui layout must expose the same acknowledgement
+    /// to the host's single commit point, but later frames must not replay it.
+    pub fn acknowledgement(&self, now: f64) -> Option<Command> {
+        self.pending.as_ref().and_then(|(action, command, at)| {
+            (matches!(action, Action::Choose(_)) && *at == now).then(|| command.clone())
+        })
+    }
+
     pub fn intent(&self, now: f64) -> Option<Command> {
         self.pending.as_ref().and_then(|(action, command, at)| {
             let duration = if matches!(action, Action::Choose(_) | Action::Skip) {
@@ -125,12 +134,15 @@ impl ChoiceMotion {
                 })
                 .collect();
             let hovered = self.native_cards.probe(ui, &previous);
+            // Keyboard navigation is a host accessibility addition. A parked
+            // pointer must not keep a second card lit while arrows own focus.
+            let focused = if pointer_took_focus(ui.ctx()) {
+                hovered
+            } else {
+                keyboard_focus.or(hovered)
+            };
             for index in 0..rects.len() {
-                self.hover(
-                    index,
-                    hovered == Some(index) || keyboard_focus == Some(index),
-                    now,
-                );
+                self.hover(index, focused == Some(index), now);
             }
             self.prepared = rects
                 .iter()
@@ -206,12 +218,39 @@ impl ChoiceMotion {
             "action_age":self.pending.as_ref().map(|(_,_,at)|(now-at).max(0.)),
             "entry_seconds":REVEAL,"first_delay_seconds":FIRST_DELAY,"stagger_seconds":STAGGER,
             "choose_seconds":CHOOSE,"input_delay_seconds":INPUT_DELAY,"reroll_seconds":0.,"source":"original-exe:0258b8a43d9ba317",
+            "pointer_activation":"press","acknowledgement":"press-frame","rays_radians_per_second":0.1,
             "layout_input_motion":"myth_ui_native","paint_backend":"egui-transition-adapter"})
     }
 }
 
 fn ease_out_back(t: f32) -> f32 {
     Easing::EaseOutBack { overshoot: 1.4 }.sample(t)
+}
+
+/// Recovered cards.rs Rays UiTransform rotation. Geometry remains the current
+/// approximation: this restores its clock without inventing a new easing.
+pub(crate) fn rays_angle(now: f64) -> f32 {
+    if now.is_finite() {
+        (now * 0.1).rem_euclid(std::f64::consts::TAU) as f32
+    } else {
+        0.
+    }
+}
+
+pub(crate) fn pointer_took_focus(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::PointerMoved(_)
+                    | egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    }
+            )
+        })
+    })
 }
 
 /// Lay out at the viewport's fixed UI scale, then transform the whole card.
@@ -666,6 +705,13 @@ mod tests {
             offer_revision: 7,
         };
         motion.request(Action::Choose(2), command.clone(), 1.);
+        assert_eq!(motion.acknowledgement(1.), Some(command.clone()));
+        assert_eq!(
+            motion.acknowledgement(1.),
+            Some(command.clone()),
+            "repeated layout retains first frame acknowledgement"
+        );
+        assert_eq!(motion.acknowledgement(1.01), None);
         motion.request(
             Action::Reroll,
             Command::RerollUpgrade { offer_revision: 7 },
@@ -680,6 +726,11 @@ mod tests {
         assert_eq!(motion.intent(1.33), Some(command.clone()));
         assert_eq!(motion.intent(1.33), Some(command));
         motion.sync(1, 8, 1.34);
+        assert_eq!(
+            motion.acknowledgement(1.),
+            None,
+            "revision replacement clears acknowledgement"
+        );
         assert!(
             motion.intent(2.).is_none(),
             "old click cannot choose a rerolled offer"
@@ -697,5 +748,14 @@ mod tests {
             motion.intent(3.).is_none(),
             "same revision in a new run cannot reuse pending input"
         );
+    }
+
+    #[test]
+    fn rays_use_original_constant_angular_speed_and_finite_clock() {
+        assert_eq!(rays_angle(0.), 0.);
+        assert!((rays_angle(1.) - 0.1).abs() < 1e-6);
+        assert!((rays_angle(2.) - rays_angle(1.) - 0.1).abs() < 1e-6);
+        assert!(rays_angle(std::f64::consts::TAU * 10.).abs() < 1e-6);
+        assert_eq!(rays_angle(f64::NAN), 0.);
     }
 }
