@@ -102,7 +102,7 @@ def rust_content(data):
         if kind=='sequence': return 'Action::Sequence{spacing:'+value('spacing')+',actions:vec!['+','.join(action(v)for v in x['actions'])+']}'
         if kind=='replace_abilities': return 'Action::Replace{spell:'+str(x['spell_id'])+',main:'+str(x['equipment_words'][3])+',off:'+str(x['equipment_words'][5])+',abilities:vec!['+','.join(ability(v)for v in x['abilities'])+']}'
         if kind=='summon': return 'Action::Summon('+str(x['count'])+')'
-        if kind=='egg_sacs': return 'Action::Eggs{'+','.join(n+':'+(str(x[n])if n in ['count','hatch_count']else value(n))for n in ['count','hp_fraction','lifetime','hatch_count'])+',radius:'+value('spawn_radius')+'}'
+        if kind=='egg_sacs': return 'Action::Eggs{entry:9600,hatch_index:0,'+','.join(n+':'+(str(x[n])if n in ['count','hatch_count']else value(n))for n in ['count','hp_fraction','lifetime','hatch_count'])+',radius:'+value('spawn_radius')+'}'
         variants={'self_circle':('Circle',['radius','damage_factor']),'knockback_circle':('Circle',['radius','damage_factor','knockback']),'cone':('Cone',['radius','angle_degrees','cast','damage_factor']),'target_circle':('Target',['impact_spell_id','radius','cast','damage_factor']),'scattered_circles':('Scatter',['count','radius','spread','cast','damage_factor']),'ring':('Ring',['inner','outer','cast','damage_factor']),'whirlwind':('Whirl',['radius','duration','damage_factor']),'charge':('Charge',[]),'blink':('Blink',['offset'])}
         variant,names=variants[kind]
         out='Action::'+variant+'{spell:'+str(x['spell_id'])

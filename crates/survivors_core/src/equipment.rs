@@ -43,7 +43,7 @@ pub enum JewelryEffect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JewelryId(u8);
 impl JewelryId {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 63] = [
         Self(0),
         Self(1),
         Self(2),
@@ -96,6 +96,17 @@ impl JewelryId {
         Self(49),
         Self(50),
         Self(51),
+        Self(52),
+        Self(53),
+        Self(54),
+        Self(55),
+        Self(56),
+        Self(57),
+        Self(58),
+        Self(59),
+        Self(60),
+        Self(61),
+        Self(62),
     ];
     pub fn from_index(index: usize) -> Option<Self> {
         Self::ALL.get(index).copied()
@@ -124,8 +135,10 @@ impl JewelryId {
             &JEWELRY[self.index()]
         } else if self.index() < 39 {
             &amulets::AMULET_JEWELRY[self.index() - 23]
-        } else {
+        } else if self.index() < 52 {
             &amulets::SPELL_AMULET_JEWELRY[self.index() - 39]
+        } else {
+            &amulets::WARRIOR_SPELL_AMULET_JEWELRY[self.index() - 52]
         }
     }
     pub fn amulet(self) -> Option<&'static AmuletDefinition> {
@@ -137,9 +150,13 @@ impl JewelryId {
     }
     /// Stable IDs 39..51 are the original thirteen Mage spell necklaces.
     pub fn spell_amulet(self) -> Option<&'static SpellAmuletDefinition> {
-        self.index()
-            .checked_sub(39)
-            .and_then(|i| SPELL_AMULETS.get(i))
+        if self.index() >= 52 {
+            amulets::WARRIOR_SPELL_AMULETS.get(self.index() - 52)
+        } else {
+            self.index()
+                .checked_sub(39)
+                .and_then(|i| SPELL_AMULETS.get(i))
+        }
     }
 }
 
@@ -1032,10 +1049,12 @@ mod tests {
         near(amulet_rank_scale(id("fire_lord"), 2), 1.25);
     }
     #[test]
-    fn thirteen_spell_necklaces_append_stable_ids_and_use_original_tier_four_curve() {
+    fn class_spell_necklaces_append_stable_ids_and_use_original_tier_four_curve() {
         assert_eq!(id("fire_lord").index(), 38);
         assert_eq!(id("legendary:fireball").index(), 39);
         assert_eq!(id("legendary:polymorph").index(), 51);
+        assert_eq!(id("legendary:cleave").index(), 52);
+        assert_eq!(id("legendary:bloodrage").index(), 62);
         let mut skills = Vec::new();
         for id in JewelryId::ALL.into_iter().skip(39) {
             let def = id.spell_amulet().unwrap();

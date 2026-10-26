@@ -1,7 +1,7 @@
 //! Native resource construction: this module does not read a file or encode a GLB.
 use anyhow::{anyhow, ensure, Context, Result};
 use benilla_formats::ModelBlend;
-use glam::{Affine3A, Vec4};
+use glam::{Affine3A, Vec3, Vec4};
 use myth::resources::material::MaterialSettings;
 use myth::{
     animation::{
@@ -152,6 +152,11 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
     let mut images = HashMap::new();
     let mut textures = HashMap::new();
     for (batch, m) in model.meshes.iter().enumerate() {
+        let billboard = m.billboard.as_ref().filter(|_| !model.bones.is_empty());
+        ensure!(
+            !m.welded_billboard,
+            "non-separable billboard skin needs a palette adapter"
+        );
         ensure!(
             !m.positions.is_empty() && m.indices.iter().all(|&i| (i as usize) < m.positions.len()),
             "invalid native mesh indices"
@@ -276,9 +281,21 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
         let material = assets.materials.add(material);
         resources.materials.push(material);
         let mut geometry = Geometry::new();
+        let centered: Vec<[f32; 3]>;
+        let positions = if let Some(card) = billboard {
+            let pivot = Vec3::new(-card.pivot[1], card.pivot[2], -card.pivot[0]);
+            centered = m
+                .positions
+                .iter()
+                .map(|position| (Vec3::from(*position) - pivot).to_array())
+                .collect();
+            &centered
+        } else {
+            &m.positions
+        };
         geometry.set_attribute(
             "position",
-            Attribute::new_planar(&m.positions, wgpu::VertexFormat::Float32x3),
+            Attribute::new_planar(positions, wgpu::VertexFormat::Float32x3),
         );
         geometry.set_attribute(
             "uv",
@@ -299,7 +316,7 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
                 Attribute::new_planar(&m.vertex_colors, wgpu::VertexFormat::Float32x4),
             );
         }
-        if !model.bones.is_empty() {
+        if !model.bones.is_empty() && billboard.is_none() {
             ensure!(
                 m.joints.len() == m.positions.len() && m.weights.len() == m.positions.len(),
                 "incomplete native skin streams"
@@ -318,9 +335,18 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
         let mut mesh = Mesh::new(geometry, material);
         mesh.name = format!("native_batch_{batch}");
         let mut node = PrefabNode::new();
-        node.name = Some(format!("skinned_mesh_{batch}"));
+        node.name = Some(if let Some(card) = billboard {
+            format!("wow_billboard_{:?}_{}_{batch}", card.kind, card.bone)
+        } else {
+            format!("skinned_mesh_{batch}")
+        });
         node.mesh = Some(mesh);
-        node.skin_index = (!model.bones.is_empty()).then_some(0);
+        node.skin_index = (!model.bones.is_empty() && billboard.is_none()).then_some(0);
+        if let Some(card) = billboard {
+            // The converter's vertices are already Myth-space model coordinates;
+            // a rigid card's geometry is centered on its authored source pivot.
+            node.transform.position = Vec3::new(-card.pivot[1], card.pivot[2], -card.pivot[0]);
+        }
         node.is_split_primitive = true;
         let index = prefab.nodes.len();
         prefab.nodes[0].children_indices.push(index);

@@ -185,15 +185,27 @@ impl WowSource {
     /// Intended for the client's single background appearance worker. The shared
     /// lock serializes MPQ decoding; at most eight completed looks stay resident.
     pub fn mage_appearance(&self, request: MageAppearanceRequest) -> Result<NativeAppearance> {
+        self.character_appearance(8, request)
+    }
+    pub fn character_appearance(
+        &self,
+        class_id: u8,
+        request: MageAppearanceRequest,
+    ) -> Result<NativeAppearance> {
+        anyhow::ensure!(
+            matches!(class_id, 1 | 8),
+            "Unsupported character class {class_id}"
+        );
         let mut digest = Sha256::new();
-        digest.update(b"myth-mage-appearance-v2-hood8415");
+        digest.update(b"myth-character-appearance-v3-class-starter");
+        digest.update([class_id]);
         digest.update(self.fingerprint.as_bytes());
         for id in request.display_ids {
             digest.update(id.to_le_bytes());
         }
         digest.update([u8::from(request.weapon_sheathed)]);
         digest.update([u8::from(request.show_helmet)]);
-        let key = format!("mage-{:x}", digest.finalize());
+        let key = format!("character-{class_id}-{:x}", digest.finalize());
         let mut state = self
             .state
             .lock()
@@ -203,7 +215,8 @@ impl WowSource {
             state.appearances.push_back(result.clone());
             return Ok(result);
         }
-        let mut decoded = wow_import::decode_mage_appearance(&mut state.chain, request)?;
+        let mut decoded =
+            wow_import::decode_character_appearance(&mut state.chain, class_id, request)?;
         decoded.metadata["source_snapshot"] = json!(self.fingerprint);
         decoded.metadata["wardrobe_cache_key"] = json!(key);
         decoded.metadata["asset_key"] = json!(key);
@@ -223,6 +236,45 @@ impl WowSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires installed MPQ files (MYTH_WOW_DATA)"]
+    fn class_is_part_of_native_identity_and_warrior_starter_is_not_mage_art() {
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+        let source = WowSource::open(Path::new(&data)).unwrap();
+        let request = MageAppearanceRequest {
+            display_ids: [0; 9],
+            weapon_sheathed: false,
+            show_helmet: true,
+        };
+        let mage = source.character_appearance(8, request).unwrap();
+        let warrior = source.character_appearance(1, request).unwrap();
+        assert_ne!(mage.key, warrior.key);
+        assert_eq!(mage.model["appearance"]["class"], json!(8));
+        assert_eq!(warrior.model["appearance"]["class"], json!(1));
+        assert_eq!(
+            warrior.model["appearance"]["display_ids"],
+            json!(request.display_ids)
+        );
+        assert_eq!(
+            warrior.model["appearance"]["effective_display_ids"][8],
+            json!(563)
+        );
+        let body_sources = warrior.model["appearance"]["body_texture_sources"].to_string();
+        assert!(body_sources.contains("Leather_A_05Yellow"));
+        assert!(!body_sources.contains("Robe_A_01Indigo"));
+        let attachments = warrior.model["appearance"]["attachments"]
+            .as_array()
+            .unwrap();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0]["display_id"], json!(563));
+        assert_eq!(attachments[0]["attachment"], json!(1));
+        let cached = source.character_appearance(1, request).unwrap();
+        assert!(Arc::ptr_eq(&warrior.decoded, &cached.decoded));
+        let mage_wrapper = source.mage_appearance(request).unwrap();
+        assert!(Arc::ptr_eq(&mage.decoded, &mage_wrapper.decoded));
+        assert!(source.character_appearance(9, request).is_err());
+    }
 
     #[test]
     #[ignore = "requires installed MPQ files (MYTH_WOW_DATA)"]

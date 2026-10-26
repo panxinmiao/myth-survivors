@@ -1,0 +1,16 @@
+{
+  "source_sha256": "0258b8a43d9ba3170b15e5fc07a646a606eb2972a5dd6aa0e6349a07ec390e2c",
+  "source_catalog_raw_offset": "0x728f50d",
+  "locale": "zh-CN",
+  "extractor": "scripts/extract_warrior_ui_locale.py",
+  "key_count": 28,
+  "output_sha256": "da4459e627c61f4e963d274ea282fdf2b99caf284f8a9914d22c3075d14836e2",
+  "numeric_values": "Supplied by authoritative SkillSnapshot, not stored in these templates.",
+  "runtime_contract": {
+    "execute": "2x below 30 percent HP; boss/elite/awake guardian priority, then low-HP target priority",
+    "rend": "Uses effective periodic_ticks and duration, including duration bonuses and DoT haste",
+    "battle_shout": "Uses effective status_amount including equipment buff strength",
+    "demoralizing_shout": "Uses effective status_duration including talents",
+    "bloodrage": "Source 145965364..3d2: 2 per primary hit; rate 100/effective cooldown, max rage 100"
+  }
+}

@@ -1,11 +1,22 @@
 //! Original Mage talent definitions, three per-class loadouts and permanent XP.
 //! Tables and rule addresses: artifacts/progression-restoration/talents-original.json.
-use crate::{EquipmentBonuses, SkillId};
+use crate::{ClassId, EquipmentBonuses, SkillId};
+#[path = "warrior_talents_data.rs"]
+mod warrior_data;
+pub use warrior_data::WARRIOR_TALENTS;
+#[path = "warrior_talents.rs"]
+mod warrior_runtime;
+pub fn talents_for_class(class: ClassId) -> &'static [TalentDefinition] {
+    match class {
+        ClassId::Mage => &MAGE_TALENTS,
+        ClassId::Warrior => &WARRIOR_TALENTS,
+    }
+}
 
 #[path = "talents_data.rs"]
 mod data;
 pub use data::MAGE_TALENTS;
-pub const TALENT_COUNT: usize = 39;
+pub const TALENT_COUNT: usize = 40;
 pub const MAX_TALENT_POINTS: u32 = 51;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +52,7 @@ impl TalentDefinition {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TalentProfileSnapshot {
+    pub class_id: ClassId,
     pub total_xp: u32,
     pub active_loadout: u8,
     pub loadouts: [[u8; TALENT_COUNT]; 3],
@@ -48,9 +60,18 @@ pub struct TalentProfileSnapshot {
 impl Default for TalentProfileSnapshot {
     fn default() -> Self {
         Self {
+            class_id: ClassId::Mage,
             total_xp: 0,
             active_loadout: 0,
             loadouts: [[0; TALENT_COUNT]; 3],
+        }
+    }
+}
+impl TalentProfileSnapshot {
+    pub fn for_class(class_id: ClassId) -> Self {
+        Self {
+            class_id,
+            ..Self::default()
         }
     }
 }
@@ -74,7 +95,7 @@ impl TalentProfile {
         }
         let earned = talent_progress(profile.total_xp).0;
         for ranks in &profile.loadouts {
-            validate(ranks, earned)?;
+            validate(ranks, earned, profile.class_id)?;
         }
         Ok(Self { profile })
     }
@@ -91,7 +112,7 @@ impl TalentProfile {
         self.ranks().iter().map(|&v| u32::from(v)).sum()
     }
     pub fn tree_points(&self, tree: usize) -> u32 {
-        MAGE_TALENTS
+        talents_for_class(self.profile.class_id)
             .iter()
             .filter(|n| n.tree == tree)
             .map(|n| u32::from(self.ranks()[n.index]))
@@ -101,14 +122,16 @@ impl TalentProfile {
         self.earned_points().saturating_sub(self.spent_points())
     }
     pub fn can_learn(&self, index: usize) -> Result<(), TalentError> {
-        let node = MAGE_TALENTS.get(index).ok_or(TalentError::InvalidIndex)?;
+        let node = talents_for_class(self.profile.class_id)
+            .get(index)
+            .ok_or(TalentError::InvalidIndex)?;
         if self.available_points() == 0 {
             return Err(TalentError::InsufficientPoints);
         }
         if self.ranks()[index] >= node.max_rank {
             return Err(TalentError::InvalidRank);
         }
-        if !requirements_met(self.ranks(), node) {
+        if !requirements_met(self.ranks(), node, self.profile.class_id) {
             return Err(TalentError::Prerequisite);
         }
         Ok(())
@@ -128,7 +151,8 @@ impl TalentProfile {
         }
         let mut next = *self.ranks();
         next[index] -= 1;
-        validate(&next, self.earned_points()).map_err(|_| TalentError::DependentTalent)
+        validate(&next, self.earned_points(), self.profile.class_id)
+            .map_err(|_| TalentError::DependentTalent)
     }
     pub fn unlearn(&mut self, index: usize) -> Result<(), TalentError> {
         self.can_unlearn(index)?;
@@ -153,6 +177,9 @@ impl TalentProfile {
         settlement
     }
     pub fn bonuses(&self) -> TalentBonuses {
+        if self.profile.class_id == ClassId::Warrior {
+            return self.warrior_bonuses();
+        }
         let rank = |i| f32::from(self.ranks()[i]);
         let mut out = TalentBonuses::default();
         out.stats.damage = rank(9) * 0.02 + rank(28) * 0.02;
@@ -166,7 +193,7 @@ impl TalentProfile {
         out.stats.double_cast = rank(11) * 0.025 + rank(12) * 0.2;
         out.stats.crit_damage = rank(19) * 0.08 + rank(29) * 0.06;
         out.controlled_damage = rank(32) * 0.05;
-        for id in SkillId::ALL {
+        for id in SkillId::MAGE {
             let i = id.index();
             out.damage[i] = if is_arcane(id) {
                 rank(0) * 0.05
@@ -221,8 +248,9 @@ impl TalentProfile {
     }
 }
 
-fn requirements_met(ranks: &[u8; TALENT_COUNT], node: &TalentDefinition) -> bool {
-    let lower: u32 = MAGE_TALENTS
+fn requirements_met(ranks: &[u8; TALENT_COUNT], node: &TalentDefinition, class: ClassId) -> bool {
+    let definitions = talents_for_class(class);
+    let lower: u32 = definitions
         .iter()
         .filter(|n| n.tree == node.tree && n.row < node.row)
         .map(|n| u32::from(ranks[n.index]))
@@ -230,17 +258,21 @@ fn requirements_met(ranks: &[u8; TALENT_COUNT], node: &TalentDefinition) -> bool
     lower >= u32::from(node.row) * 5
         && node
             .prerequisite
-            .is_none_or(|i| ranks[i] == MAGE_TALENTS[i].max_rank)
+            .is_none_or(|i| ranks[i] == definitions[i].max_rank)
 }
-fn validate(ranks: &[u8; TALENT_COUNT], earned: u32) -> Result<(), TalentError> {
+fn validate(ranks: &[u8; TALENT_COUNT], earned: u32, class: ClassId) -> Result<(), TalentError> {
     if ranks.iter().map(|&v| u32::from(v)).sum::<u32>() > earned {
         return Err(TalentError::InsufficientPoints);
     }
-    for node in MAGE_TALENTS {
+    let definitions = talents_for_class(class);
+    if ranks[definitions.len()..].iter().any(|rank| *rank != 0) {
+        return Err(TalentError::InvalidIndex);
+    }
+    for node in definitions {
         if ranks[node.index] > node.max_rank {
             return Err(TalentError::InvalidRank);
         }
-        if ranks[node.index] > 0 && !requirements_met(ranks, &node) {
+        if ranks[node.index] > 0 && !requirements_met(ranks, node, class) {
             return Err(TalentError::Prerequisite);
         }
     }
@@ -277,9 +309,11 @@ pub fn is_arcane(id: SkillId) -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TalentBonuses {
     pub stats: EquipmentBonuses,
-    pub damage: [f32; 13],
-    pub cooldown_reduction: [f32; 13],
-    pub area: [f32; 13],
+    pub damage: [f32; SkillId::ALL.len()],
+    pub cooldown_reduction: [f32; SkillId::ALL.len()],
+    pub area: [f32; SkillId::ALL.len()],
+    pub duration: [f32; SkillId::ALL.len()],
+    pub max_hp_damage: [f32; SkillId::ALL.len()],
     pub controlled_damage: f32,
     pub extra_arcane_missiles: u32,
     pub arcane_bounce: bool,

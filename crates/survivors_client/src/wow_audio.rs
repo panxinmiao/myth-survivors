@@ -117,6 +117,39 @@ struct ChoiceAck {
 /// device or music transport: installing a map must not restart the login song.
 pub(crate) struct PreparedRegionAudio {
     footsteps: footsteps::Footsteps,
+    creatures: HashMap<u32, CreatureSounds>,
+    area_id: u32,
+    ambience: u32,
+}
+
+fn creature_bindings(
+    manifest: &Value,
+    voices: &bf::CreatureVoiceCatalog,
+) -> HashMap<u32, CreatureSounds> {
+    manifest["models"]
+        .as_object()
+        .into_iter()
+        .flat_map(|models| models.values())
+        .filter_map(|entry| {
+            let id = entry["original_enemy_id"]
+                .as_u64()
+                .or_else(|| entry["original_boss_id"].as_u64())?;
+            let voice = voices.for_display(entry["display_id"].as_u64()? as u32)?;
+            Some((
+                id as u32,
+                CreatureSounds {
+                    aggro: voice.aggro,
+                    death: voice.death,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn manifest_area(manifest: &Value) -> u32 {
+    // Old single-region validation fixtures did not carry AreaTable identity.
+    // Newly prepared packages always supply the source zone record's area_id.
+    manifest["region"]["area_id"].as_u64().unwrap_or(12) as u32
 }
 
 /// Host-side adapter. Construct once with the menu package; call sync exactly once
@@ -127,6 +160,7 @@ pub(crate) struct WowAudio {
     footsteps: footsteps::Footsteps,
     chain: Chain,
     kits: SoundKitCatalog,
+    areas: bf::AreaSoundCatalog,
     spells: HashMap<u32, SpellSounds>,
     creatures: HashMap<u32, CreatureSounds>,
     clips: HashMap<String, ClipId>,
@@ -145,6 +179,7 @@ pub(crate) struct WowAudio {
     choice_ack: Option<ChoiceAck>,
     choice_sound_pending: bool,
     ambience: u32,
+    area_id: u32,
     plays: BTreeMap<String, u64>,
     rejected: u64,
     stopped_on_reset: u64,
@@ -159,20 +194,54 @@ impl WowAudio {
             manifest["region"]["loaded"].as_bool() != Some(false),
             "cannot prepare map audio from an unloaded menu region"
         );
+        let mut chain = bf::open_chain(data)?;
+        let voices = bf::load_creature_voice_catalog(&mut chain)?;
+        let areas = bf::load_area_sound_catalog(&mut chain)?;
+        let area_id = manifest_area(manifest);
+        let ambience = areas
+            .resolve(area_id)
+            .and_then(|area| area.ambience)
+            .map_or(0, |row| row.kits[0]);
         Ok(PreparedRegionAudio {
             footsteps: footsteps::Footsteps::new(data, manifest)?,
+            creatures: creature_bindings(manifest, &voices),
+            area_id,
+            ambience,
         })
     }
 
     /// Preserve the existing device, bus settings, login stream and UI voices.
     /// Region installation itself is silent; the committed Menu -> Playing
     /// snapshot remains the sole trigger for the enter-world cue and music fade.
-    pub(crate) fn install_region(&mut self, prepared: PreparedRegionAudio) {
-        for kit in prepared.footsteps.kit_ids() {
+    pub(crate) fn install_region(&mut self, prepared: PreparedRegionAudio) -> PreparedRegionAudio {
+        // Shared transport survives; a previous map's owner IDs must not keep
+        // looping after switching regions. UI/music are owned by menu state.
+        self.engine.stop_bus(Bus::Sfx);
+        self.engine.stop_bus(Bus::Ambience);
+        self.stopped_on_reset += self.loops.len() as u64;
+        self.loops.clear();
+        self.channels
+            .retain(|channel| self.engine.is_playing(channel.voice));
+        self.visual_flights.clear();
+        self.seen_missiles.clear();
+        let mut kits: HashSet<_> = prepared
+            .creatures
+            .values()
+            .flat_map(|voice| [voice.aggro, voice.death])
+            .collect();
+        kits.insert(prepared.ambience);
+        kits.extend(prepared.footsteps.kit_ids());
+        for kit in kits.into_iter().filter(|kit| *kit != 0) {
             self.preload_kit(kit);
         }
-        self.footsteps = prepared.footsteps;
+        let previous = PreparedRegionAudio {
+            footsteps: std::mem::replace(&mut self.footsteps, prepared.footsteps),
+            creatures: std::mem::replace(&mut self.creatures, prepared.creatures),
+            area_id: std::mem::replace(&mut self.area_id, prepared.area_id),
+            ambience: std::mem::replace(&mut self.ambience, prepared.ambience),
+        };
         self.region_installs += 1;
+        previous
     }
 
     pub(crate) fn apply_settings(&mut self, settings: &crate::settings::AudioSettings) {
@@ -209,32 +278,11 @@ impl WowAudio {
                 );
             }
         }
-        let mut creatures = HashMap::new();
-        if let Some(models) = manifest["models"].as_object() {
-            for entry in models.values() {
-                let id = entry["original_enemy_id"]
-                    .as_u64()
-                    .or_else(|| entry["original_boss_id"].as_u64());
-                if let Some((id, voice)) = id.zip(
-                    entry["display_id"]
-                        .as_u64()
-                        .and_then(|display| voice_table.for_display(display as u32)),
-                ) {
-                    creatures.insert(
-                        id as u32,
-                        CreatureSounds {
-                            aggro: voice.aggro,
-                            death: voice.death,
-                        },
-                    );
-                }
-            }
-        }
-        // Current sole playable region is Elwynn Forest, AreaTable row 12.
-        // This uses the shipped day ambience row; dynamic subzone/day-night
-        // selection is explicitly deferred until the host exposes those inputs.
+        let creatures = creature_bindings(manifest, &voice_table);
+        let area_id = manifest_area(manifest);
+        // Source area inheritance, matching the currently fixed daytime scene.
         let ambience = zones
-            .resolve(12)
+            .resolve(area_id)
             .and_then(|z| z.ambience)
             .map_or(0, |a| a.kits[0]);
         let engine = if audible {
@@ -248,6 +296,7 @@ impl WowAudio {
             footsteps: footsteps::Footsteps::new(data, manifest)?,
             chain,
             kits,
+            areas: zones,
             spells,
             creatures,
             clips: HashMap::new(),
@@ -266,6 +315,7 @@ impl WowAudio {
             choice_ack: None,
             choice_sound_pending: false,
             ambience,
+            area_id,
             plays: BTreeMap::new(),
             rejected: 0,
             stopped_on_reset: 0,
@@ -695,6 +745,23 @@ impl WowAudio {
             snapshot.hero.ground_y,
             snapshot.hero.position.z,
         ]);
+        if let Some(area) = area {
+            let ambience = self
+                .areas
+                .resolve(area)
+                .and_then(|zone| zone.ambience)
+                .map_or(0, |row| row.kits[0]);
+            self.area_id = area;
+            if ambience != self.ambience {
+                if let Some(voice) = self.loops.remove(&LoopKey::Ambience) {
+                    self.engine.stop_voice(voice.voice);
+                }
+                self.ambience = ambience;
+                if ambience != 0 {
+                    self.preload_kit(ambience);
+                }
+            }
+        }
         // The scene currently renders fixed daylight; do not claim that wall
         // clock or run elapsed time is an authored in-game day/night clock.
         self.music.update(
@@ -793,7 +860,7 @@ impl WowAudio {
                 f32::INFINITY,
                 None,
             );
-            if snapshot.hero.shield > 0. {
+            if snapshot.class_id == survivors_core::ClassId::Mage && snapshot.hero.shield > 0. {
                 desired.insert(LoopKey::Barrier);
                 self.start_loop(
                     LoopKey::Barrier,
@@ -1038,7 +1105,8 @@ impl WowAudio {
             "loaded_clips":self.clips.len(),"failed_files":self.failures,"active_loops":self.loops.len(),
             "music":self.music.evidence(),"footsteps":self.footsteps.evidence(),"region_installs":self.region_installs,
             "active_visual_flights":self.visual_flights.len(),
-            "spell_stage_kits":bindings,"decoded_resources":clips,"ambience_kit":self.ambience,
+            "spell_stage_kits":bindings,"decoded_resources":clips,"ambience_kit":self.ambience,"area_id":self.area_id,
+            "creature_voice_ids":self.creatures.keys().copied().collect::<std::collections::BTreeSet<_>>(),
             "queued_by_kit":self.plays,"rejected_by_adapter":self.rejected,"stopped_loops_on_reset":self.stopped_on_reset,
             "source":"SoundEntries + Spell.dbc/SpellVisualKit + CreatureSoundData + AreaTable + M2 $FSD",
             "concurrency":{"no_duplicates":"all live file channels, ASCII case/slash folded", "same_kit_cap":null,
@@ -1797,6 +1865,69 @@ fn write_wav(path: &Path, frames: &[[f32; 2]]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires original local MPQs; validates two-map creature/ambience replacement without restarting transport"]
+    fn installed_region_switch_replaces_creatures_and_ambience() {
+        use myth_wow_assets::region::{region_source_metadata_for, RegionIdentity};
+        let data = std::env::var_os("MYTH_WOW_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"Data"));
+        let source = myth_wow_assets::WowSource::open(&data).unwrap();
+        let mage = source.actor("mage").unwrap();
+        let make_manifest = |identity: RegionIdentity, roster: &[(&str, u32, u32, f32)]| {
+            let mut models = serde_json::Map::new();
+            models.insert("mage".into(), mage.metadata.clone());
+            for &(name, id, display, _) in roster {
+                models.insert(
+                    name.into(),
+                    json!({"original_enemy_id":id,"display_id":display}),
+                );
+            }
+            json!({"models":models,"region":region_source_metadata_for(identity,512.).unwrap()})
+        };
+        let elwynn = make_manifest(
+            RegionIdentity::Elwynn,
+            &[("enemy_600", 600, 26, 0.9), ("enemy_601", 601, 165, 0.7)],
+        );
+        let duskwood = make_manifest(
+            RegionIdentity::Duskwood,
+            &[("enemy_700", 700, 158, 1.0), ("enemy_709", 709, 523, 1.2)],
+        );
+        let mut menu = elwynn.clone();
+        menu["region"]["loaded"] = json!(false);
+        let mut audio = WowAudio::new(&data, &menu, false).unwrap();
+        let engine_before = format!("{:?}", audio.engine.status());
+        let music_before = audio.music.evidence();
+        let original_ambience = audio.ambience;
+        let prepared = WowAudio::prepare_region(&data, &duskwood).unwrap();
+        assert_eq!(prepared.area_id, 10);
+        assert!(!prepared.creatures.is_empty());
+        assert!(prepared.creatures.keys().all(|id| (700..712).contains(id)));
+        let duskwood_ambience = prepared.ambience;
+        assert_ne!(
+            original_ambience, duskwood_ambience,
+            "actual source area ambience must differ"
+        );
+        audio.install_region(prepared);
+        assert_eq!(audio.area_id, 10);
+        assert_eq!(audio.ambience, duskwood_ambience);
+        assert!(audio.creatures.keys().all(|id| (700..712).contains(id)));
+        assert!(audio.loops.is_empty() && audio.visual_flights.is_empty());
+        assert_eq!(audio.music.evidence(), music_before);
+        assert_eq!(format!("{:?}", audio.engine.status()), engine_before);
+        let duskwood_report = audio.evidence();
+        audio.install_region(WowAudio::prepare_region(&data, &elwynn).unwrap());
+        assert_eq!(audio.area_id, 12);
+        assert_eq!(audio.ambience, original_ambience);
+        assert!(audio.creatures.keys().all(|id| (600..612).contains(id)));
+        assert_eq!(audio.region_installs, 2);
+        if let Some(path) = std::env::var_os("MYTH_REGION_EVIDENCE") {
+            let path = std::path::PathBuf::from(path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("audio-regions.json"),serde_json::to_vec_pretty(&json!({"duskwood":duskwood_report,"return_elwynn":audio.evidence(),"qualification":"Silent engine + actual MPQ DBC/clip decoding; no claim a human heard audio"})).unwrap()).unwrap();
+        }
+    }
 
     /// A menu package has unloaded ADTs. Preparing/installing its map
     /// must not start gameplay audio, replace the mixer or restart login music.

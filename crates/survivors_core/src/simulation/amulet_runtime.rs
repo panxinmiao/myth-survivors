@@ -19,6 +19,8 @@ pub(super) struct AmuletRuntime {
     secondary: bool,
     shield_absorbed: f32,
     shield_peak: f32,
+    reset_ready: u64,
+    first_hit_shields: Vec<(u64, EntityId)>,
 }
 impl AmuletRuntime {
     pub(super) fn fingerprint(&self) -> u64 {
@@ -28,6 +30,12 @@ impl AmuletRuntime {
             h = h.wrapping_mul(0x100000001b3);
         };
         add(self.cheat_death_ready);
+        add(self.reset_ready);
+        for &(tick, target) in &self.first_hit_shields {
+            add(tick);
+            add(target);
+        }
+        add(u64::MAX - 1);
         add(self.secondary as u64);
         add(self.shield_absorbed.to_bits() as u64);
         add(self.shield_peak.to_bits() as u64);
@@ -51,6 +59,27 @@ impl AmuletRuntime {
 }
 
 impl Simulation {
+    // The source event carries a first-hit-of-this-cast flag. Keep a marker for
+    // each immediate cast, including echoes in the same tick, not one per tick.
+    pub(super) fn amulet_first_hit(&mut self, skill: SkillId, target: EntityId) {
+        self.amulet_runtime
+            .first_hit_shields
+            .retain(|(tick, _)| *tick == self.ticks);
+        if self
+            .equipment
+            .amulet()
+            .and_then(|i| i.id.spell_amulet())
+            .is_some_and(|d| {
+                d.skill == skill
+                    && d.procs()
+                        .any(|p| matches!(p, SpellAmuletProc::FirstHitShield { .. }))
+            })
+        {
+            self.amulet_runtime
+                .first_hit_shields
+                .push((self.ticks, target));
+        }
+    }
     fn amulet_power(&self, proc: AmuletProc) -> Option<(JewelryId, f32)> {
         let item = self.equipment.amulet()?;
         (item.id.amulet()?.proc == proc).then(|| (item.id, amulet_rank_scale(item.id, item.rank)))
@@ -152,6 +181,31 @@ impl Simulation {
 
     /// Called after removing the dead entity. Effect11 explodes for maxHP*15%, 6 yards, <=4/s.
     pub(super) fn amulet_enemy_died(&mut self, dead: &Enemy) {
+        if !self.amulet_runtime.secondary && self.warrior_has_rend(dead.id) {
+            if let Some(item) = self.equipment.amulet() {
+                if let Some(SpellAmuletProc::BleedDeathExplosion {
+                    fraction,
+                    radius,
+                    spell_id,
+                    cap,
+                }) = item.id.spell_amulet().map(|d| d.proc)
+                {
+                    self.amulet_runtime
+                        .explosions
+                        .retain(|t| self.ticks.saturating_sub(*t) < 60);
+                    if self.amulet_runtime.explosions.len() < cap as usize {
+                        self.amulet_runtime.explosions.push(self.ticks);
+                        self.amulet_burst(
+                            item.id,
+                            dead.position,
+                            radius,
+                            dead.max_hp * fraction * amulet_rank_scale(item.id, item.rank),
+                            spell_id,
+                        );
+                    }
+                }
+            }
+        }
         if self.amulet_runtime.secondary || self.talent_proc_active() {
             return;
         }
@@ -197,6 +251,7 @@ impl Simulation {
     }
 
     fn amulet_damage(&mut self, item: JewelryId, target: EntityId, damage: f32, spell_id: u32) {
+        let damage = self.ward_adjusted_damage(target, damage);
         let Some(index) = self.enemies.iter().position(|e| e.id == target) else {
             return;
         };
@@ -224,6 +279,7 @@ impl Simulation {
             return;
         };
         let (damage, critical) = self.roll_damage(damage);
+        let damage = self.ward_adjusted_damage(target, damage);
         let position = self.enemies[index].position;
         self.enemies[index].hp = (self.enemies[index].hp - damage).max(0.0);
         self.damage_done += f64::from(damage);
@@ -279,7 +335,65 @@ impl Simulation {
             return;
         };
         let scale = amulet_rank_scale(item.id, item.rank);
-        match def.proc {
+        for proc in def.procs() {
+            self.spell_amulet_proc(proc, item, scale, hit, position, max_hp, killed);
+        }
+    }
+    // Keep the source effect, scaling and hit-event payload explicit at this
+    // dispatch boundary so composite records remain auditable independently.
+    #[allow(clippy::too_many_arguments)]
+    fn spell_amulet_proc(
+        &mut self,
+        proc: SpellAmuletProc,
+        item: EquippedJewelry,
+        scale: f32,
+        hit: Hit,
+        position: Vec2,
+        max_hp: f32,
+        killed: bool,
+    ) {
+        match proc {
+            SpellAmuletProc::KillReset { interval }
+                if killed && self.ticks >= self.amulet_runtime.reset_ready =>
+            {
+                self.cooldowns[hit.skill.index()] = 0.;
+                self.amulet_runtime.reset_ready = self.ticks + seconds_to_ticks(interval);
+            }
+            SpellAmuletProc::Splash { fraction, radius } => {
+                let targets: Vec<_> = self
+                    .enemies
+                    .iter()
+                    .filter(|e| e.id != hit.target && e.position.distance(position) < radius)
+                    .map(|e| e.id)
+                    .collect();
+                for id in targets {
+                    self.amulet_damage(
+                        item.id,
+                        id,
+                        hit.damage * fraction * scale,
+                        hit.skill.definition().spell_id,
+                    );
+                }
+            }
+            SpellAmuletProc::FirstHitShield { fraction, cap } => {
+                // Trigger1: 14594362a checks hit + first-hit flag (+0x20), not kill.
+                let Some(index) = self
+                    .amulet_runtime
+                    .first_hit_shields
+                    .iter()
+                    .position(|&(tick, target)| tick == self.ticks && target == hit.target)
+                else {
+                    return;
+                };
+                self.amulet_runtime.first_hit_shields.remove(index);
+                // Source145944790 skips a grant when current absorb already
+                // exceeds this effect's cap; it never truncates another shield.
+                let limit = self.max_hp() * cap * scale;
+                if self.hero_shield < limit {
+                    self.hero_shield =
+                        (self.hero_shield + self.max_hp() * fraction * scale).min(limit);
+                }
+            }
             SpellAmuletProc::Chain { targets, fraction } => {
                 let mut nearby: Vec<_> = self
                     .enemies

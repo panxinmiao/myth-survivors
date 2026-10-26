@@ -11,6 +11,7 @@ mod mage;
 mod racial_runtime;
 mod rune_runtime;
 mod talents_runtime;
+mod warrior;
 use equipment_runtime::LootState;
 
 const HERO_RADIUS: f32 = 0.5;
@@ -37,6 +38,7 @@ impl Rng {
 
 #[derive(Clone, Debug)]
 struct Enemy {
+    summoned_by: Option<EntityId>,
     id: EntityId,
     position: Vec2,
     hp: f32,
@@ -110,6 +112,7 @@ struct Hit {
 pub struct Simulation {
     seed: u64,
     config: Config,
+    warrior: warrior::WarriorRuntime,
     phase: Phase,
     run_id: u64,
     rng: Rng,
@@ -186,7 +189,7 @@ impl Simulation {
             config.start_position = Vec2::ZERO;
         }
         config.victory_seconds = finite(config.victory_seconds, 960.0).max(FIXED_DT);
-        let mut seen = [false; 5];
+        let mut seen = [false; 10];
         config.bosses.retain(|boss| {
             let unique = !seen[boss.id.index()];
             seen[boss.id.index()] = true;
@@ -249,13 +252,17 @@ impl Simulation {
                 final_boss: boss.final_boss,
             })
             .collect();
+        let class_id = config.class_id;
         let mut simulation = Self {
             seed,
             hp: config.hero_hp,
             hero_shield: 0.0,
             equipment: EquipmentState::default(),
             gear: GearProfile::default(),
-            talents: TalentProfile::default(),
+            talents: TalentProfile::from_snapshot(TalentProfileSnapshot::for_class(
+                config.class_id,
+            ))
+            .expect("empty class talents"),
             talent_runtime: Default::default(),
             racial: Default::default(),
             runes: Default::default(),
@@ -263,6 +270,7 @@ impl Simulation {
             amulet_runtime: Default::default(),
             boss_horde: Default::default(),
             guardians: Default::default(),
+            warrior: Default::default(),
             config,
             phase: Phase::Menu,
             run_id: 0,
@@ -285,9 +293,9 @@ impl Simulation {
             offer: None,
             rerolls_remaining: REROLLS_PER_RUN,
             pending_levels: 0,
-            skill_levels: initial_skill_levels(),
+            skill_levels: initial_skill_levels(class_id),
             cooldowns: [0.15; SkillId::ALL.len()],
-            skill_order: vec![SkillId::Fireball],
+            skill_order: vec![class_id.initial_skill()],
             skill_rarities: [UpgradeRarity::Common; SkillId::ALL.len()],
             skill_damage_bonus: [0.0; SkillId::ALL.len()],
             skill_damage_traits: [0; SkillId::ALL.len()],
@@ -602,9 +610,10 @@ impl Simulation {
         self.offer = None;
         self.rerolls_remaining = REROLLS_PER_RUN;
         self.pending_levels = 0;
-        self.skill_levels = initial_skill_levels();
+        self.skill_levels = initial_skill_levels(self.config.class_id);
+        self.warrior = Default::default();
         self.cooldowns = [0.15; SkillId::ALL.len()];
-        self.skill_order = vec![SkillId::Fireball];
+        self.skill_order = vec![self.config.class_id.initial_skill()];
         self.skill_rarities = [UpgradeRarity::Common; SkillId::ALL.len()];
         self.skill_damage_bonus = [0.0; SkillId::ALL.len()];
         self.skill_damage_traits = [0; SkillId::ALL.len()];
@@ -693,6 +702,14 @@ impl Simulation {
         if self.phase != Phase::Menu {
             return Err(CommandError::WrongPhase);
         }
+        if snapshot
+            .owned
+            .iter()
+            .chain(snapshot.equipped.iter().flatten())
+            .any(|id| id.class_id() != self.config.class_id)
+        {
+            return Err(CommandError::InvalidChoice);
+        }
         let profile =
             GearProfile::from_snapshot(snapshot).map_err(|_| CommandError::InvalidChoice)?;
         self.gear = profile;
@@ -705,8 +722,10 @@ impl Simulation {
             .bonuses()
             .combined(self.gear.bonuses().stats)
             .combined(self.talents.bonuses().stats);
-        base.combined(self.racial_bonuses(base.buff_strength))
-            .combined(self.rune_bonuses())
+        let base = base
+            .combined(self.racial_bonuses(base.buff_strength))
+            .combined(self.rune_bonuses());
+        self.warrior_bonuses(base)
     }
     fn max_hp(&self) -> f32 {
         (self.config.hero_hp
@@ -738,8 +757,17 @@ impl Simulation {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            class_id: self.config.class_id,
+            region_id: self.config.region_id,
             phase: self.phase,
             hero: HeroSnapshot {
+                power: if self.config.class_id == ClassId::Warrior {
+                    self.warrior.rage
+                } else {
+                    100.
+                },
+                max_power: 100.,
+                battle_shout_remaining: self.warrior_buff_remaining(),
                 position: self.position,
                 ground_y: self.ground_y,
                 jump: self.jump,
@@ -882,6 +910,7 @@ impl Simulation {
         self.cast_skills(&mut hits);
         self.tick_areas(&mut hits);
         self.tick_projectiles(&mut hits);
+        self.tick_warrior(&mut hits);
         for hit in hits {
             self.apply_hit(hit);
         }
@@ -1132,11 +1161,12 @@ impl Simulation {
         // Time continues past the final spawn until its boss is defeated.
         let minute = self.elapsed() / 60.0;
         let density = self.config.enemy_density / 100.0;
-        let boss_factor = if self
-            .enemies
-            .iter()
-            .any(|enemy| enemy.boss_id == Some(BossId::EdwinVanCleef))
-        {
+        let boss_factor = if self.enemies.iter().any(|enemy| {
+            self.config
+                .bosses
+                .iter()
+                .any(|b| b.final_boss && Some(b.id) == enemy.boss_id)
+        }) {
             0.30
         } else if self.enemies.iter().any(|enemy| enemy.boss) {
             0.45
@@ -1281,6 +1311,7 @@ impl Simulation {
         let damage_curve = 1.0 + 0.07 * minute + 0.015 * minute.powi(2) + 0.0002 * minute.powi(3);
         let damage = spec.damage * if spec.elite { 1.0 } else { 1.25 } * damage_curve * zone.sqrt();
         self.enemies.push(Enemy {
+            summoned_by: None,
             id,
             position,
             hp,
@@ -1312,6 +1343,7 @@ impl Simulation {
         let zone = self.config.zone_multiplier * self.config.run_multiplier;
         let hp = spec.hp * 5.75 * zone;
         self.enemies.push(Enemy {
+            summoned_by: None,
             id,
             position,
             hp,
@@ -1582,7 +1614,8 @@ impl Simulation {
     }
 
     fn apply_hit(&mut self, hit: Hit) {
-        let hit = self.talent_adjust_hit(hit);
+        let mut hit = self.warrior_adjust_hit(self.talent_adjust_hit(hit));
+        hit.damage = self.ward_adjusted_damage(hit.target, hit.damage);
         let Some(i) = self.enemies.iter().position(|e| e.id == hit.target) else {
             return;
         };
@@ -1617,6 +1650,7 @@ impl Simulation {
         });
         self.resolve_enemy_death(i);
         self.talent_on_hit(hit, talent_position, talent_max_hp, talent_killed);
+        self.warrior_on_hit(hit, talent_position, talent_max_hp, talent_killed);
         self.amulet_after_hit(hit.target, talent_position, hit.damage, hit.critical);
         self.spell_amulet_after_hit(hit, talent_position, talent_max_hp, talent_killed);
         let life = self.bonuses().lifesteal;
@@ -1762,7 +1796,10 @@ impl Simulation {
         // Original client text specifies three class spells: an unknown spell
         // consumes a slot; an owned spell gains a rank. Selection weights remain
         // explicit slice balance until the original executable is characterized.
-        let mut pool: Vec<(SkillId, f32)> = SkillId::ALL
+        let mut pool: Vec<(SkillId, f32)> = self
+            .config
+            .class_id
+            .skills()
             .iter()
             .filter(|id| self.skill_levels[id.index()] < MAX_SKILL_LEVEL)
             .filter(|id| {
@@ -2123,6 +2160,9 @@ impl Simulation {
     /// cannot change deterministic replay. Includes RNG, pending work and current offers.
     pub fn state_hash(&self) -> u64 {
         let mut h = Fingerprint(0xcbf2_9ce4_8422_2325);
+        h.u64(self.config.class_id.raw() as u64);
+        h.u64(self.config.region_id.raw() as u64);
+        self.warrior.fingerprint(&mut h);
         for value in [
             self.config.arena_half_size,
             self.config.victory_seconds,
@@ -2299,6 +2339,7 @@ impl Simulation {
             h.u64(enemy.boss as u64);
             h.u64(enemy.boss_id.map_or(0, |id| u64::from(id.original_id())));
             h.u64(enemy.archetype_id as u64);
+            h.u64(enemy.summoned_by.unwrap_or(0));
             h.u64(enemy.elite as u64);
             h.u64(enemy.polymorph_until);
             h.u64(enemy.casting_until.unwrap_or(0));
@@ -2368,9 +2409,9 @@ impl Simulation {
     }
 }
 
-fn initial_skill_levels() -> [u32; SkillId::ALL.len()] {
+fn initial_skill_levels(class: ClassId) -> [u32; SkillId::ALL.len()] {
     let mut levels = [0; SkillId::ALL.len()];
-    levels[SkillId::Fireball.index()] = 1;
+    levels[class.initial_skill().index()] = 1;
     levels
 }
 fn base_target_counts() -> [u32; SkillId::ALL.len()] {
@@ -2435,7 +2476,7 @@ impl Fingerprint {
 fn kind_code(kind: UpgradeKind) -> u64 {
     match kind {
         UpgradeKind::Skill(id) => id.index() as u64,
-        UpgradeKind::Heal => 15,
+        UpgradeKind::Heal => 0xffff,
     }
 }
 

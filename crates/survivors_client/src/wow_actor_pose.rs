@@ -46,7 +46,15 @@ pub struct ActorPoseSource {
 
 impl ActorPoseSource {
     /// Reads the same M2 and selected file sequences recorded by the local exporter.
+    #[cfg(test)]
     pub fn load(data: &Path, manifest: &Value) -> Result<Arc<Self>> {
+        Self::load_for_class(data, manifest, survivors_core::ClassId::Mage)
+    }
+    pub fn load_for_class(
+        data: &Path,
+        manifest: &Value,
+        class: survivors_core::ClassId,
+    ) -> Result<Arc<Self>> {
         let model = &manifest["models"]["mage"];
         let source = model["source_m2"]
             .as_str()
@@ -81,6 +89,13 @@ impl ActorPoseSource {
                 .find(|clip| clip.seq_index == sequence)
                 .with_context(|| format!("source sequence {sequence} for {name} missing"))?;
             clips.insert(name.to_owned(), clip.clone());
+        }
+        if class == survivors_core::ClassId::Warrior {
+            let swing = clips
+                .get("melee")
+                .context("source two-handed swing missing")?
+                .clone();
+            clips.insert("cast".into(), swing);
         }
         ensure!(clips.contains_key("cast"), "source cast sequence missing");
         let upper_root = skeleton

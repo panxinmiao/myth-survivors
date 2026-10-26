@@ -1,4 +1,4 @@
-//! The real Elwynn starting region from the installed client encounter table. No client installation files are written.
+//! Real encounter regions from the pinned client zone table. No client installation files are written.
 //!
 //! Terrain/M2 decoding is reused from the community's pure Rust `benilla-formats`.
 //! MCLY/MCAL layers are composited in their original order (the terrain shader's
@@ -22,9 +22,85 @@ use benilla_formats::{
 use glam::{Mat3, Quat, Vec3};
 use serde_json::{json, Value};
 
+/// Stable source encounter identity, separate from class/loadout and GPU handles.
+/// Values below are literal SHA0258 zone rows, not estimated map locations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RegionIdentity {
+    #[default]
+    Elwynn,
+    Duskwood,
+}
+
+impl RegionIdentity {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Elwynn => "elwynn",
+            Self::Duskwood => "duskwood",
+        }
+    }
+    pub const fn center_wow(self) -> [f32; 3] {
+        match self {
+            Self::Elwynn => [-9396., -633., 68.],
+            Self::Duskwood => [-10540., 180., 30.3],
+        }
+    }
+    pub const fn map_id(self) -> u32 {
+        0
+    }
+    pub const fn map_directory(self) -> &'static str {
+        "Azeroth"
+    }
+    pub const fn area_id(self) -> u32 {
+        match self {
+            Self::Elwynn => 12,
+            Self::Duskwood => 10,
+        }
+    }
+    pub const fn heading(self) -> f32 {
+        match self {
+            Self::Elwynn => 1.6,
+            Self::Duskwood => 0.,
+        }
+    }
+    pub const fn battlefield_radius(self) -> f32 {
+        120.
+    }
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Elwynn => "Elwynn Forest — The Defias Uprising",
+            Self::Duskwood => "Duskwood — Night of the Nightbane",
+        }
+    }
+    pub const fn loading_texture(self) -> &'static str {
+        match self {
+            Self::Elwynn => r"Interface\Glues\LoadingScreens\LoadScreenEasternKingdom.blp",
+            Self::Duskwood => r"Interface\Glues\LoadingScreens\LoadScreenShadowfangKeep.blp",
+        }
+    }
+    fn source_record(self) -> &'static str {
+        match self {
+            Self::Elwynn => {
+                "Original SHA0258 EXE zone row0x6cbf908: spawn(-9396,-633,68), radius120"
+            }
+            Self::Duskwood => {
+                "Original SHA0258 EXE zone row0x6cbf9f8: spawn(-10540,180,30.3), radius120"
+            }
+        }
+    }
+    fn static_asset_key(self, category: &str, index: usize, stem: &str) -> String {
+        // Preserve existing Elwynn keys; second and future maps cannot alias them
+        // in a shared AssetServer publication cache, even for identical ordinals.
+        match self {
+            Self::Elwynn => format!("{category}/{index}-{stem}"),
+            _ => format!("{category}/{}/{index}-{stem}", self.key()),
+        }
+    }
+}
+
+#[cfg(test)]
 const CENTER_X: f32 = -9396.0;
+#[cfg(test)]
 const CENTER_Y: f32 = -633.0;
-const CENTER_Z: f32 = 68.0;
 const DEFAULT_RENDER_HALF: f32 = 512.0;
 const PLAY_HALF: f32 = 140.0;
 const CAMERA_HALF: f32 = 184.0;
@@ -62,6 +138,10 @@ pub struct NativeRegion {
 /// Source-space region identity for minimap/audio lookups that do not need any
 /// geometry. This is the same bounded tile list used by `decode_region`.
 pub fn region_source_metadata(render_half: f32) -> Result<Value> {
+    region_source_metadata_for(RegionIdentity::Elwynn, render_half)
+}
+
+pub fn region_source_metadata_for(identity: RegionIdentity, render_half: f32) -> Result<Value> {
     ensure!(
         render_half.is_finite()
             && (DEFAULT_RENDER_HALF..=768.).contains(&render_half)
@@ -69,14 +149,18 @@ pub fn region_source_metadata(render_half: f32) -> Result<Value> {
         "visual region half size must be an integer in 512..=768; gameplay stays 140"
     );
     let tile = |coordinate: f32| (32.0 - coordinate / TILE_SIZE).floor() as i32;
+    let center = identity.center_wow();
+    let map = identity.map_directory();
     let mut adts = Vec::new();
-    for tx in tile(CENTER_Y + render_half)..=tile(CENTER_Y - render_half) {
-        for ty in tile(CENTER_X + render_half)..=tile(CENTER_X - render_half) {
-            adts.push(format!(r"World\Maps\Azeroth\Azeroth_{tx}_{ty}.adt"));
+    for tx in tile(center[1] + render_half)..=tile(center[1] - render_half) {
+        for ty in tile(center[0] + render_half)..=tile(center[0] - render_half) {
+            adts.push(format!(r"World\Maps\{map}\{map}_{tx}_{ty}.adt"));
         }
     }
     Ok(
-        json!({"center_wow":[CENTER_X,CENTER_Y,CENTER_Z], "adts":adts,
+        json!({"region_id":identity.key(),"map_id":identity.map_id(),"area_id":identity.area_id(),
+        "map_directory":map,"loading_texture":identity.loading_texture(),"heading":identity.heading(),
+        "center_wow":center, "adts":adts,
         "half_size":PLAY_HALF, "render_half_size":render_half}),
     )
 }
@@ -94,6 +178,23 @@ pub fn decode_region_with_progress(
     render_half: f32,
     progress: &mut impl FnMut(RegionLoadProgress),
 ) -> Result<NativeRegion> {
+    decode_region_for_with_progress(chain, RegionIdentity::Elwynn, render_half, progress)
+}
+
+pub fn decode_region_for(
+    chain: &mut Chain,
+    identity: RegionIdentity,
+    render_half: f32,
+) -> Result<NativeRegion> {
+    decode_region_for_with_progress(chain, identity, render_half, &mut |_| {})
+}
+
+pub fn decode_region_for_with_progress(
+    chain: &mut Chain,
+    identity: RegionIdentity,
+    render_half: f32,
+    progress: &mut impl FnMut(RegionLoadProgress),
+) -> Result<NativeRegion> {
     let started = Instant::now();
     let mut stage = "prepare";
     let mut stage_started = started;
@@ -106,7 +207,7 @@ pub fn decode_region_with_progress(
         }
         progress(update);
     };
-    let mut region = decode_region_impl(chain, render_half, &mut report)?;
+    let mut region = decode_region_impl(chain, identity, render_half, &mut report)?;
     timings.insert(stage, stage_started.elapsed().as_secs_f64() * 1000.);
     timings.insert("total", started.elapsed().as_secs_f64() * 1000.);
     region.metadata["decode_timings_ms"] = json!(timings);
@@ -115,10 +216,14 @@ pub fn decode_region_with_progress(
 
 fn decode_region_impl(
     chain: &mut Chain,
+    identity: RegionIdentity,
     render_half: f32,
     progress: &mut impl FnMut(RegionLoadProgress),
 ) -> Result<NativeRegion> {
-    let source_metadata = region_source_metadata(render_half)?;
+    let source_metadata = region_source_metadata_for(identity, render_half)?;
+    let center = identity.center_wow();
+    let terrain_key = format!("terrain/{}", identity.key());
+    let surroundings_key = format!("{terrain_key}-surroundings");
     let bake_size = 4096;
     let grid_side = (PLAY_HALF * 2.) as usize + 1;
     let mut models = BTreeMap::new();
@@ -154,15 +259,18 @@ fn decode_region_impl(
     }
     // Height lookup uses the exact MCVT fan, with a small barycentric tolerance
     // solely for floating-point seams; holes remain holes.
-    let spawn_ground_wow =
-        height_at(&chunks, CENTER_X, CENTER_Y).context("Elwynn spawn has no ADT ground")?;
-    let center_z = CENTER_Z;
-    let center = [CENTER_X, CENTER_Y, center_z];
+    let spawn_ground_wow = height_at(&chunks, center[0], center[1])
+        .with_context(|| format!("{} spawn has no ADT ground", identity.key()))?;
+    let center_z = center[2];
     let selected: Vec<&ChunkMesh> = chunks
         .iter()
-        .filter(|c| chunk_overlaps(c, render_half))
+        .filter(|c| chunk_overlaps(c, center, render_half))
         .collect();
-    ensure!(!selected.is_empty(), "no Elwynn terrain chunks selected");
+    ensure!(
+        !selected.is_empty(),
+        "no {} terrain chunks selected",
+        identity.key()
+    );
 
     let mut vertices = Vec::<Vertex>::new();
     let mut indices = Vec::<u32>::new();
@@ -260,7 +368,7 @@ fn decode_region_impl(
         });
     }
     // Resolve names and source chunk descriptors once, outside 33.5 million pixels.
-    let prepared = PreparedTerrain::new(&selected, &textures)?;
+    let prepared = PreparedTerrain::new(&selected, &textures, center)?;
     let mut bake =
         |half: f32, stage: &'static str| bake_atlas(&prepared, bake_size, half, stage, progress);
     // Keep the existing 4096px detail around the player. The outer landscape
@@ -270,9 +378,9 @@ fn decode_region_impl(
     let (inner_vertices, inner_indices) =
         terrain_section(&vertices, [-PLAY_HALF, -PLAY_HALF, PLAY_HALF, PLAY_HALF]);
     models.insert(
-        "terrain/elwynn".into(),
+        terrain_key.clone(),
         Arc::new(terrain_model(
-            "Elwynn real ADT terrain",
+            &format!("{} real ADT terrain", identity.key()),
             &inner_vertices,
             &inner_indices,
             rgba,
@@ -295,9 +403,9 @@ fn decode_region_impl(
         outer_indices.extend(i.into_iter().map(|i| i + offset));
     }
     models.insert(
-        "terrain/elwynn-surroundings".into(),
+        surroundings_key.clone(),
         Arc::new(terrain_model(
-            "Elwynn surrounding ADT terrain",
+            &format!("{} surrounding ADT terrain", identity.key()),
             &outer_vertices,
             &outer_indices,
             outer_rgba,
@@ -308,6 +416,7 @@ fn decode_region_impl(
 
     let mut heights = Vec::<Option<f32>>::with_capacity(grid_side * grid_side);
     let mut missing_playable_samples = 0;
+    let mut missing_sample_positions = Vec::new();
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     progress(RegionLoadProgress {
@@ -319,13 +428,16 @@ fn decode_region_impl(
         for col in 0..grid_side {
             let x = col as f32 - PLAY_HALF;
             let z = row as f32 - PLAY_HALF;
-            let h = height_at(&chunks, CENTER_X - z, CENTER_Y - x).map(|h| h - center_z);
+            let h = height_at(&chunks, center[0] - z, center[1] - x).map(|h| h - center_z);
             if let Some(y) = h {
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
             }
             if x.abs() <= PLAY_HALF && z.abs() <= PLAY_HALF && h.is_none() {
-                missing_playable_samples += 1;
+                missing_sample_positions.push([x, z]);
+                if x * x + z * z <= (identity.battlefield_radius() + 10.).powi(2) {
+                    missing_playable_samples += 1;
+                }
             }
             heights.push(h);
         }
@@ -339,7 +451,7 @@ fn decode_region_impl(
     }
     ensure!(
         missing_playable_samples == 0,
-        "playable area contains {missing_playable_samples} missing terrain samples"
+        "{} playable area contains {missing_playable_samples} missing terrain samples: {missing_sample_positions:?}", identity.key()
     );
 
     let mut instances = Vec::new();
@@ -383,7 +495,7 @@ fn decode_region_impl(
                 .split('.')
                 .next()
                 .unwrap_or("prop");
-            let file = format!("props/{}-{stem}", decoded_models.len());
+            let file = identity.static_asset_key("props", decoded_models.len(), stem);
             let decoded = crate::decode_static_model(chain, &d.model)?;
             let stats = decoded.metadata.clone();
             models.insert(file.clone(), Arc::new(decoded));
@@ -454,7 +566,7 @@ fn decode_region_impl(
                 .split('.')
                 .next()
                 .unwrap_or("building");
-            let file = format!("buildings/{}-{stem}", building_models.len());
+            let file = identity.static_asset_key("buildings", building_models.len(), stem);
             let decoded = crate::decode_static_model(chain, &w.model)?;
             let validation = decoded.metadata.clone();
             models.insert(file.clone(), Arc::new(decoded));
@@ -542,19 +654,31 @@ fn decode_region_impl(
             "baked_texture_width":bake_size,"baked_texture_height":bake_size,"uncovered_texture_pixels":uncovered_pixels,
             "outer_uncovered_texture_pixels":outer_uncovered_pixels,"inner_terrain_triangles":inner_indices.len()/3,"surrounding_terrain_triangles":outer_indices.len()/3,
             "heightfield_samples":grid_side*grid_side,"missing_playable_ground_samples":missing_playable_samples,
+            "missing_heightfield_samples":missing_sample_positions.len(),"missing_heightfield_positions":missing_sample_positions,
             "ground_y_range":[min_y,max_y],"static_instances":instances.len(),"distinct_static_models":decoded_models.len()+building_models.len(),
             "static_collision_triangles":static_triangles+building_triangles,"wmo_instances":building_instances,"wmo_collision_triangles":building_triangles,"projected_blockers":blockers.len(),"omitted_noncollidable_clutter":omitted_noncollidable});
     let view_contract = json!({"maximum_player_radius":130.0,"maximum_camera_boom":42.0,"haze_start":160.0,"haze_opaque":300.0,"minimum_edge_distance_from_camera":render_half-130.0-42.0,"kind":"Myth outdoor visibility adapter; source ADT surroundings, not recovered original fog"});
-    let terrain_surroundings = json!([{"asset_key":"terrain/elwynn-surroundings","inner_half_size":PLAY_HALF,"outer_half_size":render_half}]);
-    let metadata = json!({"name":"Elwynn Forest — The Defias Uprising","asset_key":"terrain/elwynn",
+    let lights = benilla_formats::LightCatalog::load(chain)?;
+    let atmosphere = lights.sample_noon(identity.map_id(), center);
+    let source_lighting = json!({"source":"MPQ Light.dbc + LightParams.dbc + LightIntBand.dbc + LightFloatBand.dbc via pinned benilla LightCatalog::sample_noon",
+        "map_id":identity.map_id(),"position_wow":center,"minute_of_day":720,"weather":"clear",
+        "fog_end":atmosphere.fog_end,"fog_start_fraction":atmosphere.fog_start_frac,"fog_color":atmosphere.fog_color,
+        "sun_diffuse":atmosphere.sun_diffuse,"sun_color":atmosphere.sun_color,"ambient":atmosphere.ambient,
+        "sky":atmosphere.sky,"glow":atmosphere.glow,"cloud_density":atmosphere.cloud_density,
+        "color_space":"source sRGB 0..1","qualification":"Source point sample at fixed noon, not full weather/time/area-blended original renderer."});
+    let terrain_surroundings = json!([{"asset_key":surroundings_key,"inner_half_size":PLAY_HALF,"outer_half_size":render_half}]);
+    let metadata = json!({"name":identity.title(),"asset_key":terrain_key,
+        "region_id":identity.key(),"map_id":identity.map_id(),"area_id":identity.area_id(),
+        "map_directory":identity.map_directory(),"heading":identity.heading(),"loading_texture":identity.loading_texture(),
+        "source_lighting":source_lighting,
         "terrain_surroundings":terrain_surroundings,
         "collision_source":"source ADT/M2/WMO, decoded in memory",
         "center_wow":center,"coordinate_transform":"local=(-wowY+centerY,wowZ-centerZ,-wowX+centerX)","unit":"yard",
         "half_size":PLAY_HALF,"render_half_size":render_half,"start_local":start,
         "view_contract":view_contract,
-        "original_spawn_wow":[CENTER_X,CENTER_Y,CENTER_Z],"spawn_ground_wow_z":spawn_ground_wow,
-        "source_encounter":"Original EXE Elwynn row0x6cbf910: spawn(-9396,-633,68), radius120",
-        "gameplay_bounds":{"shape":"circle","origin":[0.0,0.0],"radius":120.0,"boundary_buffer":10.0,"reentry_buffer":6.0,"source":"original movement code: distance > radius+10 projects to radius+6"},
+        "original_spawn_wow":center,"spawn_ground_wow_z":spawn_ground_wow,
+        "source_encounter":identity.source_record(),
+        "gameplay_bounds":{"shape":"circle","origin":[0.0,0.0],"radius":identity.battlefield_radius(),"boundary_buffer":10.0,"reentry_buffer":6.0,"source":"original movement code: distance > radius+10 projects to radius+6"},
         "playable_bounds":{"min":[-PLAY_HALF,-PLAY_HALF],"max":[PLAY_HALF,PLAY_HALF]},
         "adts":adts,"chunks":source_chunks,"textures":texture_details,"instances":instances,"obstacles":blockers,
         "validation":validation,
@@ -695,12 +819,12 @@ fn placement_rotation(r: [f32; 3]) -> Quat {
     (basis * q * basis.inverse()).normalize()
 }
 
-fn chunk_overlaps(c: &ChunkMesh, half: f32) -> bool {
+fn chunk_overlaps(c: &ChunkMesh, center: [f32; 3], half: f32) -> bool {
     let p = c.positions[0];
-    p[0] >= CENTER_X - half
-        && p[0] - CHUNK_SIZE <= CENTER_X + half
-        && p[1] >= CENTER_Y - half
-        && p[1] - CHUNK_SIZE <= CENTER_Y + half
+    p[0] >= center[0] - half
+        && p[0] - CHUNK_SIZE <= center[0] + half
+        && p[1] >= center[1] - half
+        && p[1] - CHUNK_SIZE <= center[1] + half
 }
 
 fn chunk_uv(c: &ChunkMesh, wx: f32, wy: f32) -> Option<[f32; 2]> {
@@ -821,9 +945,14 @@ impl PreparedChunk<'_> {
 struct PreparedTerrain<'a> {
     chunks: Vec<PreparedChunk<'a>>,
     lookup: BTreeMap<(i32, i32), usize>,
+    center: [f32; 3],
 }
 impl<'a> PreparedTerrain<'a> {
-    fn new(selected: &[&'a ChunkMesh], textures: &'a BTreeMap<String, Texture>) -> Result<Self> {
+    fn new(
+        selected: &[&'a ChunkMesh],
+        textures: &'a BTreeMap<String, Texture>,
+        center: [f32; 3],
+    ) -> Result<Self> {
         let mut chunks = Vec::with_capacity(selected.len());
         let mut lookup = BTreeMap::new();
         for (index, chunk) in selected.iter().enumerate() {
@@ -859,19 +988,23 @@ impl<'a> PreparedTerrain<'a> {
                 shadow,
             });
         }
-        Ok(Self { chunks, lookup })
+        Ok(Self {
+            chunks,
+            lookup,
+            center,
+        })
     }
     fn bake_rows(&self, output: &mut [u8], first_row: usize, size: usize, half: f32) -> usize {
         let mut uncovered = 0;
         let spacing = 2.0 * half / size as f32;
         for (offset, row) in output.chunks_exact_mut(size * 4).enumerate() {
             let z = -half + ((first_row + offset) as f32 + 0.5) * spacing;
-            let wx = CENTER_X - z;
+            let wx = self.center[0] - z;
             let mut last_key = None;
             let mut candidate = None;
             for (col, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let x = -half + (col as f32 + 0.5) * spacing;
-                let wy = CENTER_Y - x;
+                let wy = self.center[1] - x;
                 let key = chunk_key(wx, wy);
                 if last_key != Some(key) {
                     last_key = Some(key);
@@ -1129,6 +1262,216 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn region_identity_isolates_tiles_and_publication_keys() {
+        let old = region_source_metadata(512.).unwrap();
+        let elwynn = region_source_metadata_for(RegionIdentity::Elwynn, 512.).unwrap();
+        let duskwood = region_source_metadata_for(RegionIdentity::Duskwood, 512.).unwrap();
+        assert_eq!(old, elwynn);
+        assert_eq!(elwynn["center_wow"], json!([-9396., -633., 68.]));
+        assert_eq!(
+            duskwood["center_wow"],
+            json!(RegionIdentity::Duskwood.center_wow())
+        );
+        assert_ne!(elwynn["adts"], duskwood["adts"]);
+        for category in ["props", "buildings"] {
+            assert_eq!(
+                RegionIdentity::Elwynn.static_asset_key(category, 0, "tree"),
+                format!("{category}/0-tree")
+            );
+            assert_ne!(
+                RegionIdentity::Elwynn.static_asset_key(category, 0, "tree"),
+                RegionIdentity::Duskwood.static_asset_key(category, 0, "tree")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires user-provided MPQs; actual two-map terrain/roster decode and cache-key isolation"]
+    fn installed_two_region_sources_are_distinct() {
+        let data = std::env::var_os("MYTH_WOW_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"Data"));
+        let out = std::env::var_os("MYTH_REGION_EVIDENCE").map(PathBuf::from);
+        if let Some(out) = &out {
+            std::fs::create_dir_all(out).unwrap();
+        }
+        let mut chain = Chain::open(&data).unwrap();
+        let mut previous_keys = BTreeSet::new();
+        let mut results = Vec::new();
+        for identity in [RegionIdentity::Elwynn, RegionIdentity::Duskwood] {
+            let mut stage_progress = BTreeMap::new();
+            let region = decode_region_for_with_progress(&mut chain, identity, 512., &mut |p| {
+                let prev = stage_progress.entry(p.stage).or_insert(0usize);
+                assert!(p.completed >= *prev && p.completed <= p.total);
+                *prev = p.completed;
+            })
+            .unwrap();
+            let keys: BTreeSet<_> = region.models.keys().cloned().collect();
+            assert!(
+                previous_keys.is_disjoint(&keys),
+                "shared GPU cache would alias two regions"
+            );
+            previous_keys.extend(keys.iter().cloned());
+            assert_eq!(region.metadata["validation"]["uncovered_texture_pixels"], 0);
+            assert_eq!(
+                region.metadata["validation"]["outer_uncovered_texture_pixels"],
+                0
+            );
+            assert_eq!(
+                region.metadata["validation"]["missing_playable_ground_samples"],
+                0
+            );
+            assert_eq!(region.metadata["center_wow"], json!(identity.center_wow()));
+            let loading = chain.read(identity.loading_texture()).unwrap();
+            let loading = benilla_blp::decode(&loading).unwrap();
+            assert!(!loading.mips.is_empty());
+            let mut terrain_pixels = Vec::new();
+            for suffix in ["", "-surroundings"] {
+                let model = &region.models[&format!("terrain/{}{suffix}", identity.key())];
+                let texture = model.textures.values().next().unwrap();
+                assert_eq!([texture.width, texture.height], [4096, 4096]);
+                terrain_pixels.push(texture.mips[0].len());
+                if let Some(out) = &out {
+                    image::save_buffer(
+                        out.join(format!("{}-atlas{suffix}.png", identity.key())),
+                        &texture.mips[0],
+                        texture.width,
+                        texture.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                }
+            }
+            results.push(json!({"region":identity.key(),"center_wow":region.metadata["center_wow"],"adts":region.metadata["adts"],
+                "source_lighting":region.metadata["source_lighting"],"validation":region.metadata["validation"],"phase_ms":region.metadata["decode_timings_ms"],"model_keys":keys,
+                "loading_texture":identity.loading_texture(),"loading_dimensions":[loading.mips[0].width,loading.mips[0].height],
+                "atlas_byte_lengths":terrain_pixels,"completed_stages":stage_progress}));
+        }
+        let roles: Vec<_> = crate::model::DUSKWOOD_BOSS_DISPLAYS
+            .iter()
+            .chain(crate::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .map(|x| x.0)
+            .collect();
+        let actors = crate::decode_selected_models(&mut chain, Some(&roles)).unwrap();
+        assert_eq!(actors.len(), 17);
+        for (name, _, display, scale) in crate::model::DUSKWOOD_BOSS_DISPLAYS
+            .iter()
+            .chain(crate::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
+        {
+            let actor = &actors[*name];
+            assert_eq!(actor.metadata["display_id"], *display);
+            assert_eq!(actor.metadata["world_scale"], json!(*scale));
+            assert!(!actor.meshes.is_empty());
+        }
+        let result = json!({"regions":results,"duskwood_actor_roles":roles,"duskwood_actors":actors.iter().map(|(key,model)|(key,model.metadata.clone())).collect::<BTreeMap<_,_>>(),
+            "source":data,"qualification":"Actual MPQ CPU decoding; no GPU upload or native-window acceptance implied. All region publication keys are disjoint."});
+        if let Some(out) = out {
+            std::fs::write(
+                out.join("regions.json"),
+                serde_json::to_vec_pretty(&result).unwrap(),
+            )
+            .unwrap();
+        }
+        println!(
+            "two_region_validation={}",
+            json!({"regions":result["regions"],"duskwood_actors":actors.len()})
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local source MPQ; decodes Duskwood cocoon and shield spirits"]
+    fn installed_duskwood_summon_dependencies() {
+        let mut chain = Chain::open(std::path::Path::new(r"Data")).unwrap();
+        let voices = benilla_formats::load_creature_voice_catalog(&mut chain).unwrap();
+        let catalog = benilla_formats::load_creature_catalog(&mut chain).unwrap();
+        for display in [16213, 1825] {
+            let source = &catalog.model(display).unwrap().model_path;
+            let m2 = source
+                .trim_end_matches(".mdx")
+                .trim_end_matches(".MDX")
+                .to_owned()
+                + ".m2";
+            println!(
+                "summon_source_lookup={}",
+                json!({"display":display,"dbc_path":source,"dbc_path_present":chain.contains(source),"m2_path":m2,"m2_present":chain.contains(&m2),"lowercase_present":chain.contains(&m2.to_ascii_lowercase())})
+            );
+        }
+        let models =
+            crate::decode_selected_models(&mut chain, Some(&["enemy_9607", "enemy_9609"])).unwrap();
+        assert_eq!(models.len(), 2);
+        for (role, entry, display, scale) in [
+            ("enemy_9607", 9607, 16213, 1.0),
+            ("enemy_9609", 9609, 1825, 1.2),
+        ] {
+            let model = &models[role];
+            assert_eq!(model.metadata["original_enemy_id"], entry);
+            assert_eq!(model.metadata["display_id"], display);
+            assert_eq!(model.metadata["world_scale"], json!(scale as f32));
+            assert!(!model.meshes.is_empty());
+            assert!(model.meshes.iter().all(|mesh| !mesh.welded_billboard));
+            if entry == 9609 {
+                assert_ne!(model.metadata["source_missing"], true);
+                assert!(!model.clips.is_empty());
+            }
+            let billboard_cards: Vec<_> = model
+                .meshes
+                .iter()
+                .filter_map(|mesh| {
+                    mesh.billboard
+                        .as_ref()
+                        .map(|b| json!({"bone":b.bone,"kind":format!("{:?}",b.kind)}))
+                })
+                .collect();
+            let voice = voices.for_display(display);
+            println!(
+                "duskwood_summon={}",
+                json!({"role":role,"metadata":model.metadata,"billboard_cards":billboard_cards,"voice":voice.map(|v|json!({"aggro":v.aggro,"death":v.death}))})
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local source MPQ; audits source billboard dependencies before actor conversion"]
+    fn installed_duskwood_billboard_dependencies() {
+        let mut chain = Chain::open(std::path::Path::new(r"Data")).unwrap();
+        let catalog = benilla_formats::load_creature_catalog(&mut chain).unwrap();
+        for (name, _, display, _) in crate::DUSKWOOD_BOSS_DISPLAYS
+            .iter()
+            .chain(crate::DUSKWOOD_ENEMY_DISPLAYS.iter())
+        {
+            let model = catalog.model(*display).unwrap();
+            let path = model
+                .model_path
+                .trim_end_matches(".mdx")
+                .trim_end_matches(".MDX")
+                .to_owned()
+                + ".m2";
+            let bytes = chain.read(&path).unwrap();
+            let skeleton = benilla_formats::parse_m2_skeleton(&bytes).unwrap();
+            let billboard_bones: Vec<_> = skeleton
+                .bones
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.billboard.map(|kind| (i, format!("{kind:?}"))))
+                .collect();
+            if billboard_bones.is_empty() {
+                continue;
+            }
+            let meshes = benilla_formats::load_m2_mesh_skinned(
+                &mut chain,
+                &model.model_path,
+                &model.textures,
+            )
+            .unwrap();
+            let batches:Vec<_> = meshes.iter().map(|m|json!({"texture":m.texture,"billboard":format!("{:?}",m.billboard),"welded":m.welded_billboard,"vertices":m.positions.len(),"joint_ids":m.joints.iter().zip(&m.weights).flat_map(|(j,w)|j.iter().zip(w).filter_map(|(j,w)|(*w>0.).then_some(*j))).collect::<BTreeSet<_>>()})).collect();
+            println!(
+                "billboard_audit={}",
+                json!({"role":name,"source":model.model_path,"bones":billboard_bones,"batches":batches})
+            );
+        }
+    }
+
+    #[test]
     fn bilinear_address_reuse_preserves_source_arithmetic() {
         for (width, height, channels) in [(4, 8, 4), (7, 5, 4), (64, 64, 1)] {
             let pixels: Vec<_> = (0..width * height * channels)
@@ -1210,7 +1553,10 @@ mod tests {
                     .chunks,
             );
         }
-        let selected: Vec<_> = chunks.iter().filter(|c| chunk_overlaps(c, 512.)).collect();
+        let selected: Vec<_> = chunks
+            .iter()
+            .filter(|c| chunk_overlaps(c, RegionIdentity::Elwynn.center_wow(), 512.))
+            .collect();
         let names: BTreeSet<_> = selected
             .iter()
             .flat_map(|c| c.layer_textures.iter().cloned())
@@ -1237,7 +1583,9 @@ mod tests {
                 },
             );
         }
-        let prepared = PreparedTerrain::new(&selected, &textures).unwrap();
+        let prepared =
+            PreparedTerrain::new(&selected, &textures, RegionIdentity::Elwynn.center_wow())
+                .unwrap();
         let mut results = Vec::new();
         for (label, half) in [("near", 140.), ("far", 512.)] {
             let begin = Instant::now();

@@ -4,9 +4,10 @@ use std::sync::{
     mpsc::{self, Receiver, Sender},
     Arc,
 };
-use survivors_core::GearId;
+use survivors_core::{ClassId, GearId};
 
 pub struct AppearanceReady {
+    pub class_id: ClassId,
     pub display_ids: [u32; 9],
     pub show_helmet: bool,
     pub world: NativeAppearance,
@@ -20,6 +21,7 @@ struct Reply {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Look {
+    class_id: ClassId,
     display_ids: [u32; 9],
     show_helmet: bool,
 }
@@ -48,17 +50,24 @@ impl AppearanceRuntime {
                         look = newer;
                     }
                     let result = (|| -> anyhow::Result<AppearanceReady> {
-                        let world = source.mage_appearance(MageAppearanceRequest {
-                            display_ids: look.display_ids,
-                            weapon_sheathed: true,
-                            show_helmet: look.show_helmet,
-                        })?;
-                        let preview = source.mage_appearance(MageAppearanceRequest {
-                            display_ids: look.display_ids,
-                            weapon_sheathed: false,
-                            show_helmet: look.show_helmet,
-                        })?;
+                        let world = source.character_appearance(
+                            look.class_id.raw(),
+                            MageAppearanceRequest {
+                                display_ids: look.display_ids,
+                                weapon_sheathed: look.class_id == ClassId::Mage,
+                                show_helmet: look.show_helmet,
+                            },
+                        )?;
+                        let preview = source.character_appearance(
+                            look.class_id.raw(),
+                            MageAppearanceRequest {
+                                display_ids: look.display_ids,
+                                weapon_sheathed: false,
+                                show_helmet: look.show_helmet,
+                            },
+                        )?;
                         Ok(AppearanceReady {
+                            class_id: look.class_id,
                             display_ids: look.display_ids,
                             show_helmet: look.show_helmet,
                             world,
@@ -84,9 +93,19 @@ impl AppearanceRuntime {
     }
     /// Safe to call every frame. A failed request is not retried until equipment
     /// or visibility changes, so unavailable art never creates a busy retry loop.
+    #[cfg(test)]
     pub fn request(&mut self, equipped: &[Option<GearId>; 9], show_helmet: bool) {
+        self.request_for_class(ClassId::Mage, equipped, show_helmet);
+    }
+    pub fn request_for_class(
+        &mut self,
+        class_id: ClassId,
+        equipped: &[Option<GearId>; 9],
+        show_helmet: bool,
+    ) {
         let displays = equipped.map(|id| id.map_or(0, |id| id.definition().display_id));
         let look = Look {
+            class_id,
             display_ids: displays,
             show_helmet,
         };
@@ -127,9 +146,21 @@ impl AppearanceRuntime {
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
+    /// Source decoding succeeded, but publishing the result to a renderer failed.
+    /// Keep the failed request deduplicated until the user explicitly retries.
+    pub fn fail(&mut self, error: String) {
+        self.error = Some(error);
+    }
+    /// Explicit retry only. Normal per-frame requests deliberately remain
+    /// deduplicated after errors to avoid continuously hammering source assets.
+    pub fn retry_failed(&mut self) {
+        if self.error.take().is_some() {
+            self.desired = None;
+        }
+    }
     pub fn stats(&self) -> serde_json::Value {
         serde_json::json!({
-            "desired":self.desired.map(|look| serde_json::json!({"display_ids":look.display_ids,"show_helmet":look.show_helmet})),"requested":self.requested,"completed":self.completed,
+            "desired":self.desired.map(|look| serde_json::json!({"class_id":look.class_id.raw(),"display_ids":look.display_ids,"show_helmet":look.show_helmet})),"requested":self.requested,"completed":self.completed,
             "discarded":self.discarded,"error":self.error,
         })
     }
@@ -138,6 +169,37 @@ impl AppearanceRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_class_invalidates_an_identical_empty_loadout_and_stale_reply() {
+        let (requests, work) = mpsc::channel();
+        let (done, replies) = mpsc::channel();
+        let mut runtime = AppearanceRuntime {
+            requests,
+            replies,
+            desired: None,
+            error: None,
+            requested: 0,
+            completed: 0,
+            discarded: 0,
+        };
+        runtime.request_for_class(ClassId::Mage, &[None; 9], true);
+        let mage = work.try_recv().unwrap();
+        runtime.request_for_class(ClassId::Warrior, &[None; 9], true);
+        let warrior = work.try_recv().unwrap();
+        assert_eq!(mage.display_ids, warrior.display_ids);
+        assert_ne!(mage, warrior);
+        done.send(Reply {
+            look: mage,
+            result: Err("stale Mage".into()),
+        })
+        .unwrap();
+        assert!(runtime.poll().is_none());
+        assert_eq!(runtime.discarded, 1);
+        assert!(runtime.error().is_none());
+        runtime.request_for_class(ClassId::Warrior, &[None; 9], true);
+        assert!(work.try_recv().is_err());
+    }
 
     #[test]
     fn hiding_helmet_requests_a_new_look_and_rejects_old_visibility_reply() {
@@ -180,8 +242,29 @@ mod tests {
         assert!(runtime.poll().is_none());
         assert_eq!(runtime.discarded, 1);
         assert_eq!(runtime.error(), Some("current hidden look"));
+        runtime.request(&equipped, false);
+        assert!(
+            work.try_recv().is_err(),
+            "a failure must not retry every frame"
+        );
+        runtime.retry_failed();
+        assert!(runtime.error().is_none());
+        runtime.request(&equipped, false);
+        assert_eq!(work.try_recv().unwrap(), hidden);
+        runtime.retry_failed();
+        runtime.request(&equipped, false);
+        assert!(
+            work.try_recv().is_err(),
+            "retry without a failure must not decode again"
+        );
         runtime.request(&equipped, true);
         assert_eq!(work.try_recv().unwrap(), visible);
         assert!(runtime.error().is_none());
+        runtime.fail("prefab publication failed".into());
+        runtime.request(&equipped, true);
+        assert!(work.try_recv().is_err());
+        runtime.retry_failed();
+        runtime.request(&equipped, true);
+        assert_eq!(work.try_recv().unwrap(), visible);
     }
 }

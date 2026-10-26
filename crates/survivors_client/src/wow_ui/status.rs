@@ -15,11 +15,20 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
     let level = s.hero.level.min(u8::MAX as u32) as u8;
     let mut auras = Vec::new();
     if s.hero.shield > 0. {
-        let def = SkillId::IceBarrier.definition();
+        let mage = s.class_id == survivors_core::ClassId::Mage;
+        // Warrior absorption comes from Shield Slam / its talents and amulet.
+        // The shared core shield total has no per-source provenance, so do not
+        // invent an Ice Barrier or an expiry for it.
+        let def = if mage {
+            SkillId::IceBarrier
+        } else {
+            SkillId::ShieldSlam
+        }
+        .definition();
         auras.push(PlayerAura {
             state: AuraState {
                 spell_id: def.spell_id,
-                name: Some(def.name_zh.into()),
+                name: Some(if mage { def.name_zh } else { "吸收护盾" }.into()),
                 icon: Some(format!(r"Interface\Icons\{}", def.icon)),
                 count: 1,
                 level,
@@ -28,10 +37,36 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
                 until_cancelled: true,
                 ..Default::default()
             },
-            description: format!(
-                "吸收接下来的 {:.0} 点伤害。护盾破碎后再次施放。",
-                s.hero.shield
-            ),
+            description: if mage {
+                format!(
+                    "吸收接下来的 {:.0} 点伤害。护盾破碎后再次施放。",
+                    s.hero.shield
+                )
+            } else {
+                format!("吸收接下来的 {:.0} 点伤害。", s.hero.shield)
+            },
+        });
+    }
+    if s.hero.battle_shout_remaining > 0. {
+        let def = SkillId::BattleShout.definition();
+        let duration = s
+            .skills
+            .iter()
+            .find(|v| v.id == SkillId::BattleShout)
+            .map_or(def.duration, |v| v.duration);
+        auras.push(PlayerAura {
+            state: AuraState {
+                spell_id: def.spell_id,
+                name: Some(def.name_zh.into()),
+                icon: Some(format!(r"Interface\Icons\{}", def.icon)),
+                count: 1,
+                level,
+                helpful: true,
+                duration: duration.into(),
+                expiration_time: now + f64::from(s.hero.battle_shout_remaining),
+                ..Default::default()
+            },
+            description: "战斗怒吼提高你造成的伤害。".into(),
         });
     }
     let racial = s.racial;
@@ -284,6 +319,21 @@ mod tests {
         s.phase = Phase::Menu;
         s.hero.shield = 156.;
         assert!(player_auras(&s, 40.).is_empty());
+    }
+    #[test]
+    fn warrior_absorption_is_not_a_mage_ice_barrier() {
+        let mut s = snapshot();
+        s.class_id = survivors_core::ClassId::Warrior;
+        s.hero.shield = 52.;
+        let auras = player_auras(&s, 0.);
+        assert_eq!(auras.len(), 1);
+        assert_eq!(auras[0].state.name.as_deref(), Some("吸收护盾"));
+        assert_eq!(
+            auras[0].state.spell_id,
+            SkillId::ShieldSlam.definition().spell_id
+        );
+        assert!(auras[0].state.until_cancelled);
+        assert!(!auras[0].description.contains("再次施放"));
     }
     #[test]
     fn cast_feed_uses_hazard_clock_and_clears_active_dead_or_removed_owners() {

@@ -1,4 +1,4 @@
-//! Source-data armory and Mage talent trees. All mutations are core commands.
+//! Source-data armory and per-class talent trees. All mutations are core commands.
 use benilla_formats::Chain;
 use myth::egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use myth_ui_native::{Easing, Tween};
@@ -8,7 +8,9 @@ use std::{
     path::Path,
     sync::OnceLock,
 };
-use survivors_core::{Command, GearId, Snapshot, TalentProfile, MAGE_TALENTS};
+use survivors_core::{
+    talents_for_class, ClassId, Command, GearId, RegionId, Snapshot, TalentProfile,
+};
 
 const GOLD: Color32 = Color32::from_rgb(239, 199, 92);
 const DIM: Color32 = Color32::from_rgb(162, 148, 108);
@@ -16,6 +18,7 @@ const GREEN: Color32 = Color32::from_rgb(45, 255, 80);
 const BLUE: Color32 = Color32::from_rgb(111, 208, 241);
 
 pub struct ArmoryUi {
+    bound_content: Option<(ClassId, RegionId)>,
     open: bool,
     tab: usize,
     selected_slot: usize,
@@ -32,8 +35,20 @@ pub struct ArmoryUi {
     pub rotation: f32,
 }
 impl ArmoryUi {
+    pub fn content_changed(&mut self) {
+        self.selected_gear = None;
+        self.selected_talent = 0;
+        self.selected_codex = None;
+        self.selected_slot = 0;
+        self.selected_zone = 0;
+        self.talent_hover
+            .fill(Tween::new(0., 0., 0., 0., Easing::EaseOutCubic));
+        self.resume_on_close = false;
+    }
+
     pub fn empty() -> Self {
         Self {
+            bound_content: None,
             open: false,
             tab: 0,
             selected_slot: 0,
@@ -44,7 +59,7 @@ impl ArmoryUi {
             selected_talent: 0,
             talent_hover: vec![
                 Tween::new(0., 0., 0., 0., Easing::EaseOutCubic);
-                MAGE_TALENTS.len()
+                survivors_core::TALENT_COUNT
             ],
             icons: BTreeMap::new(),
             gear_icons: BTreeMap::new(),
@@ -57,20 +72,25 @@ impl ArmoryUi {
         let mut out = Self::empty();
         let mut chain = Chain::open(data)?;
         let displays = benilla_formats::load_item_display_catalog(&mut chain)?;
-        for slot in 0..9 {
-            for quality in 0..survivors_core::MAGE_GEAR_QUALITY_COUNT {
-                let id = GearId::from_parts(slot, quality).unwrap();
-                // The original Apprentice shoulders have no model display (0),
-                // but their card still uses the red-and-gold shoulder icon. Use
-                // the next tier's icon only; leave the gear/model data intact.
-                let icon_display = if id.definition().display_id == 0 {
-                    GearId::from_parts(slot, 1).unwrap().definition().display_id
-                } else {
-                    id.definition().display_id
-                };
-                if let Some(icon) = displays.get(icon_display).and_then(|d| d.icon.clone()) {
-                    out.gear_icons.insert(id, icon.clone());
-                    out.load(ctx, &chain, &icon)?;
+        for class_id in ClassId::ALL {
+            for slot in 0..9 {
+                for quality in 0..survivors_core::MAGE_GEAR_QUALITY_COUNT {
+                    let id = GearId::from_parts_for_class(class_id, slot, quality).unwrap();
+                    // The original Apprentice shoulders have no model display (0),
+                    // but their card still uses the red-and-gold shoulder icon. Use
+                    // the next tier's icon only; leave the gear/model data intact.
+                    let icon_display = if id.definition().display_id == 0 {
+                        GearId::from_parts_for_class(class_id, slot, 1)
+                            .unwrap()
+                            .definition()
+                            .display_id
+                    } else {
+                        id.definition().display_id
+                    };
+                    if let Some(icon) = displays.get(icon_display).and_then(|d| d.icon.clone()) {
+                        out.gear_icons.insert(id, icon.clone());
+                        out.load(ctx, &chain, &icon)?;
+                    }
                 }
             }
         }
@@ -84,7 +104,7 @@ impl ArmoryUi {
                 }
             }
         }
-        for node in MAGE_TALENTS {
+        for node in ClassId::ALL.into_iter().flat_map(talents_for_class) {
             out.load(ctx, &chain, node.icon)?;
         }
         // Stock PaperDollFrame.xml uses these textures, not Unicode arrows.
@@ -97,7 +117,14 @@ impl ArmoryUi {
                 )?;
             }
         }
-        for tree in ["MageArcane", "MageFire", "MageFrost"] {
+        for tree in [
+            "MageArcane",
+            "MageFire",
+            "MageFrost",
+            "WarriorArms",
+            "WarriorFury",
+            "WarriorProtection",
+        ] {
             for corner in ["TopLeft", "TopRight", "BottomLeft", "BottomRight"] {
                 out.load(
                     ctx,
@@ -157,13 +184,35 @@ impl ArmoryUi {
     pub fn talent_preview_index(&self) -> Option<usize> {
         (self.open && self.tab == 4).then_some(self.selected_talent)
     }
+    pub fn talent_preview_name(&self) -> Option<&'static str> {
+        let index = self.talent_preview_index()?;
+        let class_id = self
+            .bound_content
+            .map_or(ClassId::Mage, |(class_id, _)| class_id);
+        talents_for_class(class_id)
+            .get(index)
+            .map(|node| node.name_zh)
+    }
     /// Uses the same logical canvas as the displayed tree, including letterboxing.
+    #[cfg(test)]
     pub fn talent_node_bounds(screen: Rect, index: usize) -> Option<Rect> {
+        Self::talent_node_bounds_for_class(screen, ClassId::Mage, index)
+    }
+    pub fn talent_node_bounds_for_class(
+        screen: Rect,
+        class_id: ClassId,
+        index: usize,
+    ) -> Option<Rect> {
         let s = (screen.width() / 1600.).min(screen.height() / 900.);
         let origin = screen.center() - Vec2::new(800., 450.) * s;
-        talent_node_rect(origin, s, index)
+        talent_node_rect_for(class_id, origin, s, index)
     }
     pub fn draw(&mut self, root: &mut egui::Ui, state: &Snapshot) -> crate::ui::Intent {
+        let content = (state.class_id, state.region_id);
+        if self.bound_content.is_some_and(|old| old != content) {
+            self.content_changed();
+        }
+        self.bound_content = Some(content);
         let mut intent = crate::ui::Intent::default();
         let ctx = root.ctx().clone();
         let screen = ctx.content_rect();
@@ -191,74 +240,79 @@ impl ArmoryUi {
         intent.pointer_regions.push(screen);
         let s = (screen.width() / 1600.).min(screen.height() / 900.);
         let origin = screen.center() - Vec2::new(800., 450.) * s;
-        egui::Area::new(egui::Id::new("source-armory"))
-            .fixed_pos(screen.min)
-            .order(egui::Order::Foreground)
-            .show(&ctx, |ui| {
-                ui.set_min_size(screen.size());
-                let p = ui.painter().clone();
-                p.rect_filled(screen, 0., Color32::from_rgb(6, 5, 3));
-                label(
-                    &p,
-                    origin + Vec2::new(40., 47.) * s,
-                    "军械库",
-                    42. * s,
-                    GOLD,
-                    Align2::LEFT_CENTER,
-                );
-                label(
-                    &p,
-                    origin + Vec2::new(40., 86.) * s,
-                    &format!(
-                        "法师 · 已收集 {}/{} 件 · 装备和天赋按职业分别保存",
-                        state.gear.owned.len(),
-                        survivors_core::MAGE_GEAR_COUNT
-                    ),
-                    15. * s,
-                    DIM,
-                    Align2::LEFT_CENTER,
-                );
-                for (index, name) in [
-                    "角色".to_owned(),
-                    "收藏".into(),
-                    "掉落表".into(),
-                    "图鉴".into(),
-                    format!("天赋 ({})", state.talents.available_points),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let r = box_at(origin, s, 800. + index as f32 * 125., 40., 110., 34.);
-                    if button(ui, r, name, s, self.tab == index, true, 100 + index).clicked() {
-                        self.tab = index;
-                    }
+        egui::Area::new(egui::Id::new((
+            "source-armory",
+            state.class_id.raw(),
+            state.region_id.raw(),
+        )))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .show(&ctx, |ui| {
+            ui.set_min_size(screen.size());
+            let p = ui.painter().clone();
+            p.rect_filled(screen, 0., Color32::from_rgb(6, 5, 3));
+            label(
+                &p,
+                origin + Vec2::new(40., 47.) * s,
+                "军械库",
+                42. * s,
+                GOLD,
+                Align2::LEFT_CENTER,
+            );
+            label(
+                &p,
+                origin + Vec2::new(40., 86.) * s,
+                &format!(
+                    "{} · 已收集 {}/{} 件 · 装备和天赋按职业分别保存",
+                    state.class_id.name_zh(),
+                    state.gear.owned.len(),
+                    GearId::for_class(state.class_id).len()
+                ),
+                15. * s,
+                DIM,
+                Align2::LEFT_CENTER,
+            );
+            for (index, name) in [
+                "角色".to_owned(),
+                "收藏".into(),
+                "掉落表".into(),
+                "图鉴".into(),
+                format!("天赋 ({})", state.talents.available_points),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let r = box_at(origin, s, 800. + index as f32 * 125., 40., 110., 34.);
+                if button(ui, r, name, s, self.tab == index, true, 100 + index).clicked() {
+                    self.tab = index;
                 }
-                if button(
-                    ui,
-                    box_at(origin, s, 1485., 40., 75., 34.),
-                    "完成",
-                    s,
-                    false,
-                    true,
-                    199,
-                )
-                .clicked()
-                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                {
-                    self.open = false;
-                    if self.resume_on_close && state.phase == survivors_core::Phase::Paused {
-                        intent.command = Some(Command::TogglePause);
-                    }
-                    self.resume_on_close = false;
+            }
+            if button(
+                ui,
+                box_at(origin, s, 1485., 40., 75., 34.),
+                "完成",
+                s,
+                false,
+                true,
+                199,
+            )
+            .clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.open = false;
+                if self.resume_on_close && state.phase == survivors_core::Phase::Paused {
+                    intent.command = Some(Command::TogglePause);
                 }
-                match self.tab {
-                    0 => self.character(ui, state, origin, s, &mut intent),
-                    1 => self.collection(ui, state, origin, s, &mut intent),
-                    2 => self.drops(ui, state, origin, s, &mut intent),
-                    3 => self.codex(ui, origin, s),
-                    _ => self.talents(ui, state, origin, s, &mut intent),
-                }
-            });
+                self.resume_on_close = false;
+            }
+            match self.tab {
+                0 => self.character(ui, state, origin, s, &mut intent),
+                1 => self.collection(ui, state, origin, s, &mut intent),
+                2 => self.drops(ui, state, origin, s, &mut intent),
+                3 => self.codex(ui, state, origin, s),
+                _ => self.talents(ui, state, origin, s, &mut intent),
+            }
+        });
         intent
     }
     /// The same equipment rail stays in place throughout the three armory
@@ -403,7 +457,10 @@ impl ArmoryUi {
             label(
                 &p,
                 r.min + Vec2::new(48., 10.) * s,
-                GearId::from_parts(slot, 0).unwrap().definition().slot_name,
+                GearId::from_parts_for_class(state.class_id, slot, 0)
+                    .unwrap()
+                    .definition()
+                    .slot_name,
                 10. * s,
                 DIM,
                 Align2::LEFT_CENTER,
@@ -450,7 +507,7 @@ impl ArmoryUi {
         label(
             &p,
             o + Vec2::new(807.5, 178.) * s,
-            "女性 人类 法师",
+            &format!("女性 人类 {}", state.class_id.name_zh()),
             17. * s,
             BLUE,
             Align2::CENTER_CENTER,
@@ -606,7 +663,10 @@ impl ArmoryUi {
             label(
                 &p,
                 o + Vec2::new(638. + slot as f32 * 59., 157.) * s,
-                GearId::from_parts(slot, 0).unwrap().definition().slot_name,
+                GearId::from_parts_for_class(state.class_id, slot, 0)
+                    .unwrap()
+                    .definition()
+                    .slot_name,
                 10. * s,
                 DIM,
                 Align2::CENTER_CENTER,
@@ -645,7 +705,7 @@ impl ArmoryUi {
                 Align2::LEFT_CENTER,
             );
             for slot in 0..9 {
-                let id = GearId::from_parts(slot, q).unwrap();
+                let id = GearId::from_parts_for_class(state.class_id, slot, q).unwrap();
                 let owned = state.gear.owned.contains(&id);
                 let r = box_at(o, s, 611. + slot as f32 * 59., y, 53., 53.);
                 if button(
@@ -688,7 +748,7 @@ impl ArmoryUi {
             ],
             Stroke::new(s, DIM.gamma_multiply(0.3)),
         );
-        let missing: Vec<_> = GearId::ALL
+        let missing: Vec<_> = GearId::for_class(state.class_id)
             .into_iter()
             .filter(|id| id.quality() == 0 && !state.gear.owned.contains(id))
             .collect();
@@ -696,10 +756,11 @@ impl ArmoryUi {
             &p,
             o + Vec2::new(427., 580.) * s,
             &format!(
-                "艾尔文森林中尚未找到 · {}",
+                "{}中尚未找到 · {}",
+                state.region_id.name_zh(),
                 missing
                     .iter()
-                    .filter(|id| [0, 1, 2, 3, 8].contains(&id.slot_index()))
+                    .filter(|id| region_drop_slots(state.region_id).contains(&id.slot_index()))
                     .count()
             ),
             12. * s,
@@ -708,7 +769,7 @@ impl ArmoryUi {
         );
         for (i, id) in missing
             .iter()
-            .filter(|id| [0, 1, 2, 3, 8].contains(&id.slot_index()))
+            .filter(|id| region_drop_slots(state.region_id).contains(&id.slot_index()))
             .enumerate()
         {
             let x = 427. + (i % 2) as f32 * 377.;
@@ -730,14 +791,20 @@ impl ArmoryUi {
                 quality(0),
                 Align2::LEFT_CENTER,
             );
-            let boss = [0, 1, 2, 3, 8]
+            let boss = region_drop_slots(state.region_id)
                 .iter()
                 .position(|v| *v == id.slot_index())
                 .unwrap();
             label(
                 &p,
                 o + Vec2::new(x + 42., y + 29.) * s,
-                &format!("{} · 60%", survivors_core::BossId::ALL[boss].name_zh()),
+                &format!(
+                    "{} · 60%",
+                    survivors_core::Config::for_content(state.class_id, state.region_id).bosses
+                        [boss]
+                        .id
+                        .name_zh()
+                ),
                 10. * s,
                 DIM,
                 Align2::LEFT_CENTER,
@@ -754,7 +821,7 @@ impl ArmoryUi {
             &p,
             box_at(o, s, 427., 826., 760., 7.),
             state.gear.owned.len(),
-            survivors_core::MAGE_GEAR_COUNT,
+            GearId::for_class(state.class_id).len(),
             s,
         );
         self.gear_details(ui, state, o, s, intent);
@@ -781,22 +848,26 @@ impl ArmoryUi {
                 r.min + Vec2::new(12., 17.) * s,
                 name,
                 18. * s,
-                if i == 0 { GOLD } else { DIM },
+                if i <= 1 { GOLD } else { DIM },
                 Align2::LEFT_CENTER,
             );
-            let owned = [0, 1, 2, 3, 8]
-                .iter()
-                .filter(|slot| {
-                    state
-                        .gear
-                        .owned
-                        .contains(&GearId::from_parts(**slot, *q).unwrap())
-                })
-                .count();
+            let owned = region_drop_slots(if i == 1 {
+                RegionId::Duskwood
+            } else {
+                RegionId::Elwynn
+            })
+            .iter()
+            .filter(|slot| {
+                state
+                    .gear
+                    .owned
+                    .contains(&GearId::from_parts_for_class(state.class_id, **slot, *q).unwrap())
+            })
+            .count();
             label(
                 &p,
                 r.min + Vec2::new(12., 36.) * s,
-                &if i == 0 {
+                &if i <= 1 {
                     format!("{} · {owned}/5", quality_name(*q))
                 } else {
                     format!("{} · 目录", quality_name(*q))
@@ -816,17 +887,28 @@ impl ArmoryUi {
             GOLD,
             Align2::LEFT_CENTER,
         );
-        if self.selected_zone == 0 {
+        if self.selected_zone <= 1 {
             paragraph(
                 &p,
                 box_at(o, s, 680., 168., 508., 46.),
-                "艾尔文森林为法师掉落普通品质的装备。每件装备单独掷骰，重复获得没有效果。",
+                &format!(
+                    "{}为{}掉落普通品质的装备。每件装备单独掷骰，重复获得没有效果。",
+                    name,
+                    state.class_id.name_zh()
+                ),
                 13. * s,
                 DIM,
             );
-            for (i, boss) in survivors_core::BossId::ALL.iter().enumerate() {
-                let slot = [0, 1, 2, 3, 8][i];
-                let id = GearId::from_parts(slot, q).unwrap();
+            let region = if self.selected_zone == 0 {
+                survivors_core::RegionId::Elwynn
+            } else {
+                survivors_core::RegionId::Duskwood
+            };
+            let definitions = survivors_core::Config::for_content(state.class_id, region);
+            for (i, definition) in definitions.bosses.iter().enumerate() {
+                let boss = definition.id;
+                let slot = region_drop_slots(region)[i];
+                let id = GearId::from_parts_for_class(state.class_id, slot, q).unwrap();
                 let r = box_at(o, s, 680., 214. + i as f32 * 66., 508., 57.);
                 if button(ui, r, "", s, self.selected_gear == Some(id), true, 7300 + i).clicked() {
                     self.selected_gear = Some(id);
@@ -897,7 +979,7 @@ impl ArmoryUi {
             paragraph(
                 &p,
                 box_at(o, s, 680., 318., 500., 66.),
-                "此区域尚未开放。当前可进行艾尔文森林冒险；其他区域显示原版目录。",
+                "此区域尚未开放。当前可进行艾尔文森林与暮色森林冒险；其他区域显示原版目录。",
                 15. * s,
                 GOLD,
             );
@@ -915,7 +997,10 @@ impl ArmoryUi {
         let p = ui.painter().clone();
         panel(&p, box_at(o, s, 1225., 110., 335., 770.), s);
         section_title(&p, o, s, 1392.5, 138., "详情", 285.);
-        let Some(id) = self.selected_gear else {
+        let Some(id) = self
+            .selected_gear
+            .filter(|id| id.class_id() == state.class_id)
+        else {
             paragraph(
                 &p,
                 box_at(o, s, 1243., 164., 299., 110.),
@@ -982,24 +1067,36 @@ impl ArmoryUi {
             });
         }
         if id.quality() == 0 {
-            if let Some(i) = [0, 1, 2, 3, 8]
-                .iter()
-                .position(|slot| *slot == id.slot_index())
-            {
+            let descriptions = RegionId::ALL
+                .into_iter()
+                .filter_map(|region| {
+                    region_drop_slots(region)
+                        .iter()
+                        .position(|slot| *slot == id.slot_index())
+                        .map(|i| {
+                            format!(
+                                "掉落自 {} · {} · 60%",
+                                survivors_core::Config::for_content(state.class_id, region).bosses
+                                    [i]
+                                    .id
+                                    .name_zh(),
+                                region.name_zh()
+                            )
+                        })
+                })
+                .collect::<Vec<_>>();
+            if !descriptions.is_empty() {
                 paragraph(
                     &p,
-                    box_at(o, s, 1243., 421., 299., 38.),
-                    &format!(
-                        "掉落自 {} · 艾尔文森林 · 60%",
-                        survivors_core::BossId::ALL[i].name_zh()
-                    ),
+                    box_at(o, s, 1243., 421., 299., 62.),
+                    &descriptions.join("\n"),
                     12. * s,
                     DIM,
                 );
             }
         }
     }
-    fn codex(&mut self, ui: &mut egui::Ui, o: Pos2, s: f32) {
+    fn codex(&mut self, ui: &mut egui::Ui, state: &Snapshot, o: Pos2, s: f32) {
         use survivors_core::{JewelryId, JewelryKind};
         let p = ui.painter().clone();
         panel(&p, box_at(o, s, 40., 110., 1170., 770.), s);
@@ -1048,7 +1145,7 @@ impl ArmoryUi {
                 &format!(
                     "{count}/{}{}",
                     entries.len(),
-                    if key == "mage" {
+                    if key == state.class_id.key() {
                         " · 你的英雄"
                     } else {
                         ""
@@ -1256,7 +1353,7 @@ impl ArmoryUi {
             paragraph(
                 &p,
                 box_at(o, s, 1248., 666., 292., 70.),
-                "其他职业的物品资料。当前可游玩的职业为法师。",
+                "其他职业的物品资料。只有当前职业已掌握的法术会提供对应项链。",
                 13. * s,
                 DIM,
             );
@@ -1327,17 +1424,32 @@ impl ArmoryUi {
         intent: &mut crate::ui::Intent,
     ) {
         let p = ui.painter().clone();
+        let nodes = talents_for_class(state.class_id);
+        self.selected_talent = self.selected_talent.min(nodes.len().saturating_sub(1));
+        self.talent_hover.resize_with(nodes.len(), || {
+            Tween::new(0., 0., 0., 0., Easing::EaseOutCubic)
+        });
+        let tree_names = if state.class_id == ClassId::Mage {
+            ["奥术", "火焰", "冰霜"]
+        } else {
+            ["武器", "狂怒", "防护"]
+        };
         let profile = TalentProfile::from_snapshot(state.talents.profile.clone())
             .expect("validated core talents");
         let now = ui.input(|input| input.time);
-        let mut hover_amounts = vec![0.; MAGE_TALENTS.len()];
+        let mut hover_amounts = vec![0.; nodes.len()];
         // Resolve preview before painting any node, so its highlight and the
         // details pane both follow the pointer in this frame. Leaving the tree
         // keeps the last preview available for the Learn / Forget buttons.
-        for node in &MAGE_TALENTS {
+        for node in nodes {
             let response = ui.interact(
-                talent_node_rect(o, s, node.index).expect("known talent node"),
-                egui::Id::new(("talent", node.index)),
+                talent_node_rect_for(state.class_id, o, s, node.index).expect("known talent node"),
+                egui::Id::new((
+                    "talent",
+                    state.class_id.raw(),
+                    state.talents.profile.active_loadout,
+                    node.key,
+                )),
                 Sense::click(),
             );
             if response.hovered() || response.clicked() || response.secondary_clicked() {
@@ -1369,7 +1481,7 @@ impl ArmoryUi {
                 }
             }
         }
-        for (tree, name) in ["奥术", "火焰", "冰霜"].iter().enumerate() {
+        for (tree, name) in tree_names.iter().enumerate() {
             let x = 40. + tree as f32 * 402.;
             panel(&p, box_at(o, s, x, 110., 383., 770.), s);
             label(
@@ -1389,7 +1501,11 @@ impl ArmoryUi {
                 Align2::RIGHT_CENTER,
             );
             let bg = box_at(o, s, x + 12., 160., 359., 520.);
-            let base = ["MageArcane", "MageFire", "MageFrost"][tree];
+            let base = if state.class_id == ClassId::Mage {
+                ["MageArcane", "MageFire", "MageFrost"]
+            } else {
+                ["WarriorArms", "WarriorFury", "WarriorProtection"]
+            }[tree];
             // Original 300 x 331 image stored in four power-of-two BLPs.
             // The right 44 columns and bottom 75 rows exclude transparent padding.
             for (corner, x, y, w, h, u, v) in [
@@ -1414,10 +1530,10 @@ impl ArmoryUi {
                 }
             }
             let position = |index: usize| {
-                let n = &MAGE_TALENTS[index];
+                let n = nodes[index];
                 o + Vec2::new(x + 57. + n.column as f32 * 88., 198. + n.row as f32 * 74.) * s
             };
-            for node in MAGE_TALENTS.iter().filter(|n| n.tree == tree) {
+            for node in nodes.iter().filter(|n| n.tree == tree) {
                 if let Some(prereq) = node.prerequisite {
                     p.line_segment(
                         [position(prereq), position(node.index)],
@@ -1432,13 +1548,14 @@ impl ArmoryUi {
                     );
                 }
             }
-            for node in MAGE_TALENTS.iter().filter(|n| n.tree == tree) {
+            for node in nodes.iter().filter(|n| n.tree == tree) {
                 let rank = profile.ranks()[node.index];
                 let can = profile.can_learn(node.index).is_ok();
                 let amount = hover_amounts[node.index];
                 // Hover only fades a subtle halo. Icon, frame, rank badge and
                 // hit geometry all remain stationary, with unchanged sizes.
-                let r = talent_node_rect(o, s, node.index).expect("known talent node");
+                let r = talent_node_rect_for(state.class_id, o, s, node.index)
+                    .expect("known talent node");
                 if amount > 0. {
                     for layer in (1..=6).rev() {
                         p.rect_filled(
@@ -1497,7 +1614,7 @@ impl ArmoryUi {
                     Align2::CENTER_CENTER,
                 );
             }
-            for (i, node) in MAGE_TALENTS
+            for (i, node) in nodes
                 .iter()
                 .filter(|n| n.tree == tree && n.max_rank == 1)
                 .enumerate()
@@ -1599,7 +1716,7 @@ impl ArmoryUi {
         paragraph(
             &p,
             box_at(o, s, 1263., 343., 280., 64.),
-            "每次冒险都会给予法师天赋经验：存活时间、击杀、首领和胜利。重置天赋免费。",
+            "每次冒险都会给予当前职业天赋经验：存活时间、击杀、首领和胜利。重置天赋免费。",
             14. * s,
             DIM,
         );
@@ -1616,7 +1733,7 @@ impl ArmoryUi {
         {
             intent.command = Some(Command::ResetTalents);
         }
-        let node = &MAGE_TALENTS[self.selected_talent];
+        let node = nodes[self.selected_talent];
         let rank = profile.ranks()[node.index];
         self.icon(
             &p,
@@ -1645,13 +1762,13 @@ impl ArmoryUi {
                 "没有可用天赋点".to_owned()
             } else if let Some(required) = node
                 .prerequisite
-                .filter(|&i| profile.ranks()[i] < MAGE_TALENTS[i].max_rank)
+                .filter(|&i| profile.ranks()[i] < nodes[i].max_rank)
             {
-                format!("需要学满 {}", MAGE_TALENTS[required].name_zh)
+                format!("需要学满 {}", nodes[required].name_zh)
             } else {
                 format!(
                     "需要在{}前置层投入 {} 点",
-                    ["奥术", "火焰", "冰霜"][node.tree],
+                    tree_names[node.tree],
                     node.row as u32 * 5
                 )
             };
@@ -1914,8 +2031,11 @@ fn gear_description(id: GearId) -> String {
         .collect::<Vec<_>>()
         .join("  ")
 }
-fn talent_node_rect(o: Pos2, s: f32, index: usize) -> Option<Rect> {
-    let node = MAGE_TALENTS.get(index)?;
+fn region_drop_slots(region: RegionId) -> [usize; 5] {
+    region.gear_drop_slots()
+}
+fn talent_node_rect_for(class: ClassId, o: Pos2, s: f32, index: usize) -> Option<Rect> {
+    let node = talents_for_class(class).get(index)?;
     let center = o + Vec2::new(
         97. + node.tree as f32 * 402. + node.column as f32 * 88.,
         198. + node.row as f32 * 74.,
@@ -1953,7 +2073,7 @@ fn button(
 ) -> egui::Response {
     let response = ui.interact(
         r,
-        egui::Id::new(("armory-button", id)),
+        ui.id().with(("armory-button", id)),
         if enabled {
             Sense::click()
         } else {
@@ -2001,6 +2121,189 @@ fn button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use survivors_core::MAGE_TALENTS;
+
+    fn warrior_sim() -> survivors_core::Simulation {
+        let mut sim = survivors_core::Simulation::with_config(
+            19,
+            survivors_core::Config::for_content(ClassId::Warrior, RegionId::Duskwood),
+        );
+        let mut talents = survivors_core::TalentProfileSnapshot::for_class(ClassId::Warrior);
+        talents.total_xp = 10_000;
+        sim.restore_talents(talents).unwrap();
+        sim
+    }
+    fn class_talent_position(class: ClassId, index: usize) -> Pos2 {
+        ArmoryUi::talent_node_bounds_for_class(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.)),
+            class,
+            index,
+        )
+        .unwrap()
+        .center()
+    }
+
+    #[test]
+    fn warrior_all_forty_talents_hover_immediately_and_use_distinct_bounds() {
+        let ctx = egui::Context::default();
+        let mut ui = ArmoryUi::empty();
+        ui.open_tab(4);
+        let sim = warrior_sim();
+        let before = sim.snapshot().talents;
+        frame(&ctx, &mut ui, &sim, vec![]);
+        frame(&ctx, &mut ui, &sim, vec![]);
+        let nodes = talents_for_class(ClassId::Warrior);
+        assert_eq!(nodes.len(), 40);
+        let mut centers = Vec::new();
+        for node in nodes {
+            let at = class_talent_position(ClassId::Warrior, node.index);
+            assert!(!centers.contains(&at), "overlapping talent nodes");
+            centers.push(at);
+            let (command, output) =
+                frame_output(&ctx, &mut ui, &sim, vec![egui::Event::PointerMoved(at)]);
+            assert!(command.is_none());
+            assert_eq!(ui.talent_preview_index(), Some(node.index));
+            assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,
+                egui::epaint::Shape::Text(text) if text.pos.x>=1260. && text.galley.job.text==node.name_zh)));
+        }
+        assert_eq!(ui.talent_hover.len(), 40);
+        assert_eq!(ui.selected_talent, 39);
+        assert_eq!(sim.snapshot().talents, before);
+        assert!(ArmoryUi::talent_node_bounds_for_class(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.)),
+            ClassId::Mage,
+            39
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn warrior_clicks_obey_own_prerequisites_and_keep_three_loadouts_separate() {
+        let ctx = egui::Context::default();
+        let mut ui = ArmoryUi::empty();
+        ui.open_tab(4);
+        let mut sim = warrior_sim();
+        assert!(click(
+            &ctx,
+            &mut ui,
+            &sim,
+            class_talent_position(ClassId::Warrior, 39)
+        )
+        .is_none());
+        for _ in 0..5 {
+            let cmd = click(
+                &ctx,
+                &mut ui,
+                &sim,
+                class_talent_position(ClassId::Warrior, 0),
+            )
+            .unwrap();
+            assert_eq!(cmd, Command::LearnTalent { index: 0 });
+            sim.command(cmd).unwrap();
+        }
+        let cmd = click(
+            &ctx,
+            &mut ui,
+            &sim,
+            class_talent_position(ClassId::Warrior, 2),
+        )
+        .unwrap();
+        sim.command(cmd).unwrap();
+        assert!(click_button(
+            &ctx,
+            &mut ui,
+            &sim,
+            class_talent_position(ClassId::Warrior, 0),
+            egui::PointerButton::Secondary
+        )
+        .is_none());
+        let cmd = click(&ctx, &mut ui, &sim, Pos2::new(1393., 145.)).unwrap();
+        assert_eq!(cmd, Command::SelectTalentLoadout { index: 1 });
+        sim.command(cmd).unwrap();
+        assert_eq!(sim.snapshot().talents.spent_points, 0);
+        assert_eq!(sim.snapshot().talents.profile.loadouts[0][2], 1);
+        let cmd = click(
+            &ctx,
+            &mut ui,
+            &sim,
+            class_talent_position(ClassId::Warrior, 26),
+        )
+        .unwrap();
+        sim.command(cmd).unwrap();
+        assert_eq!(sim.snapshot().talents.profile.loadouts[1][26], 1);
+        assert_eq!(sim.snapshot().talents.profile.loadouts[2][26], 0);
+        let cmd = click_button(
+            &ctx,
+            &mut ui,
+            &sim,
+            class_talent_position(ClassId::Warrior, 26),
+            egui::PointerButton::Secondary,
+        )
+        .unwrap();
+        assert_eq!(cmd, Command::UnlearnTalent { index: 26 });
+        sim.command(cmd).unwrap();
+        assert_eq!(sim.snapshot().talents.spent_points, 0);
+    }
+
+    #[test]
+    fn switching_class_discards_selection_glow_and_pressed_talent_binding() {
+        let ctx = egui::Context::default();
+        let mut ui = ArmoryUi::empty();
+        ui.open_tab(4);
+        let warrior = warrior_sim();
+        frame(&ctx, &mut ui, &warrior, vec![]);
+        frame(&ctx, &mut ui, &warrior, vec![]);
+        ui.selected_gear = GearId::from_parts_for_class(ClassId::Warrior, 0, 1);
+        ui.selected_zone = 1;
+        ui.selected_codex = Some("legendary:cleave".into());
+        let at = class_talent_position(ClassId::Warrior, 0);
+        frame(
+            &ctx,
+            &mut ui,
+            &warrior,
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut mage = survivors_core::Simulation::new(20);
+        mage.restore_talents(survivors_core::TalentProfileSnapshot {
+            total_xp: 175,
+            ..Default::default()
+        })
+        .unwrap();
+        let before = mage.snapshot().talents;
+        assert!(frame(
+            &ctx,
+            &mut ui,
+            &mage,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE
+            }]
+        )
+        .is_none());
+        assert_eq!(ui.bound_content, Some((ClassId::Mage, RegionId::Elwynn)));
+        assert_eq!(ui.selected_gear, None);
+        assert_eq!(ui.selected_codex, None);
+        assert_eq!(ui.selected_zone, 0);
+        assert_eq!(mage.snapshot().talents, before);
+        let cmd = click(
+            &ctx,
+            &mut ui,
+            &mage,
+            class_talent_position(ClassId::Mage, 0),
+        )
+        .unwrap();
+        assert_eq!(cmd, Command::LearnTalent { index: 0 });
+    }
 
     #[test]
     fn codex_is_complete_and_browsing_does_not_discover_or_grant_items() {

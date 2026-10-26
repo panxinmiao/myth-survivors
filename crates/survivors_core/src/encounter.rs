@@ -10,21 +10,49 @@ pub enum BossId {
     RhahkZor,
     MrSmite,
     EdwinVanCleef,
+    Naraxis,
+    MorLadim,
+    Stitches,
+    Lupos,
+    MorbentFel,
 }
 
 impl BossId {
-    pub const ALL: [Self; 5] = [
+    pub const ELWYNN: [Self; 5] = [
         Self::Hogger,
         Self::MotherFang,
         Self::RhahkZor,
         Self::MrSmite,
         Self::EdwinVanCleef,
     ];
+    pub const DUSKWOOD: [Self; 5] = [
+        Self::Naraxis,
+        Self::MorLadim,
+        Self::Stitches,
+        Self::Lupos,
+        Self::MorbentFel,
+    ];
+    pub const ALL: [Self; 10] = [
+        Self::Hogger,
+        Self::MotherFang,
+        Self::RhahkZor,
+        Self::MrSmite,
+        Self::EdwinVanCleef,
+        Self::Naraxis,
+        Self::MorLadim,
+        Self::Stitches,
+        Self::Lupos,
+        Self::MorbentFel,
+    ];
     pub const fn index(self) -> usize {
         self as usize
     }
     pub const fn original_id(self) -> u32 {
-        690 + self.index() as u32
+        if self.index() < 5 {
+            690 + self.index() as u32
+        } else {
+            790 + self.index() as u32 - 5
+        }
     }
     pub const fn key(self) -> &'static str {
         match self {
@@ -33,6 +61,11 @@ impl BossId {
             Self::RhahkZor => "rhahk_zor",
             Self::MrSmite => "mr_smite",
             Self::EdwinVanCleef => "edwin_van_cleef",
+            Self::Naraxis => "naraxis",
+            Self::MorLadim => "mor_ladim",
+            Self::Stitches => "stitches",
+            Self::Lupos => "lupos",
+            Self::MorbentFel => "morbent_fel",
         }
     }
     pub const fn name(self) -> &'static str {
@@ -42,6 +75,11 @@ impl BossId {
             Self::RhahkZor => "Rhahk'Zor",
             Self::MrSmite => "Mr. Smite",
             Self::EdwinVanCleef => "Edwin VanCleef",
+            Self::Naraxis => "Naraxis",
+            Self::MorLadim => "Mor Ladim",
+            Self::Stitches => "Stitches",
+            Self::Lupos => "Lupos",
+            Self::MorbentFel => "Morbent Fel",
         }
     }
     pub const fn name_zh(self) -> &'static str {
@@ -51,6 +89,11 @@ impl BossId {
             Self::RhahkZor => "拉克佐",
             Self::MrSmite => "斯迈特先生",
             Self::EdwinVanCleef => "艾德温·范克里夫",
+            Self::Naraxis => "纳拉克西斯",
+            Self::MorLadim => "摩拉迪姆",
+            Self::Stitches => "缝合怪",
+            Self::Lupos => "鲁伯斯",
+            Self::MorbentFel => "摩本特·费尔",
         }
     }
 }
@@ -85,7 +128,7 @@ pub struct BossProgress {
 /// original EXE's Elwynn table. Attack interval/reach and XP base come from its
 /// spawn/death code. Collision radius is still a local navigation adapter.
 pub fn elwynn_bosses() -> Vec<BossEncounter> {
-    BossId::ALL
+    BossId::ELWYNN
         .into_iter()
         .zip([
             (180.0, 3600.0, 22.0, 5.6, 3.5),
@@ -348,3 +391,7 @@ pub fn elwynn_enemies() -> Vec<EnemyArchetype> {
         },
     ]
 }
+
+#[path = "duskwood_data.rs"]
+mod duskwood;
+pub use duskwood::{duskwood_bosses, duskwood_enemies};

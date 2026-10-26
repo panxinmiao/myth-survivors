@@ -53,6 +53,30 @@ impl BenillaView {
         })
     }
 
+    pub fn clear_run(&mut self) {
+        self.effects.clear_run();
+        self.combat_text = Default::default();
+        self.pending.clear();
+        self.ui.select_target(None);
+    }
+    pub fn install_region(&mut self, package: &WowPackage, attachments: AttachmentLibrary) {
+        self.clear_run();
+        self.attachments = attachments;
+        let center = &package.manifest["region"]["center_wow"];
+        self.ui.set_map_origin(
+            center[0].as_f64().unwrap_or(0.) as f32,
+            center[1].as_f64().unwrap_or(0.) as f32,
+        );
+    }
+    pub fn rebind_region(
+        &mut self,
+        data: &Path,
+        package: &WowPackage,
+    ) -> Result<(), Box<dyn Error>> {
+        let attachments = AttachmentLibrary::load(data, &package.manifest)?;
+        self.install_region(package, attachments);
+        Ok(())
+    }
     pub fn queue(&mut self, state: &Snapshot, events: &[Event], dt: f32, size: (u32, u32)) {
         self.pending.push((state.clone(), events.to_vec(), dt));
         self.ui.update(state, dt, size);

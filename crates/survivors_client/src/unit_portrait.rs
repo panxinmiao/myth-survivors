@@ -13,6 +13,7 @@ struct Model {
     prefab: PrefabHandle,
     idle: String,
     camera: Camera,
+    camera_world: Affine3A,
     authored: bool,
 }
 struct PendingAppearance {
@@ -80,15 +81,15 @@ impl UnitPortrait {
             };
             let up = Quat::from_axis_angle((target - eye).normalize(), roll) * Vec3::Y;
             let mut camera = Camera::new_perspective(fovy, 1., near.max(0.001));
-            camera.update_view_projection(&Affine3A::from_mat4(
-                Mat4::look_at_rh(eye, target, up).inverse(),
-            ));
+            let camera_world = Affine3A::from_mat4(Mat4::look_at_rh(eye, target, up).inverse());
+            camera.update_view_projection(&camera_world);
             models.insert(
                 role.clone(),
                 Model {
                     prefab: package.prefab(&engine.assets, key)?,
                     idle: model["clips"]["idle"].as_str().unwrap_or("idle").into(),
                     camera,
+                    camera_world,
                     authored: source_camera.is_some(),
                 },
             );
@@ -202,6 +203,11 @@ impl UnitPortrait {
                 self.scene.remove_node(old);
             }
             let root = self.scene.instantiate(prefab.as_ref());
+            if let Err(error) =
+                crate::wow_billboards::attach_fixed(&mut self.scene, root, model.camera_world)
+            {
+                eprintln!("portrait_billboard={error:#}");
+            }
             if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
                 mixer.play(&model.idle);
             }

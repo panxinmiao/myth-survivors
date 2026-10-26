@@ -2,6 +2,8 @@
 //! Source SHA256: 0258b8a43d9ba3170b15e5fc07a646a606eb2972a5dd6aa0e6349a07ec390e2c
 // Keep the extracted decimal representation of the original f32 records auditable.
 #![allow(clippy::excessive_precision)]
+#[path = "warrior_spells.rs"]
+pub(crate) mod warrior;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpellBehavior {
@@ -12,6 +14,11 @@ pub enum SpellBehavior {
     Cone,
     Barrier,
     Polymorph,
+    Melee,
+    TargetDot,
+    Execute,
+    Buff,
+    Reactive,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct SpellDefinition {

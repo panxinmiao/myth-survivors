@@ -1,12 +1,15 @@
 //! Outdoor visibility adapter using Myth's existing HDR fullscreen-pass API.
 //! The source terrain continues beyond the original battlefield. This is a
-//! bounded draw-distance treatment, not a claim to reproduce original Light.dbc.
+//! bounded draw-distance treatment. Duskwood uses the sampled source fog color
+//! and start fraction within that limit; Elwynn retains its accepted appearance.
 use myth::prelude::*;
 use myth::renderer::graph::core::{
     GraphBlackboard, RenderGraph, RenderPassBuilder, RenderTargetOps, TemplateFullscreenPass,
     TextureDesc,
 };
-use myth::renderer::{core::gpu::CommonSampler, HDR_TEXTURE_FORMAT};
+use myth::renderer::{
+    core::gpu::CommonSampler, pipeline::ShaderCompilationOptions, HDR_TEXTURE_FORMAT,
+};
 
 pub const START: f32 = 160.;
 pub const OPAQUE: f32 = 300.;
@@ -27,7 +30,7 @@ struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) uv: vec2
     let size = textureDimensions(depth_map);
     let pixel = clamp(vec2<i32>(in.uv * vec2<f32>(size)), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
     let depth = textureLoad(depth_map, pixel, 0);
-    let atmosphere = vec3<f32>(0.28, 0.39, 0.46);
+    let atmosphere = vec3<f32>({{ FOG_R }}, {{ FOG_G }}, {{ FOG_B }});
     // A constant atmospheric background removes any geometric edge silhouette
     // at the fully opaque distance. The visible forest remains fully geometric.
     if depth <= 0.0000001 { return vec4<f32>(atmosphere, color.a); }
@@ -36,14 +39,28 @@ struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) uv: vec2
     // Current gameplay camera: near .05, FOV 55deg, infinite reverse-Z.
     // Use radial range (not view Z) so ultrawide corners cannot expose the edge.
     let range = (0.05 / depth) * length(vec3<f32>(screen, 1.));
-    let haze = smoothstep(160., 300., range);
+    let haze = smoothstep({{ FOG_START }}, {{ FOG_END }}, range);
     return vec4<f32>(mix(color.rgb, atmosphere, haze), color.a);
 }
 "#;
 
-pub fn create(engine: &mut Engine) -> TemplateFullscreenPass {
-    RenderPassBuilder::fullscreen("Elwynn outdoor distance haze")
-        .inline_shader_template("survivors/elwynn_haze", SHADER)
+pub(super) fn create(
+    engine: &mut Engine,
+    lighting: super::lighting::RegionLighting,
+) -> TemplateFullscreenPass {
+    let mut options = ShaderCompilationOptions::default();
+    for (name, value) in [
+        ("FOG_R", lighting.fog.x),
+        ("FOG_G", lighting.fog.y),
+        ("FOG_B", lighting.fog.z),
+        ("FOG_START", lighting.fog_start),
+        ("FOG_END", lighting.fog_end),
+    ] {
+        options.add_define(name, &format!("{value:.9}"));
+    }
+    RenderPassBuilder::fullscreen("WoW outdoor distance haze")
+        .inline_shader_template("survivors/region_haze", SHADER)
+        .shader_options(options)
         .bind_texture_2d(0, 0, wgpu::ShaderStages::FRAGMENT, true)
         .bind_sampler(
             0,
@@ -77,16 +94,16 @@ pub fn wire<'a>(
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
     );
-    let output = graph.add_pass("Elwynn outdoor haze", |builder| {
+    let output = graph.add_pass("WoW outdoor haze", |builder| {
         builder.read_texture(color);
         builder.read_texture(depth);
-        let output = builder.create_texture("Elwynn haze HDR", desc);
+        let output = builder.create_texture("WoW haze HDR", desc);
         let node = pass.build_node(
             builder,
-            "Elwynn distance visibility",
+            "WoW distance visibility",
             output,
             RenderTargetOps::DontCare,
-            Some("Elwynn haze bindings"),
+            Some("WoW haze bindings"),
             |bindings| {
                 bindings.bind_texture(0, 0, color);
                 bindings.bind_common_sampler(0, 1, CommonSampler::LinearClamp);

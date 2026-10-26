@@ -9,6 +9,7 @@ mod camera_controls;
 mod capture_ui;
 mod character_preview;
 mod combat_text;
+mod content_selection;
 mod equipment_profile;
 mod equipment_ui;
 mod locomotion_controls;
@@ -26,6 +27,7 @@ mod wow_actor_pose;
 mod wow_assets;
 mod wow_attachments;
 mod wow_audio;
+mod wow_billboards;
 mod wow_cursor;
 mod wow_effect_pass;
 mod wow_ui;
@@ -56,9 +58,11 @@ use survivors_core::{Command, Phase, Simulation, Vec2 as RuleVec2};
 struct Options {
     launch_started: Option<Instant>,
     seed: u64,
+    selection: content_selection::RunSelection,
     smoke: Option<PathBuf>,
     smoke_speed: f32,
     verify: Option<PathBuf>,
+    verify_content: Option<PathBuf>,
     verify_level: Option<PathBuf>,
     verify_audio: Option<PathBuf>,
     audio_enabled: bool,
@@ -162,7 +166,15 @@ fn simulation(options: &Options) -> Simulation {
         .package
         .as_ref()
         .expect("asset package was not loaded");
-    Simulation::with_config(options.seed, package.config.clone())
+    let mut selection = options.selection;
+    selection.seed = options.seed;
+    let mut config = selection.config(&package.config);
+    if options.input_lab {
+        config.max_enemies = 0;
+        config.bosses.clear();
+        config.victory_seconds = 3600.;
+    }
+    Simulation::with_config(options.seed, config)
 }
 
 struct Game {
@@ -170,6 +182,7 @@ struct Game {
     profile_store: Option<equipment_profile::ProfileStore>,
     saved_gear: survivors_core::GearProfileSnapshot,
     saved_talents: survivors_core::TalentProfileSnapshot,
+    saved_appearance: equipment_profile::AppearanceProfile,
     discovered_jewelry: Vec<survivors_core::JewelryId>,
     saved_discoveries: Vec<survivors_core::JewelryId>,
     profile_warning: Option<String>,
@@ -212,6 +225,8 @@ struct Game {
 }
 
 struct MapFallback {
+    target_portrait: unit_portrait::UnitPortrait,
+    audio: Option<wow_audio::PreparedRegionAudio>,
     world: SceneView,
     scene: myth::assets::SceneHandle,
     simulation: Simulation,
@@ -219,14 +234,147 @@ struct MapFallback {
 }
 
 impl Game {
+    fn sync_appearance(&mut self, engine: &mut Engine) {
+        self.appearance.request_for_class(
+            self.options.selection.class_id,
+            &self
+                .saved_appearance
+                .visual_equipped(&self.simulation.snapshot().gear.equipped),
+            self.client_settings.show_helmet,
+        );
+        if let Some(ready) = self.appearance.poll() {
+            let result = self
+                .world
+                .queue_mage_appearance(engine, &ready.world)
+                .and_then(|_| {
+                    self.character_preview
+                        .queue_appearance(engine, &ready.preview)
+                })
+                .and_then(|_| {
+                    self.player_portrait
+                        .queue_mage_appearance(engine, &ready.world)
+                });
+            if let Err(error) = result {
+                eprintln!("appearance_queue_failed={error}");
+                self.appearance.fail(format!("角色外观加载失败：{error}"));
+                if self.map_loading.active {
+                    self.restore_menu_scene(engine);
+                    self.map_loading.fail(error.to_string());
+                }
+            } else {
+                self.world_appearance = Some(ready.world);
+            }
+            println!(
+                "character_appearance={}",
+                serde_json::json!({"class":ready.class_id.raw(),"displays":ready.display_ids,"show_helmet":ready.show_helmet,"worker":self.appearance.stats()})
+            );
+        }
+    }
+    fn select_content(
+        &mut self,
+        class: Option<survivors_core::ClassId>,
+        region: Option<survivors_core::RegionId>,
+    ) -> Result<(), String> {
+        if self.simulation.snapshot().phase != Phase::Menu || self.map_loading.active {
+            return Ok(());
+        }
+        let mut selection = self.options.selection;
+        if let Some(class) = class {
+            selection.class_id = class;
+        }
+        if let Some(region) = region {
+            selection.region_id = region;
+        }
+        if selection == self.options.selection {
+            return Ok(());
+        }
+        let class_changed = selection.class_id != self.options.selection.class_id;
+        let current = self.simulation.snapshot();
+        let mut next = Simulation::with_config(
+            self.options.seed,
+            selection.config(&self.options.package.as_ref().unwrap().config),
+        );
+        let (gear, talents, appearance) = if selection.class_id == self.options.selection.class_id {
+            (
+                current.gear,
+                current.talents.profile,
+                self.saved_appearance.clone(),
+            )
+        } else if let Some(store) = &self.profile_store {
+            // Commit pending progress before leaving a class; a failed save blocks the switch.
+            store
+                .save_for_class(
+                    self.options.selection.class_id,
+                    &current.gear,
+                    &current.talents.profile,
+                    &self.saved_appearance,
+                    &self.discovered_jewelry,
+                )
+                .map_err(|e| e.to_string())?;
+            let loaded = store
+                .load_for_class(selection.class_id)
+                .map_err(|e| e.to_string())?;
+            if loaded.recovered_from_backup {
+                return Err("目标职业存档需要恢复，请先保留备份。".into());
+            }
+            self.discovered_jewelry = loaded.discovered_jewelry;
+            (loaded.profile, loaded.talents, loaded.appearance)
+        } else {
+            // A read error must never hide/replace an existing character's progress.
+            if self.profile_warning.is_some() {
+                return Err("存档未正常读取，暂不切换职业，以保留现有进度。".into());
+            }
+            let empty = next.snapshot();
+            (
+                empty.gear,
+                empty.talents.profile,
+                equipment_profile::AppearanceProfile::default(),
+            )
+        };
+        next.restore_gear(gear.clone())
+            .map_err(|e| format!("装备恢复失败：{e:?}"))?;
+        next.restore_talents(talents.clone())
+            .map_err(|e| format!("天赋恢复失败：{e:?}"))?;
+        self.simulation = next;
+        self.options.selection = selection;
+        self.saved_gear = gear;
+        self.saved_talents = talents;
+        self.saved_appearance = appearance;
+        self.saved_discoveries = self.discovered_jewelry.clone();
+        self.survivors_ui.content_changed();
+        self.benilla.clear_run();
+        self.benilla.ui.select_target(None);
+        self.target_portrait.request(None);
+        if class_changed {
+            self.world_appearance = None;
+        }
+        self.appearance.request_for_class(
+            selection.class_id,
+            &self
+                .saved_appearance
+                .visual_equipped(&self.simulation.snapshot().gear.equipped),
+            self.client_settings.show_helmet,
+        );
+        println!(
+            "content_selected={}",
+            serde_json::json!({"class":selection.class_id.raw(),"region":selection.region_id.raw(),"seed":self.options.seed})
+        );
+        Ok(())
+    }
     fn submit(&mut self, command: Command) {
         if matches!(command, Command::Start)
-            && !self.options.package.as_ref().unwrap().region_ready()
+            && (!self.options.package.as_ref().unwrap().region_ready()
+                || self.options.package.as_ref().unwrap().config.region_id
+                    != self.options.selection.region_id
+                || self.world.class_id != self.options.selection.class_id)
         {
-            self.map_loading.begin(
+            self.map_loading
+                .remember(self.options.package.as_ref().unwrap().clone());
+            self.map_loading.begin_region(
                 self.options.package.as_ref().unwrap().clone(),
                 self.options.data.clone(),
                 self.audio.is_some(),
+                self.options.selection.region_id,
             );
             self.camera_controls.cancel();
             self.locomotion_controls.cancel();
@@ -259,8 +407,10 @@ impl Game {
         prepared: &mut map_loading::PreparedMap,
     ) -> Result<(), String> {
         let current = self.simulation.snapshot();
-        let mut simulation =
-            Simulation::with_config(self.options.seed, prepared.package.config.clone());
+        let mut simulation = Simulation::with_config(
+            self.options.seed,
+            self.options.selection.config(&prepared.package.config),
+        );
         simulation
             .restore_gear(current.gear)
             .map_err(|e| format!("{e:?}"))?;
@@ -269,6 +419,11 @@ impl Game {
             .map_err(|e| format!("{e:?}"))?;
         let mut options = self.options.clone();
         options.package = Some(prepared.package.clone());
+        let attachments =
+            wow_attachments::AttachmentLibrary::load(&options.data, &prepared.package.manifest)
+                .map_err(|e| e.to_string())?;
+        let target_portrait = unit_portrait::UnitPortrait::new(engine, &prepared.package)
+            .map_err(|e| e.to_string())?;
         let previous_scene = engine.scene_manager.active_handle();
         let result = SceneView::new(engine, &simulation.snapshot(), &options);
         let mut world = match result {
@@ -304,18 +459,34 @@ impl Game {
                 return Err(error.to_string());
             }
         }
+        self.benilla.install_region(&prepared.package, attachments);
+        self.benilla
+            .ui
+            .set_target_portrait(target_portrait.texture_view());
+        let previous_target_portrait =
+            std::mem::replace(&mut self.target_portrait, target_portrait);
+        self.pointer_routing.cancel();
+        self.camera_controls.cancel();
+        self.locomotion_controls.cancel();
+        self.map_loading
+            .remember(self.options.package.as_ref().unwrap().clone());
         // Keep the actual menu scene until the new world has rendered ready.
         // Cancellation and failed GPU preparation can therefore return safely.
+        let previous_audio =
+            if let (Some(audio), Some(region)) = (&mut self.audio, prepared.audio.take()) {
+                Some(audio.install_region(region))
+            } else {
+                None
+            };
         self.map_fallback = Some(MapFallback {
+            target_portrait: previous_target_portrait,
+            audio: previous_audio,
             world: std::mem::replace(&mut self.world, world),
             scene: previous_scene.expect("active menu scene"),
             simulation: std::mem::replace(&mut self.simulation, simulation),
             package: self.options.package.as_ref().unwrap().clone(),
         });
         self.options = options;
-        if let (Some(audio), Some(region)) = (&mut self.audio, prepared.audio.take()) {
-            audio.install_region(region);
-        }
         self.map_loading.installing = true;
         self.map_ready_frames = 0;
         println!(
@@ -326,12 +497,19 @@ impl Game {
     }
 
     fn restore_menu_scene(&mut self, engine: &mut Engine) {
-        if let Some(fallback) = self.map_fallback.take() {
+        if let Some(mut fallback) = self.map_fallback.take() {
+            if let (Some(audio), Some(previous)) = (&mut self.audio, fallback.audio.take()) {
+                audio.install_region(previous);
+            }
             let failed_scene = engine.scene_manager.active_handle();
             engine.scene_manager.set_active(fallback.scene);
             if let Some(scene) = failed_scene {
                 engine.scene_manager.remove_scene(scene);
             }
+            self.target_portrait = fallback.target_portrait;
+            self.benilla
+                .ui
+                .set_target_portrait(self.target_portrait.texture_view());
             self.world = fallback.world;
             let (width, height) = engine.size();
             self.world
@@ -339,6 +517,12 @@ impl Game {
             self.simulation = fallback.simulation;
             let decoded = self.options.package.replace(fallback.package).unwrap();
             self.map_loading.retain_decoded(decoded);
+            if let Err(error) = self
+                .benilla
+                .rebind_region(&self.options.data, self.options.package.as_ref().unwrap())
+            {
+                eprintln!("rollback_presentation={error}");
+            }
             self.map_ready_frames = 0;
         }
     }
@@ -356,10 +540,19 @@ impl Game {
         } else if self.map_loading.installing {
             let snapshot = self.simulation.snapshot();
             self.world.sync(engine, &snapshot, &[], 0.);
-            if let Some(error) = self.world.error(engine) {
+            if let Some(error) = self
+                .world
+                .error(engine)
+                .or_else(|| self.world.mage_appearance_error().map(str::to_owned))
+                .or_else(|| self.appearance.error().map(str::to_owned))
+            {
                 self.restore_menu_scene(engine);
                 self.map_loading.fail(error);
-            } else if self.world.ready(engine) {
+            } else if self.world.ready(engine)
+                && self.world_appearance.as_ref().is_some_and(|appearance| {
+                    self.world.mage_appearance_key() == Some(appearance.key.as_str())
+                })
+            {
                 self.map_ready_frames += 1;
             }
         }
@@ -394,10 +587,14 @@ impl Game {
                 "map_load_cancelled=core remains Menu; in-flight result retained for next entry"
             );
         } else if intent.retry {
-            self.map_loading.begin(
+            self.appearance.retry_failed();
+            self.map_loading
+                .remember(self.options.package.as_ref().unwrap().clone());
+            self.map_loading.begin_region(
                 self.options.package.as_ref().unwrap().clone(),
                 self.options.data.clone(),
                 self.audio.is_some(),
+                self.options.selection.region_id,
             );
         } else if self.map_loading.installing && self.map_ready_frames >= 2 {
             if let Some(fallback) = self.map_fallback.take() {
@@ -542,10 +739,16 @@ impl AppHandler for Game {
             };
         let mut profile_warning = None;
         let mut discovered_jewelry = Vec::new();
+        let mut saved_appearance = equipment_profile::AppearanceProfile::default();
         if let Some(store) = &profile_store {
-            match store.load() {
+            match store.load_for_class(options.selection.class_id) {
                 Ok(loaded) => {
+                    println!(
+                        "profile_identity={}",
+                        serde_json::json!({"class":loaded.class_id.raw(),"legacy_migration_pending":loaded.migrated_from_legacy})
+                    );
                     discovered_jewelry = loaded.discovered_jewelry;
+                    saved_appearance = loaded.appearance;
                     simulation
                         .restore_gear(loaded.profile)
                         .expect("validated equipment profile");
@@ -679,6 +882,7 @@ impl AppHandler for Game {
             profile_store,
             saved_gear,
             saved_talents,
+            saved_appearance,
             saved_discoveries: discovered_jewelry.clone(),
             discovered_jewelry,
             profile_warning,
@@ -941,6 +1145,7 @@ impl AppHandler for Game {
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        self.sync_appearance(engine);
         self.finish_capture(engine);
         if self.update_map_loading(engine, window, frame.dt) {
             return;
@@ -977,29 +1182,6 @@ impl AppHandler for Game {
             }
         }
         let before = self.simulation.snapshot();
-        self.appearance
-            .request(&before.gear.equipped, self.client_settings.show_helmet);
-        if let Some(ready) = self.appearance.poll() {
-            self.world_appearance = Some(ready.world.clone());
-            let result = self
-                .world
-                .queue_mage_appearance(engine, &ready.world)
-                .and_then(|_| {
-                    self.character_preview
-                        .queue_appearance(engine, &ready.preview)
-                })
-                .and_then(|_| {
-                    self.player_portrait
-                        .queue_mage_appearance(engine, &ready.world)
-                });
-            if let Err(error) = result {
-                eprintln!("appearance_queue_failed={error}");
-            }
-            println!(
-                "character_appearance={}",
-                serde_json::json!({"displays":ready.display_ids,"show_helmet":ready.show_helmet,"worker":self.appearance.stats()})
-            );
-        }
         self.locomotion_controls.sync_run(before.run_id);
         if before.phase != Phase::Playing {
             self.locomotion_controls.cancel();
@@ -1346,6 +1528,11 @@ impl AppHandler for Game {
                 audio.choice_pressed(current.run_id, revision, equipment);
             }
         }
+        if intent.select_class.is_some() || intent.select_region.is_some() {
+            if let Err(error) = self.select_content(intent.select_class, intent.select_region) {
+                self.profile_warning = Some(error);
+            }
+        }
         if let Some(command) = intent.command {
             let before_ui = self.simulation.snapshot();
             let name = format!("{command:?}");
@@ -1377,9 +1564,13 @@ impl AppHandler for Game {
             || self.discovered_jewelry != self.saved_discoveries
         {
             if let Some(store) = &self.profile_store {
-                if let Err(error) =
-                    store.save_full_with_discoveries(&gear, &talents, &self.discovered_jewelry)
-                {
+                if let Err(error) = store.save_for_class(
+                    self.options.selection.class_id,
+                    &gear,
+                    &talents,
+                    &self.saved_appearance,
+                    &self.discovered_jewelry,
+                ) {
                     eprintln!("equipment_profile_save_failed={error}");
                     self.profile_warning = Some(format!(
                         "装备进度保存失败：{error}。请保留游戏窗口以免丢失本次进度。"
@@ -1525,8 +1716,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .filter(|_| options.capture_ui.as_deref() == Some("loading"))
         .map(|ui| {
-            let mut progress = map_loading::MapLoading::default();
-            progress.active = true;
+            let mut progress = map_loading::MapLoading::preview(options.selection.region_id);
             progress.progress = Some(wow_assets::RegionLoadProgress {
                 stage: "terrain_near_atlas",
                 completed: 2048,
@@ -1558,6 +1748,31 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let mut initial_appearance_key = None;
+    if options.inspect.is_none() && options.selection.class_id == survivors_core::ClassId::Warrior {
+        let appearance = options
+            .package
+            .as_ref()
+            .unwrap()
+            .source
+            .character_appearance(
+                options.selection.class_id.raw(),
+                myth_wow_assets::MageAppearanceRequest {
+                    display_ids: simulation
+                        .snapshot()
+                        .gear
+                        .equipped
+                        .map(|id| id.map_or(0, |id| id.definition().display_id)),
+                    weapon_sheathed: false,
+                    show_helmet: capture_show_helmet,
+                },
+            )?;
+        world.queue_mage_appearance(&engine, &appearance)?;
+        if let Some(portrait) = &mut player_portrait {
+            portrait.queue_mage_appearance(&engine, &appearance)?;
+        }
+        initial_appearance_key = Some(appearance.key.clone());
+    }
     world.resize(&mut engine, options.size.0 as f32 / options.size.1 as f32);
     let loading = Instant::now();
     loop {
@@ -1569,7 +1784,14 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         if !engine.render_active_scene() {
             return Err("Myth scene render failed".into());
         }
-        if world.ready(&engine) {
+        if let Some(error) = world.mage_appearance_error() {
+            return Err(error.into());
+        }
+        if world.ready(&engine)
+            && initial_appearance_key
+                .as_deref()
+                .is_none_or(|key| world.mage_appearance_key() == Some(key))
+        {
             break;
         }
         if loading.elapsed().as_secs() > 90 {
@@ -1621,7 +1843,13 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     ) {
         // Explicit presentation fixtures, never restored into the user's profile.
         let owned = (0..9)
-            .filter_map(|s| survivors_core::GearId::from_parts(s, if s < 2 { 1 } else { 0 }))
+            .filter_map(|s| {
+                survivors_core::GearId::from_parts_for_class(
+                    options.selection.class_id,
+                    s,
+                    if s < 2 { 1 } else { 0 },
+                )
+            })
             .collect::<Vec<_>>();
         simulation.restore_gear(survivors_core::GearProfileSnapshot {
             equipped: std::array::from_fn(|i| Some(owned[i])),
@@ -1630,24 +1858,35 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         let mut profile =
             survivors_core::TalentProfile::from_snapshot(survivors_core::TalentProfileSnapshot {
                 total_xp: (0..34).map(|i| 80 + 15 * i).sum::<u32>() + 339,
-                ..Default::default()
+                ..survivors_core::TalentProfileSnapshot::for_class(options.selection.class_id)
             })
             .unwrap();
-        for (index, rank) in [
-            (1, 5),
-            (13, 5),
-            (14, 5),
-            (15, 2),
-            (17, 1),
-            (18, 2),
-            (19, 2),
-            (20, 3),
-            (21, 1),
-            (22, 5),
-            (24, 1),
-        ] {
-            for _ in 0..rank {
-                profile.learn(index).unwrap();
+        if options.selection.class_id == survivors_core::ClassId::Mage {
+            for (index, rank) in [
+                (1, 5),
+                (13, 5),
+                (14, 5),
+                (15, 2),
+                (17, 1),
+                (18, 2),
+                (19, 2),
+                (20, 3),
+                (21, 1),
+                (22, 5),
+                (24, 1),
+            ] {
+                for _ in 0..rank {
+                    profile.learn(index).unwrap();
+                }
+            }
+        } else {
+            // A legal first-row Warrior allocation, using the same commands as the UI.
+            for index in [0, 1, 13, 14, 26, 27] {
+                for _ in 0..5 {
+                    if profile.learn(index).is_err() {
+                        break;
+                    }
+                }
             }
         }
         simulation.restore_talents(profile.snapshot())?;
@@ -1656,7 +1895,8 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 .profile_directory
                 .as_ref()
                 .ok_or("armory-profile capture requires an explicit --profile-dir")?;
-            let saved = equipment_profile::ProfileStore::in_directory(directory).load()?;
+            let saved = equipment_profile::ProfileStore::in_directory(directory)
+                .load_for_class(options.selection.class_id)?;
             simulation.restore_gear(saved.profile)?;
             simulation.restore_talents(saved.talents)?;
         }
@@ -1676,15 +1916,22 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .unwrap()
                 .source
-                .mage_appearance(request)?;
+                .character_appearance(options.selection.class_id.raw(), request)?;
             preview.queue_appearance(&engine, &appearance)?;
-            let world_appearance = options.package.as_ref().unwrap().source.mage_appearance(
-                myth_wow_assets::MageAppearanceRequest {
-                    display_ids,
-                    weapon_sheathed: true,
-                    show_helmet: capture_show_helmet,
-                },
-            )?;
+            let world_appearance = options
+                .package
+                .as_ref()
+                .unwrap()
+                .source
+                .character_appearance(
+                    options.selection.class_id.raw(),
+                    myth_wow_assets::MageAppearanceRequest {
+                        display_ids,
+                        weapon_sheathed: options.selection.class_id
+                            == survivors_core::ClassId::Mage,
+                        show_helmet: capture_show_helmet,
+                    },
+                )?;
             world.queue_mage_appearance(&engine, &world_appearance)?;
             if let Some(portrait) = &mut player_portrait {
                 portrait.queue_mage_appearance(&engine, &world_appearance)?;
@@ -1720,7 +1967,9 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             state.loot.caches_opened = 14;
             state.loot.gear_drops = [0, 1, 2]
                 .into_iter()
-                .filter_map(|s| survivors_core::GearId::from_parts(s, 0))
+                .filter_map(|s| {
+                    survivors_core::GearId::from_parts_for_class(options.selection.class_id, s, 0)
+                })
                 .collect();
             state.result = Some(survivors_core::RunResult {
                 won: true,
@@ -2208,8 +2457,12 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                     myth::egui::egui::Pos2::ZERO,
                     myth::egui::egui::vec2(options.size.0 as f32, options.size.1 as f32),
                 );
-                let rect = armory_ui::ArmoryUi::talent_node_bounds(screen, index)
-                    .expect("capture fixture references an existing talent");
+                let rect = armory_ui::ArmoryUi::talent_node_bounds_for_class(
+                    screen,
+                    options.selection.class_id,
+                    index,
+                )
+                .expect("capture fixture references an existing talent");
                 events.push(myth::egui::egui::Event::PointerMoved(rect.center()));
             } else if matches!(action, Some("hover" | "hover-cycle")) && frame >= 48 {
                 // Follow reported spell-card bounds; equipment's symmetric
@@ -2411,7 +2664,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
-            println!("Myth Survivors — one current client\n  --data WOW_DATA_DIR (native MPQ resources, no import step)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU rules acceptance, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
+            println!("Myth Survivors — one current client\n  --data WOW_DATA_DIR (native MPQ resources, no import step)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior --region elwynn|duskwood\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 2 classes x 2 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage / 11 warrior spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
             return Ok(());
         }
         let value = args
@@ -2430,37 +2683,44 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--pose-time" => options.pose_time = value.parse()?,
             "--profile-dir" => options.profile_directory = Some(PathBuf::from(value)),
             "--seed" => options.seed = value.parse()?,
+            "--class" => {
+                options.selection.class_id = match value.as_str() {
+                    "mage" => survivors_core::ClassId::Mage,
+                    "warrior" => survivors_core::ClassId::Warrior,
+                    _ => return Err("--class requires mage|warrior".into()),
+                }
+            }
+            "--region" => {
+                options.selection.region_id = match value.as_str() {
+                    "elwynn" => survivors_core::RegionId::Elwynn,
+                    "duskwood" => survivors_core::RegionId::Duskwood,
+                    _ => return Err("--region requires elwynn|duskwood".into()),
+                }
+            }
             "--camera-yaw" => options.camera_yaw = value.parse()?,
             "--camera-pitch" => options.camera_pitch = value.parse()?,
             "--camera-distance" => options.camera_distance = value.parse()?,
             "--smoke-dir" => options.smoke = Some(value.into()),
             "--smoke-speed" => options.smoke_speed = value.parse()?,
             "--verify-core" => options.verify = Some(value.into()),
+            "--verify-content" => options.verify_content = Some(value.into()),
             "--verify-level" => options.verify_level = Some(value.into()),
             "--verify-audio" => options.verify_audio = Some(value.into()),
             "--audio" => options.audio_enabled = value.parse()?,
             "--capture" => options.capture = Some(value.into()),
             "--capture-seconds" => options.capture_seconds = value.parse()?,
             "--capture-frames" => options.capture_frames = Some(value.into()),
-            "--effect" => options.effect = Some(match value.as_str() {
-                "frostbolt" => survivors_core::SkillId::Frostbolt,
-                "nova" => survivors_core::SkillId::FrostNova,
-                "blizzard" => survivors_core::SkillId::Blizzard,
-                "fireball" => survivors_core::SkillId::Fireball,
-                "fireblast" => survivors_core::SkillId::FireBlast,
-                "flamestrike" => survivors_core::SkillId::Flamestrike,
-                "arcane_missiles" => survivors_core::SkillId::ArcaneMissiles,
-                "arcane_explosion" => survivors_core::SkillId::ArcaneExplosion,
-                "cone_of_cold" => survivors_core::SkillId::ConeOfCold,
-                "blast_wave" => survivors_core::SkillId::BlastWave,
-                "pyroblast" => survivors_core::SkillId::Pyroblast,
-                "ice_barrier" => survivors_core::SkillId::IceBarrier,
-                "polymorph" => survivors_core::SkillId::Polymorph,
-                _ => return Err(
-                    "Effect must be frostbolt, nova, blizzard, fireball, fireblast or flamestrike"
-                        .into(),
-                ),
-            }),
+            "--effect" => {
+                options.effect = Some(
+                    survivors_core::SkillId::ALL
+                        .into_iter()
+                        .find(|skill| {
+                            skill.definition().key == value
+                                || (*skill == survivors_core::SkillId::FrostNova && value == "nova")
+                        })
+                        .ok_or("Unknown spell key for --effect")?,
+                )
+            }
             "--motion-scenario" => {
                 if !matches!(
                     value.as_str(),
@@ -2581,6 +2841,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("fall captures require explicit --fall-lab true geometry fixture".into());
     }
+    if let Some(directory) = &options.verify_content {
+        return verify::run_content(directory);
+    }
     if let Some(directory) = &options.verify {
         return verify::run(directory);
     }
@@ -2605,7 +2868,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         || options.input_lab
         || options.fall_lab;
     let mut package = if eager {
-        wow_assets::WowPackage::load(&options.data, &options.assets)?
+        wow_assets::WowPackage::load_menu(&options.data)?
+            .load_region_for(options.selection.region_id, |_| {})?
     } else {
         wow_assets::WowPackage::load_menu(&options.data)?
     };
@@ -2615,6 +2879,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     package.manifest["source"]["disk_cache_required"] = serde_json::json!(false);
     println!("native_assets={}", package.manifest["source"]);
     package.config.hero_speed = 7.;
+    options.selection.seed = options.seed;
     if options.input_lab {
         package.config.max_enemies = 0;
         package.config.bosses.clear();
@@ -2628,7 +2893,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let config = options
             .package
             .as_ref()
-            .map(|package| package.config.clone())
+            .map(|package| options.selection.config(&package.config))
             .unwrap_or_default();
         return verify::run_level(directory, &config);
     }

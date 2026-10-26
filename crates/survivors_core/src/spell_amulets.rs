@@ -1,6 +1,11 @@
 // Original builder VA14583d3e0; generated records retain the source spell filter.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpellAmuletProc {
+    None,
+    KillReset { interval: f32 },
+    Splash { fraction: f32, radius: f32 },
+    FirstHitShield { fraction: f32, cap: f32 },
+    BleedDeathExplosion { fraction: f32, radius: f32, spell_id: u32, cap: u32 },
     Chain {
         targets: u32,
         fraction: f32,
@@ -41,6 +46,11 @@ pub struct SpellAmuletDefinition {
     pub proc: SpellAmuletProc,
 }
 
+impl SpellAmuletDefinition {
+    pub fn procs(&self) -> impl Iterator<Item=SpellAmuletProc> {
+        std::iter::once(self.proc).chain(warrior_extra_amulet_procs(self.skill).iter().copied())
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SpellAmuletBonuses {
     pub damage: f32,
@@ -92,15 +102,23 @@ fn spell_amulet_description(item: EquippedJewelry) -> Vec<String> {
             _ => unreachable!(),
         });
     }
-    lines.push(match def.proc {
+    for proc in def.procs() {
+    if proc==SpellAmuletProc::None {continue;}
+    lines.push(match proc {
+        SpellAmuletProc::None=>String::new(),
+        SpellAmuletProc::KillReset{interval}=>format!("击杀重置冷却，每{interval:.1}秒最多一次"),
+        SpellAmuletProc::Splash{fraction,radius}=>format!("命中对{radius:.0}码内其他敌人额外造成{:.0}%伤害",fraction*scale*100.),
+        SpellAmuletProc::FirstHitShield{fraction,cap}=>format!("每次施法首次命中获得最大生命值{:.0}%的护盾，上限{:.0}%",fraction*scale*100.,cap*scale*100.),
+        SpellAmuletProc::BleedDeathExplosion{fraction,radius,cap,..}=>format!("撕裂中的敌人死亡时爆炸，对{radius:.0}码内敌人造成其最大生命值{:.0}%伤害，每秒最多{cap}次",fraction*scale*100.),
         SpellAmuletProc::Chain { targets, fraction } => format!("命中跳向10码内另外{targets}个敌人，造成{:.0}%伤害", fraction * scale * 100.0),
         SpellAmuletProc::Repeat { chance, count, fraction } => format!("命中有{:.0}%几率再次打击同一目标{count}次，每次造成{:.0}%伤害", chance * scale * 100.0, fraction * 100.0),
         SpellAmuletProc::Stun { chance, seconds } => format!("命中有{:.0}%几率使敌人昏迷{seconds:.1}秒", (chance * scale * 100.0).min(100.0)),
-        SpellAmuletProc::Burn { fraction, seconds, .. } => format!("命中在{seconds:.0}秒内额外造成{:.0}%灼烧伤害", fraction * scale * 100.0),
+        SpellAmuletProc::Burn { fraction, seconds, spell_id } => format!("命中在{seconds:.0}秒内额外造成{:.0}%{}伤害", fraction * scale * 100.0, if spell_id==12721 {"流血"}else{"灼烧"}),
         SpellAmuletProc::DeathExplosion { fraction, radius, cap, .. } => format!("该法术击杀的敌人爆炸，对{radius:.0}码内敌人造成其最大生命值的{:.0}%伤害，每秒最多{cap}次", fraction * scale * 100.0),
         SpellAmuletProc::ShieldBurst { fraction, radius, .. } => format!("护盾破碎时对{radius:.0}码内敌人爆发，造成护盾吸收量的{:.0}%伤害", fraction * scale * 100.0),
         SpellAmuletProc::RepeatExplosion(fraction) => format!("会再次爆炸，造成其伤害的{:.0}%", fraction * scale * 100.0),
     });
+    }
     let skill_name = def.skill.definition().name_zh;
     lines
         .into_iter()
@@ -109,3 +127,5 @@ fn spell_amulet_description(item: EquippedJewelry) -> Vec<String> {
 }
 
 include!("spell_amulets_data.rs");
+
+include!("warrior_amulets_data.rs");

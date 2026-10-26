@@ -206,6 +206,27 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
                 });
             }
         }
+        SkillId::Cleave
+        | SkillId::Whirlwind
+        | SkillId::ThunderClap
+        | SkillId::MortalStrike
+        | SkillId::Execute
+        | SkillId::DemoralizingShout
+        | SkillId::BattleShout
+        | SkillId::Bloodthirst
+        | SkillId::Rend
+        | SkillId::ShieldSlam
+        | SkillId::Bloodrage => {
+            if first {
+                events.push(Event::Hit {
+                    target: 1,
+                    position: target,
+                    skill,
+                    damage: 0.,
+                    critical: false,
+                });
+            }
+        }
         SkillId::IceBarrier | SkillId::Polymorph => {}
         SkillId::Blizzard | SkillId::Flamestrike => {
             if time < 4. {
@@ -452,6 +473,14 @@ pub struct BenillaEffects {
 }
 
 impl BenillaEffects {
+    pub fn clear_run(&mut self) {
+        self.instances.clear();
+        self.known_projectiles.clear();
+        self.flights.clear();
+        self.known_areas.clear();
+        self.area_fraction.clear();
+        self.run_id = u64::MAX;
+    }
     pub fn load(data_dir: &Path) -> Result<Self> {
         let mut chain = Chain::open(data_dir)?;
         let catalog = bf::load_spell_catalog(&mut chain)?;
@@ -527,9 +556,20 @@ impl BenillaEffects {
                 .iter()
                 .filter_map(|i| radii.get(*i).map(|r| r.radius))
                 .fold(0., f32::max);
+            // Some native weapon abilities intentionally have no SpellVisual.
+            // Their feedback is the actor's melee animation and combat text.
+            if spell.visual == 0 {
+                visual.source = json!({"spell_id":id,"visual_id":0,"native_visual":"none"});
+                if let Some(skill) = skill {
+                    out.spells[index(skill)] = visual;
+                } else {
+                    out.boss_spells.insert(id, visual);
+                }
+                continue;
+            }
             let stages = visuals
                 .stages(spell.visual)
-                .context("missing SpellVisual")?;
+                .with_context(|| format!("missing SpellVisual {} for spell {id}", spell.visual))?;
             visual.source = json!({"spell_id":id,"visual_id":spell.visual,
                 "dbc_speed":spell.speed,"missile_effect_id":stages.missile_model,
                 "missile_path":visuals.effect_path(stages.missile_model),
@@ -855,7 +895,13 @@ impl BenillaEffects {
                     let source_radius = self.spells[index(*skill)].source_radius;
                     if matches!(
                         skill,
-                        SkillId::FrostNova | SkillId::ArcaneExplosion | SkillId::BlastWave
+                        SkillId::FrostNova
+                            | SkillId::ArcaneExplosion
+                            | SkillId::BlastWave
+                            | SkillId::Whirlwind
+                            | SkillId::ThunderClap
+                            | SkillId::DemoralizingShout
+                            | SkillId::Bloodrage
                     ) && *radius > 0.
                         && source_radius > 0.
                     {

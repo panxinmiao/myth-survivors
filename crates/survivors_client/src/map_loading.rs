@@ -5,6 +5,7 @@ use crate::{
 };
 use myth::egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, TryRecvError},
@@ -12,6 +13,8 @@ use std::{
     },
     time::Instant,
 };
+
+use survivors_core::RegionId;
 
 pub struct PreparedMap {
     pub package: Arc<WowPackage>,
@@ -25,6 +28,10 @@ enum Message {
 #[derive(Default)]
 pub struct MapLoading {
     job: Option<Receiver<Message>>,
+    job_region: Option<RegionId>,
+    requested: Option<RegionId>,
+    queued: Option<(Arc<WowPackage>, PathBuf, bool, RegionId)>,
+    cache: BTreeMap<u8, Arc<WowPackage>>,
     prepared: Option<PreparedMap>,
     pub active: bool,
     pub installing: bool,
@@ -34,35 +41,78 @@ pub struct MapLoading {
     pub jobs_started: u64,
 }
 impl MapLoading {
+    /// Offline screenshot fixture; never starts a worker or advances the run.
+    pub(crate) fn preview(region: RegionId) -> Self {
+        Self {
+            requested: Some(region),
+            active: true,
+            ..Default::default()
+        }
+    }
+    #[cfg(test)]
     pub fn begin(&mut self, package: Arc<WowPackage>, data: PathBuf, audio: bool) {
+        self.begin_region(package, data, audio, RegionId::Elwynn);
+    }
+    pub fn region(&self) -> RegionId {
+        self.requested.unwrap_or(RegionId::Elwynn)
+    }
+    pub fn remember(&mut self, package: Arc<WowPackage>) {
+        if package.region_ready() {
+            self.cache.insert(package.config.region_id.raw(), package);
+        }
+    }
+    pub fn begin_region(
+        &mut self,
+        package: Arc<WowPackage>,
+        data: PathBuf,
+        audio: bool,
+        region: RegionId,
+    ) {
         self.active = true;
         self.error = None;
-        if self.job.is_some() || self.prepared.is_some() || self.installing {
+        self.requested = Some(region);
+        if self.installing {
             return;
         }
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|p| p.package.config.region_id == region && (!audio || p.audio.is_some()))
+        {
+            return;
+        }
+        if let Some(old) = self.prepared.take() {
+            self.remember(old.package);
+        }
+        if self.job.is_some() {
+            // One worker at a time; cancel/reselect replaces this one pending request.
+            self.queued =
+                (self.job_region != Some(region)).then_some((package, data, audio, region));
+            return;
+        }
+        self.queued = None;
         self.started = Some(Instant::now());
         self.progress = None;
+        let cached = self.cache.get(&region.raw()).cloned();
         let (send, receive) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("myth-map-loader".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let package = package.load_region(|p| {
-                        let _ = send.send(Message::Progress(p));
-                    })?;
+                    let package = if let Some(cached) = cached {
+                        cached
+                    } else {
+                        Arc::new(package.load_region_for(region, |p| {
+                            let _ = send.send(Message::Progress(p));
+                        })?)
+                    };
                     let _ = send.send(Message::Progress(RegionLoadProgress {
                         stage: "region_audio",
                         completed: 0,
                         total: 1,
                     }));
                     let audio = if audio {
-                        match WowAudio::prepare_region(&data, &package.manifest) {
-                            Ok(prepared) => Some(prepared),
-                            Err(error) => {
-                                eprintln!("region_audio_unavailable={error:#}");
-                                None
-                            }
-                        }
+                        Some(WowAudio::prepare_region(&data, &package.manifest)?)
                     } else {
                         None
                     };
@@ -71,10 +121,7 @@ impl MapLoading {
                         completed: 1,
                         total: 1,
                     }));
-                    Ok::<_, anyhow::Error>(PreparedMap {
-                        package: Arc::new(package),
-                        audio,
-                    })
+                    Ok::<_, anyhow::Error>(PreparedMap { package, audio })
                 }));
                 let result = match result {
                     Ok(result) => result.map_err(|e| format!("{e:#}")),
@@ -85,6 +132,7 @@ impl MapLoading {
         match worker {
             Ok(_) => {
                 self.job = Some(receive);
+                self.job_region = Some(region);
                 self.jobs_started += 1;
             }
             Err(error) => self.error = Some(format!("无法启动地图加载：{error}")),
@@ -93,19 +141,39 @@ impl MapLoading {
     pub fn poll(&mut self) {
         while let Some(job) = &self.job {
             match job.try_recv() {
-                Ok(Message::Progress(p)) => self.progress = Some(p),
+                Ok(Message::Progress(p)) => {
+                    if self.job_region == self.requested {
+                        self.progress = Some(p);
+                    }
+                }
                 Ok(Message::Ready(result)) => {
                     self.job = None;
+                    let completed_region = self.job_region.take();
                     match *result {
-                        Ok(p) => self.prepared = Some(p),
-                        Err(e) => self.error = Some(e),
+                        Ok(p) => {
+                            self.remember(p.package.clone());
+                            if completed_region == self.requested {
+                                self.prepared = Some(p);
+                            }
+                        }
+                        Err(e) if completed_region == self.requested => self.error = Some(e),
+                        Err(_) => {}
                     }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.job = None;
-                    self.error = Some("地图加载线程已停止，请重试。".into());
+                    if self.job_region.take() == self.requested {
+                        self.error = Some("地图加载线程已停止，请重试。".into());
+                    }
                 }
+            }
+        }
+        if self.job.is_none() {
+            if let Some((package, data, audio, region)) = self.queued.take() {
+                let active = self.active;
+                self.begin_region(package, data, audio, region);
+                self.active = active;
             }
         }
     }
@@ -113,11 +181,17 @@ impl MapLoading {
         // A GPU/install failure may retain decoded CPU data for Retry. Keeping
         // the loading screen open must not turn that cache into an automatic
         // retry loop; only begin() clears the error after an explicit request.
-        (self.active && self.error.is_none())
-            .then(|| self.prepared.take())
-            .flatten()
+        (self.active
+            && self.error.is_none()
+            && self
+                .prepared
+                .as_ref()
+                .is_some_and(|p| Some(p.package.config.region_id) == self.requested))
+        .then(|| self.prepared.take())
+        .flatten()
     }
     pub fn cancel(&mut self) {
+        self.queued = None;
         self.active = false;
     }
     pub fn retain_decoded(&mut self, package: Arc<WowPackage>) {
@@ -162,7 +236,7 @@ fn stage_fraction(progress: Option<&RegionLoadProgress>, installing: bool) -> (f
         return (0.96, "准备场景显示…".into());
     }
     let Some(p) = progress else {
-        return (0., "正在准备艾尔文森林…".into());
+        return (0., "正在准备战场…".into());
     };
     let (index, (_, label)) = STAGES
         .iter()
@@ -183,6 +257,7 @@ fn stage_fraction(progress: Option<&RegionLoadProgress>, installing: bool) -> (f
 
 pub struct LoadingUi {
     art: Option<egui::TextureHandle>,
+    duskwood_art: Option<egui::TextureHandle>,
     border: Option<egui::TextureHandle>,
     fill: Option<egui::TextureHandle>,
 }
@@ -195,6 +270,7 @@ impl LoadingUi {
     pub fn new(ctx: &egui::Context, data: &Path) -> Self {
         let mut out = Self {
             art: None,
+            duskwood_art: None,
             border: None,
             fill: None,
         };
@@ -222,6 +298,9 @@ impl LoadingUi {
                 ))
             };
             out.art = Some(load(art)?);
+            out.duskwood_art = Some(load(
+                r"Interface\Glues\LoadingScreens\LoadScreenShadowfangKeep.blp",
+            )?);
             out.border = Some(load("Interface\\Glues\\LoadingBar\\Loading-BarBorder.blp")?);
             out.fill = Some(load("Interface\\Glues\\LoadingBar\\Loading-BarFill.blp")?);
             Ok(())
@@ -245,7 +324,12 @@ impl LoadingUi {
         );
         let rect = Rect::from_center_size(screen.center(), fit);
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
-        if let Some(art) = &self.art {
+        let art = if state.region() == RegionId::Duskwood {
+            &self.duskwood_art
+        } else {
+            &self.art
+        };
+        if let Some(art) = art {
             painter.image(art.id(), rect, uv, Color32::WHITE);
         }
         let (fraction, label) = stage_fraction(state.progress.as_ref(), state.installing);
@@ -270,6 +354,10 @@ impl LoadingUi {
             painter.image(border.id(), local(0.2, 0.9, 0.6, 0.05), uv, Color32::WHITE);
         }
         let scale = (screen.height() / 800.).clamp(0.8, 1.6);
+        let label = format!(
+            "{} · {label}",
+            crate::content_selection::region_name(state.region())
+        );
         let text = state.error.as_deref().unwrap_or(&label);
         let caption = Rect::from_center_size(
             Pos2::new(screen.center().x, rect.bottom() - fit.y * 0.15),
@@ -414,6 +502,47 @@ mod tests {
         assert_eq!(gate.error.as_deref(), Some("cancelled worker failed"));
         assert!(gate.take_prepared().is_none());
         assert_eq!(gate.jobs_started, 1);
+    }
+
+    #[test]
+    fn superseded_region_failure_does_not_replace_current_loading_status() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = MapLoading {
+            job: Some(rx),
+            job_region: Some(RegionId::Elwynn),
+            requested: Some(RegionId::Duskwood),
+            active: true,
+            ..Default::default()
+        };
+        tx.send(Message::Progress(RegionLoadProgress {
+            stage: "terrain_tiles",
+            completed: 4,
+            total: 4,
+        }))
+        .unwrap();
+        tx.send(Message::Ready(Box::new(Err("old Elwynn failure".into()))))
+            .unwrap();
+        gate.poll();
+        assert!(gate.error.is_none());
+        assert!(gate.progress.is_none());
+        assert_eq!(gate.region(), RegionId::Duskwood);
+        assert!(gate.active);
+    }
+
+    #[test]
+    fn superseded_worker_disconnect_cannot_fail_the_new_region() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = MapLoading {
+            job: Some(rx),
+            job_region: Some(RegionId::Elwynn),
+            requested: Some(RegionId::Duskwood),
+            active: true,
+            ..Default::default()
+        };
+        drop(tx);
+        gate.poll();
+        assert!(gate.error.is_none());
+        assert!(gate.active);
     }
 
     #[test]

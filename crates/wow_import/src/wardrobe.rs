@@ -11,7 +11,8 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MageAppearanceRequest {
     /// Head, shoulder, chest, waist, legs, feet, wrist, hands, mainhand.
-    /// Zero means genuinely unequipped; it does not substitute a starter item.
+    /// Zero remains genuinely unequipped in core. Mage keeps its existing bare
+    /// slot presentation; the new Warrior renderer supplies source starter art.
     pub display_ids: [u32; 9],
     /// A mage casts with the staff stowed at source attachment30. A character
     /// preview may explicitly request the drawn staff at attachment1.

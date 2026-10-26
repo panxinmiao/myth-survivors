@@ -37,6 +37,13 @@ pub struct SurvivorsUi {
 }
 
 impl SurvivorsUi {
+    pub fn content_changed(&mut self) {
+        self.focus = 0;
+        self.revision = None;
+        self.motion = ChoiceMotion::default();
+        self.equipment.armory.content_changed();
+    }
+
     pub fn configure_hud_profile(&mut self, profile: &Path) -> Result<(), String> {
         self.battlefield_hud.configure_profile(profile)
     }
@@ -123,7 +130,7 @@ impl SurvivorsUi {
     pub fn stats(&self) -> serde_json::Value {
         serde_json::json!({"backend":"Azeroth Survivors egui overlay","icons":self.icons.keys().collect::<Vec<_>>(),
             "authority":"survivors_core snapshot; commands returned after layout","portrait_loaded":self.portrait.is_some(),"localization":texts::provenance(),"layout":self.evidence,"battlefield_hud":self.battlefield_hud.evidence(),
-            "talent_preview":self.equipment.armory.talent_preview_index().map(|index|serde_json::json!({"index":index,"name":survivors_core::MAGE_TALENTS[index].name_zh}))})
+            "talent_preview":self.equipment.armory.talent_preview_index().map(|index|serde_json::json!({"index":index,"name":self.equipment.armory.talent_preview_name().unwrap_or("")}))})
     }
 
     /// Repeated egui layout is harmless: the returned intent is committed once by
@@ -247,59 +254,81 @@ impl SurvivorsUi {
             );
         }
         let class = layout.class;
-        let class_icon = Rect::from_center_size(
-            class.center_top() + Vec2::new(0., 104.) * s,
-            Vec2::splat(80. * s),
-        );
-        self.named_icon(&p, "Spell_Fire_FlameBolt", class_icon, s);
-        text(
-            &p,
-            class.center_top() + Vec2::new(0., 172.) * s,
-            tr("class.mage.name"),
-            29. * s,
-            Color32::from_rgb(105, 204, 240),
-        );
+        for (index, id) in [
+            survivors_core::ClassId::Mage,
+            survivors_core::ClassId::Warrior,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = state.class_id == id;
+            let row = Rect::from_min_size(
+                class.min + Vec2::new(22., 68. + index as f32 * 80.) * s,
+                Vec2::new(236., 66.) * s,
+            );
+            let response = gold_button(
+                ui,
+                row,
+                crate::content_selection::class_name(id),
+                s,
+                true,
+                if index == 0 {
+                    "class-mage"
+                } else {
+                    "class-warrior"
+                },
+            );
+            if selected {
+                p.rect_stroke(
+                    row,
+                    5. * s,
+                    Stroke::new(2. * s, GOLD),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if response.clicked() && !selected {
+                intent.select_class = Some(id);
+            }
+        }
         paragraph(
             &p,
             Rect::from_min_size(
-                class.min + Vec2::new(24., 211.) * s,
-                Vec2::new(232., 96.) * s,
+                class.min + Vec2::new(24., 245.) * s,
+                Vec2::new(232., 90.) * s,
             ),
-            tr("class.mage.blurb"),
+            if state.class_id == survivors_core::ClassId::Mage {
+                "驾驭火焰、冰霜与奥术。保持距离，用法术控制敌群。"
+            } else {
+                "挥舞近战武器，以顺劈斩起手。冲入敌阵，用旋风与雷霆击溃敌群。"
+            },
             17. * s,
             PAPER,
         );
-        menu_separator(&p, class, 327., s);
+        menu_separator(&p, class, 344., s);
         text(
             &p,
-            class.center_top() + Vec2::new(0., 357.) * s,
+            class.center_top() + Vec2::new(0., 379.) * s,
             &format!("{}  {:.0}", tr("picker.health"), state.hero.max_hp),
             21. * s,
             Color32::from_rgb(125, 201, 100),
         );
+        let initial = state.class_id.initial_skill();
+        self.icon(
+            &p,
+            UpgradeKind::Skill(initial),
+            Rect::from_center_size(
+                class.center_top() + Vec2::new(0., 437.) * s,
+                Vec2::splat(48. * s),
+            ),
+            s,
+        );
         text(
             &p,
-            class.center_top() + Vec2::new(0., 402.) * s,
-            tr("picker.starts_with"),
-            14. * s,
-            MUTED,
+            class.center_top() + Vec2::new(0., 482.) * s,
+            skill_name(initial),
+            16. * s,
+            PAPER,
         );
-        for (i, skill) in state
-            .skills
-            .iter()
-            .filter(|skill| skill.level > 0)
-            .enumerate()
-        {
-            let icon = Rect::from_center_size(
-                class.center_top()
-                    + Vec2::new(
-                        (i as f32 - (state.skills.len() as f32 - 1.) * 0.5) * 66.,
-                        449.,
-                    ) * s,
-                Vec2::splat(44. * s),
-            );
-            self.icon(&p, UpgradeKind::Skill(skill.id), icon, s);
-        }
 
         let hero = layout.hero;
         let portrait = Rect::from_center_size(
@@ -332,7 +361,7 @@ impl SurvivorsUi {
                 "{} · {} · {}",
                 tr("race.human.name"),
                 tr("common.female"),
-                tr("class.mage.name")
+                crate::content_selection::class_name(state.class_id)
             ),
             17. * s,
             PAPER,
@@ -366,36 +395,50 @@ impl SurvivorsUi {
         }
 
         let zone = layout.zone;
-        self.named_icon(
-            &p,
-            "INV_Misc_Map_01",
-            Rect::from_center_size(
-                zone.center_top() + Vec2::new(0., 101.) * s,
-                Vec2::splat(70. * s),
-            ),
-            s,
-        );
-        text(
-            &p,
-            zone.center_top() + Vec2::new(0., 169.) * s,
-            tr("zone.elwynn.name"),
-            29. * s,
-            GOLD,
-        );
-        text(
-            &p,
-            zone.center_top() + Vec2::new(0., 209.) * s,
-            tr("zone.elwynn.subtitle"),
-            17. * s,
-            MUTED,
-        );
+        for (index, id) in [
+            survivors_core::RegionId::Elwynn,
+            survivors_core::RegionId::Duskwood,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = Rect::from_min_size(
+                zone.min + Vec2::new(24., 68. + index as f32 * 77.) * s,
+                Vec2::new(392., 62.) * s,
+            );
+            let selected = id == state.region_id;
+            let response = gold_button(
+                ui,
+                row,
+                crate::content_selection::region_name(id),
+                s,
+                true,
+                if index == 0 {
+                    "region-elwynn"
+                } else {
+                    "region-duskwood"
+                },
+            );
+            if selected {
+                p.rect_stroke(
+                    row,
+                    5. * s,
+                    Stroke::new(2. * s, GOLD),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if response.clicked() && !selected {
+                intent.select_region = Some(id);
+            }
+        }
+        let zone_key = crate::content_selection::region_key(state.region_id);
         paragraph(
             &p,
             Rect::from_min_size(
-                zone.min + Vec2::new(33., 252.) * s,
-                Vec2::new(374., 74.) * s,
+                zone.min + Vec2::new(33., 241.) * s,
+                Vec2::new(374., 78.) * s,
             ),
-            tr("zone.elwynn.blurb"),
+            texts::detail(&format!("zone.{zone_key}.blurb")),
             18. * s,
             PAPER,
         );
@@ -430,7 +473,10 @@ impl SurvivorsUi {
         }
         let start = substitute(
             tr("picker.enter"),
-            &[("zone", tr("zone.elwynn.name").into())],
+            &[(
+                "zone",
+                crate::content_selection::region_name(state.region_id).into(),
+            )],
         );
         if gold_button(ui, layout.start, &start, s, true, "azeroth_main").clicked()
             || pressed(ui.ctx(), egui::Key::Enter)
@@ -472,8 +518,8 @@ impl SurvivorsUi {
             "phase":"Menu", "structure":"class / hero / zone", "screen":[screen.width(),screen.height()],
             "panels":([layout.class,layout.hero,layout.zone].map(|r|[r.min.x,r.min.y,r.max.x,r.max.y])),
             "start":[layout.start.min.x,layout.start.min.y,layout.start.max.x,layout.start.max.y],
-            "hero":"Human Female Mage", "portrait_loaded":self.portrait.is_some(),
-            "zone":tr("zone.elwynn.name"), "victory_seconds":state.victory_seconds,
+            "hero":format!("Human Female {}",crate::content_selection::class_name(state.class_id)),"class_id":state.class_id.raw(), "portrait_loaded":self.portrait.is_some(),
+            "zone":crate::content_selection::region_name(state.region_id), "victory_seconds":state.victory_seconds,
             "skills":state.skills.iter().filter(|skill|skill.level>0).map(|skill|skill_name(skill.id)).collect::<Vec<_>>()
         });
     }
@@ -939,8 +985,8 @@ impl SurvivorsUi {
                     &[
                         ("hero", "Myth".into()),
                         ("race", tr("race.human.name").into()),
-                        ("class", tr("class.mage.name").into()),
-                        ("zone", tr("zone.elwynn.name").into()),
+                        ("class", state.class_id.name_zh().into()),
+                        ("zone", state.region_id.name_zh().into()),
                     ],
                 ),
                 19. * s,
@@ -992,7 +1038,11 @@ impl SurvivorsUi {
         text(
             &p,
             at(260., 100.),
-            "Myth, 人类 法师 · 艾尔文森林",
+            &format!(
+                "Myth, 人类 {} · {}",
+                crate::content_selection::class_name(state.class_id),
+                crate::content_selection::region_name(state.region_id)
+            ),
             16. * s,
             PAPER,
         );
@@ -1067,7 +1117,11 @@ impl SurvivorsUi {
             p.text(
                 at(62., 278.),
                 Align2::LEFT_CENTER,
-                format!("法师天赋点: {} / 51", state.talents.earned_points),
+                format!(
+                    "{}天赋点: {} / 51",
+                    crate::content_selection::class_name(state.class_id),
+                    state.talents.earned_points
+                ),
                 FontId::proportional(14. * s),
                 MUTED,
             );
@@ -1236,7 +1290,8 @@ impl SurvivorsUi {
             &p,
             Pos2::new(c.x, panel.top() + 168. * s),
             &format!(
-                "法师 · 等级 {}    {}",
+                "{} · 等级 {}    {}",
+                crate::content_selection::class_name(state.class_id),
                 state.hero.level,
                 clock(state.elapsed as u32)
             ),
@@ -1546,7 +1601,10 @@ fn encounter_status(state: &Snapshot) -> String {
             next.id.name_zh()
         )
     } else if !state.boss_defeated {
-        "击败艾德温·范克里夫，完成艾尔文森林".into()
+        format!(
+            "击败最终首领，完成{}",
+            crate::content_selection::region_name(state.region_id)
+        )
     } else {
         "最终首领已击败".into()
     }
@@ -1866,7 +1924,16 @@ mod tests {
         natural_offer_with_seed(42)
     }
     fn natural_offer_with_seed(seed: u64) -> survivors_core::Simulation {
-        let mut sim = survivors_core::Simulation::new(seed);
+        natural_offer_for_class(seed, survivors_core::ClassId::Mage)
+    }
+    fn natural_offer_for_class(
+        seed: u64,
+        class: survivors_core::ClassId,
+    ) -> survivors_core::Simulation {
+        let mut sim = survivors_core::Simulation::with_config(
+            seed,
+            survivors_core::Config::for_content(class, survivors_core::RegionId::Elwynn),
+        );
         for _ in 0..60 * 120 {
             if sim.snapshot().phase == Phase::LevelUp {
                 return sim;
@@ -2567,30 +2634,32 @@ mod tests {
         // Collect actual rule-generated descriptions for all thirteen spells;
         // a three-card seed alone misses long utility spell mechanics.
         let mut choices = BTreeMap::new();
-        for seed in 0..128 {
-            for choice in natural_offer_with_seed(seed)
-                .snapshot()
-                .offer
-                .unwrap()
-                .choices
-            {
-                if let UpgradeKind::Skill(id) = choice.kind {
-                    let old_len = choices
-                        .get(&id)
-                        .map_or(0, |old: &UpgradeChoice| old.description_zh.len());
-                    if choice.description_zh.len() > old_len {
-                        choices.insert(id, choice);
+        for class in survivors_core::ClassId::ALL {
+            for seed in 0..128 {
+                for choice in natural_offer_for_class(seed, class)
+                    .snapshot()
+                    .offer
+                    .unwrap()
+                    .choices
+                {
+                    if let UpgradeKind::Skill(id) = choice.kind {
+                        let old_len = choices
+                            .get(&id)
+                            .map_or(0, |old: &UpgradeChoice| old.description_zh.len());
+                        if choice.description_zh.len() > old_len {
+                            choices.insert(id, choice);
+                        }
                     }
                 }
-            }
-            if seed >= 32 && choices.len() == SkillId::ALL.len() {
-                break;
+                if seed >= 32 && choices.len() == SkillId::ALL.len() {
+                    break;
+                }
             }
         }
         assert_eq!(
             choices.len(),
             SkillId::ALL.len(),
-            "all source Mage card kinds must be exercised"
+            "all source Mage and Warrior card kinds must be exercised"
         );
         let ctx = egui::Context::default();
         crate::ui::configure(&ctx);

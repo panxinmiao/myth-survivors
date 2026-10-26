@@ -109,6 +109,18 @@ impl CallHost for OfflineHost {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlayerStatusKey {
+    health: u32,
+    level: u32,
+    xp: u32,
+    xp_to_next: u32,
+    max_health: u32,
+    power: u32,
+    max_power: u32,
+    power_type: u8,
+}
+
 /// Original FrameXML owns the frames, scripts, textures and anchors. This host
 /// supplies their game data and converts their extracted draw list to Myth.
 pub struct WowUi {
@@ -145,7 +157,8 @@ pub struct WowUi {
     loaded_files: usize,
     loaded_frames: usize,
     errors: Vec<String>,
-    last_status: (u32, u32, u32, u32, u32),
+    last_status: Option<PlayerStatusKey>,
+    last_region: Option<survivors_core::RegionId>,
     last_spells: Vec<String>,
     active_phase: Phase,
     action_uses: u64,
@@ -270,14 +283,13 @@ impl WowUi {
         let item_displays =
             benilla_formats::load_item_display_catalog(&mut { Chain::open(data)? })?;
         let mut gear_icons = HashMap::new();
-        for slot in 0..9 {
-            for quality in 0..survivors_core::MAGE_GEAR_QUALITY_COUNT {
-                let id = survivors_core::GearId::from_parts(slot, quality).unwrap();
+        for class in survivors_core::ClassId::ALL {
+            for id in survivors_core::GearId::for_class(class) {
                 let display = id.definition().display_id;
                 // Apprentice shoulders retain source display 0 (no model).
                 // Match their red/gold icon without changing the equipped model.
                 let icon_display = if display == 0 {
-                    survivors_core::GearId::from_parts(slot, 1)
+                    survivors_core::GearId::from_parts_for_class(class, id.slot_index(), 1)
                         .unwrap()
                         .definition()
                         .display_id
@@ -285,7 +297,9 @@ impl WowUi {
                     display
                 };
                 if let Some(icon) = item_displays.get(icon_display).and_then(|d| d.icon.clone()) {
-                    gear_icons.insert(display, icon);
+                    // Source display 0 means no model for several different
+                    // classes/slots. Key icons by item, never by that sentinel.
+                    gear_icons.insert(id.raw(), icon);
                 }
             }
         }
@@ -327,7 +341,8 @@ impl WowUi {
             loaded_files: files,
             loaded_frames: frames,
             errors,
-            last_status: (0, 0, 0, 0, 0),
+            last_status: None,
+            last_region: None,
             last_spells: Vec::new(),
             active_phase: Phase::Menu,
             action_uses: 0,
@@ -528,6 +543,16 @@ impl WowUi {
             script.set_minimap_player_facing(self.facing);
             script.set_unit("player", Some(player_state(Some(s))));
             script.set_player_xp(s.hero.xp as u32, s.hero.xp_to_next as u32);
+            if self.last_region != Some(s.region_id) {
+                let name = s.region_id.name_zh();
+                script.set_zone_texts(benilla_ui::script::ZoneTexts {
+                    zone: name.into(), real_zone: name.into(), minimap: name.into(),
+                    ..Default::default()
+                });
+                script.fire_event("MINIMAP_ZONE_CHANGED", vec![]);
+                script.fire_event("ZONE_CHANGED_NEW_AREA", vec![]);
+                self.last_region = Some(s.region_id);
+            }
             let now = script.now();
             let racial=s.racial;
             script.set_action_state(8,Some(ActionState {
@@ -557,18 +582,26 @@ impl WowUi {
                     }),
                 );
             }
-            let status = (
-                display_health(s.hero.hp),
-                s.hero.level,
-                s.hero.xp as u32,
-                s.hero.xp_to_next as u32,
-                display_health(s.hero.max_hp),
-            );
-            if status != self.last_status {
+            let status = PlayerStatusKey {
+                health: display_health(s.hero.hp),
+                level: s.hero.level,
+                xp: s.hero.xp as u32,
+                xp_to_next: s.hero.xp_to_next as u32,
+                max_health: display_health(s.hero.max_hp),
+                power: s.hero.power.max(0.).round() as u32,
+                max_power: s.hero.max_power.max(1.).round() as u32,
+                power_type: u8::from(s.class_id == survivors_core::ClassId::Warrior),
+            };
+            if Some(status) != self.last_status {
                 for event in [
                     "UNIT_HEALTH",
                     "UNIT_MAXHEALTH",
                     "UNIT_LEVEL",
+                    "UNIT_MANA",
+                    "UNIT_RAGE",
+                    "UNIT_MAXMANA",
+                    "UNIT_MAXRAGE",
+                    "UNIT_DISPLAYPOWER",
                     "PLAYER_XP_UPDATE",
                 ] {
                     script.fire_event(event, vec![ScriptValue::Str("player".into())]);
@@ -576,7 +609,7 @@ impl WowUi {
                 if let Err(e) = script.run("MythSurvivorsRefreshBars()") {
                     self.errors.push(format!("MythSurvivorsRefreshBars: {e}"));
                 }
-                self.last_status = status;
+                self.last_status = Some(status);
             }
             script.fire_event("ACTIONBAR_UPDATE_COOLDOWN", vec![]);
             script.tick(if s.phase == Phase::Playing && !s.waiting_for_movement {
@@ -1183,11 +1216,28 @@ impl WowUi {
 fn enemy_name(e: &survivors_core::EnemySnapshot) -> String {
     if let Some(boss) = e.boss_id {
         boss.name_zh().into()
+    } else if e.archetype_id == 9609 {
+        "躁动的灵魂".into()
+    } else if e.archetype_id == 9607 {
+        "蛛网茧".into()
+    } else if e.archetype_id == 9600 {
+        "卵囊".into()
     } else {
-        survivors_core::elwynn_enemies()
-            .into_iter()
-            .find(|a| a.id == e.archetype_id)
-            .map_or_else(|| format!("生物 {}", e.archetype_id), |a| a.name_zh.into())
+        survivors_core::Config::for_content(
+            survivors_core::ClassId::Mage,
+            survivors_core::RegionId::Elwynn,
+        )
+        .enemy_types
+        .into_iter()
+        .chain(
+            survivors_core::Config::for_content(
+                survivors_core::ClassId::Mage,
+                survivors_core::RegionId::Duskwood,
+            )
+            .enemy_types,
+        )
+        .find(|a| a.id == e.archetype_id)
+        .map_or_else(|| format!("生物 {}", e.archetype_id), |a| a.name_zh.into())
     }
 }
 fn enemy_state(e: &survivors_core::EnemySnapshot, level: u32) -> UnitState {
@@ -1224,11 +1274,21 @@ fn player_state(s: Option<&Snapshot>) -> UnitState {
         name: Some("Myth".into()),
         health: s.map_or(120, |s| display_health(s.hero.hp)),
         max_health: s.map_or(120, |s| display_health(s.hero.max_hp)),
-        power: 100,
-        max_power: 100,
+        power: s.map_or(100, |s| s.hero.power.max(0.).round() as u32),
+        max_power: s.map_or(100, |s| s.hero.max_power.max(1.).round() as u32),
+        power_type: u8::from(s.is_some_and(|s| s.class_id == survivors_core::ClassId::Warrior)),
         level: s.map_or(1, |s| s.hero.level),
-        class: Some("法师".into()),
-        class_file: Some("MAGE".into()),
+        class: Some(s.map_or("法师", |s| s.class_id.name_zh()).into()),
+        class_file: Some(
+            s.map_or("MAGE", |s| {
+                if s.class_id == survivors_core::ClassId::Warrior {
+                    "WARRIOR"
+                } else {
+                    "MAGE"
+                }
+            })
+            .into(),
+        ),
         race: Some("人类".into()),
         race_file: Some("Human".into()),
         sex: 3,
@@ -1307,6 +1367,76 @@ mod preview_tests {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+    #[test]
+    #[ignore = "reads installed original FrameXML and local fonts"]
+    fn source_hud_switches_region_class_power_and_power_only_changes() {
+        use survivors_core::{ClassId, Config, RegionId, Simulation};
+        let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
+        let mage = Simulation::new(42).snapshot();
+        ui.update(&mage, 0., (1600, 900));
+        assert!(ui
+            .script
+            .eval::<bool>(
+                r#"
+            local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
+            return UnitPowerType('player')==0 and b>r
+              and MinimapZoneText:GetText()=='艾尔文森林'
+              and PlayerFrameManaBarText:GetText()==string.format('%s 100 / 100',MANA)
+        "#
+            )
+            .unwrap());
+        let mut warrior = Simulation::with_config(
+            42,
+            Config::for_content(ClassId::Warrior, RegionId::Duskwood),
+        )
+        .snapshot();
+        ui.update(&warrior, 0., (1600, 900));
+        assert!(ui
+            .script
+            .eval::<bool>(
+                r#"
+            local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
+            local _,class=UnitClass('player')
+            return UnitPowerType('player')==1 and class=='WARRIOR' and r>b
+              and GetZoneText()=='暮色森林' and MinimapZoneText:GetText()=='暮色森林'
+              and PlayerFrameManaBarText:GetText()==string.format('%s 0 / 100',RAGE)
+        "#
+            )
+            .unwrap());
+        // No health, XP or level change: rage alone must invalidate the bars.
+        warrior.hero.power = 37.;
+        ui.update(&warrior, 0., (1600, 900));
+        assert!(ui
+            .script
+            .eval::<bool>(
+                r#"
+            return UnitMana('player')==37 and PlayerFrameManaBar:GetValue()==37
+              and PlayerFrameManaBarText:GetText()==string.format('%s 37 / 100',RAGE)
+        "#
+            )
+            .unwrap());
+        for slot in [0, 2, 8] {
+            let id =
+                survivors_core::GearId::from_parts_for_class(ClassId::Warrior, slot, 0).unwrap();
+            assert!(
+                ui.gear_icons.contains_key(&id.raw()),
+                "missing Warrior icon {slot}"
+            );
+        }
+        ui.update(&mage, 0., (1600, 900));
+        assert!(ui
+            .script
+            .eval::<bool>(
+                r#"
+            local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
+            return UnitPowerType('player')==0 and b>r
+              and MinimapZoneText:GetText()=='艾尔文森林'
+        "#
+            )
+            .unwrap());
+        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+    }
+
     #[test]
     #[ignore = "reads installed original FrameXML and local fonts"]
     fn source_target_frame_tracks_selection_health_classification_and_clear() {

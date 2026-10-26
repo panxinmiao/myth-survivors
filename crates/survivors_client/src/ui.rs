@@ -8,6 +8,8 @@ const PAPER: Color32 = Color32::from_rgb(233, 239, 244);
 #[derive(Default)]
 pub struct Intent {
     pub command: Option<Command>,
+    pub select_class: Option<survivors_core::ClassId>,
+    pub select_region: Option<survivors_core::RegionId>,
     /// Presentation acknowledgement on the accepted press edge. The choice's
     /// authoritative command is submitted after its selection animation.
     pub choice_acknowledgement: Option<Command>,
@@ -24,9 +26,14 @@ impl Intent {
     /// shortcuts in the same frame; otherwise a paused run could resume behind it.
     pub fn resolve_modal_priority(&mut self) {
         if self.open_settings {
+            self.select_class = None;
+            self.select_region = None;
             self.command = None;
             self.choice_acknowledgement = None;
             self.quit = false;
+        } else if self.select_class.is_some() || self.select_region.is_some() {
+            self.command = None;
+            self.choice_acknowledgement = None;
         }
     }
 }

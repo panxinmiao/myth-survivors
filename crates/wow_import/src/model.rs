@@ -53,9 +53,35 @@ pub const ENEMY_DISPLAYS: [(&str, u32, u32, f32); 12] = [
     ("enemy_610", 610, 246, 1.62),
     ("enemy_611", 611, 377, 2.97),
 ];
-pub const AUX_DISPLAYS: [(&str, u32, u32, f32); 3] = [
+// Literal Duskwood roster from pinned SHA0258 zone row0x6cbf9f8.
+// Actors remain independently selectable; menu loading need not decode both maps.
+pub const DUSKWOOD_BOSS_DISPLAYS: [(&str, u32, u32, f32); 5] = [
+    ("naraxis", 790, 1091, 2.8),
+    ("mor_ladim", 791, 200, 5.0),
+    ("stitches", 792, 1061, 2.83),
+    ("lupos", 793, 1236, 6.2),
+    ("morbent_fel", 794, 16309, 2.86),
+];
+pub const DUSKWOOD_ENEMY_DISPLAYS: [(&str, u32, u32, f32); 12] = [
+    ("enemy_700", 700, 158, 1.0),
+    ("enemy_701", 701, 137, 1.0),
+    ("enemy_702", 702, 1091, 0.6),
+    ("enemy_703", 703, 203, 1.0),
+    ("enemy_704", 704, 1201, 1.1),
+    ("enemy_705", 705, 202, 1.0),
+    ("enemy_706", 706, 388, 0.35),
+    ("enemy_707", 707, 146, 1.0),
+    ("enemy_708", 708, 414, 1.5),
+    ("enemy_709", 709, 523, 1.2),
+    ("enemy_710", 710, 366, 1.7),
+    ("enemy_711", 711, 15961, 0.6),
+];
+pub const AUX_DISPLAYS: [(&str, u32, u32, f32); 5] = [
     ("sheep", 0, 856, 1.0),
     ("enemy_9600", 9600, 10056, 0.7),
+    // Source summon table VA146cc35e8, rows7/9 (SHA0258): Web Cocoon / Restless Spirit.
+    ("enemy_9607", 9607, 16213, 1.0),
+    ("enemy_9609", 9609, 1825, 1.2),
     ("water_elemental", 0, 110, 0.55),
 ];
 
@@ -85,7 +111,7 @@ pub(crate) fn export_mage_loadout(
         chain,
         out,
         Some(&["mage"]),
-        Some((displays, sheathed, show_helmet)),
+        Some((displays, sheathed, show_helmet, 8)),
         None,
     )?;
     Ok(models["mage"].take())
@@ -95,7 +121,7 @@ fn export_selected_models_inner(
     chain: &mut Chain,
     out: &Path,
     only: Option<&[&str]>,
-    wardrobe: Option<([u32; 9], bool, bool)>,
+    wardrobe: Option<([u32; 9], bool, bool, u8)>,
     mut decoded: Option<&mut BTreeMap<String, DecodedModel>>,
 ) -> Result<Value> {
     if decoded.is_none() {
@@ -116,6 +142,9 @@ fn export_selected_models_inner(
                 ("walk", 4),
                 ("run", 5),
                 ("attack", 16),
+                // Pinned benilla creature_anim/select.rs: two-handed swords,
+                // axes and maces use Attack2H 18; loose-grip staves use 19.
+                ("melee", 18),
                 ("cast", 52),
                 ("jump_start", 37),
                 ("jump", 38),
@@ -140,6 +169,8 @@ fn export_selected_models_inner(
     for (name, _, display, _) in BOSS_DISPLAYS
         .into_iter()
         .chain(ENEMY_DISPLAYS)
+        .chain(DUSKWOOD_BOSS_DISPLAYS)
+        .chain(DUSKWOOD_ENEMY_DISPLAYS)
         .chain(AUX_DISPLAYS)
     {
         actors.push((
@@ -172,27 +203,32 @@ fn export_selected_models_inner(
             .model(display)
             .context("required creature display missing")?;
         let source = model_path(&creature.model_path);
-        if name == "enemy_9600" && !chain.contains(&source) && !chain.contains(&creature.model_path)
+        if matches!(name, "enemy_9600" | "enemy_9607")
+            && !chain.contains(&source)
+            && !chain.contains(&creature.model_path)
         {
+            let (_, entry, _, scale) = AUX_DISPLAYS
+                .iter()
+                .find(|(role, _, _, _)| *role == name)
+                .unwrap();
             if let Some(sink) = decoded.as_deref_mut() {
-                let proxy = native::missing_egg(&source)?;
+                let proxy = native::missing_egg(&source, name, *entry, display, *scale)?;
                 result.insert(name.into(), proxy.metadata.clone());
                 sink.insert(name.into(), proxy);
             } else {
-                result.insert(name.into(), missing_egg_proxy(out, &source)?);
+                result.insert(
+                    name.into(),
+                    missing_egg_proxy(out, &source, name, *entry, display, *scale)?,
+                );
             }
             eprintln!(
-                "Source resource absent: {source}; explicit egg-sac proxy constructed (display10056)"
+                "Source resource absent: {source}; explicit egg/cocoon proxy constructed (display{display})"
             );
             continue;
         }
         let bytes = chain.read(&source)?;
         let skeleton = parse_m2_skeleton(&bytes)?;
         ensure!(!skeleton.bones.is_empty(), "{source}: missing skeleton");
-        ensure!(
-            skeleton.bones.iter().all(|b| b.billboard.is_none()),
-            "{source}: camera billboard rig needs separate conversion"
-        );
         let all = parse_m2_animations(&bytes);
         let playable = parse_m2_playable_animation_lookup(&bytes)?;
         let mut selected = Vec::new();
@@ -214,19 +250,26 @@ fn export_selected_models_inner(
             selected.push((clip, animation.clone()));
         }
         let mut meshes = load_m2_mesh_skinned(chain, &source, &creature.textures)?;
+        ensure!(
+            meshes.iter().all(|mesh| !mesh.welded_billboard),
+            "{source}: non-separable billboard skin requires a palette adapter"
+        );
         let dressed = if name == "mage" {
-            Some(if let Some((displays, sheathed, show_helmet)) = wardrobe {
-                character::dress_loadout(
-                    chain,
-                    &bytes,
-                    displays,
-                    sheathed,
-                    show_helmet,
-                    &mut meshes,
-                )?
-            } else {
-                character::dress(chain, &create, &mut meshes)?
-            })
+            Some(
+                if let Some((displays, sheathed, show_helmet, class_id)) = wardrobe {
+                    character::dress_loadout(
+                        chain,
+                        &bytes,
+                        displays,
+                        sheathed,
+                        show_helmet,
+                        class_id,
+                        &mut meshes,
+                    )?
+                } else {
+                    character::dress(chain, &create, &mut meshes)?
+                },
+            )
         } else if let Some(appearance) = &creature.npc_appearance {
             Some(character::dress_npc(chain, appearance, &mut meshes)?)
         } else {
@@ -240,7 +283,14 @@ fn export_selected_models_inner(
             skeleton,
             globals: parse_m2_global_sequence_bones(&bytes),
             clips: selected,
-            hierarchical: creature.npc_appearance.is_some(),
+            // Duskwood beasts/undead inherit nonuniform parent scale. Preserve
+            // their hierarchy rather than flattening it into an inexact TRS.
+            // Existing Elwynn/player paths stay fixed.
+            hierarchical: creature.npc_appearance.is_some()
+                || DUSKWOOD_BOSS_DISPLAYS
+                    .iter()
+                    .chain(DUSKWOOD_ENEMY_DISPLAYS.iter())
+                    .any(|(key, _, _, _)| *key == name),
         };
         let filename = format!("{name}.glb");
         let textures = dressed
@@ -249,7 +299,10 @@ fn export_selected_models_inner(
             .cloned()
             .unwrap_or_default();
         let mut native_model = if decoded.is_some() {
-            Some(native::decode(chain, &meshes, Some(&rig), &textures)?)
+            Some(
+                native::decode(chain, &meshes, Some(&rig), &textures)
+                    .with_context(|| format!("actor {name} source {source}"))?,
+            )
         } else {
             None
         };
@@ -277,21 +330,28 @@ fn export_selected_models_inner(
         info["source_skeleton"] = skeleton_provenance(&rig.skeleton);
         info["source_skeleton"]["flat_bake"] = json!(!rig.hierarchical);
         info["source_skeleton"]["hierarchy_preserved"] = json!(rig.hierarchical);
+        info["rigid_billboards"] = json!(meshes.iter().enumerate().filter_map(|(batch,mesh)| mesh.billboard.as_ref().map(|card| json!({"batch":batch,"bone":card.bone,"kind":format!("{:?}",card.kind),"pivot_wow":card.pivot,"runtime":"Myth source-pivot rigid card, faced AfterAnimation"}))).collect::<Vec<_>>());
         info["identity"] = json!(name);
-        if let Some((_, boss_id, _, scale)) =
-            BOSS_DISPLAYS.iter().find(|(key, _, _, _)| *key == name)
+        if let Some((_, boss_id, _, scale)) = BOSS_DISPLAYS
+            .iter()
+            .chain(DUSKWOOD_BOSS_DISPLAYS.iter())
+            .find(|(key, _, _, _)| *key == name)
         {
             info["original_boss_id"] = json!(boss_id);
             info["world_scale"] = json!(scale);
             info["identity_source"] = json!(
-                "Original executable boss table: file0x6cb4a00, stride104, ID+64, display+68"
+                "Original SHA0258 executable boss tables: Elwynn0x6cb4a00/Duskwood0x6cb5868, stride104, ID+64, display+68"
             );
         }
-        if let Some((_, id, _, scale)) = ENEMY_DISPLAYS.iter().find(|(key, _, _, _)| *key == name) {
+        if let Some((_, id, _, scale)) = ENEMY_DISPLAYS
+            .iter()
+            .chain(DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .find(|(key, _, _, _)| *key == name)
+        {
             info["original_enemy_id"] = json!(id);
             info["world_scale"] = json!(scale);
             info["identity_source"] = json!(
-                "Original executable Elwynn ordinary enemy table; see original-encounter.json"
+                "Original SHA0258 executable enemy tables: Elwynn0x6cb3d00/Duskwood0x6cb4da8, stride80; source encounter JSON"
             );
         }
         if let Some((_, id, _, scale)) = AUX_DISPLAYS.iter().find(|(key, _, _, _)| *key == name) {
@@ -302,7 +362,7 @@ fn export_selected_models_inner(
             } else if name == "water_elemental" {
                 "Original mage water_elemental talent: display110, scale0.55"
             } else {
-                "Original summon table VA146cc35e8: entry9600, display10056, scale0.7"
+                "Original SHA0258 summon table VA146cc35e8; entry/display/scale retained verbatim"
             });
         }
         if let Some(model) = native_model.as_mut() {
@@ -319,7 +379,14 @@ fn export_selected_models_inner(
 /// Original display10056 is referenced by the EXE/DBC but absent from the
 /// supplied MPQs. Keep this visible, destructible entity explicit; never swap
 /// in an unrelated creature or label this simple ellipsoid as original art.
-fn missing_egg_proxy(out: &Path, requested: &str) -> Result<Value> {
+fn missing_egg_proxy(
+    out: &Path,
+    requested: &str,
+    role: &str,
+    entry: u32,
+    display: u32,
+    scale: f32,
+) -> Result<Value> {
     let mut glb = Glb::default();
     let mut positions = Vec::new();
     let mut normals = Vec::new();
@@ -356,11 +423,12 @@ fn missing_egg_proxy(out: &Path, requested: &str) -> Result<Value> {
     );
     glb.nodes
         .push(json!({"name":"Source display10056 unavailable: egg-sac proxy","mesh":0}));
-    glb.save(&out.join("enemy_9600.glb"))?;
+    let filename = format!("{role}.glb");
+    glb.save(&out.join(&filename))?;
     Ok(
-        json!({"identity":"enemy_9600","original_enemy_id":9600,"display_id":10056,"world_scale":0.7,
+        json!({"identity":role,"original_enemy_id":entry,"display_id":display,"world_scale":scale,
         "source_m2":requested,"source_missing":true,"presentation_fallback":"Untextured egg ellipsoid; original source file absent from user MPQ chain",
-        "glb":"enemy_9600.glb","bounds":{"min":[-0.8,0.0,-0.8],"max":[0.8,2.4,0.8]},"clips":{},
+        "glb":filename,"bounds":{"min":[-0.8,0.0,-0.8],"max":[0.8,2.4,0.8]},"clips":{},
         "validation":{"vertices":positions.len(),"triangles":indices.len()/3,"bones":0,"finite_geometry":true,"indices_in_range":true,"animations":[]}}),
     )
 }
@@ -373,6 +441,7 @@ fn skeleton_provenance(skeleton: &Skeleton) -> Value {
         .or_else(|| skeleton.bones.iter().position(|b| b.key_bone == 6));
     let bones: Vec<_> = skeleton.bones.iter().enumerate().map(|(i, b)| {
         json!({"index":i,"parent":b.parent,"key_bone":b.key_bone,"pivot_wow_xyz":b.pivot,
+            "billboard":b.billboard.map(|kind|format!("{kind:?}")),
             "flat_joint":format!("m2_bone_{i}"),"parent_arm":b.parent_arm.map(|a|json!({"ignore_translate":a.ignore_translate,"basis":format!("{:?}",a.basis)}))})
     }).collect();
     json!({"space":"original M2 coordinates; GLB flat joints use Myth axes [-y,z,-x]",
@@ -1249,6 +1318,17 @@ pub fn decode_mage_appearance(
     chain: &mut Chain,
     request: crate::MageAppearanceRequest,
 ) -> Result<DecodedModel> {
+    decode_character_appearance(chain, 8, request)
+}
+pub fn decode_character_appearance(
+    chain: &mut Chain,
+    class_id: u8,
+    request: crate::MageAppearanceRequest,
+) -> Result<DecodedModel> {
+    ensure!(
+        matches!(class_id, 1 | 8),
+        "Unsupported character class {class_id}"
+    );
     let mut result = BTreeMap::new();
     export_selected_models_inner(
         chain,
@@ -1258,6 +1338,7 @@ pub fn decode_mage_appearance(
             request.display_ids,
             request.weapon_sheathed,
             request.show_helmet,
+            class_id,
         )),
         Some(&mut result),
     )?;

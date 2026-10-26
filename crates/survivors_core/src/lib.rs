@@ -6,7 +6,9 @@
 //! Positions use planar x/z plus an authoritative vertical jump arc, with no render handles
 //! or WoW data dependency. Optional ground triangles are ordinary level geometry.
 
+mod content;
 mod encounter;
+pub use content::*;
 mod ground;
 mod simulation;
 pub use simulation::equipment_runtime::{LootKind, LootPickupSnapshot, LootSnapshot};
@@ -143,9 +145,20 @@ pub enum SkillId {
     Pyroblast,
     IceBarrier,
     Polymorph,
+    Cleave,
+    Whirlwind,
+    ThunderClap,
+    MortalStrike,
+    Execute,
+    DemoralizingShout,
+    BattleShout,
+    Bloodthirst,
+    Rend,
+    ShieldSlam,
+    Bloodrage,
 }
 impl SkillId {
-    pub const ALL: [Self; 13] = [
+    pub const MAGE: [Self; 13] = [
         Self::Frostbolt,
         Self::FrostNova,
         Self::Blizzard,
@@ -160,6 +173,52 @@ impl SkillId {
         Self::IceBarrier,
         Self::Polymorph,
     ];
+    pub const WARRIOR: [Self; 11] = [
+        Self::Cleave,
+        Self::Whirlwind,
+        Self::ThunderClap,
+        Self::MortalStrike,
+        Self::Execute,
+        Self::DemoralizingShout,
+        Self::BattleShout,
+        Self::Bloodthirst,
+        Self::Rend,
+        Self::ShieldSlam,
+        Self::Bloodrage,
+    ];
+    pub const ALL: [Self; 24] = [
+        Self::Frostbolt,
+        Self::FrostNova,
+        Self::Blizzard,
+        Self::Fireball,
+        Self::FireBlast,
+        Self::Flamestrike,
+        Self::ArcaneMissiles,
+        Self::ArcaneExplosion,
+        Self::ConeOfCold,
+        Self::BlastWave,
+        Self::Pyroblast,
+        Self::IceBarrier,
+        Self::Polymorph,
+        Self::Cleave,
+        Self::Whirlwind,
+        Self::ThunderClap,
+        Self::MortalStrike,
+        Self::Execute,
+        Self::DemoralizingShout,
+        Self::BattleShout,
+        Self::Bloodthirst,
+        Self::Rend,
+        Self::ShieldSlam,
+        Self::Bloodrage,
+    ];
+    pub const fn class_id(self) -> ClassId {
+        if (self as usize) < 13 {
+            ClassId::Mage
+        } else {
+            ClassId::Warrior
+        }
+    }
     pub const fn name(self) -> &'static str {
         match self {
             Self::Frostbolt => "Frostbolt",
@@ -175,13 +234,28 @@ impl SkillId {
             Self::Pyroblast => "Pyroblast",
             Self::IceBarrier => "Ice Barrier",
             Self::Polymorph => "Polymorph",
+            Self::Cleave => "Cleave",
+            Self::Whirlwind => "Whirlwind",
+            Self::ThunderClap => "Thunder Clap",
+            Self::MortalStrike => "Mortal Strike",
+            Self::Execute => "Execute",
+            Self::DemoralizingShout => "Demoralizing Shout",
+            Self::BattleShout => "Battle Shout",
+            Self::Bloodthirst => "Bloodthirst",
+            Self::Rend => "Rend",
+            Self::ShieldSlam => "Shield Slam",
+            Self::Bloodrage => "Bloodrage",
         }
     }
     pub const fn index(self) -> usize {
         self as usize
     }
     pub fn definition(self) -> &'static SpellDefinition {
-        &spells::SPELLS[self.index()]
+        if self.index() < 13 {
+            &spells::SPELLS[self.index()]
+        } else {
+            &spells::warrior::WARRIOR_SPELLS[self.index() - 13]
+        }
     }
 }
 
@@ -302,6 +376,8 @@ pub struct Arena {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    pub class_id: ClassId,
+    pub region_id: RegionId,
     pub arena_half_size: f32,
     /// Original circular battlefield: return beyond radius+10 to radius+6.
     /// None leaves rectangular geometry fixtures unconstrained by that rule.
@@ -338,6 +414,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            class_id: ClassId::Mage,
+            region_id: RegionId::Elwynn,
             arena_half_size: 136.0,
             battlefield_radius: Some(120.0),
             start_position: Vec2::ZERO,
@@ -378,6 +456,10 @@ impl Default for Config {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeroSnapshot {
+    /// Mana for Mage; rage for Warrior. Rage is earned only while Bloodrage is owned.
+    pub power: f32,
+    pub max_power: f32,
+    pub battle_shout_remaining: f32,
     pub position: Vec2,
     /// Ground at the current XZ; actual feet Y is `ground_y + jump.height`.
     pub ground_y: f32,
@@ -410,6 +492,9 @@ pub struct JumpSnapshot {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkillSnapshot {
+    pub status_amount: f32,
+    pub status_duration: f32,
+    pub periodic_ticks: u32,
     pub id: SkillId,
     pub level: u32,
     pub cooldown_remaining: f32,
@@ -606,6 +691,8 @@ pub struct RunResult {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
+    pub class_id: ClassId,
+    pub region_id: RegionId,
     pub phase: Phase,
     pub hero: HeroSnapshot,
     pub skills: Vec<SkillSnapshot>,

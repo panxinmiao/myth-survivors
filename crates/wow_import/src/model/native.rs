@@ -343,7 +343,13 @@ pub(super) fn decode(
         metadata,
     })
 }
-pub(super) fn missing_egg(requested: &str) -> Result<DecodedModel> {
+pub(super) fn missing_egg(
+    requested: &str,
+    role: &str,
+    entry: u32,
+    display: u32,
+    scale: f32,
+) -> Result<DecodedModel> {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
@@ -369,7 +375,7 @@ pub(super) fn missing_egg(requested: &str) -> Result<DecodedModel> {
         }
     }
     let mut m = DecodedModel::static_mesh(
-        "enemy_9600",
+        role,
         positions,
         normals,
         uvs,
@@ -381,8 +387,8 @@ pub(super) fn missing_egg(requested: &str) -> Result<DecodedModel> {
     m.metadata["source_missing"] = json!(true);
     m.metadata["presentation_fallback"] =
         json!("Untextured egg ellipsoid; original source file absent from user MPQ chain");
-    m.metadata["original_enemy_id"] = json!(9600);
-    m.metadata["display_id"] = json!(10056);
-    m.metadata["world_scale"] = json!(0.7);
+    m.metadata["original_enemy_id"] = json!(entry);
+    m.metadata["display_id"] = json!(display);
+    m.metadata["world_scale"] = json!(scale);
     Ok(m)
 }

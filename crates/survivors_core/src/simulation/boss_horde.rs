@@ -227,6 +227,8 @@ mod tests {
             id,
             Action::Eggs {
                 count: 3,
+                entry: 9600,
+                hatch_index: 0,
                 radius: 6.0,
                 hp_fraction: 0.03,
                 lifetime: 10.0,
@@ -248,6 +250,8 @@ mod tests {
             id,
             Action::Eggs {
                 count: 1,
+                entry: 9600,
+                hatch_index: 0,
                 radius: 6.0,
                 hp_fraction: 0.03,
                 lifetime: 10.0,
@@ -350,6 +354,45 @@ pub struct HordeSnapshot {
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
+    Wards {
+        count: u32,
+        hp_fraction: f32,
+        lifetime: f32,
+        radius: f32,
+    },
+    ChaseOrbs {
+        spell: u32,
+        count: u32,
+        radius: f32,
+        speed: f32,
+        duration: f32,
+        mult: f32,
+    },
+    ExpandingRings {
+        spell: u32,
+        count: u32,
+        step: f32,
+        cast: f32,
+        spacing: f32,
+        mult: f32,
+    },
+    Volley {
+        spell: u32,
+        count: u32,
+    },
+    Pull {
+        spell: u32,
+        cast: f32,
+    },
+    PullLand,
+    DrainBeam {
+        spell: u32,
+        range: f32,
+        cast: f32,
+        duration: f32,
+        mult: f32,
+        heal_fraction: f32,
+    },
     Sequence {
         spacing: f32,
         actions: Vec<Action>,
@@ -362,6 +405,8 @@ pub(super) enum Action {
     },
     Summon(u32),
     Eggs {
+        entry: u32,
+        hatch_index: u32,
         count: u32,
         radius: f32,
         hp_fraction: f32,
@@ -429,15 +474,26 @@ impl Action {
     pub(super) fn passive(&self) -> bool {
         matches!(
             self,
-            Self::Summon(_) | Self::Eggs { .. } | Self::Replace { .. }
+            Self::Summon(_) | Self::Eggs { .. } | Self::Wards { .. } | Self::Replace { .. }
         )
     }
     pub(super) fn duration(&self) -> f32 {
         match self {
+            Self::ChaseOrbs { duration, .. } => 1. + duration * 0.5,
+            Self::ExpandingRings {
+                count,
+                cast,
+                spacing,
+                ..
+            } => *cast + *count as f32 * *spacing,
+            Self::Volley { .. } => 0.,
+            Self::Pull { cast, .. } => *cast,
+            Self::PullLand => 0.,
+            Self::DrainBeam { cast, .. } => *cast,
             Self::Sequence { spacing, actions } => actions
                 .last()
                 .map_or(0.0, |a| spacing * (actions.len() - 1) as f32 + a.duration()),
-            Self::Replace { .. } | Self::Summon(_) | Self::Eggs { .. } => 0.0,
+            Self::Replace { .. } | Self::Summon(_) | Self::Eggs { .. } | Self::Wards { .. } => 0.0,
             Self::Circle { .. } => 1.3,
             Self::Cone { cast, .. }
             | Self::Target { cast, .. }
@@ -489,6 +545,14 @@ struct Hazard {
     interval: u64,
     follow: bool,
     knockback: f32,
+    motion: HazardMotion,
+    visible_from: u64,
+}
+#[derive(Clone, Debug)]
+enum HazardMotion {
+    Static,
+    Chase(f32),
+    Beam { range: f32, heal_fraction: f32 },
 }
 #[derive(Clone, Debug)]
 struct Travel {
@@ -505,6 +569,13 @@ struct Egg {
     owner: EntityId,
     expire: u64,
     count: u32,
+    hatch_index: u32,
+}
+#[derive(Clone, Debug)]
+struct Ward {
+    id: EntityId,
+    owner: EntityId,
+    expire: u64,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct BossHordeState {
@@ -513,6 +584,7 @@ pub(crate) struct BossHordeState {
     hazards: Vec<Hazard>,
     travel: Vec<Travel>,
     eggs: Vec<Egg>,
+    wards: Vec<Ward>,
     next_horde: u64,
     last_pattern: Option<u8>,
     waves: u32,
@@ -532,6 +604,7 @@ impl Default for BossHordeState {
             hazards: vec![],
             travel: vec![],
             eggs: vec![],
+            wards: vec![],
             next_horde: seconds_to_ticks(60.0),
             last_pattern: None,
             waves: 0,
@@ -552,9 +625,25 @@ fn facing(delta: Vec2) -> Vec2 {
     }
 }
 fn boss_scale(id: BossId) -> f32 {
-    [3.5, 0.83, 2.98, 4.46, 8.24][id.index()]
+    [3.5, 0.83, 2.98, 4.46, 8.24, 2.8, 5., 2.83, 6.2, 2.86][id.index()]
 }
 include!("boss_horde_data.rs");
+include!("duskwood_actions.rs");
+
+fn content_abilities(id: BossId) -> Vec<Ability> {
+    if id.index() < BossId::ELWYNN.len() {
+        original_abilities(id)
+    } else {
+        duskwood_abilities(id)
+    }
+}
+fn content_phases(id: BossId) -> Vec<PhaseAction> {
+    if id.index() < BossId::ELWYNN.len() {
+        original_phases(id)
+    } else {
+        duskwood_phases(id)
+    }
+}
 
 impl Simulation {
     pub(crate) fn boss_movement_locked(&self, id: EntityId) -> bool {
@@ -587,6 +676,7 @@ impl Simulation {
     pub(crate) fn tick_boss_hordes(&mut self) {
         // One aggregate owns every delayed action, so normal pause/restart applies.
         let mut state = std::mem::take(&mut self.boss_horde);
+        self.tick_wards(&mut state);
         let alive = |id| self.enemies.iter().any(|e| e.id == id && e.hp > 0.0);
         state.bosses.retain(|b| alive(b.id));
         state.actions.retain(|a| alive(a.owner));
@@ -595,7 +685,7 @@ impl Simulation {
         for e in self.enemies.iter().filter(|e| e.boss && e.hp > 0.0) {
             if !state.bosses.iter().any(|b| b.id == e.id) {
                 let boss_id = e.boss_id.unwrap();
-                let abilities = original_abilities(boss_id);
+                let abilities = content_abilities(boss_id);
                 let cooldowns = abilities.iter().map(|a| a.cooldown * 0.6).collect();
                 state.bosses.push(BossRuntime {
                     id: e.id,
@@ -649,7 +739,7 @@ impl Simulation {
                 });
             }
             let mut exclusive = false;
-            for (i, p) in original_phases(b.boss_id).into_iter().enumerate() {
+            for (i, p) in content_phases(b.boss_id).into_iter().enumerate() {
                 if b.phases & (1 << i) == 0 && fraction < p.threshold {
                     b.phases |= 1 << i;
                     exclusive |= !p.action.passive();
@@ -721,6 +811,8 @@ impl Simulation {
             }
         }
         let movement_duration = match &action {
+            Action::Pull { cast, .. } => *cast,
+            Action::DrainBeam { cast, .. } => *cast,
             Action::Circle { .. } => 1.3,
             Action::Cone { cast, .. } => cast + 0.3,
             Action::Ring { cast, .. } | Action::Ground { cast, .. } => *cast,
@@ -780,6 +872,196 @@ impl Simulation {
             }
         };
         match action {
+            Action::Wards {
+                count,
+                hp_fraction,
+                lifetime,
+                radius,
+            } => {
+                announce(self, BossActionKind::Summon, 0, 0., origin);
+                for i in 0..count {
+                    let point = origin + direction(TAU * i as f32 / count.max(1) as f32) * radius;
+                    let pos = self.collide(origin, point, 0.55);
+                    let spec = EnemyArchetype {
+                        id: 9609,
+                        name: "Restless Spirit",
+                        name_zh: "躁动的灵魂",
+                        speed: 0.,
+                        damage: 0.,
+                        xp: 0.,
+                        radius: 0.55,
+                        spawn_cost: 0.,
+                        ..EnemyArchetype::default()
+                    };
+                    let id = self.add_enemy(pos, &spec);
+                    let ward = self.enemies.last_mut().unwrap();
+                    ward.hp = (max_hp * hp_fraction).max(1.);
+                    ward.max_hp = ward.hp;
+                    ward.summoned_by = Some(owner);
+                    state.wards.push(Ward {
+                        id,
+                        owner,
+                        expire: self.ticks + seconds_to_ticks(lifetime),
+                    });
+                }
+            }
+            Action::ChaseOrbs {
+                spell,
+                count,
+                radius,
+                speed,
+                duration,
+                mult,
+            } => {
+                announce(self, BossActionKind::Cast, spell, 1., origin);
+                for i in 0..count {
+                    let a = dir.z.atan2(dir.x)
+                        + (i as f32 - (count.saturating_sub(1) as f32) * 0.5) * 1.2;
+                    self.new_hazard(
+                        state,
+                        owner,
+                        boss_id,
+                        spell,
+                        origin + direction(a) * 3.,
+                        direction(a),
+                        HazardShape::Circle { radius },
+                        1.,
+                        damage * mult,
+                        false,
+                        duration,
+                        0.,
+                    );
+                    state.hazards.last_mut().unwrap().motion = HazardMotion::Chase(speed);
+                }
+            }
+            Action::ExpandingRings {
+                spell,
+                count,
+                step,
+                cast,
+                spacing,
+                mult,
+            } => {
+                announce(self, BossActionKind::Cast, spell, cast, origin);
+                for i in 0..count {
+                    let outer = step * (i + 1) as f32;
+                    let shape = if i == 0 {
+                        HazardShape::Circle { radius: outer }
+                    } else {
+                        HazardShape::Ring {
+                            inner: step * i as f32,
+                            outer,
+                        }
+                    };
+                    self.new_hazard(
+                        state,
+                        owner,
+                        boss_id,
+                        spell,
+                        origin,
+                        dir,
+                        shape,
+                        cast + spacing * i as f32,
+                        damage * mult,
+                        false,
+                        0.,
+                        0.,
+                    );
+                    if i > 0 {
+                        let hazard = state.hazards.last_mut().unwrap();
+                        hazard.visible_from = hazard
+                            .first
+                            .saturating_sub(seconds_to_ticks((spacing * 2.).min(1.4)));
+                    }
+                }
+            }
+            Action::Volley { spell, count } => {
+                announce(self, BossActionKind::Cast, spell, 0., self.position);
+                for i in 0..count {
+                    let point = if i == 0 {
+                        self.position
+                    } else {
+                        let a = TAU * i as f32 / count.max(1) as f32 + self.rng.f32();
+                        let r = self.rng.range(2., 6.);
+                        self.position + direction(a) * r
+                    };
+                    self.new_hazard(
+                        state,
+                        owner,
+                        boss_id,
+                        spell,
+                        point,
+                        dir,
+                        HazardShape::Circle { radius: 2.5 },
+                        (origin.distance(point) / 20.).max(0.6),
+                        damage * 0.45,
+                        false,
+                        0.,
+                        0.,
+                    );
+                }
+            }
+            Action::Pull { spell, cast } => {
+                if to_hero.length() <= 30. {
+                    announce(self, BossActionKind::Cast, spell, cast, self.position);
+                    state.actions.push(ScheduledAction {
+                        owner,
+                        tick: self.ticks + seconds_to_ticks(cast),
+                        action: Action::PullLand,
+                    });
+                }
+            }
+            Action::PullLand => {
+                let mut destination = origin + dir * (owner_radius + 1.5);
+                if let Some(radius) = self.config.battlefield_radius {
+                    let delta = destination - self.config.start_position;
+                    if delta.length() > radius {
+                        destination = self.config.start_position + delta.normalized() * radius;
+                    }
+                }
+                self.position = self.collide(self.position, destination, HERO_RADIUS);
+                let toward = origin - self.position;
+                self.locomotion.facing = toward.x.atan2(toward.z);
+                if let Some(y) = self.floor(self.position) {
+                    self.ground_y = y;
+                    if !self.jump.airborne {
+                        self.feet_y = y;
+                    }
+                }
+            }
+            Action::DrainBeam {
+                spell,
+                range,
+                cast,
+                duration,
+                mult,
+                heal_fraction,
+            } => {
+                if to_hero.length() <= range {
+                    announce(self, BossActionKind::Cast, spell, cast, self.position);
+                    self.new_hazard(
+                        state,
+                        owner,
+                        boss_id,
+                        spell,
+                        origin,
+                        dir,
+                        HazardShape::Line {
+                            length: to_hero.length(),
+                            width: 1.6,
+                        },
+                        cast,
+                        damage * mult,
+                        false,
+                        duration,
+                        0.,
+                    );
+                    state.hazards.last_mut().unwrap().motion = HazardMotion::Beam {
+                        range,
+                        heal_fraction,
+                    };
+                }
+            }
             Action::Sequence { spacing, actions } => {
                 for (i, a) in actions.into_iter().enumerate() {
                     if i == 0 {
@@ -813,13 +1095,23 @@ impl Simulation {
             Action::Summon(count) => {
                 announce(self, BossActionKind::Summon, 0, 0.0, origin);
                 for i in 0..count {
+                    let Some(archetype) = self
+                        .config
+                        .enemy_types
+                        .get(usize::from(i % 3 == 2))
+                        .map(|s| s.id)
+                    else {
+                        continue;
+                    };
                     self.boss_summon(
-                        600 + u32::from(i % 3 == 2),
+                        archetype,
                         origin + direction(i as f32 / count as f32 * TAU) * 5.0,
                     );
                 }
             }
             Action::Eggs {
+                entry,
+                hatch_index,
                 count,
                 radius,
                 hp_fraction,
@@ -833,7 +1125,7 @@ impl Simulation {
                     let distance = radius * self.rng.range(0.6, 1.0);
                     let pos = self.collide(origin, origin + direction(angle) * distance, 0.5);
                     let spec = EnemyArchetype {
-                        id: 9600,
+                        id: entry,
                         speed: 0.0,
                         damage: 0.0,
                         xp: 0.0,
@@ -850,6 +1142,7 @@ impl Simulation {
                         owner,
                         expire: self.ticks + seconds_to_ticks(lifetime),
                         count: hatch_count,
+                        hatch_index,
                     });
                 }
             }
@@ -1033,20 +1326,22 @@ impl Simulation {
                     0.,
                     0.,
                 );
-                self.new_hazard(
-                    state,
-                    owner,
-                    boss_id,
-                    spell,
-                    target,
-                    dir,
-                    HazardShape::Circle { radius },
-                    cast + 0.5,
-                    damage * dot,
-                    false,
-                    (duration - 0.5).max(0.),
-                    0.,
-                );
+                if duration > 0. && dot > 0. {
+                    self.new_hazard(
+                        state,
+                        owner,
+                        boss_id,
+                        spell,
+                        target,
+                        dir,
+                        HazardShape::Circle { radius },
+                        cast + 0.5,
+                        damage * dot,
+                        false,
+                        (duration - 0.5).max(0.),
+                        0.,
+                    );
+                }
             }
             Action::Charge { spell } => {
                 let end = self.collide(
@@ -1137,6 +1432,8 @@ impl Simulation {
             },
             follow,
             knockback,
+            motion: HazardMotion::Static,
+            visible_from: self.ticks,
         });
     }
     fn tick_enemy_hazards(&mut self, state: &mut BossHordeState) {
@@ -1155,6 +1452,37 @@ impl Simulation {
                     h.snapshot.position = e.position;
                 }
             }
+            match h.motion {
+                HazardMotion::Static => {}
+                HazardMotion::Chase(speed) => {
+                    if self.ticks >= h.first {
+                        let delta = self.position - h.snapshot.position;
+                        h.snapshot.direction = facing(delta);
+                        h.snapshot.position +=
+                            h.snapshot.direction * (speed * FIXED_DT).min(delta.length());
+                    }
+                }
+                HazardMotion::Beam { range, .. } => {
+                    let origin = self
+                        .enemies
+                        .iter()
+                        .find(|e| e.id == h.snapshot.owner)
+                        .unwrap()
+                        .position;
+                    let delta = self.position - origin;
+                    if delta.length() > range {
+                        h.end = self.ticks;
+                        h.next = u64::MAX;
+                        continue;
+                    }
+                    h.snapshot.position = origin;
+                    h.snapshot.direction = facing(delta);
+                    h.snapshot.shape = HazardShape::Line {
+                        length: delta.length(),
+                        width: 1.6,
+                    };
+                }
+            }
             if self.ticks >= h.next && (h.interval == 0 || self.ticks < h.end) && h.next <= h.end {
                 self.events.push(Event::EnemyHazardTriggered {
                     id: h.snapshot.id,
@@ -1168,6 +1496,14 @@ impl Simulation {
                     .contains(self.position - h.snapshot.position, h.snapshot.direction)
                 {
                     self.receive_damage(h.snapshot.damage, h.snapshot.owner);
+                    if let HazardMotion::Beam { heal_fraction, .. } = h.motion {
+                        if let Some(owner) =
+                            self.enemies.iter_mut().find(|e| e.id == h.snapshot.owner)
+                        {
+                            owner.hp =
+                                (owner.hp + h.snapshot.damage * heal_fraction).min(owner.max_hp);
+                        }
+                    }
                     if h.knockback > 0.0 {
                         let dir = facing(self.position - h.snapshot.position);
                         self.position = self.collide(
@@ -1266,22 +1602,32 @@ impl Simulation {
                 .enemies
                 .iter()
                 .find(|e| e.id == egg.owner && e.hp > 0.0)
-                .map(|e| e.boss_id.unwrap());
+                .map(|e| e.boss_id);
             if owner.is_none() || self.ticks >= egg.expire {
                 removed.push(egg.id);
                 if let Some(boss_id) = owner {
-                    self.events.push(Event::BossAction {
-                        id: egg.owner,
-                        boss_id,
-                        kind: BossActionKind::Hatch,
-                        spell_id: 0,
-                        position: pos,
-                        target: pos,
-                        cast_time: 0.0,
-                    });
+                    if let Some(boss_id) = boss_id {
+                        self.events.push(Event::BossAction {
+                            id: egg.owner,
+                            boss_id,
+                            kind: BossActionKind::Hatch,
+                            spell_id: 0,
+                            position: pos,
+                            target: pos,
+                            cast_time: 0.0,
+                        });
+                    }
                     for i in 0..egg.count {
+                        let Some(archetype) = self
+                            .config
+                            .enemy_types
+                            .get(egg.hatch_index as usize)
+                            .map(|s| s.id)
+                        else {
+                            continue;
+                        };
                         self.boss_summon(
-                            600,
+                            archetype,
                             pos + direction(TAU * i as f32 / egg.count as f32) * 1.5,
                         );
                     }
@@ -1303,6 +1649,31 @@ impl Simulation {
             .clone();
         let pos = self.collide(position, position, spec.radius);
         Some(self.add_enemy(pos, &spec))
+    }
+    pub(super) fn ward_adjusted_damage(&self, target: EntityId, damage: f32) -> f32 {
+        if self
+            .enemies
+            .iter()
+            .any(|e| e.archetype_id == 9609 && e.summoned_by == Some(target) && e.hp > 0.)
+        {
+            (damage * 0.25).max(1.)
+        } else {
+            damage
+        }
+    }
+    fn tick_wards(&mut self, state: &mut BossHordeState) {
+        let remove: Vec<_> = state
+            .wards
+            .iter()
+            .filter(|w| {
+                self.ticks >= w.expire || !self.enemies.iter().any(|e| e.id == w.owner && e.hp > 0.)
+            })
+            .map(|w| w.id)
+            .collect();
+        self.enemies.retain(|e| !remove.contains(&e.id));
+        state
+            .wards
+            .retain(|w| self.enemies.iter().any(|e| e.id == w.id));
     }
     fn horde_point(
         &self,
@@ -1476,6 +1847,7 @@ impl Simulation {
         self.boss_horde
             .hazards
             .iter()
+            .filter(|h| self.ticks >= h.visible_from)
             .map(|h| {
                 let mut s = h.snapshot.clone();
                 s.remaining = (h.first.saturating_sub(self.ticks) as f32) * FIXED_DT;
@@ -1514,3 +1886,7 @@ impl Simulation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "duskwood_tests.rs"]
+mod duskwood_tests;

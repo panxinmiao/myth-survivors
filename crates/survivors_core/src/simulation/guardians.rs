@@ -45,6 +45,21 @@ pub(super) struct GuardianState {
 }
 include!("guardians_data.rs");
 
+fn content_abilities(entry: u32) -> Vec<Ability> {
+    if (709..=711).contains(&entry) {
+        super::boss_horde::duskwood_guardian_abilities(entry)
+    } else {
+        abilities(entry)
+    }
+}
+fn content_phases(entry: u32) -> Vec<(f32, Action)> {
+    if (709..=711).contains(&entry) {
+        super::boss_horde::duskwood_guardian_phases(entry)
+    } else {
+        phases(entry)
+    }
+}
+
 fn stats(spec: &EnemyArchetype, seconds: f32, kills: u32, zone: f32) -> (f32, f32) {
     let m = seconds / 60.;
     let anchors = [(3., 3600.), (6., 9000.), (9., 17000.), (12., 28000.)];
@@ -75,6 +90,9 @@ fn model_scale(entry: u32) -> f32 {
         609 => 2.03,
         610 => 1.62,
         611 => 2.97,
+        709 => 1.2,
+        710 => 1.7,
+        711 => 0.6,
         _ => 1.,
     }) * GUARDIAN_MODEL_SCALE
 }
@@ -184,7 +202,10 @@ impl Simulation {
                 .config
                 .enemy_types
                 .iter()
-                .filter(|e| matches!(e.id, 609..=611))
+                .filter(|e| match self.config.region_id {
+                    RegionId::Elwynn => matches!(e.id, 609..=611),
+                    RegionId::Duskwood => matches!(e.id, 709..=711),
+                })
                 .map(|e| e.id)
                 .collect();
             if pool.is_empty() {
@@ -255,7 +276,7 @@ impl Simulation {
                 lair.phases = 0;
                 lair.move_until = 0;
                 lair.lock_until = 0;
-                lair.cooldowns = abilities(lair.entry)
+                lair.cooldowns = content_abilities(lair.entry)
                     .iter()
                     .map(|a| a.cooldown * 0.5)
                     .collect();
@@ -276,7 +297,7 @@ impl Simulation {
                 lair.phases = 0;
                 lair.move_until = 0;
                 lair.lock_until = 0;
-                lair.cooldowns = abilities(lair.entry)
+                lair.cooldowns = content_abilities(lair.entry)
                     .iter()
                     .map(|a| a.cooldown * 0.5)
                     .collect();
@@ -313,14 +334,17 @@ impl Simulation {
                 continue;
             }
             let mut exclusive = false;
-            for (i, (threshold, action)) in phases(lair.entry).into_iter().enumerate() {
+            for (i, (threshold, action)) in content_phases(lair.entry).into_iter().enumerate() {
                 if lair.phases & (1 << i) == 0 && e.hp / e.max_hp < threshold {
                     lair.phases |= 1 << i;
                     exclusive |= !action.passive();
                     actions.push((id, action));
                 }
             }
-            for (ability, cd) in abilities(lair.entry).into_iter().zip(&mut lair.cooldowns) {
+            for (ability, cd) in content_abilities(lair.entry)
+                .into_iter()
+                .zip(&mut lair.cooldowns)
+            {
                 *cd -= FIXED_DT;
                 if *cd <= 0.
                     && (ability.action.passive() || (!exclusive && self.ticks >= lair.lock_until))

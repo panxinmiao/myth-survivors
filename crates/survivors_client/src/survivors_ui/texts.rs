@@ -43,15 +43,25 @@ pub fn detail(key: &str) -> &'static str {
     static CATALOG: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     CATALOG
         .get_or_init(|| {
-            serde_json::from_str(include_str!("original-detail-zh-CN.json"))
-                .expect("original detail catalog")
+            let mut catalog: BTreeMap<String, String> =
+                serde_json::from_str(include_str!("original-detail-zh-CN.json"))
+                    .expect("original detail catalog");
+            let warrior: BTreeMap<String, String> =
+                serde_json::from_str(include_str!("warrior-detail-zh-CN.json"))
+                    .expect("source Warrior detail catalog");
+            for (key, value) in warrior {
+                if let Some(previous) = catalog.insert(key.clone(), value.clone()) {
+                    assert_eq!(previous, value, "conflicting source locale: {key}");
+                }
+            }
+            catalog
         })
         .get(key)
         .unwrap_or_else(|| panic!("unmapped original detail key: {key}"))
 }
 
 pub fn new_spell_description(choice: &survivors_core::UpgradeChoice, max_hp: f32) -> String {
-    use survivors_core::{SkillId, SpellBehavior};
+    use survivors_core::{ClassId, SkillId, SpellBehavior};
     let Some(skill) = choice.preview.as_ref() else {
         return choice.description_zh.clone();
     };
@@ -61,6 +71,7 @@ pub fn new_spell_description(choice: &survivors_core::UpgradeChoice, max_hp: f32
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
     };
     let school = match skill.id {
+        id if id.class_id() == ClassId::Warrior => "物理",
         SkillId::Fireball
         | SkillId::FireBlast
         | SkillId::Flamestrike
@@ -82,7 +93,14 @@ pub fn new_spell_description(choice: &survivors_core::UpgradeChoice, max_hp: f32
         ("cone", number(skill.range)),
         ("n", skill.target_count.to_string()),
         ("hit", hit),
-        ("focus", String::new()),
+        (
+            "focus",
+            if skill.id.class_id() == ClassId::Warrior {
+                detail(" Bosses and elites are targeted first.").into()
+            } else {
+                String::new()
+            },
+        ),
         ("mark", String::new()),
         (
             "targets",
@@ -178,21 +196,124 @@ pub fn new_spell_description(choice: &survivors_core::UpgradeChoice, max_hp: f32
             }),
             &values,
         ),
+        SpellBehavior::Melee => substitute(
+            detail(if skill.target_count == 1 {
+                "Strikes the nearest enemy within {range} yd for {hit}.{focus}"
+            } else {
+                "Strikes up to {n} enemies within {range} yd for {hit} each.{focus}"
+            }),
+            &values,
+        ),
+        SpellBehavior::Execute => {
+            let mut values = values.to_vec();
+            values.push((
+                "enemies",
+                if skill.target_count == 1 {
+                    detail("the nearest enemy").into()
+                } else {
+                    substitute(detail("the {n} nearest enemies"), &values)
+                },
+            ));
+            values.push(("dmg", format!("{:.0}", skill.damage * 2.)));
+            substitute(
+                detail(
+                    "Strikes {enemies} within {range} yd for {hit}, doubled to {dmg} against an enemy below 30% health. Bosses and elites are targeted first, then the most wounded below 30% health.",
+                ),
+                &values,
+            )
+        }
+        SpellBehavior::TargetDot => substitute(
+            detail(
+                "Afflicts {targets} within {range} yd{whom}: {total} {school} damage over {secs} sec, in {ticks} ticks.{stack}",
+            ),
+            &[
+                ("range", number(skill.range)),
+                (
+                    "targets",
+                    if skill.target_count == 1 {
+                        detail("the nearest enemy").into()
+                    } else {
+                        substitute(detail("the {n} nearest enemies"), &values)
+                    },
+                ),
+                ("whom", String::new()),
+                (
+                    "total",
+                    format!("{:.0}", skill.damage * skill.periodic_ticks as f32),
+                ),
+                ("school", school.into()),
+                ("secs", number(skill.duration)),
+                ("ticks", skill.periodic_ticks.to_string()),
+                // The current Rend runtime refreshes its own bleed; it must
+                // not advertise the unrelated stacking-DoT template.
+                (
+                    "stack",
+                    detail(" Bosses and elites are targeted first.").into(),
+                ),
+            ],
+        ),
+        SpellBehavior::Buff => substitute(
+            detail("Increases all your damage by {p}% for {dur} sec.{in_fight}"),
+            &[
+                ("p", number(skill.status_amount * 100.)),
+                ("dur", number(skill.duration)),
+                ("in_fight", String::new()),
+            ],
+        ),
+        SpellBehavior::Reactive => substitute(
+            detail(
+                "Each of your hits fills {rage} rage, at most {per_sec} a second. At 100 rage you erupt, dealing {dmg} Physical damage to every enemy within {r} yd, at most once every {iv} sec. Rage drains when you stop fighting.",
+            ),
+            &[
+                // Source 145965364..3d2: two rage per primary hit, rate
+                // 100 / effective cooldown. Cooldown is supplied by core.
+                ("rage", "2".into()),
+                ("per_sec", number(100. / skill.cooldown)),
+                ("dmg", format!("{:.0}", skill.damage)),
+                ("r", number(skill.radius)),
+                ("iv", number(skill.cooldown)),
+            ],
+        ),
     };
     if def.status == 1 {
         text.push_str(&substitute(
             detail("Slows them by {p}% for {d} sec."),
             &[
-                ("p", number(def.status_amount * 100.)),
-                ("d", number(def.status_duration)),
+                ("p", number(skill.status_amount * 100.)),
+                (
+                    "d",
+                    number(if skill.id.class_id() == ClassId::Warrior {
+                        skill.status_duration
+                    } else {
+                        def.status_duration
+                    }),
+                ),
             ],
         ));
     } else if def.status == 2 {
         text.push_str(&substitute(
             detail("Roots them for {d} sec{boss}"),
             &[
-                ("d", number(def.status_amount)),
+                ("d", number(skill.status_amount)),
                 ("boss", detail("; bosses for a quarter as long.").into()),
+            ],
+        ));
+    } else if def.status == 3 {
+        text.push_str(&substitute(
+            detail("Stuns them for {d} sec{boss}"),
+            &[("d", number(skill.status_amount)), ("boss", "。".into())],
+        ));
+    } else if def.status == 5 {
+        text.push_str(&substitute(
+            detail("Heals you for {p}% of the damage dealt."),
+            &[("p", number(skill.status_amount * 100.))],
+        ));
+    } else if def.status == 11 {
+        text.push_str(&substitute(
+            detail("Enemies hit deal {p}% less damage for {d} sec."),
+            &[
+                ("p", number(skill.status_amount * 100.)),
+                ("d", number(skill.status_duration)),
             ],
         ));
     }
@@ -289,6 +410,114 @@ pub fn paint_card_text(
 mod tests {
     use super::*;
     use myth::egui::egui::{self, Color32, Pos2, Rect, Vec2};
+    use survivors_core::{
+        ClassId, Command, Config, RegionId, Simulation, SkillId, SkillSnapshot, UpgradeAction,
+        UpgradeChoice, UpgradeKind, UpgradeRarity,
+    };
+
+    fn described_skill(skill: SkillSnapshot) -> String {
+        let choice = UpgradeChoice {
+            kind: UpgradeKind::Skill(skill.id),
+            title: skill.id.name().into(),
+            description: String::new(),
+            title_zh: skill.id.definition().name_zh.into(),
+            description_zh: "must use the recovered description".into(),
+            rarity: UpgradeRarity::Common,
+            action: UpgradeAction::LearnSkill,
+            current_level: 0,
+            next_level: 1,
+            max_level: 10,
+            damage_bonus: 0.,
+            preview: Some(skill),
+            trait_effects: vec![],
+        };
+        new_spell_description(&choice, 280.)
+    }
+
+    fn warrior_preview(id: SkillId) -> SkillSnapshot {
+        let mut sim = Simulation::with_config(
+            71,
+            Config::for_content(ClassId::Warrior, RegionId::Duskwood),
+        );
+        sim.command(Command::Start).unwrap();
+        // Begin with a real core snapshot so added fields cannot silently be
+        // omitted in the display fixture. Vary the effect payload deliberately
+        // to ensure descriptions use the snapshot rather than raw base values.
+        let mut skill = sim.snapshot().skills[0].clone();
+        let d = id.definition();
+        skill.id = id;
+        skill.damage = 21.84;
+        skill.cooldown = 10.;
+        skill.range = d.range;
+        skill.radius = d.radius;
+        skill.target_count = d.targets;
+        skill.status_amount = d.status_amount;
+        skill.status_duration = d.status_duration;
+        skill.duration = 7.;
+        skill.periodic_ticks = 7;
+        skill.tick_interval = 1.;
+        skill
+    }
+
+    #[test]
+    fn every_warrior_new_card_has_complete_source_copy_and_physical_school() {
+        for id in SkillId::WARRIOR {
+            let text = described_skill(warrior_preview(id));
+            assert!(!text.contains('{') && !text.contains('}'), "{id:?}: {text}");
+            assert!(!text.contains("must use"), "{id:?}: {text}");
+            assert!(
+                !text.contains("冰霜") && !text.contains("奥术") && !text.contains("火焰"),
+                "{id:?}: {text}"
+            );
+            if id != SkillId::BattleShout {
+                assert!(text.contains("物理伤害"), "{id:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn warrior_copy_uses_effective_ticks_status_and_buff_values() {
+        let mut bleed = warrior_preview(SkillId::Rend);
+        assert!(described_skill(bleed.clone()).contains("7秒内分7跳造成153点物理伤害"));
+        bleed.periodic_ticks = 14;
+        bleed.tick_interval = 0.5;
+        assert!(described_skill(bleed).contains("7秒内分14跳造成306点物理伤害"));
+
+        let mut shout = warrior_preview(SkillId::BattleShout);
+        shout.status_amount = 0.63;
+        shout.duration = 13.2;
+        assert_eq!(
+            described_skill(shout),
+            "使你的所有伤害提高63%，持续13.2秒。"
+        );
+
+        let mut demo = warrior_preview(SkillId::DemoralizingShout);
+        demo.status_duration = 9.;
+        assert!(described_skill(demo).contains("伤害降低35%，持续9秒"));
+        let heal = described_skill(warrior_preview(SkillId::Bloodthirst));
+        assert!(heal.contains("按造成伤害的50%治疗你"));
+        let shield = described_skill(warrior_preview(SkillId::ShieldSlam));
+        assert!(shield.contains("昏迷1.5秒"));
+        assert!(!shield.contains("吸收") && !shield.contains("护盾"));
+        let slow = described_skill(warrior_preview(SkillId::ThunderClap));
+        assert!(slow.contains("减速50%，持续3秒"));
+    }
+
+    #[test]
+    fn execute_threshold_and_bloodrage_budget_match_recovered_runtime() {
+        let mut execute = warrior_preview(SkillId::Execute);
+        execute.damage = 163.8;
+        let text = described_skill(execute);
+        assert!(text.contains("164点物理伤害") && text.contains("低于30%的敌人翻倍为328"));
+        assert!(text.contains("优先攻击首领和精英"));
+        let mut rage = warrior_preview(SkillId::Bloodrage);
+        rage.damage = 203.;
+        let text = described_skill(rage.clone());
+        assert!(text.contains("每次命中积累2点怒气，每秒最多10点"));
+        assert!(text.contains("9码内的所有敌人造成203点物理伤害，每10秒最多一次"));
+        rage.cooldown = 5.;
+        assert!(described_skill(rage).contains("每秒最多20点"));
+    }
 
     #[test]
     fn source_stat_names_remain_paper_while_only_bonus_numbers_are_green() {

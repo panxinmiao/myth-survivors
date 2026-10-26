@@ -2,6 +2,7 @@
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
 mod haze;
 mod interaction;
+mod lighting;
 mod markers;
 mod picking;
 pub(crate) use picking::WorldHover;
@@ -386,6 +387,7 @@ struct CutawayLeaf {
 /// The package owns the render/collision coordinate contract. This view never
 /// advances rules or writes through the simulation.
 pub struct WowWorld {
+    pub class_id: survivors_core::ClassId,
     package: Arc<WowPackage>,
     camera: NodeHandle,
     haze: myth::renderer::graph::core::TemplateFullscreenPass,
@@ -438,7 +440,8 @@ impl WowWorld {
         package: Arc<WowPackage>,
         data: &Path,
     ) -> Result<Self, Box<dyn Error>> {
-        let mage_asset = load_model(engine, &package, "mage", 1.0)?;
+        let mut mage_asset = load_model(engine, &package, "mage", 1.0)?;
+        configure_class_pose(&mut mage_asset, snapshot.class_id);
         let monster_asset = load_model(engine, &package, "monster", 0.58)?;
         let mut enemy_assets = BTreeMap::new();
         for role in package.manifest["models"]
@@ -467,7 +470,8 @@ impl WowWorld {
                 return Err(invalid(&format!("current asset cache missing {name}")).into());
             }
         }
-        let motion_source = ActorPoseSource::load(data, &package.manifest)?;
+        let motion_source =
+            ActorPoseSource::load_for_class(data, &package.manifest, snapshot.class_id)?;
         let region = &package.manifest["region"];
         let mut statics = Vec::new();
         if package.region_ready() {
@@ -533,7 +537,8 @@ impl WowWorld {
             }
         }
         let camera_solids = load_camera_solids(&package)?;
-        let haze = haze::create(engine);
+        let region_lighting = lighting::RegionLighting::from_region(&package.manifest["region"]);
+        let haze = haze::create(engine, region_lighting);
         let chest = &package.manifest["pickups"]["cache"];
         let chest_prefab = chest["asset_key"]
             .as_str()
@@ -546,17 +551,15 @@ impl WowWorld {
         );
         let scene = engine.scene_manager.create_active();
         scene.background.set_mode(BackgroundMode::gradient(
-            Vec4::new(0.38, 0.53, 0.67, 1.),
-            Vec4::new(0.14, 0.23, 0.28, 1.),
+            region_lighting.sky_top.extend(1.),
+            region_lighting.sky_bottom.extend(1.),
         ));
-        scene
-            .environment
-            .set_ambient_light(Vec3::new(0.56, 0.60, 0.65));
+        scene.environment.set_ambient_light(region_lighting.ambient);
         scene.tone_mapping.set_exposure(1.0);
         scene.bloom.set_enabled(true);
         scene.bloom.set_strength(0.025);
         scene.bloom.set_radius(0.003);
-        let mut sun = Light::new_directional(Vec3::new(1., 0.94, 0.80), 2.4);
+        let mut sun = Light::new_directional(region_lighting.sun, region_lighting.sun_intensity);
         sun.cast_shadows = true;
         if let Some(shadow) = sun.shadow.as_mut() {
             shadow.map_size = 2048;
@@ -623,6 +626,7 @@ impl WowWorld {
             hero: None,
             talent_pet: None,
             motion_source,
+            class_id: snapshot.class_id,
             hero_pose: None,
             hero_jump: JumpPresentation::default(),
             hero_locomotion: LocomotionPresentation::default(),
@@ -670,7 +674,8 @@ impl WowWorld {
             return Ok(());
         }
         let lease = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
-        let model = model_asset_from_value(lease.handle, &appearance.model, 1.0)?;
+        let mut model = model_asset_from_value(lease.handle, &appearance.model, 1.0)?;
+        configure_class_pose(&mut model, self.class_id);
         self.pending_mage_appearance = Some(PendingMageAppearance {
             key: appearance.key.clone(),
             model,
@@ -800,6 +805,9 @@ impl WowWorld {
             if prop.node.is_none() {
                 if let Some(prefab) = assets.prefabs.get(prop.prefab) {
                     let root = scene.instantiate(prefab.as_ref());
+                    if let Err(error) = crate::wow_billboards::attach(scene, root, self.camera) {
+                        self.load_error = Some(error.to_string());
+                    }
                     scene
                         .edit_node(root)
                         .set_position_vec(prop.position)
@@ -858,6 +866,9 @@ impl WowWorld {
                 .get(pending.model.prefab)
                 .expect("checked pending mage asset");
             let root = scene.instantiate(prefab.as_ref());
+            if let Err(error) = crate::wow_billboards::attach(scene, root, self.camera) {
+                self.load_error = Some(error.to_string());
+            }
             let installed = check_clips(scene, root, &pending.model.clips).and_then(|_| {
                 self.motion_source
                     .install(scene, root)
@@ -904,6 +915,9 @@ impl WowWorld {
         if self.hero.is_none() {
             if let Some(prefab) = assets.prefabs.get(self.mage_asset.prefab) {
                 let root = scene.instantiate(prefab.as_ref());
+                if let Err(error) = crate::wow_billboards::attach(scene, root, self.camera) {
+                    self.load_error = Some(error.to_string());
+                }
                 if let Err(error) = check_clips(scene, root, &self.mage_asset.clips) {
                     self.load_error = Some(error);
                 }
@@ -978,6 +992,11 @@ impl WowWorld {
                         .or_else(|| {
                             let prefab = assets.prefabs.get(model.prefab)?;
                             let root = scene.instantiate(prefab.as_ref());
+                            if let Err(error) =
+                                crate::wow_billboards::attach(scene, root, self.camera)
+                            {
+                                self.load_error = Some(error.to_string());
+                            }
                             let p = grounded(&self.package, position, model.min_y, model.scale);
                             scene
                                 .edit_node(root)
@@ -1177,6 +1196,9 @@ impl WowWorld {
             if !self.enemies.contains_key(&enemy.id) {
                 if let Some(prefab) = assets.prefabs.get(model.prefab) {
                     let root = scene.instantiate(prefab.as_ref());
+                    if let Err(error) = crate::wow_billboards::attach(scene, root, self.camera) {
+                        self.load_error = Some(error.to_string());
+                    }
                     if let Err(error) = check_clips(scene, root, &model.clips) {
                         self.load_error = Some(error);
                     }
@@ -1335,6 +1357,10 @@ impl WowWorld {
                 if self.talent_pet.is_none() {
                     if let Some(prefab) = assets.prefabs.get(model.prefab) {
                         let root = scene.instantiate(prefab.as_ref());
+                        if let Err(error) = crate::wow_billboards::attach(scene, root, self.camera)
+                        {
+                            self.load_error = Some(error.to_string());
+                        }
                         self.talent_pet = Some(Actor {
                             role: "water_elemental".into(),
                             root,
@@ -1530,6 +1556,9 @@ impl WowWorld {
             set_subtree_visible(scene, *node, false);
         }
         let root = scene.instantiate(prefab.as_ref());
+        if let Err(error) = crate::wow_billboards::attach(scene, root, self.camera) {
+            self.load_error = Some(error.to_string());
+        }
         let p = self
             .hero
             .as_ref()
@@ -1617,6 +1646,7 @@ impl WowWorld {
     }
 
     pub fn stats(&self) -> Value {
+        let lighting = lighting::RegionLighting::from_region(&self.package.manifest["region"]);
         let tree_sources: BTreeSet<_> = self
             .statics
             .iter()
@@ -1631,7 +1661,7 @@ impl WowWorld {
             "interaction_feedback":self.interaction_stats(),
             "equipped_appearance":{"key":self.mage_appearance_key,"pending":self.pending_mage_appearance.as_ref().map(|p|&p.key),"error":self.mage_appearance_error,"body_anchor_y":self.mage_asset.min_y,"policy":"keep old actor until new prefab/clip/pose validation passes"},
             "static_instances_within_view_distance":self.statics.iter().filter(|prop|prop.visible).count(),
-            "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"haze_start":haze::START,"haze_opaque":haze::OPAQUE,"active":self.inspection.is_none(),"qualification":"Myth distance visibility adapter; source ADT terrain beyond original battlefield"},
+            "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"haze_start":lighting.fog_start,"haze_opaque":lighting.fog_end,"haze_linear_rgb":lighting.fog.to_array(),"source_lighting":self.package.manifest["region"]["source_lighting"],"active":self.inspection.is_none(),"qualification":"Myth distance visibility adapter; source ADT terrain beyond original battlefield"},
             "foliage_cutaway":{"mode":"camera-to-hero occlusion only","enabled":self.inspection.is_none(),"leaf_meshes":self.cutaway_leaves.len(),"faded_leaf_meshes":self.cutaway_leaves.iter().filter(|leaf|leaf.faded).count(),"occluded_opacity":CANOPY_OPACITY,"unoccluded_opacity":1.0,"source_models":tree_sources,"opaque_trunks_preserved":true},
             "camera":{"projection":"perspective","focus_height":CAMERA_FOCUS_HEIGHT,"inspection_override":self.inspection.is_some(),"fov_y_degrees":self.camera_fov_y,"rig":self.camera_rig.stats(),"target":self.camera_target.to_array(),"eye":self.camera_eye.to_array(),"collision_limited":self.camera_collision_limited,"source_collision_triangles":self.camera_solids.len()},
             "hero_loaded":self.hero.is_some(),"talent_pet":self.talent_pet.as_ref().map(|actor|json!({"role":actor.role,"scale":actor.scale,"clip":actor.clip,"position":actor.position.to_array()})),"live_monsters":self.enemies.len(),"visible_corpses":self.corpses.len(),"corpses_created":self.corpses_created,"gems":self.gems.len(),"animation_transitions":self.transitions,
@@ -2026,6 +2056,17 @@ fn load_prefab(
 ) -> Result<PrefabHandle, Box<dyn Error>> {
     Ok(package.prefab(&engine.assets, key)?)
 }
+fn configure_class_pose(model: &mut ModelAsset, class: survivors_core::ClassId) {
+    if class == survivors_core::ClassId::Warrior {
+        if let Some(clip) = model.clips.get("melee").cloned() {
+            model.clips.insert("cast".into(), clip);
+        }
+        if let Some(duration) = model.durations.get("melee").copied() {
+            model.durations.insert("cast".into(), duration);
+        }
+    }
+}
+
 fn load_model(
     engine: &Engine,
     package: &WowPackage,

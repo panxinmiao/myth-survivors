@@ -72,10 +72,10 @@
   "slice_catalog": "slice-zh-CN.json",
   "boundaries": [
     "Original names and labels are extracted from the pinned client.",
-    "Elwynn boss schedule and current boss state come from survivors_core.",
-    "Five boss and twelve ordinary enemy definitions and baseline growth/upgrade formulas are recovered from original PE data and code.",
+    "The selected region's boss schedule and current boss state come from survivors_core.",
+    "Each supported region has five bosses and twelve ordinary enemy definitions recovered from original PE data and code.",
     "Rarity weights and boss actions are restored. Collision, targeting and presentation use game-specific adapters.",
-    "All thirteen mage spells are available with six learned slots; the current region is Elwynn and the current character is a Human female Mage."
+    "The current client supports thirteen Mage and eleven Warrior skills with six learned slots, Elwynn and Duskwood, and the fixed Human female appearance. Warrior source locale is recorded separately."
   ],
   "runtime_catalog_sha256": "c1d040ae04f01266a1d437096d1d166610dac81dccf19eb008ddb3d63143debd",
   "hud_feedback_extraction": "scripts/extract_original_hud_feedback.py"

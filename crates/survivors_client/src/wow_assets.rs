@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Instant,
 };
-use survivors_core::{BossId, Config, Obstacle, Vec2 as CoreVec2};
+use survivors_core::{ClassId, Config, Obstacle, RegionId, Vec2 as CoreVec2};
 
 pub struct WowPackage {
     pub manifest: Value,
@@ -38,11 +38,6 @@ struct NativePrefabCache {
 }
 
 impl WowPackage {
-    /// Synchronous verification entry: uses the exact menu + deferred-region path.
-    pub fn load(data: &Path, _cache: &Path) -> Result<Self> {
-        Self::load_menu(data)?.load_region(|_| {})
-    }
-
     /// Small startup package: identities, character models and shared source only.
     /// No ADT is read, no terrain texture is baked and no combat ground is invented.
     pub fn load_menu(data: &Path) -> Result<Self> {
@@ -123,11 +118,25 @@ impl WowPackage {
 
     /// CPU-only work for a loading worker. Caller retains the completed Arc for
     /// retries/new runs; shared actor Arcs and published prefabs are reused.
-    pub fn load_region(&self, mut progress: impl FnMut(RegionLoadProgress)) -> Result<Self> {
+    #[cfg(test)]
+    pub fn load_region(&self, progress: impl FnMut(RegionLoadProgress)) -> Result<Self> {
+        self.load_region_for(RegionId::Elwynn, progress)
+    }
+
+    pub fn load_region_for(
+        &self,
+        identity: RegionId,
+        mut progress: impl FnMut(RegionLoadProgress),
+    ) -> Result<Self> {
         let started = Instant::now();
         let source = self.source.clone();
         let native_region = source.with_chain(|chain| {
-            myth_wow_assets::region::decode_region_with_progress(chain, 512., &mut progress)
+            myth_wow_assets::region::decode_region_for_with_progress(
+                chain,
+                crate::content_selection::native_region(identity),
+                512.,
+                &mut progress,
+            )
         })?;
         let region_at = started.elapsed();
         progress(RegionLoadProgress {
@@ -135,9 +144,41 @@ impl WowPackage {
             completed: 0,
             total: 1,
         });
-        let mut models = self.models.clone();
-        models.extend(native_region.models);
+        // A region package owns its catalog, rather than inheriting the previous map.
+        let mut models = BTreeMap::new();
         let mut manifest = self.manifest.clone();
+        let definitions = Config::for_content(ClassId::Mage, identity);
+        let mut roles = vec![
+            "mage".to_string(),
+            "monster".to_string(),
+            "sheep".to_string(),
+            "water_elemental".to_string(),
+            "enemy_9600".to_string(),
+        ];
+        if identity == RegionId::Duskwood {
+            roles.push("enemy_9607".to_string());
+            roles.push("enemy_9609".to_string());
+        }
+        roles.extend(definitions.bosses.iter().map(|b| b.id.key().to_owned()));
+        roles.extend(
+            definitions
+                .enemy_types
+                .iter()
+                .map(|e| format!("enemy_{}", e.id)),
+        );
+        manifest["models"] = json!({});
+        for role in roles {
+            let model = source.actor(&role)?;
+            let key = format!("actors/{role}");
+            let mut metadata = model.metadata.clone();
+            metadata["asset_key"] = json!(key);
+            manifest["models"][&role] = metadata;
+            models.insert(key, model);
+        }
+        for (role, model) in source.pickups()? {
+            models.insert(format!("pickups/{role}"), model);
+        }
+        models.extend(native_region.models);
         manifest["region"] = native_region.metadata;
         manifest["region"]["loaded"] = json!(true);
         let collision = native_region.collision;
@@ -198,7 +239,7 @@ impl WowPackage {
                 CoreVec2::new(-half - 1., -half - 1.),
                 CoreVec2::new(half + 1., half + 1.),
             ),
-            ..Config::default()
+            ..Config::for_content(ClassId::Mage, identity)
         };
         let obstacles = array(&region["obstacles"], "region obstacles")?;
         require(
@@ -239,7 +280,7 @@ impl WowPackage {
             ("mage", &["idle", "walk", "attack", "cast", "death"][..]),
             ("monster", &["idle", "walk", "run", "attack", "death"][..]),
         ];
-        for boss in BossId::ALL {
+        for boss in config.bosses.iter().map(|b| b.id) {
             let model = boss.key();
             require(
                 manifest["models"][model]["original_boss_id"].as_u64()
@@ -248,7 +289,8 @@ impl WowPackage {
             )?;
             actor_models.push((model, &["idle", "walk", "run", "attack", "death"]));
         }
-        let ordinary_roles: Vec<_> = survivors_core::elwynn_enemies()
+        let ordinary_roles: Vec<_> = config
+            .enemy_types
             .iter()
             .map(|enemy| (format!("enemy_{}", enemy.id), enemy.id))
             .collect();
@@ -339,6 +381,10 @@ impl WowPackage {
         let mut y_max = f32::NEG_INFINITY;
         for z in -(half.floor() as i32)..=half.floor() as i32 {
             for x in -(half.floor() as i32)..=half.floor() as i32 {
+                // Native ADT cave holes outside the battlefield are not missing terrain.
+                if (x as f32).hypot(z as f32) > battlefield_radius + 10. {
+                    continue;
+                }
                 let y = ground
                     .sample(CoreVec2::new(x as f32, z as f32))
                     .ok_or_else(|| invalid("playable arena has an uncovered ground point"))?;
@@ -401,12 +447,20 @@ impl WowPackage {
                 caches.len() - 1
             });
         let cache = &mut caches[index].handles;
-        if let Some(handle) = cache.get(key) {
+        // Source identity and region namespace prevent an A -> B -> A switch
+        // from reusing a same-named model decoded for another source/region.
+        let cache_key = format!(
+            "{}:{}:{}",
+            self.source.fingerprint,
+            self.config.region_id.raw(),
+            key
+        );
+        if let Some(handle) = cache.get(&cache_key) {
             return Ok(*handle);
         }
         let model = native_model(&self.models, key)?;
         let prefab = publish_model(assets, model)?;
-        cache.insert(key.to_owned(), prefab);
+        cache.insert(cache_key, prefab);
         Ok(prefab)
     }
 }

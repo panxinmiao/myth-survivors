@@ -27,7 +27,7 @@ pub(super) struct TalentRuntimeState {
 impl Simulation {
     /// Shared original secondary-hit context also suppresses equipment procs.
     pub(super) fn talent_proc_active(&self) -> bool {
-        self.talent_runtime.proc_guard
+        self.talent_runtime.proc_guard || self.warrior_proc_active()
     }
     pub(super) fn talent_stunned(&self, id: EntityId) -> bool {
         self.talent_runtime
@@ -54,6 +54,9 @@ impl Simulation {
     pub fn restore_talents(&mut self, profile: TalentProfileSnapshot) -> Result<(), CommandError> {
         if self.phase != Phase::Menu {
             return Err(CommandError::WrongPhase);
+        }
+        if profile.class_id != self.config.class_id {
+            return Err(CommandError::InvalidChoice);
         }
         self.talents =
             TalentProfile::from_snapshot(profile).map_err(|_| CommandError::InvalidChoice)?;
@@ -95,6 +98,10 @@ impl Simulation {
             pet_ready: 60,
             ..Default::default()
         };
+        if self.config.class_id == ClassId::Warrior {
+            self.begin_warrior_talents();
+            return;
+        }
         let bonuses = self.talents.bonuses();
         let start = if bonuses.water_elemental {
             SkillId::Frostbolt
@@ -123,7 +130,7 @@ impl Simulation {
             self.bosses.iter().filter(|b| b.defeated).count() as u32,
             won,
             self.config.enemy_density / 100.0,
-            0,
+            self.config.region_id.raw(),
         );
         self.talent_runtime.settlement = Some(self.talents.award(reward));
     }

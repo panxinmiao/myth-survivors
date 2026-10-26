@@ -1,13 +1,13 @@
 //! Actual ItemDisplayInfo wardrobe, independent of core state and Bevy.
 //! Body composition/geosets and item paths follow pinned benilla. Item models
 //! are sampled at their own idle time zero, then ride the body's live bones.
-use super::{Dressed, CLASS, RACE, SEX};
+use super::{Dressed, RACE, SEX};
 use anyhow::{ensure, Context, Result};
 use benilla_formats::{
     forearm_dressed, load_item_display_catalog, load_m2_mesh_skinned, parse_m2_animations,
     parse_m2_attachments, parse_m2_global_sequence_bones, parse_m2_skeleton,
-    read_texture_mip_chain, Chain, CharSections, CharSkinSlot, CharacterGeosets, EquipGeosets,
-    ItemDisplay, ItemDisplayCatalog, RenderSubmesh,
+    read_texture_mip_chain, Chain, CharCreateCatalog, CharSections, CharSkinSlot, CharacterGeosets,
+    EquipGeosets, ItemDisplay, ItemDisplayCatalog, RenderSubmesh,
 };
 use glam::{Mat4, Vec3};
 use serde_json::{json, Value};
@@ -19,12 +19,49 @@ pub(in crate::model) fn dress_loadout(
     display_ids: [u32; 9],
     sheathed: bool,
     show_helmet: bool,
+    class_id: u8,
     meshes: &mut Vec<RenderSubmesh>,
 ) -> Result<Dressed> {
+    ensure!(
+        matches!(class_id, 1 | 8),
+        "Unsupported character class {class_id}"
+    );
     let sections = CharSections::load(chain)?;
     let geosets = CharacterGeosets::load(chain)?;
     let displays = load_item_display_catalog(chain)?;
     let mut worn = [None; 8];
+    let mut starter_body = vec![];
+    let mut effective_displays = display_ids;
+    if class_id == 1 {
+        // Preserve Mage's established empty-slot behavior. The new Warrior's
+        // starter clothes come from its own Human/Female CharStartOutfit row.
+        let create = CharCreateCatalog::load(chain)?;
+        for item in create.start_outfit(RACE, class_id, SEX) {
+            let slot = match item.inv_type {
+                4 => 0,
+                5 | 20 => 1,
+                6 => 2,
+                7 => 3,
+                8 => 4,
+                9 => 5,
+                10 => 6,
+                19 => 7,
+                _ => continue,
+            };
+            worn[slot] = Some(
+                displays
+                    .get(item.display_id)
+                    .context("Warrior starter body item missing")?,
+            );
+            starter_body.push(json!({"body_slot":slot,"display_id":item.display_id,"inventory_type":item.inv_type}));
+        }
+        // The original Survivors Warrior uses the Worn Claymore (display 563),
+        // not vanilla character creation's one-handed sword and offhand shield.
+        // It is a cosmetic fallback, never an owned/equipped gameplay item.
+        if effective_displays[8] == 0 {
+            effective_displays[8] = 563;
+        }
+    }
     for (slot, body_slot) in [(2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6)] {
         if display_ids[slot] != 0 {
             worn[body_slot] = Some(displays.get(display_ids[slot]).with_context(|| {
@@ -47,7 +84,11 @@ pub(in crate::model) fn dress_loadout(
     let (helmet_vis, helmet_visibility_repair) = helm
         .map(|item| resolved_helmet_vis(display_ids[0], item, displays.get(25996)))
         .unwrap_or((None, None));
-    let body = "composite://mage-loadout/body";
+    let body = if class_id == 1 {
+        "composite://warrior-loadout/body"
+    } else {
+        "composite://mage-loadout/body"
+    };
     let plan = sections
         .composite_plan(RACE, SEX, 0, 0, 0, 0, 0, worn, None, false)
         .context("Human female wardrobe composite plan is missing")?;
@@ -113,7 +154,7 @@ pub(in crate::model) fn dress_loadout(
         (1, 1, "Shoulder", 5, false),
         (8, 0, "Weapon", if sheathed { 30 } else { 1 }, false),
     ] {
-        let display = display_ids[slot];
+        let display = effective_displays[slot];
         if display == 0 || (helmet && !show_helmet) {
             continue;
         }
@@ -137,8 +178,10 @@ pub(in crate::model) fn dress_loadout(
         textures: HashMap::from([(body.into(), atlas)]),
         provenance: json!({
             "source":"Equipped core display IDs -> ItemDisplayInfo + CharSections + helmet masks + source M2 attachment lookup",
-            "race":RACE,"sex":SEX,"class":CLASS,"skin":0,"face":0,"hair_style":0,"hair_color":0,"facial_hair":0,
+            "race":RACE,"sex":SEX,"class":class_id,"skin":0,"face":0,"hair_style":0,"hair_color":0,"facial_hair":0,
             "display_ids":display_ids,"weapon_sheathed":sheathed,"body_texture_sources":sources,
+            "effective_display_ids":effective_displays,"starter_body":starter_body,
+            "starter_weapon_source":if class_id == 1 && display_ids[8] == 0 { Some("Original Survivors Warrior tier0 mainhand display 563 (warrior-source.json)") } else { None },
             "show_helmet":show_helmet,"source_helmet_vis":source_helmet_vis,"helmet_vis":helmet_vis,
             "helmet_visibility_repair":helmet_visibility_repair,"hair_visible":hair_visible,
         "visible_geosets":body_geosets,"body_bind_min_y":body_bind_min_y,"attachments":attached,

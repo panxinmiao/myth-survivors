@@ -148,6 +148,21 @@ fn skill_value(skill: &survivors_core::SkillSnapshot) -> f32 {
         SkillId::Fireball | SkillId::FireBlast | SkillId::ArcaneMissiles | SkillId::Pyroblast => {
             skill.damage * targets / skill.cooldown
         }
+        SkillId::Cleave
+        | SkillId::MortalStrike
+        | SkillId::Bloodthirst
+        | SkillId::ShieldSlam
+        | SkillId::Execute => skill.damage * targets.max(1.) / skill.cooldown,
+        SkillId::Rend => {
+            skill.damage * skill.periodic_ticks as f32 * targets.max(1.) / skill.cooldown
+        }
+        SkillId::BattleShout => {
+            100. * skill.status_amount * (skill.duration / skill.cooldown).min(1.)
+        }
+        SkillId::Whirlwind
+        | SkillId::ThunderClap
+        | SkillId::DemoralizingShout
+        | SkillId::Bloodrage => skill.damage * 6. / skill.cooldown,
         SkillId::Frostbolt => (skill.damage + 24.0) * targets / skill.cooldown,
         SkillId::IceBarrier => skill.absorb / skill.cooldown * 12.0,
         // Its pop is conditional and guardians/bosses cannot become sheep;
@@ -184,6 +199,11 @@ fn upgrade_value(snapshot: &Snapshot, choice: &survivors_core::UpgradeChoice) ->
     // always selecting the same spell name regardless of its rolled trait.
     let learning = if old.is_none() {
         match next.id {
+            SkillId::Bloodthirst => 280.0,
+            SkillId::ThunderClap => 220.0,
+            SkillId::Whirlwind => 180.0,
+            SkillId::DemoralizingShout => 140.0,
+            SkillId::Rend => 120.0,
             SkillId::FrostNova => 140.0,
             SkillId::Blizzard => 240.0,
             SkillId::Frostbolt => 30.0,
@@ -203,6 +223,7 @@ fn upgrade_value(snapshot: &Snapshot, choice: &survivors_core::UpgradeChoice) ->
 
 pub(crate) fn steering(snapshot: &Snapshot) -> Vec2 {
     let hero = snapshot.hero.position;
+    let melee = snapshot.class_id == survivors_core::ClassId::Warrior;
     let boundary = snapshot.arena.half_size - 1.0;
     let boss_goal = snapshot
         .enemies
@@ -271,6 +292,22 @@ pub(crate) fn steering(snapshot: &Snapshot) -> Vec2 {
             },
             |cache| (cache.position - hero).normalized(),
         );
+    let melee_goal = melee
+        .then(|| {
+            snapshot
+                .enemies
+                .iter()
+                .filter(|enemy| enemy.polymorph_remaining <= 0.)
+                .min_by(|a, b| {
+                    a.position
+                        .distance(hero)
+                        .total_cmp(&b.position.distance(hero))
+                })
+        })
+        .flatten();
+    let desired = melee_goal
+        .filter(|enemy| enemy.position.distance(hero) > 6.)
+        .map_or(desired, |enemy| (enemy.position - hero).normalized());
     let mut best = (f32::INFINITY, Vec2::ZERO);
     for index in 0..33 {
         let direction = if index == 32 {
@@ -368,7 +405,19 @@ pub(crate) fn steering(snapshot: &Snapshot) -> Vec2 {
                     * (chase.length() - boss.attack_range)
                         .max(0.0)
                         .min(boss.speed * 1.5);
-            score += (future.distance(predicted) - 24.0).max(0.0).powi(2);
+            score += (future.distance(predicted) - if melee { 5.5 } else { 24.0 })
+                .max(0.0)
+                .powi(2)
+                * if melee { 8. } else { 1. };
+        }
+        if let Some(target) = melee_goal {
+            let chase = future - target.position;
+            let predicted = target.position
+                + chase.normalized()
+                    * (chase.length() - target.attack_range)
+                        .max(0.)
+                        .min(target.speed * 1.5);
+            score += (future.distance(predicted) - 5.5).max(0.).powi(2) * 3.;
         }
         for enemy in &snapshot.enemies {
             if enemy.polymorph_remaining > 1.5 {
@@ -377,7 +426,7 @@ pub(crate) fn steering(snapshot: &Snapshot) -> Vec2 {
             let mut predicted = enemy.position;
             // These two publicly identified Elwynn caster types use the source
             // 18-yard spell range. Their melee reach is not their threat radius.
-            let caster = matches!(enemy.archetype_id, 603 | 607);
+            let caster = matches!(enemy.archetype_id, 603 | 607 | 703 | 707);
             for step in 1..=6 {
                 let time = step as f32 * 0.25;
                 let point = hero + direction * (snapshot.hero.speed * time);
@@ -506,7 +555,7 @@ impl Counts {
                 Event::UpgradeChosen { .. } => self.choices += 1,
                 Event::BossSpawned { boss_id, .. } => {
                     self.boss_spawns += 1;
-                    self.boss_spawns_by_id[boss_id.index()] += 1;
+                    self.boss_spawns_by_id[boss_id.index() % 5] += 1;
                 }
                 Event::EnemyDied {
                     boss_id,
@@ -516,7 +565,7 @@ impl Counts {
                     *self.enemies_by_id.entry(*archetype_id).or_default() += 1;
                     if let Some(boss) = boss_id {
                         self.boss_deaths += 1;
-                        self.boss_deaths_by_id[boss.index()] += 1;
+                        self.boss_deaths_by_id[boss.index() % 5] += 1;
                     }
                 }
                 Event::RunEnded { .. } => self.endings += 1,
@@ -910,6 +959,58 @@ fn boundary_checks() -> Value {
         "card_damage_preview_matches_rules": predicted_damage,
         "restart_snapshot": brief(&reset)
     })
+}
+
+/// All four real content configurations, without stat, HP or RNG overrides.
+/// Losing is recorded rather than hidden behind a special balance configuration.
+pub fn run_content(output: &Path) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(output)?;
+    let mut rows = Vec::new();
+    for class in survivors_core::ClassId::ALL {
+        for region in survivors_core::RegionId::ALL {
+            let config = Config::for_content(class, region);
+            let first = trace(42, config.clone(), 60 * 1800, true);
+            let repeat = trace(42, config, 60 * 1800, true);
+            let deterministic = first.final_hash == repeat.final_hash
+                && first.snapshot == repeat.snapshot
+                && first.checkpoint_hashes == repeat.checkpoint_hashes;
+            let isolated = first
+                .snapshot
+                .skills
+                .iter()
+                .all(|s| class.skills().contains(&s.id))
+                && first.snapshot.class_id == class
+                && first.snapshot.region_id == region;
+            let terminal = matches!(first.snapshot.phase, Phase::Won | Phase::Lost);
+            let passed = deterministic && isolated && terminal && first.counts.endings == 1;
+            let report = json!({"evidence_layer":"CPU public commands; fresh class; source configuration; no HP or damage override", "passed":passed,
+                "class":class.raw(),"region":region.raw(),"deterministic":deterministic,"isolated":isolated,
+                "run":trace_report(&first)});
+            fs::write(
+                output.join(format!("{}-{}.json", class.key(), region.key())),
+                serde_json::to_vec_pretty(&report)?,
+            )?;
+            println!(
+                "content {:?}/{:?}: {:?}, {:.1}s, level {}, deterministic={deterministic}",
+                class,
+                region,
+                first.snapshot.phase,
+                first.snapshot.elapsed,
+                first.snapshot.hero.level
+            );
+            rows.push(json!({"class":class.raw(),"region":region.raw(),"passed":passed,"won":first.snapshot.phase==Phase::Won,"elapsed":first.snapshot.elapsed}));
+        }
+    }
+    let passed = rows.iter().all(|row| row["passed"] == true);
+    fs::write(
+        output.join("matrix.json"),
+        serde_json::to_vec_pretty(&json!({"passed":passed,"combinations":rows}))?,
+    )?;
+    if passed {
+        Ok(())
+    } else {
+        Err("Content replay acceptance failed; see matrix.json".into())
+    }
 }
 
 /// Validate rules through the production public interface, writing CPU evidence before returning.

@@ -26,8 +26,10 @@ impl Simulation {
         } else {
             d.range
         };
-        let duration =
-            d.duration * 1.4 * (1.0 + self.skill_duration_bonus[i]) * (1.0 + necklace.duration);
+        let duration = d.duration
+            * 1.4
+            * (1.0 + self.skill_duration_bonus[i])
+            * (1.0 + necklace.duration + talent.duration[i]);
         let interval = if d.ticks > 0 {
             d.duration / d.ticks as f32
         } else {
@@ -47,7 +49,28 @@ impl Simulation {
         } else {
             1.4
         };
+        let interval = if d.behavior == SpellBehavior::TargetDot {
+            interval / (1. + gear.dot_haste)
+        } else {
+            interval
+        };
+        let ticks = if interval > 0. {
+            (duration / interval).round().max(1.)
+        } else {
+            ticks
+        };
         SkillSnapshot {
+            status_amount: d.status_amount
+                * if matches!(
+                    id,
+                    SkillId::BattleShout | SkillId::DemoralizingShout | SkillId::ShieldSlam
+                ) {
+                    (1. + gear.buff_strength) * (1. + necklace.buff_strength)
+                } else {
+                    1.
+                },
+            status_duration: d.status_duration * (1. + talent.duration[i]),
+            periodic_ticks: ticks as u32,
             id,
             level,
             cooldown_remaining: self.cooldowns[i].max(0.0),
@@ -70,6 +93,7 @@ impl Simulation {
                     * (1.0 + damage_bonus)
                     * passive_damage
                     * global
+                    + self.max_hp() * talent.max_hp_damage[i] * global
             },
             absorb: if id == SkillId::IceBarrier && level > 0 {
                 self.max_hp()
@@ -107,8 +131,16 @@ impl Simulation {
         }
     }
 
-    pub(super) fn receive_damage(&mut self, amount: f32, _source: EntityId) {
-        let damage = (amount * (1.0 - self.bonuses().damage_reduction.min(0.6))).max(0.0);
+    pub(super) fn receive_damage(&mut self, amount: f32, source: EntityId) {
+        let cap = if self.talents.warrior_rank(39) > 0 {
+            0.7
+        } else {
+            0.6
+        };
+        let damage = (amount
+            * self.warrior_enemy_multiplier(source)
+            * (1.0 - self.bonuses().damage_reduction.min(cap)))
+        .max(0.0);
         let absorbed = self.hero_shield.min(damage);
         let shield_before = self.hero_shield;
         self.hero_shield -= absorbed;
@@ -119,7 +151,11 @@ impl Simulation {
             damage: damage - absorbed,
             hp: self.hp,
         });
-        if self.hp == 0.0 && !self.amulet_prevent_death() && self.equipment.consume_revival() {
+        if self.hp == 0.0
+            && !self.warrior_prevent_death()
+            && !self.amulet_prevent_death()
+            && self.equipment.consume_revival()
+        {
             // Original 145909cc3..145909ef9: consume one charge, return at half
             // maximum HP, then spell 15237 deals 200 * global damage in 12 yards.
             // This branch grants no invulnerability window and rolls no critical.
@@ -146,6 +182,7 @@ impl Simulation {
             .map(|e| e.id)
             .collect();
         for target in targets {
+            let damage = self.ward_adjusted_damage(target, damage);
             let Some(i) = self.enemies.iter().position(|e| e.id == target) else {
                 continue;
             };
@@ -258,7 +295,9 @@ impl Simulation {
                 continue;
             }
             let skill = self.skill(id);
-            if id == SkillId::Polymorph || (id == SkillId::IceBarrier && self.hero_shield > 0.0) {
+            if matches!(id, SkillId::Polymorph | SkillId::Bloodrage)
+                || (id == SkillId::IceBarrier && self.hero_shield > 0.0)
+            {
                 continue;
             }
             let fired = self.cast_once(id, hits);
@@ -526,6 +565,7 @@ impl Simulation {
                 true
             }
             SkillId::Polymorph => false,
+            _ => self.cast_warrior(id, hits),
         }
     }
 }

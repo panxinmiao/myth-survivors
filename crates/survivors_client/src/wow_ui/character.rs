@@ -30,9 +30,14 @@ impl WowUi {
             let def = id.definition();
             let slot = def.inventory_slot as usize + 1;
             let name = id.display_name_zh();
-            let inventory_type = gear_inventory_type(id.slot_index());
+            let warrior = id.class_id() == survivors_core::ClassId::Warrior;
+            let inventory_type = if warrior && id.slot_index() == 2 {
+                5 // Chest, not the Mage robe inventory type.
+            } else {
+                gear_inventory_type(id.slot_index())
+            };
             let quality = gear_quality(id.quality());
-            let icon = self.gear_icons.get(&def.display_id).cloned();
+            let icon = self.gear_icons.get(&id.raw()).cloned();
             self.script.set_item_template(
                 id.raw(),
                 ItemTemplateView {
@@ -41,17 +46,21 @@ impl WowUi {
                     inventory_type,
                     class: if id.slot_index() == 8 { 2 } else { 4 },
                     subclass: if id.slot_index() == 8 { 10 } else { 1 },
+                    // The extracted Warrior gear rows carry displays and stats,
+                    // not Item.dbc subclass IDs. Keep the actual slot/type line
+                    // and omit an unproven cloth/staff classification.
+                    hide_subclass: warrior,
                     bonding: 1,
                     stackable: 1,
                     icon: icon.clone(),
-                    sub_class_display: Some(
+                    sub_class_display: (!warrior).then(|| {
                         if id.slot_index() == 8 {
                             "法杖"
                         } else {
                             "布甲"
                         }
-                        .into(),
-                    ),
+                        .into()
+                    }),
                     spell_lines: effect_lines(&gear_effect_description(*id)),
                     ..Default::default()
                 },

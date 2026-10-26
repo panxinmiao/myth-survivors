@@ -136,12 +136,13 @@ impl Simulation {
             // Original Elwynn belongs to zone-pair group 0. Its first four
             // bosses each roll one fixed white armor piece; the final boss rolls
             // class weapons (one staff for Mage). Not a random slot/quality roll.
-            let slot = [0, 1, 2, 3, 8][boss_id.index()];
+            let slot = self.config.region_id.gear_drop_slots()[boss_id.index() % 5];
             let difficulty = (1.0 + 2.0 * (self.config.enemy_density - 100.0) / 100.0).min(2.0);
             if self.rng.f32() < 0.6 * difficulty {
-                self.loot
-                    .gear_drops
-                    .push(GearId::from_parts(slot, 0).expect("source Mage gear"));
+                self.loot.gear_drops.push(
+                    GearId::from_parts_for_class(self.config.class_id, slot, 0)
+                        .expect("source Mage gear"),
+                );
             }
             // AppUpdate drains the original game's drop queue and grants it to
             // the permanent profile in this same frame, regardless of outcome.
@@ -270,8 +271,9 @@ impl Simulation {
         let context = EquipmentContext {
             // Source 0x14597c580 gates this pool on spell kind 6 (target DoT).
             // None of the restored thirteen Mage spells has that kind; ground AoE is kind 3.
-            has_periodic_damage: false,
-            has_buffs: self.skill_levels[SkillId::IceBarrier.index()] > 0,
+            has_periodic_damage: self.skill_levels[SkillId::Rend.index()] > 0,
+            has_buffs: self.skill_levels[SkillId::IceBarrier.index()] > 0
+                || self.skill_levels[SkillId::BattleShout.index()] > 0,
         };
         // Source first draws three distinct reward categories, then materializes
         // their cards. There is ONE weight-2.5 new-amulet entry, not sixteen.
@@ -349,9 +351,10 @@ impl Simulation {
             .filter(|id| {
                 id.amulet().is_some_and(|a| a.quality == quality)
                     && Some(*id) != previous
-                    && id
-                        .spell_amulet()
-                        .is_none_or(|a| self.skill_levels[a.skill.index()] > 0)
+                    && id.spell_amulet().is_none_or(|a| {
+                        a.skill.class_id() == self.config.class_id
+                            && self.skill_levels[a.skill.index()] > 0
+                    })
             })
             .collect()
     }

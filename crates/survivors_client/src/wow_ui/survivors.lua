@@ -256,7 +256,7 @@ gate:SetScript("OnEvent",MythSurvivorsHideUnavailable)
 MythSurvivorsHideUnavailable()
 if PlayerFrame then PlayerFrame:SetMovable(false); PlayerFrame:Show() end
 if MinimapCluster then MinimapCluster:Show() end
-if MinimapZoneText then MinimapZoneText:SetText("艾尔文森林") end
+if MinimapZoneText then MinimapZoneText:SetText(GetMinimapZoneText()) end
 if MainMenuExpBar then MainMenuExpBar:Show() end
 for i=1,12 do
   local button=getglobal("ActionButton"..i)
@@ -276,7 +276,7 @@ end)
 TalentMicroButton:SetScript("OnEnter",function()
   GameTooltip:SetOwner(this,"ANCHOR_RIGHT")
   GameTooltip:SetText("天赋",1,0.82,0)
-  GameTooltip:AddLine("查看法师天赋；战斗中暂停查看，军械库中分配。",1,1,1,1)
+  GameTooltip:AddLine("查看职业天赋；战斗中暂停查看，军械库中分配。",1,1,1,1)
   GameTooltip:Show()
 end)
 TalentMicroButton:SetScript("OnLeave",function() GameTooltip:Hide() end)
@@ -305,9 +305,12 @@ function MythSurvivorsRefreshBars()
   PlayerFrameHealthBar:Show()
   PlayerFrameManaBar:SetMinMaxValues(0,UnitManaMax("player"))
   PlayerFrameManaBar:SetValue(UnitMana("player"))
-  PlayerFrameManaBar:SetStatusBarColor(0,0,1)
+  local powerType=UnitPowerType("player")
+  local color=ManaBarColor[powerType] or ManaBarColor[0]
+  PlayerFrameManaBar:SetStatusBarColor(color.r,color.g,color.b)
   PlayerFrameManaBar:Show()
-  PlayerFrameManaBarText:SetText(string.format("Mana %d / %d",UnitMana("player"),UnitManaMax("player")))
+  local powerName=powerType==1 and RAGE or MANA
+  PlayerFrameManaBarText:SetText(string.format("%s %d / %d",powerName,UnitMana("player"),UnitManaMax("player")))
   PlayerFrameManaBarText:Show()
   MythSurvivorsLayoutActionBar()
 end

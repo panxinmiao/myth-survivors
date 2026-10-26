@@ -50,6 +50,8 @@ fn original_abilities(id: BossId) -> Vec<Ability> {
             Ability {
                 cooldown: 18.0,
                 action: Action::Eggs {
+                    entry:9600,
+                    hatch_index:0,
                     count: 3,
                     hp_fraction: 0.03,
                     lifetime: 10.0,
@@ -166,6 +168,7 @@ fn original_abilities(id: BossId) -> Vec<Ability> {
                 action: Action::Summon(12),
             },
         ],
+        _ => vec![],
     }
 }
 fn original_phases(id: BossId) -> Vec<PhaseAction> {
@@ -260,5 +263,6 @@ fn original_phases(id: BossId) -> Vec<PhaseAction> {
                 },
             },
         ],
+        _ => vec![],
     }
 }
