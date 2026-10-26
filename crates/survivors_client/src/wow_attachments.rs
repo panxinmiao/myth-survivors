@@ -1,9 +1,9 @@
 //! Read the source attachment lookup and address the same baked M2 bones Myth poses.
 use anyhow::{Context, Result};
-use benilla_formats::{parse_m2_skeleton, Chain};
+use benilla_formats::parse_m2_skeleton;
 use myth::prelude::*;
 use serde_json::Value;
-use std::{cell::Cell, collections::BTreeMap, io::Cursor, path::Path};
+use std::{cell::Cell, collections::BTreeMap, io::Cursor};
 
 pub struct AttachmentLibrary {
     models: BTreeMap<String, BTreeMap<u16, (usize, Vec3)>>,
@@ -13,8 +13,7 @@ pub struct AttachmentLibrary {
 }
 
 impl AttachmentLibrary {
-    pub fn load(data: &Path, manifest: &Value) -> Result<Self> {
-        let chain = Chain::open(data)?;
+    pub fn load(source: &myth_wow_assets::WowSource, manifest: &Value) -> Result<Self> {
         let mut models = BTreeMap::new();
         for (role, model) in manifest["models"]
             .as_object()
@@ -29,7 +28,7 @@ impl AttachmentLibrary {
             let path = model["source_m2"]
                 .as_str()
                 .context("actor source M2 path missing")?;
-            let bytes = chain.read(path)?;
+            let bytes = source.read_actor_source_bytes(path)?;
             let m2 = benilla_m2::parse_m2(&mut Cursor::new(bytes.as_slice()))?;
             let skeleton = parse_m2_skeleton(&bytes)?;
             let mut points = BTreeMap::new();

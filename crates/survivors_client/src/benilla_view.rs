@@ -34,7 +34,7 @@ impl BenillaView {
         let selection_texture_base = textures.len();
         textures.extend(WowWorld::selection_textures(data)?);
         let pass = WowEffectPass::new(textures);
-        let attachments = AttachmentLibrary::load(data, &package.manifest)?;
+        let attachments = AttachmentLibrary::load(&package.source, &package.manifest)?;
         let mut ui = WowUi::new(data, size)?;
         let center = &package.manifest["region"]["center_wow"];
         ui.set_map_origin(
@@ -70,10 +70,10 @@ impl BenillaView {
     }
     pub fn rebind_region(
         &mut self,
-        data: &Path,
+        _data: &Path,
         package: &WowPackage,
     ) -> Result<(), Box<dyn Error>> {
-        let attachments = AttachmentLibrary::load(data, &package.manifest)?;
+        let attachments = AttachmentLibrary::load(&package.source, &package.manifest)?;
         self.install_region(package, attachments);
         Ok(())
     }

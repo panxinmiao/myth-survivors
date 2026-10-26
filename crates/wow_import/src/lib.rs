@@ -15,5 +15,8 @@ pub use model::{
 };
 
 pub use model::export_decoded_static_model;
+pub use model::{
+    decode_selected_models_with_supplemental, SupplementalSource, SUPPLEMENTAL_ASSET_PATHS,
+};
 
 pub mod native_region;

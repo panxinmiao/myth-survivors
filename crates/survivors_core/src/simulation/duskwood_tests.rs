@@ -234,6 +234,7 @@ fn spirit_wards_are_attackable_capped_lifetime_and_reduce_only_their_living_owne
     assert_eq!(s.ward_adjusted_damage(id, 100.), 25.);
     assert_eq!(s.ward_adjusted_damage(id, 0.5), 1.);
     s.apply_hit(Hit {
+        attack_id: None,
         target: id,
         skill: SkillId::Cleave,
         damage: 100.,
@@ -243,6 +244,7 @@ fn spirit_wards_are_attackable_capped_lifetime_and_reduce_only_their_living_owne
     let wards: Vec<_> = s.boss_horde.wards.iter().map(|w| w.id).collect();
     for w in wards {
         s.apply_hit(Hit {
+            attack_id: None,
             target: w,
             skill: SkillId::Cleave,
             damage: 1e9,

@@ -21,6 +21,8 @@ struct Shout {
 }
 #[derive(Clone, Debug, Default)]
 pub(super) struct WarriorRuntime {
+    pub(super) next_attack: u64,
+    pub(super) attack_outcomes: BTreeMap<u64, (SkillId, Vec<MeleeHitOutcome>)>,
     pub rage: f32,
     tokens: f32,
     last_hit: u64,
@@ -234,6 +236,27 @@ impl Simulation {
             .find(|e| e.id == targets[0])
             .unwrap()
             .position;
+        let attack_id = matches!(
+            id,
+            SkillId::Cleave
+                | SkillId::Whirlwind
+                | SkillId::MortalStrike
+                | SkillId::Execute
+                | SkillId::Bloodthirst
+                | SkillId::ShieldSlam
+        )
+        .then(|| {
+            self.warrior.next_attack += 1;
+            let attack_id = self.warrior.next_attack;
+            self.warrior
+                .attack_outcomes
+                .insert(attack_id, (id, Vec::new()));
+            self.events.push(Event::MeleeAttackStarted {
+                attack_id,
+                skill: id,
+            });
+            attack_id
+        });
         self.events.push(Event::Cast {
             skill: id,
             origin: self.position,
@@ -259,6 +282,7 @@ impl Simulation {
             } else {
                 let (damage, critical) = self.roll_damage(s.damage);
                 hits.push(Hit {
+                    attack_id,
                     target,
                     skill: id,
                     damage,
@@ -324,6 +348,7 @@ impl Simulation {
         for b in &mut self.warrior.bleeds {
             if b.remaining > 0 && self.ticks >= b.next {
                 due.push(Hit {
+                    attack_id: None,
                     target: b.target,
                     skill: b.skill,
                     damage: b.damage,
@@ -414,6 +439,7 @@ impl Simulation {
             for target in near {
                 self.talent_stun(target, 1.5);
                 extra.push(Hit {
+                    attack_id: None,
                     target,
                     damage: hit.damage * 0.4,
                     critical: false,
@@ -449,6 +475,7 @@ impl Simulation {
             });
             for e in near.into_iter().take(2) {
                 extra.push(Hit {
+                    attack_id: None,
                     target: e.id,
                     damage: hit.damage * 0.7,
                     critical: false,
@@ -461,6 +488,7 @@ impl Simulation {
             && matches!(hit.skill, SkillId::Whirlwind | SkillId::Bloodthirst)
         {
             extra.push(Hit {
+                attack_id: None,
                 damage: hit.damage * 0.4,
                 critical: false,
                 ..hit

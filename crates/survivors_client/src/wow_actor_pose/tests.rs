@@ -107,6 +107,103 @@ fn local_source() -> Arc<ActorPoseSource> {
 }
 
 #[test]
+#[ignore = "requires local WoW MPQs; actual Warrior authored event/pose integration"]
+fn warrior_events_follow_live_full_body_and_masked_pose_without_fade_replays() {
+    let (model, data, manifest) = local_inputs();
+    let source =
+        ActorPoseSource::load_for_class(&data, &manifest, survivors_core::ClassId::Warrior)
+            .unwrap();
+    let cast = &source.clips["cast"];
+    assert_eq!(cast.anim_id, 18);
+    let imported = model.clips.iter().find(|c| c.name == "melee").unwrap();
+    assert_eq!(imported.events.len(), cast.events.len());
+    assert!(cast.events.iter().any(|e| e.ident == *b"$CSS"));
+    eprintln!(
+        "warrior_authored_markers={:?}",
+        cast.events
+            .iter()
+            .map(|e| (String::from_utf8_lossy(&e.ident), e.time))
+            .collect::<Vec<_>>()
+    );
+    assert!(cast
+        .events
+        .iter()
+        .any(|e| e.ident.starts_with(b"$AH") || e.ident == *b"$CAH"));
+    for mode in ["standing", "moving", "transplant"] {
+        let assets = myth::assets::AssetServer::new();
+        let prefab = myth_wow_assets::publish_model(&assets, &model).unwrap();
+        let prefab = assets.prefabs.get(prefab).unwrap();
+        let mut scene = Scene::new();
+        let root = scene.instantiate(&prefab);
+        let initial = if mode == "moving" { "run" } else { "melee" };
+        let mixer = scene.animation_mixers.get_mut(root).unwrap();
+        mixer.stop_all();
+        mixer
+            .action(initial)
+            .unwrap()
+            .play()
+            .set_loop_mode(if initial == "melee" {
+                LoopMode::Once
+            } else {
+                LoopMode::Loop
+            });
+        let pose = source.install(&mut scene, root).unwrap();
+        let mut fired = Vec::new();
+        let frames = ((cast.duration + 0.4) / 0.02).ceil() as usize;
+        for frame in 0..frames {
+            let layered = mode == "moving" || (mode == "transplant" && frame >= 6);
+            if mode == "transplant" && frame == 6 {
+                let mixer = scene.animation_mixers.get_mut(root).unwrap();
+                mixer.stop_all();
+                mixer.action("run").unwrap().play();
+            }
+            let accepted = pose.sync(0.02, frame == 0, layered, true);
+            if accepted {
+                pose.bind_attack(41);
+            }
+            scene.update(&Default::default(), 0.02);
+            fired.extend(pose.drain_cast_events());
+            assert!(pose.drain_cast_events().is_empty(), "one consumer drain");
+            if frame == 8 {
+                for _ in 0..4 {
+                    pose.sync(0., false, layered, true);
+                    scene.update(&Default::default(), 0.);
+                    assert!(
+                        pose.drain_cast_events().is_empty(),
+                        "paused markers replayed"
+                    );
+                }
+            }
+        }
+        let mut authored: Vec<_> = cast
+            .events
+            .iter()
+            .filter(|e| (e.bone as usize) < source.skeleton.bones.len())
+            .collect();
+        authored.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let expected: Vec<_> = authored.iter().map(|e| e.ident).collect();
+        let actual: Vec<_> = fired.iter().map(|e| e.ident).collect();
+        assert_eq!(actual, expected, "{mode}: each authored key exactly once");
+        assert!(fired.iter().all(|e| e.attack_id == 41
+            && e.instance == 1
+            && e.offset.iter().all(|x| x.is_finite())));
+        crate::wow_audio::verify_melee_pose_markers(&data, &manifest, &fired, mode).unwrap();
+        assert!(pose.state.lock().unwrap().error.is_none());
+        // Destruction/death purges pending markers and binding.
+        pose.sync(0.02, true, true, true);
+        pose.bind_attack(42);
+        pose.sync(0.02, false, true, false);
+        scene.update(&Default::default(), 0.02);
+        assert!(pose.drain_cast_events().is_empty());
+        eprintln!(
+            "warrior_animation_event_route={mode} source_keys={} emitted={}",
+            expected.len(),
+            actual.len()
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires local WoW MPQs; run explicitly for motion acceptance"]
 fn actual_mage_mask_changes_torso_but_keeps_every_lower_model_matrix() {
     let source = local_source();
@@ -185,7 +282,11 @@ fn after_animation_updates_real_bone_worlds_before_same_frame_attachments() {
     assert_eq!(state.lower_error, 0.);
     assert!(state.error.is_none());
     let (_, data, manifest) = local_inputs();
-    let attachments = crate::wow_attachments::AttachmentLibrary::load(&data, &manifest).unwrap();
+    let attachments = crate::wow_attachments::AttachmentLibrary::load(
+        &myth_wow_assets::WowSource::open(&data).unwrap(),
+        &manifest,
+    )
+    .unwrap();
     let bytes = Chain::open(&data).unwrap().read(&source.source).unwrap();
     let m2 = benilla_m2::parse_m2(&mut std::io::Cursor::new(bytes.as_slice())).unwrap();
     // Resolve both authored hand tags through the actual FX attachment route,
@@ -449,7 +550,11 @@ fn enhanced_scene_updates_hands_same_frame_and_clears_pause_death_restart() {
     math::apply_twist(&source.skeleton, &mut locals, state.yaw_gap);
     let model = compose(&source.skeleton, &locals).unwrap();
     let c = math::basis();
-    let attachments = crate::wow_attachments::AttachmentLibrary::load(&data, &manifest).unwrap();
+    let attachments = crate::wow_attachments::AttachmentLibrary::load(
+        &myth_wow_assets::WowSource::open(&data).unwrap(),
+        &manifest,
+    )
+    .unwrap();
     let bytes = Chain::open(&data).unwrap().read(&source.source).unwrap();
     let m2 = benilla_m2::parse_m2(&mut std::io::Cursor::new(bytes.as_slice())).unwrap();
     for tag in [0x15, 0x16] {

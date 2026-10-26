@@ -600,7 +600,8 @@ impl WowWorld {
             .assets
             .materials
             .add(UnlitMaterial::new(Vec4::new(0.12, 0.92, 0.68, 1.)));
-        let interaction = interaction::InteractionFeedback::load(data, &package.manifest)?;
+        let interaction =
+            interaction::InteractionFeedback::load(&package.source, &package.manifest)?;
         let mut world = Self {
             package,
             camera,
@@ -956,10 +957,30 @@ impl WowWorld {
                 }
             }
         }
-        let cast_direction = events.iter().find_map(|event| match event {
-            Event::Cast { origin, target, .. } => Some(*target - *origin),
-            _ => None,
-        });
+        let cast_request = events
+            .iter()
+            .enumerate()
+            .find_map(|(index, event)| match event {
+                Event::Cast {
+                    origin,
+                    target,
+                    skill,
+                    ..
+                } => {
+                    let attack_id =
+                        index
+                            .checked_sub(1)
+                            .and_then(|previous| match events[previous] {
+                                Event::MeleeAttackStarted {
+                                    attack_id,
+                                    skill: attack_skill,
+                                } if attack_skill == *skill => Some(attack_id),
+                                _ => None,
+                            });
+                    Some((*target - *origin, attack_id))
+                }
+                _ => None,
+            });
         for event in events {
             match *event {
                 Event::Landed {
@@ -1049,12 +1070,18 @@ impl WowWorld {
             let layered = source_cast_layered(self.hero_locomotion.flags);
             let accepted_cast = self.hero_pose.as_ref().is_some_and(|pose| {
                 pose.hold_airborne_base(self.hero_locomotion.airborne_cast_sequence.is_some());
-                pose.sync(
+                let accepted = pose.sync(
                     visual_dt,
-                    cast_direction.is_some(),
+                    cast_request.is_some(),
                     layered,
                     snapshot.hero.hp > 0.,
-                )
+                );
+                if accepted {
+                    if let Some(attack_id) = cast_request.and_then(|request| request.1) {
+                        pose.bind_attack(attack_id);
+                    }
+                }
+                accepted
             });
             if accepted_cast && !layered {
                 self.hero_locomotion
@@ -1684,6 +1711,14 @@ impl WowWorld {
             return;
         };
         self.pose_readback = json!({"mage":self.hero.as_ref().map(|a|read_pose(scene,a.root,&a.clip,&self.mage_asset.clips)),"monster":self.enemies.values().next().map(|a|read_pose(scene,a.root,&a.clip,&self.enemy_assets.get(&a.role).unwrap_or(&self.monster_asset).clips)),"inspection":self.inspection.map(|root|read_pose(scene,root,"",&BTreeMap::new()))});
+    }
+
+    /// Drain the actual live upper-body/full-body attack markers once per frame.
+    pub fn drain_hero_cast_events(&self) -> Vec<crate::wow_actor_pose::CastAnimationEvent> {
+        self.hero_pose
+            .as_ref()
+            .map(|pose| pose.drain_cast_events())
+            .unwrap_or_default()
     }
 
     /// Read the base action after Myth has sampled its clock and pose this frame.

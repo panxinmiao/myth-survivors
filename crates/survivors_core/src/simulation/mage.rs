@@ -393,6 +393,7 @@ impl Simulation {
                             continue;
                         }
                         hits.push(Hit {
+                            attack_id: None,
                             target: *target,
                             skill: id,
                             damage,
@@ -477,6 +478,7 @@ impl Simulation {
                 for &target in &targets {
                     let (damage, critical) = self.roll_damage(skill.damage);
                     hits.push(Hit {
+                        attack_id: None,
                         target,
                         skill: id,
                         damage,

@@ -419,9 +419,11 @@ impl Game {
             .map_err(|e| format!("{e:?}"))?;
         let mut options = self.options.clone();
         options.package = Some(prepared.package.clone());
-        let attachments =
-            wow_attachments::AttachmentLibrary::load(&options.data, &prepared.package.manifest)
-                .map_err(|e| e.to_string())?;
+        let attachments = wow_attachments::AttachmentLibrary::load(
+            &prepared.package.source,
+            &prepared.package.manifest,
+        )
+        .map_err(|e| e.to_string())?;
         let target_portrait = unit_portrait::UnitPortrait::new(engine, &prepared.package)
             .map_err(|e| e.to_string())?;
         let previous_scene = engine.scene_manager.active_handle();
@@ -831,8 +833,8 @@ impl AppHandler for Game {
         if let Some(directory) = &options.smoke {
             std::fs::create_dir_all(directory).expect("smoke directory");
         }
-        let mut audio = match wow_audio::WowAudio::new(
-            &options.data,
+        let mut audio = match wow_audio::WowAudio::new_with_source(
+            Arc::clone(&options.package.as_ref().unwrap().source),
             &options.package.as_ref().unwrap().manifest,
             options.audio_enabled,
         ) {
@@ -1594,12 +1596,29 @@ impl AppHandler for Game {
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         self.benilla.after_animation(engine, &self.world);
-        if let (Some(audio), Some((clip, time))) =
-            (&mut self.audio, self.world.hero_animation_sample(engine))
-        {
-            audio.animation_sample(&self.simulation.snapshot(), clip, time, |bone, offset| {
-                self.world.hero_sound_event_point(engine, bone, offset)
-            });
+        // Always drain; disabling audio must not queue stale attacks for later.
+        let cast_events = self.world.drain_hero_cast_events();
+        if let Some(audio) = &mut self.audio {
+            let snapshot = self.simulation.snapshot();
+            for event in cast_events {
+                if let Some(position) =
+                    self.world
+                        .hero_sound_event_point(engine, event.bone, event.offset)
+                {
+                    audio.animation_event(
+                        &snapshot,
+                        event.attack_id,
+                        event.instance,
+                        event.ident,
+                        position,
+                    );
+                }
+            }
+            if let Some((clip, time)) = self.world.hero_animation_sample(engine) {
+                audio.animation_sample(&snapshot, clip, time, |bone, offset| {
+                    self.world.hero_sound_event_point(engine, bone, offset)
+                });
+            }
         }
         self.target_portrait.request(
             self.benilla
@@ -2051,6 +2070,8 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 benilla.queue(&state, &events, survivors_core::FIXED_DT, options.size);
                 benilla.after_animation(&engine, &world);
             }
+            // Silent capture consumes the same one-shot pose queue as native render.
+            world.drain_hero_cast_events();
             preview_state = Some(state);
         }
     } else if matches!(
@@ -2244,6 +2265,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 benilla.queue(&state, &events, survivors_core::FIXED_DT, options.size);
                 benilla.after_animation(&engine, &world);
             }
+            world.drain_hero_cast_events();
             if frame % 3 == 0 {
                 if let Some(directory) = options
                     .capture_frames

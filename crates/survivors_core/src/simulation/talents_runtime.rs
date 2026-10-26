@@ -258,7 +258,11 @@ impl Simulation {
                 })
                 .map(|e| e.id);
             if let Some(target) = next {
-                self.apply_hit(Hit { target, ..hit });
+                self.apply_hit(Hit {
+                    attack_id: None,
+                    target,
+                    ..hit
+                });
             }
         }
         self.talent_runtime
@@ -308,6 +312,7 @@ impl Simulation {
         });
         for target in targets {
             self.apply_hit(Hit {
+                attack_id: None,
                 target,
                 skill,
                 damage,
@@ -356,6 +361,7 @@ impl Simulation {
         for dot in &mut self.talent_runtime.ignites {
             if self.ticks >= dot.next_tick && dot.remaining > 0 {
                 due.push(Hit {
+                    attack_id: None,
                     target: dot.target,
                     skill: SkillId::Fireball,
                     damage: dot.damage,
@@ -499,6 +505,7 @@ mod tests {
             for _ in 0..512 {
                 sim.talent_on_hit(
                     Hit {
+                        attack_id: None,
                         target: id,
                         skill: SkillId::Fireball,
                         damage: 1.0,
@@ -545,6 +552,7 @@ mod tests {
         let mut sim = prepared(2);
         let id = target(&mut sim, 10.0);
         let hit = Hit {
+            attack_id: None,
             target: id,
             skill: SkillId::ArcaneMissiles,
             damage: 100.0,
@@ -592,6 +600,7 @@ mod tests {
         let mut sim = prepared(1);
         let id = target(&mut sim, 10.0);
         let hit = Hit {
+            attack_id: None,
             target: id,
             skill: SkillId::Fireball,
             damage: 100.0,
@@ -619,6 +628,7 @@ mod tests {
         let b = target(&mut arcane, 11.0);
         let c = target(&mut arcane, 12.0);
         arcane.apply_hit(Hit {
+            attack_id: None,
             target: a,
             skill: SkillId::ArcaneMissiles,
             damage: 100.0,
@@ -633,6 +643,7 @@ mod tests {
         let b = target(&mut frost, 14.9);
         let c = target(&mut frost, 15.1);
         frost.apply_hit(Hit {
+            attack_id: None,
             target: a,
             skill: SkillId::Frostbolt,
             damage: 100.0,
@@ -648,6 +659,7 @@ mod tests {
         let mut sim = prepared(1);
         let id = target(&mut sim, 10.0);
         let hit = Hit {
+            attack_id: None,
             target: id,
             skill: SkillId::Fireball,
             damage: 1.0,

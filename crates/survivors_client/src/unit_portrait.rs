@@ -54,9 +54,8 @@ impl UnitPortrait {
             let Some(source) = model["source_m2"].as_str() else {
                 continue;
             };
-            let source_camera = package
-                .source
-                .with_chain(|chain| Ok(parse_m2_portrait_camera(&chain.read(source)?)))?;
+            let source_camera =
+                parse_m2_portrait_camera(&package.source.read_actor_source_bytes(source)?);
             let (eye, target, fovy, near, roll) = if let Some(c) = source_camera {
                 // benilla portrait/framing.rs corrected the older formats comment:
                 // the portrait target is square; the M2 field is a diagonal FOV.

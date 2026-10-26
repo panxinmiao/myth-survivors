@@ -1,4 +1,113 @@
 use super::*;
+
+#[test]
+fn queued_cleave_and_nested_free_whirlwinds_keep_separate_attack_contacts() {
+    let mut s = fixture(SkillId::Cleave);
+    talent_ranks(&mut s, &[(13, 5), (14, 5), (17, 1)]);
+    let victim = target(&mut s, Vec2::new(2., 0.));
+    let survivor = target(&mut s, Vec2::new(3., 0.));
+    let mut queued = Vec::new();
+    s.cast_warrior(SkillId::Cleave, &mut queued); // attack 1, outer queue
+    s.warrior_free_cast(SkillId::Whirlwind); // attack 2, local queue first
+    assert!(s.warrior.attack_outcomes[&1].1.is_empty());
+    assert_eq!(s.warrior.attack_outcomes[&2].1.len(), 2);
+    s.enemies.iter_mut().find(|e| e.id == victim).unwrap().hp = 1.;
+    s.warrior.rampage_kills = 6; // attack 1's kill triggers attack 3 inside apply_hit
+    s.apply_queued_hits(queued);
+    let result: Vec<_> = s
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::MeleeAttackResolved {
+                attack_id,
+                skill,
+                hits,
+            } => Some((
+                *attack_id,
+                *skill,
+                hits.iter().map(|h| h.target).collect::<Vec<_>>(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        result,
+        vec![
+            (1, SkillId::Cleave, vec![victim, survivor]),
+            (2, SkillId::Whirlwind, vec![victim, survivor]),
+            (3, SkillId::Whirlwind, vec![survivor])
+        ]
+    );
+    assert!(s.warrior.attack_outcomes.is_empty());
+}
+
+#[test]
+fn melee_presentation_retains_direct_killing_contacts_without_including_procs() {
+    let mut s = fixture(SkillId::Cleave);
+    equip(&mut s, "legendary:cleave");
+    let victim = target(&mut s, Vec2::new(2., 0.));
+    let neighbor = target(&mut s, Vec2::new(3., 0.));
+    s.enemies[0].hp = 1.;
+    let source_id = s.enemies[0].archetype_id;
+    let mut hits = Vec::new();
+    assert!(s.cast_warrior(SkillId::Cleave, &mut hits));
+    let direct = hits.len();
+    let start = s
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::MeleeAttackStarted { .. }))
+        .unwrap();
+    assert!(matches!(
+        s.events[start + 1],
+        Event::Cast {
+            skill: SkillId::Cleave,
+            ..
+        }
+    ));
+    hits[0].critical = true;
+    s.apply_queued_hits(hits);
+    let resolved = s
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::MeleeAttackResolved {
+                attack_id, hits, ..
+            } => Some((*attack_id, hits)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(resolved.0, 1);
+    assert_eq!(resolved.1.len(), direct);
+    let h = resolved.1.iter().find(|h| h.target == victim).unwrap();
+    assert!(h.critical);
+    assert_eq!(h.creature_source_id, source_id);
+    assert!(!s.enemies.iter().any(|e| e.id == victim));
+    assert!(resolved.1.iter().any(|h| h.target == neighbor));
+    assert!(s.warrior.attack_outcomes.is_empty());
+}
+
+#[test]
+fn periodic_warrior_hits_do_not_start_or_resolve_an_animation_attack() {
+    let mut s = fixture(SkillId::Rend);
+    target(&mut s, Vec2::new(2., 0.));
+    let mut hits = Vec::new();
+    s.cast_warrior(SkillId::Rend, &mut hits);
+    s.ticks += 1;
+    s.tick_warrior(&mut hits);
+    s.apply_queued_hits(hits);
+    assert!(s.events.iter().any(|e| matches!(
+        e,
+        Event::Hit {
+            skill: SkillId::Rend,
+            ..
+        }
+    )));
+    assert!(!s.events.iter().any(|e| matches!(
+        e,
+        Event::MeleeAttackStarted { .. } | Event::MeleeAttackResolved { .. }
+    )));
+}
+
 fn fixture(skill: SkillId) -> Simulation {
     let mut c = Config::for_content(ClassId::Warrior, RegionId::Elwynn);
     c.max_enemies = 0;
@@ -64,6 +173,7 @@ fn legendary_execute_splashes_without_recursion_and_resets_only_on_kill_with_hal
     s.enemies[0].hp = 1.;
     s.cooldowns[SkillId::Execute.index()] = 5.;
     s.apply_hit(Hit {
+        attack_id: None,
         target: victim,
         skill: SkillId::Execute,
         damage: 10.,
@@ -75,6 +185,7 @@ fn legendary_execute_splashes_without_recursion_and_resets_only_on_kill_with_hal
     s.enemies.last_mut().unwrap().hp = 1.;
     s.cooldowns[SkillId::Execute.index()] = 5.;
     s.apply_hit(Hit {
+        attack_id: None,
         target: victim2,
         skill: SkillId::Execute,
         damage: 10.,
@@ -85,6 +196,7 @@ fn legendary_execute_splashes_without_recursion_and_resets_only_on_kill_with_hal
     s.enemies.last_mut().unwrap().hp = 1.;
     s.ticks = 30;
     s.apply_hit(Hit {
+        attack_id: None,
         target: victim3,
         skill: SkillId::Execute,
         damage: 10.,
@@ -143,6 +255,7 @@ fn legendary_melee_bleeds_have_six_ticks_and_survive_neck_swap() {
         equip(&mut s, key);
         let id = target(&mut s, Vec2::new(2., 0.));
         s.apply_hit(Hit {
+            attack_id: None,
             target: id,
             skill,
             damage: 100.,
@@ -180,6 +293,7 @@ fn legendary_rend_explodes_on_bleeding_death_including_final_tick_and_caps_at_tw
     for id in &ids[..3] {
         s.enemies.iter_mut().find(|e| e.id == *id).unwrap().hp = 1.;
         s.apply_hit(Hit {
+            attack_id: None,
             target: *id,
             skill: SkillId::Cleave,
             damage: 2.,
@@ -263,6 +377,7 @@ fn warrior_deep_wounds_and_flurry_do_not_recursively_proc() {
     talent_ranks(&mut s, &[(0, 5), (1, 5), (4, 1)]);
     let id = target(&mut s, Vec2::new(2., 0.));
     s.apply_hit(Hit {
+        attack_id: None,
         target: id,
         skill: SkillId::Cleave,
         damage: 100.,
@@ -289,6 +404,7 @@ fn warrior_deep_wounds_and_flurry_do_not_recursively_proc() {
     );
     let id = target(&mut s, Vec2::new(2., 0.));
     s.apply_hit(Hit {
+        attack_id: None,
         target: id,
         skill: SkillId::Bloodthirst,
         damage: 100.,
@@ -360,6 +476,7 @@ fn execute_prioritizes_elite_and_doubles_only_below_thirty_percent() {
     s.cast_once(SkillId::Execute, &mut hits);
     assert_eq!(hits[0].target, elite);
     let h = Hit {
+        attack_id: None,
         target: elite,
         skill: SkillId::Execute,
         damage: 10.,
@@ -438,6 +555,7 @@ fn bloodrage_uses_bounded_hit_tokens_and_requires_full_rage_not_timer_alone() {
     for _ in 0..100 {
         s.warrior_on_hit(
             Hit {
+                attack_id: None,
                 target,
                 skill: SkillId::Cleave,
                 damage: 1.,

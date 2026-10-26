@@ -277,6 +277,7 @@ fn victory_requires_final_boss_death_and_the_clock_alone_cannot_win() {
     );
     let target = held.enemies[0].id;
     held.apply_hit(Hit {
+        attack_id: None,
         target,
         skill: SkillId::Frostbolt,
         damage: 1e10,
@@ -1600,6 +1601,7 @@ fn original_fireball_is_single_target_fire_blast_is_instant_and_fire_never_slows
     }
     assert!(s.enemies.iter().all(|e| e.slow == 0. && e.root == 0.));
     s.apply_hit(Hit {
+        attack_id: None,
         target: first,
         skill: SkillId::Frostbolt,
         damage: 1.,

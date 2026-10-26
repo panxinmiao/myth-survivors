@@ -731,8 +731,32 @@ pub struct Snapshot {
     pub result: Option<RunResult>,
 }
 
+/// A confirmed direct melee contact, retained even if the target died this tick.
+/// Presentation can select sound/material without querying a despawned actor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeleeHitOutcome {
+    pub target: EntityId,
+    pub position: Vec2,
+    pub creature_source_id: u32,
+    pub damage: f32,
+    pub critical: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// Immediately precedes its Cast event. IDs are run-local presentation IDs;
+    /// they never allocate entity IDs or consume gameplay RNG.
+    MeleeAttackStarted {
+        attack_id: u64,
+        skill: SkillId,
+    },
+    /// Direct contacts only: periodic bleeds, reflected damage and triggered
+    /// secondary hits never acquire their parent's animation sound identity.
+    MeleeAttackResolved {
+        attack_id: u64,
+        skill: SkillId,
+        hits: Vec<MeleeHitOutcome>,
+    },
     RuneCollected {
         id: EntityId,
         kind: RuneKind,

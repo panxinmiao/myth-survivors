@@ -5,7 +5,8 @@ use glam::{Affine3A, Vec3, Vec4};
 use myth::resources::material::MaterialSettings;
 use myth::{
     animation::{
-        AnimationClip, InterpolationMode, KeyframeTrack, TargetPath, Track, TrackData, TrackMeta,
+        AnimationClip, AnimationEvent, InterpolationMode, KeyframeTrack, TargetPath, Track,
+        TrackData, TrackMeta,
     },
     assets::{
         AssetServer, AssetStorage, GeometryHandle, ImageHandle, MaterialHandle, Prefab,
@@ -442,9 +443,13 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
                     targets.push(bone_start + i);
                 }
             }
-            prefab
-                .animations
-                .push(AnimationClip::new(clip.name.clone(), tracks));
+            let mut animation = AnimationClip::new(clip.name.clone(), tracks);
+            animation.events = clip
+                .events
+                .iter()
+                .map(|event| AnimationEvent::new(event.time, String::from_utf8_lossy(&event.ident)))
+                .collect();
+            prefab.animations.push(animation);
             prefab.animation_target_nodes.push(targets);
         }
     }
@@ -487,6 +492,13 @@ mod tests {
         model.clips = vec![DecodedClip {
             name: "run".into(),
             times: vec![0., 1.],
+            events: vec![benilla_formats::AnimEvent {
+                time: 0.25,
+                ident: *b"$FSD",
+                data: 0,
+                bone: 1,
+                position: [0.; 3],
+            }],
             bones: vec![
                 DecodedBoneTrack {
                     translations: vec![Vec3::ZERO, Vec3::Y],
@@ -512,6 +524,10 @@ mod tests {
             assert_eq!(action.clip_binding.bindings.len(), 6);
             mixer.play("run");
             mixer.update(0.5, &mut scene);
+            let events = mixer.drain_events();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].name, "$FSD");
+            assert_eq!(events[0].clip_name, "run");
             let joint = scene.find_node_by_name("m2_bone_1").unwrap();
             assert!(scene
                 .node(joint)

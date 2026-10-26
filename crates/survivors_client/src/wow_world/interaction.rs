@@ -29,8 +29,10 @@ pub(super) struct InteractionFeedback {
     selected: Option<u64>,
 }
 impl InteractionFeedback {
-    pub fn load(data: &Path, manifest: &Value) -> Result<Self, Box<dyn Error>> {
-        let chain = Chain::open(data)?;
+    pub fn load(
+        source: &myth_wow_assets::WowSource,
+        manifest: &Value,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut footprints = BTreeMap::new();
         let mut footprint_fallbacks = Vec::new();
         if let Some(models) = manifest["models"].as_object() {
@@ -54,7 +56,7 @@ impl InteractionFeedback {
                     footprint_fallbacks.push(role.clone());
                     continue;
                 }
-                let bytes = chain.read(path)?;
+                let bytes = source.read_actor_source_bytes(path)?;
                 let bounds = benilla_formats::parse_m2_bounds(&bytes)?;
                 footprints.insert(role.clone(), bounds.ring_footprint);
             }
@@ -450,7 +452,7 @@ mod tests {
             .map(|(role, model)| (role, model.metadata.clone()))
             .collect();
         let manifest = serde_json::json!({"models":models});
-        let feedback = InteractionFeedback::load(Path::new(&data), &manifest).unwrap();
+        let feedback = InteractionFeedback::load(&source, &manifest).unwrap();
         assert!(feedback.footprints.len() >= 15);
         assert!(feedback
             .footprints

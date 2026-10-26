@@ -31,6 +31,10 @@ use math::{compose, decompose_safe, sample_locals};
 #[path = "wow_actor_pose/transition.rs"]
 mod transition;
 use transition::{BaseSample, BaseTransitions};
+#[path = "wow_actor_pose/events.rs"]
+mod events;
+pub use events::CastAnimationEvent;
+use events::CastEventState;
 
 const OVERLAY_WEIGHT: f32 = 8.;
 const RELEASE_FADE: f32 = 0.150;
@@ -359,6 +363,7 @@ impl ActorPoseHandle {
             state.transitions.clear();
             state.yaw_gap = 0.;
             state.previous_animated = None;
+            state.events.clear();
         }
         let cast = &self.source.clips["cast"];
         state.clock.sync(
@@ -369,6 +374,22 @@ impl ActorPoseHandle {
             cast.duration,
             cast.blend_time,
         )
+    }
+
+    /// Bind only a one-shot accepted by `sync`, never a suppressed auto-cast.
+    pub fn bind_attack(&self, attack_id: u64) {
+        let mut state = self.state.lock().expect("actor pose state poisoned");
+        let instance = state.clock.accepted;
+        state.events.bind(instance, attack_id);
+    }
+
+    /// Consumed after AfterAnimation and derived bone world matrices are ready.
+    pub fn drain_cast_events(&self) -> Vec<CastAnimationEvent> {
+        self.state
+            .lock()
+            .expect("actor pose state poisoned")
+            .events
+            .drain()
     }
 
     pub fn stats(&self) -> Value {
@@ -386,6 +407,7 @@ impl ActorPoseHandle {
             "base_transitions":state.transitions.stats(),"body_yaw_gap":state.yaw_gap,
             "twist_shares":math::twist_shares(state.yaw_gap),
             "clock_contract":"WorldView presentation dt once; Myth base action sampled after animation"
+            ,"animation_events":state.events.stats()
         })
     }
 }
@@ -411,6 +433,9 @@ struct CastClock {
     deduplicated: u64,
     transplants: u64,
     hold_airborne_base: bool,
+    /// The current live sample including its final frame. Fading outgoing casts
+    /// do not own a new event interval and cannot replay a swing or impact.
+    event_sample: Option<Cast>,
 }
 impl CastClock {
     fn sync(
@@ -422,6 +447,7 @@ impl CastClock {
         duration: f32,
         blend: f32,
     ) -> bool {
+        self.event_sample = None;
         let dt = if dt.is_finite() {
             dt.clamp(0., 0.25)
         } else {
@@ -465,6 +491,10 @@ impl CastClock {
                 self.transplants += 1;
             }
             live.age += dt;
+            self.event_sample = Some(Cast {
+                age: live.age.min(duration),
+                masked: live.masked,
+            });
             if live.age >= duration {
                 live.age = duration;
                 let outgoing = self.live.take();
@@ -533,6 +563,7 @@ struct State {
     transitions: BaseTransitions,
     yaw_gap: f32,
     previous_animated: Option<Vec<math::Local>>,
+    events: CastEventState,
 }
 struct PoseBehavior {
     source: Arc<ActorPoseSource>,
@@ -550,8 +581,16 @@ impl SceneLogic for PoseBehavior {
             return;
         };
         let name = action.clip().name.clone();
+        let base_is_cast = self
+            .source
+            .clips
+            .get(&name)
+            .is_some_and(|clip| clip.seq_index == self.source.clips["cast"].seq_index);
+        let action_time = action.time;
+        let action_weight = action.weight;
         let mut state = self.state.lock().expect("actor pose state poisoned");
         let clock = state.clock.clone();
+        let frame_dt = state.frame_dt;
         let result = self
             .source
             .clips
@@ -601,6 +640,23 @@ impl SceneLogic for PoseBehavior {
         state.frames += 1;
         state.layered_frames += u64::from(!clock.samples().is_empty());
         state.lower_error = state.lower_error.max(lower_error);
+        if frame_dt > 0. && state.alive {
+            if let Some(sample) = clock.event_sample {
+                let (time, audible) = if sample.masked {
+                    (sample.age, !clock.samples().is_empty())
+                } else {
+                    (action_time, base_is_cast && action_weight > 0.)
+                };
+                state.events.sample(
+                    &self.source.clips["cast"],
+                    &self.source.skeleton,
+                    clock.accepted,
+                    time,
+                    sample.masked,
+                    audible,
+                );
+            }
+        }
     }
 }
 

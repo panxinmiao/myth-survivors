@@ -28,6 +28,9 @@ pub struct DecodedClip {
     pub name: String,
     pub times: Vec<f32>,
     pub bones: Vec<DecodedBoneTrack>,
+    /// Original sequence keys, including bone/payload metadata. Event indices
+    /// remain stable when publishing the generic Myth animation timeline.
+    pub events: Vec<benilla_formats::AnimEvent>,
 }
 #[derive(Clone, Debug)]
 pub struct DecodedModel {
@@ -325,12 +328,13 @@ pub(super) fn decode(
                         || !t.scales[0].abs_diff_eq(t.scales[middle], 1e-4)
                 })
                 .count();
-            checks.push(json!({"name":name,"animation_id":animation.anim_id,"sequence_index":animation.seq_index,"move_speed":animation.move_speed,"blend_time":animation.blend_time,"looping":animation.looping,"duration":animation.duration,"samples":times.len(),"channels":bones.len()*3,"midpoint_changed_bones":changed,"max_trs_reconstruction_residual":max_residual}));
+            checks.push(json!({"name":name,"animation_id":animation.anim_id,"sequence_index":animation.seq_index,"move_speed":animation.move_speed,"blend_time":animation.blend_time,"looping":animation.looping,"duration":animation.duration,"samples":times.len(),"channels":bones.len()*3,"midpoint_changed_bones":changed,"max_trs_reconstruction_residual":max_residual,"event_count":animation.events.len()}));
             clip_meta.insert((*name).into(), json!(name));
             clips.push(DecodedClip {
                 name: (*name).into(),
                 times,
                 bones: tracks,
+                events: animation.events.clone(),
             });
         }
     }

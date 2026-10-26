@@ -7,16 +7,19 @@
 //! events and area music scheduling stay separate from the neutral mixer.
 
 mod footsteps;
+mod melee;
 mod music;
 
 use anyhow::{Context, Result};
 use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
 use benilla_ui::script::{MusicRequest, SoundRequest};
 use myth_audio::{AudioConfig, AudioEngine, Bus, ClipId, Playback, VoiceId};
+use myth_wow_assets::WowSource;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
+    sync::Arc,
 };
 use survivors_core::{Command, Event, Phase, SkillId, Snapshot, Vec2};
 
@@ -57,6 +60,7 @@ struct SpellSounds {
 struct CreatureSounds {
     aggro: u32,
     death: u32,
+    impact_type: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -140,6 +144,7 @@ fn creature_bindings(
                 CreatureSounds {
                     aggro: voice.aggro,
                     death: voice.death,
+                    impact_type: voice.impact_type,
                 },
             ))
         })
@@ -158,7 +163,10 @@ pub(crate) struct WowAudio {
     engine: AudioEngine,
     music: music::MusicController,
     footsteps: footsteps::Footsteps,
+    source: Arc<WowSource>,
+    // Original-only chain retained for existing source diagnostics/music tests.
     chain: Chain,
+    melee: melee::Melee,
     kits: SoundKitCatalog,
     areas: bf::AreaSoundCatalog,
     spells: HashMap<u32, SpellSounds>,
@@ -224,6 +232,7 @@ impl WowAudio {
             .retain(|channel| self.engine.is_playing(channel.voice));
         self.visual_flights.clear();
         self.seen_missiles.clear();
+        self.melee.reset();
         let mut kits: HashSet<_> = prepared
             .creatures
             .values()
@@ -248,6 +257,14 @@ impl WowAudio {
         crate::settings_runtime::apply_audio(&mut self.engine, settings);
     }
     pub(crate) fn new(data: &Path, manifest: &Value, audible: bool) -> Result<Self> {
+        Self::new_with_source(Arc::new(WowSource::open(data)?), manifest, audible)
+    }
+    pub(crate) fn new_with_source(
+        source: Arc<WowSource>,
+        manifest: &Value,
+        audible: bool,
+    ) -> Result<Self> {
+        let data = source.data.as_path();
         let mut chain = bf::open_chain(data)?;
         let kits = bf::load_sound_kit_catalog(&mut chain)?;
         let spell_table = bf::load_spell_catalog(&mut chain)?;
@@ -290,11 +307,14 @@ impl WowAudio {
         } else {
             AudioEngine::silent(AudioConfig::default())
         };
+        let melee = melee::Melee::new(&mut chain)?;
         let mut out = Self {
             engine,
             music: music::MusicController::new(data)?,
             footsteps: footsteps::Footsteps::new(data, manifest)?,
+            source,
             chain,
+            melee,
             kits,
             areas: zones,
             spells,
@@ -337,6 +357,7 @@ impl WowAudio {
         }
         ids.insert(ambience);
         ids.extend(out.footsteps.kit_ids());
+        ids.extend(out.melee.kit_ids());
         for name in UI_NAMES {
             if let Some(kit) = out.kits.interface_sound(name) {
                 ids.insert(kit.id);
@@ -360,8 +381,8 @@ impl WowAudio {
         }
         let result = (|| -> Result<ClipId> {
             let bytes = self
-                .chain
-                .read_file(path)
+                .source
+                .read_supplemental_bytes(path)
                 .with_context(|| format!("reading {path}"))?;
             anyhow::ensure!(
                 bytes.len() <= MAX_ENCODED_BYTES,
@@ -379,6 +400,13 @@ impl WowAudio {
                 None
             }
         }
+    }
+
+    /// Diagnostics must account for the same pinned recovery source as clip().
+    /// An original archive entry that fails to read remains a read failure,
+    /// rather than being mislabeled as a missing asset.
+    fn source_file_available(&self, path: &str) -> bool {
+        self.chain.contains(path) || self.source.read_supplemental_bytes(path).is_ok()
     }
 
     fn preload_kit(&mut self, id: u32) {
@@ -694,6 +722,28 @@ impl WowAudio {
         }
     }
 
+    /// Actual source keys emitted by the accepted custom upper-body evaluator.
+    /// Confirmed core outcomes were retained by sync, even if actors despawned.
+    pub(crate) fn animation_event(
+        &mut self,
+        snapshot: &Snapshot,
+        attack_id: u64,
+        instance: u64,
+        ident: [u8; 4],
+        position: [f32; 3],
+    ) {
+        if self.run != Some(snapshot.run_id) {
+            return;
+        }
+        for cue in self
+            .melee
+            .event(snapshot, attack_id, instance, ident, position)
+        {
+            // Impact one-shots must survive EnemyDied owner cleanup.
+            self.play_kit(cue.kit, Some(cue.position), Bus::Sfx, None, false);
+        }
+    }
+
     pub(crate) fn sync(
         &mut self,
         snapshot: &Snapshot,
@@ -721,6 +771,7 @@ impl WowAudio {
             self.run = Some(snapshot.run_id);
         }
         self.now = snapshot.elapsed;
+        self.melee.ingest(snapshot, events, &self.creatures);
         self.listener = listener;
         self.engine.set_listener(listener, orientation);
         let ended = matches!(snapshot.phase, Phase::Menu | Phase::Won | Phase::Lost);
@@ -1102,8 +1153,10 @@ impl WowAudio {
             })
             .collect();
         json!({"backend":format!("{:?}",self.engine.status()),"stats":format!("{:?}",self.engine.stats()),
+            "source_snapshot":self.source.fingerprint,
+            "supplemental_dependencies":self.source.provenance["supplemental_dependencies"],
             "loaded_clips":self.clips.len(),"failed_files":self.failures,"active_loops":self.loops.len(),
-            "music":self.music.evidence(),"footsteps":self.footsteps.evidence(),"region_installs":self.region_installs,
+            "music":self.music.evidence(),"footsteps":self.footsteps.evidence(),"melee":self.melee.evidence(),"region_installs":self.region_installs,
             "active_visual_flights":self.visual_flights.len(),
             "spell_stage_kits":bindings,"decoded_resources":clips,"ambience_kit":self.ambience,"area_id":self.area_id,
             "creature_voice_ids":self.creatures.keys().copied().collect::<std::collections::BTreeSet<_>>(),
@@ -1118,6 +1171,143 @@ impl WowAudio {
 
 fn sound_path_key(path: &str) -> String {
     path.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Test bridge: real posed markers -> host adapter -> actual MPQ kit -> PCM.
+/// No device, original save, gameplay mutation or background bed is involved.
+#[cfg(test)]
+pub(crate) fn verify_melee_pose_markers(
+    data: &Path,
+    manifest: &Value,
+    markers: &[crate::wow_actor_pose::CastAnimationEvent],
+    mode: &str,
+) -> Result<()> {
+    use survivors_core::{ClassId, Config, GearId, MeleeHitOutcome, RegionId, Simulation};
+    let mut menu_manifest = manifest.clone();
+    menu_manifest["region"] = json!({"loaded":false,"center_wow":[0.,0.,0.],"area_id":12});
+    let mut audio = WowAudio::new(data, &menu_manifest, false)?;
+    audio.music.set_automatic_enabled(&mut audio.engine, false);
+    let mut missing = Vec::new();
+    for kit in audio.melee.kit_ids() {
+        let row = audio
+            .kits
+            .get(kit)
+            .with_context(|| format!("missing melee SoundEntries row {kit}"))?;
+        for (path, _) in &row.files {
+            if !audio.clips.contains_key(&sound_path_key(path)) {
+                missing.push(path.clone());
+            }
+        }
+    }
+    anyhow::ensure!(
+        missing.is_empty(),
+        "reachable melee assets did not decode: {missing:?}"
+    );
+    // Explicit test material; the real host obtains this from CreatureSoundData.
+    audio.creatures.insert(
+        u32::MAX,
+        CreatureSounds {
+            impact_type: 2,
+            ..Default::default()
+        },
+    );
+    let mut snapshot =
+        Simulation::with_config(41, Config::for_content(ClassId::Warrior, RegionId::Elwynn))
+            .snapshot();
+    snapshot.phase = Phase::Playing;
+    snapshot.waiting_for_movement = false;
+    let output = std::env::var_os("MYTH_ANIMATION_AUDIO_EVIDENCE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../artifacts/animation-audio")
+        });
+    std::fs::create_dir_all(&output)?;
+    let mut cases = Vec::new();
+    for (name, quality, critical, count, source_id) in [
+        ("normal", 0, false, 1, 0),
+        ("critical", 0, true, 1, 0),
+        ("legendary", 4, false, 1, 0),
+        ("cleave", 0, false, 3, 0),
+        ("wood", 0, false, 1, u32::MAX),
+        ("miss", 0, false, 0, 0),
+    ] {
+        audio.engine.stop_all();
+        audio.engine.render_offline_frames(2400)?;
+        audio.channels.clear();
+        audio.melee.reset();
+        audio.plays.clear();
+        snapshot.gear.equipped[8] = GearId::from_parts_for_class(ClassId::Warrior, 8, quality);
+        audio.run = Some(snapshot.run_id);
+        let event = Event::MeleeAttackResolved {
+            attack_id: 41,
+            skill: SkillId::Cleave,
+            hits: (0..count)
+                .map(|id| MeleeHitOutcome {
+                    target: id,
+                    position: Vec2::new(0., -2.),
+                    creature_source_id: source_id,
+                    damage: 30.,
+                    critical,
+                })
+                .collect(),
+        };
+        audio.melee.ingest(&snapshot, &[event], &audio.creatures);
+        let before = audio.engine.stats().played;
+        let mut pcm = Vec::new();
+        let mut previous_time = 0.0f32;
+        for marker in markers {
+            let frames = ((marker.time - previous_time).max(0.) * 48_000.).round() as usize;
+            pcm.extend(audio.engine.render_offline_frames(frames)?);
+            audio.animation_event(
+                &snapshot,
+                marker.attack_id,
+                marker.instance,
+                marker.ident,
+                [0., 0., -1.],
+            );
+            previous_time = marker.time;
+        }
+        let queued = audio.engine.stats().played - before;
+        let minimum = if count == 0 { 1 } else { 2 };
+        anyhow::ensure!(
+            queued >= minimum,
+            "{mode}/{name}: missing whoosh or contact route; plays={:?}, failures={:?}, adapter={}",
+            audio.plays,
+            audio.failures,
+            audio.melee.evidence()
+        );
+        pcm.extend(audio.engine.render_offline_frames(48_000)?);
+        let amplitude = peak(&pcm);
+        anyhow::ensure!(amplitude > 0.0001, "{mode}/{name}: silent melee PCM");
+        write_wav(&output.join(format!("melee-{mode}-{name}.wav")), &pcm)?;
+        cases.push(json!({"case":name,"quality":quality,"critical":critical,"targets":count,"target_material":if source_id==u32::MAX {"wood"} else {"flesh"},"queued":queued,"peak":amplitude,"kits":audio.plays}));
+        // Every authored marker is consumed once even if a caller resends it.
+        let played = audio.engine.stats().played;
+        for marker in markers {
+            audio.animation_event(
+                &snapshot,
+                marker.attack_id,
+                marker.instance,
+                marker.ident,
+                [0., 0., -1.],
+            );
+        }
+        anyhow::ensure!(
+            audio.engine.stats().played == played,
+            "duplicate animation emission"
+        );
+    }
+    let report = json!({"mode":mode,"cases":cases,"source_keys":markers.iter().map(|m|json!({"ident":String::from_utf8_lossy(&m.ident),"time":m.time})).collect::<Vec<_>>(),
+        "source_snapshot":audio.source.fingerprint,"supplemental_dependencies":audio.source.provenance["supplemental_dependencies"],
+        "reachable_melee_kits_decoded":audio.melee.kit_ids(),
+        "source":"actual M2 posed markers and MPQ sound tables/files", "qualification":"offline PCM; not a human listening or OS-input claim"});
+    std::fs::write(
+        output.join(format!("melee-{mode}.json")),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    println!("melee_pose_audio={report}");
+    Ok(())
 }
 
 fn random_word(state: &mut u64) -> u32 {
@@ -1177,12 +1367,36 @@ fn choose_variation(pool: &mut Vec<u32>, weights: &[u32], rng: &mut u64) -> usiz
 /// A bounded real-resource probe, explicitly separate from native user input.
 /// Always render offline PCM first. Device output, when requested, is reported
 /// as a device exercise rather than proof that a human heard it.
+fn verification_region(manifest: &Value) -> Result<survivors_core::RegionId> {
+    let key = manifest["region"]["region_id"]
+        .as_str()
+        .context("audio verification requires an explicit selected region_id")?;
+    survivors_core::RegionId::ALL
+        .into_iter()
+        .find(|region| region.key() == key)
+        .with_context(|| format!("audio verification region is unsupported: {key}"))
+}
+
 pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool) -> Result<()> {
+    let region = verification_region(manifest)?;
     std::fs::create_dir_all(output)?;
     let mut audio = WowAudio::new(data, manifest, false)?;
     // Background music must never make a missing SFX route appear audible.
     audio.music.set_automatic_enabled(&mut audio.engine, false);
-    let mut sim = survivors_core::Simulation::new(42);
+    // sync resolves ADT zone changes on every call. Setting only the current
+    // ambience kit to zero is insufficient: the next sync restores the real
+    // zone's bed. Isolate the offline SFX fixture's entire area lookup, then
+    // restore it below for the separate ambience/pause/resume acceptance.
+    let ambience = audio.ambience;
+    let mut area_catalog = std::mem::replace(
+        &mut audio.areas,
+        bf::AreaSoundCatalog::zone_music_for_tests(0, [0; 2], [0; 2]),
+    );
+    audio.ambience = 0;
+    let mut sim = survivors_core::Simulation::with_config(
+        42,
+        survivors_core::Config::for_content(survivors_core::ClassId::Mage, region),
+    );
     let initial = sim.snapshot();
     audio.sync(&initial, &[], 0., [0.; 3], [0., 0., 0., 1.]);
     audio.ui("igMainMenuOptionCheckBoxOn");
@@ -1195,8 +1409,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     let snapshot = sim.snapshot();
     let immutable = snapshot.clone();
     let source_behavior = verify_source_behavior(&mut audio, &snapshot, output)?;
-    let rune_audio = verify_rune_audio(&mut audio, output)?;
-    let ambience = audio.ambience;
+    let rune_audio = verify_rune_audio(&mut audio, region, output)?;
     // Isolate every route: a background bed must not make a missing spell pass.
     audio.ambience = 0;
     let mut sfx_pcm = Vec::new();
@@ -1272,54 +1485,75 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     audio.loops.clear();
     audio.channels.clear();
     audio.engine.render_offline_frames(2400)?;
-    let guardian = [609, 610, 611]
-        .into_iter()
-        .find(|id| audio.creatures.get(id).is_some_and(|v| v.aggro != 0));
-    let guardian_aggro_kit = guardian
-        .and_then(|id| audio.creatures.get(&id))
-        .map(|v| v.aggro);
+    // The selected region's actual simulation creates its lairs. Do not reuse
+    // Elwynn IDs or select an unrelated creature merely because it has sound.
+    let guardian = snapshot
+        .guardians
+        .lairs
+        .iter()
+        .map(|lair| lair.archetype_id)
+        .find(|id| audio.creatures.get(id).is_some_and(|v| v.aggro != 0))
+        .with_context(|| {
+            format!(
+                "{} has no rule-defined guardian with a source aggro binding",
+                region.key()
+            )
+        })?;
+    let guardian_aggro_kit = audio.creatures.get(&guardian).map(|v| v.aggro);
     let guardian_aggro_available = guardian_aggro_kit
         .and_then(|id| audio.kits.get(id))
+        .is_some_and(|kit| {
+            kit.files
+                .iter()
+                .any(|(path, _)| audio.source_file_available(path))
+        });
+    let guardian_aggro_original_available = guardian_aggro_kit
+        .and_then(|id| audio.kits.get(id))
         .is_some_and(|kit| kit.files.iter().any(|(path, _)| audio.chain.contains(path)));
-    if let Some(archetype_id) = guardian {
-        audio.sync(
-            &snapshot,
-            &[Event::GuardianAwakened {
-                id: 99999,
-                lair: 0,
-                archetype_id,
-            }],
-            0.,
-            [0.; 3],
-            [0., 0., 0., 1.],
-        );
-    }
+    audio.sync(
+        &snapshot,
+        &[Event::GuardianAwakened {
+            id: 99999,
+            lair: 0,
+            archetype_id: guardian,
+        }],
+        0.,
+        [0.; 3],
+        [0., 0., 0., 1.],
+    );
     let guardian_pcm = audio.engine.render_offline_frames(48_000)?;
     write_wav(&output.join("guardian-aggro.wav"), &guardian_pcm)?;
     let guardian_aggro_status = if !guardian_aggro_available {
-        "unavailable_in_original_archives"
+        "unavailable_in_source_snapshot"
     } else if peak(&guardian_pcm) > 0.0001 {
-        "pcm_verified"
+        if guardian_aggro_original_available {
+            "pcm_verified"
+        } else {
+            "pcm_verified_from_supplemental"
+        }
     } else {
         "failed"
     };
     // A source-file absence is a restoration gap, not an excuse to substitute
     // another creature's bark. It remains explicit and outside supported PCM.
-    let guardian_route_valid = guardian.is_some()
-        && if guardian_aggro_available {
-            peak(&guardian_pcm) > 0.0001
-        } else {
-            peak(&guardian_pcm) == 0.
-        };
+    let guardian_route_valid = if guardian_aggro_available {
+        peak(&guardian_pcm) > 0.0001
+    } else {
+        peak(&guardian_pcm) == 0.
+    };
 
     audio.engine.stop_all();
     audio.loops.clear();
     audio.channels.clear();
     audio.engine.render_offline_frames(2400)?;
+    std::mem::swap(&mut audio.areas, &mut area_catalog);
     audio.ambience = ambience;
     audio.sync(&snapshot, &[], 0., [0.; 3], [0., 0., 0., 1.]);
     let ambience_pcm = audio.engine.render_offline_frames(48_000)?;
-    write_wav(&output.join("elwynn-day.wav"), &ambience_pcm)?;
+    write_wav(
+        &output.join(format!("{}-day.wav", region.key())),
+        &ambience_pcm,
+    )?;
     let before_repeat = audio.engine.stats().played;
     audio.sync(&snapshot, &[], 0., [0.; 3], [0., 0., 0., 1.]);
     let repeated_snapshot_did_not_replay = before_repeat == audio.engine.stats().played;
@@ -1342,6 +1576,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     let tail = audio.engine.render_offline_frames(4800)?;
     let tail_peak = peak(&tail);
     let restart_cleared = audio.loops.is_empty() && audio.engine.stats().active_voices == 0;
+    std::mem::swap(&mut audio.areas, &mut area_catalog);
     audio.ambience = 0;
     let killing_hit = [
         Event::Hit {
@@ -1370,7 +1605,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         position: Vec2::new(0., -3.),
         boss: false,
         boss_id: None,
-        archetype_id: guardian.unwrap_or(0),
+        archetype_id: guardian,
     }];
     audio.sync(&terminal, &terminal_death, 0., [0.; 3], [0., 0., 0., 1.]);
     // Discard any previous impact's 15 ms stop fade before measuring death.
@@ -1382,6 +1617,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         &output.join("terminal-death.wav"),
         &terminal_pcm[..48_000 * 4],
     )?;
+    std::mem::swap(&mut audio.areas, &mut area_catalog);
     audio.ambience = ambience;
     let mut device = Value::Null;
     let mut device_passed = !audible;
@@ -1410,7 +1646,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     let missing_source_files = audio
         .failures
         .keys()
-        .filter(|path| !audio.chain.contains(path))
+        .filter(|path| !audio.source_file_available(path))
         .count();
     let read_or_decode_failures = audio.failures.len() - missing_source_files;
     let source_file_audit: Vec<_> = audio
@@ -1424,11 +1660,16 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
                 .into_iter()
                 .map(|ext| {
                     let name = format!("{stem}.{ext}");
-                    (name.clone(), audio.chain.contains(&name))
+                    (
+                        name.clone(),
+                        json!({"original_exists":audio.chain.contains(&name),
+                        "available":audio.source_file_available(&name)}),
+                    )
                 })
                 .collect();
-            json!({"path":path,"exact_exists":audio.chain.contains(path),
-            "uppercase_exists":audio.chain.contains(&path.to_ascii_uppercase()),
+            json!({"path":path,"original_exists":audio.chain.contains(path),
+            "available":audio.source_file_available(path),"error":audio.failures[path],
+            "uppercase_available":audio.source_file_available(&path.to_ascii_uppercase()),
             "alternate_extensions":alternate_extensions})
         })
         .collect();
@@ -1449,13 +1690,15 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         && terminal_death_peak > 0.0001
         && terminal_finished;
     let report = json!({"supported_routes_passed":supported_routes_passed,
+        "region_id":region.key(),"fixture_class":"mage",
         "source_behavior":source_behavior,"rune_audio":rune_audio,"missing_path_audit":source_file_audit,
-        "full_source_coverage":full_source_coverage,"missing_source_files":missing_source_files,
+        "full_source_coverage":full_source_coverage,"source_coverage_scope":"original archives plus exact pinned supplemental dependencies","missing_source_files":missing_source_files,
         "read_or_decode_failures":read_or_decode_failures,
         "coverage":"read-only MPQ decode + Kira offline PCM; optional bounded device exercise",
         "ui_peak":ui_peak,"spell_routes":routes,"sfx_peak":peak(&sfx_pcm),"stopped_tail_peak":tail_peak,
         "guardian_archetype":guardian,"guardian_peak":peak(&guardian_pcm),"ambience_peak":peak(&ambience_pcm),
         "guardian_aggro_kit":guardian_aggro_kit,"guardian_aggro_status":guardian_aggro_status,
+        "guardian_aggro_original_available":guardian_aggro_original_available,"guardian_aggro_effective_available":guardian_aggro_available,
         "repeated_snapshot_did_not_replay":repeated_snapshot_did_not_replay,
         "paused_world_peak":paused_peak,"paused_ui_peak":paused_ui_peak,"resumed_world_peak":resume_peak,
         "restart_cleared_all_voices":restart_cleared,"snapshot_unchanged":snapshot == immutable,
@@ -1477,7 +1720,11 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
 
 /// Real MPQ assets and real core pickup events, with a silent mixer. This is a
 /// rule-driven diagnostic fixture, not human hearing or native input acceptance.
-fn verify_rune_audio(audio: &mut WowAudio, output: &Path) -> Result<Value> {
+fn verify_rune_audio(
+    audio: &mut WowAudio,
+    region: survivors_core::RegionId,
+    output: &Path,
+) -> Result<Value> {
     use survivors_core::{Config, RuneKind, Simulation, FIXED_DT};
     let ambience = audio.ambience;
     audio.ambience = 0;
@@ -1491,7 +1738,7 @@ fn verify_rune_audio(audio: &mut WowAudio, output: &Path) -> Result<Value> {
                 max_enemies: 0,
                 bosses: vec![],
                 obstacles: vec![],
-                ..Config::default()
+                ..Config::for_content(survivors_core::ClassId::Mage, region)
             },
         );
         sim.command(Command::Start)?;
@@ -1548,6 +1795,10 @@ fn verify_rune_audio(audio: &mut WowAudio, output: &Path) -> Result<Value> {
             snapshot.hero.position.z,
         ];
         audio.sync(&snapshot, &[], 0., listener, [0., 0., 0., 1.]);
+        anyhow::ensure!(
+            !audio.loops.contains_key(&LoopKey::Ambience),
+            "rune fixture contaminated by automatic zone ambience"
+        );
         let before = audio.engine.stats().played;
         let sounds = audio.spell(kind.definition().spell_id);
         let mut stages = Vec::new();
@@ -1563,13 +1814,16 @@ fn verify_rune_audio(audio: &mut WowAudio, output: &Path) -> Result<Value> {
                     .iter()
                     .map(|(path, _)| {
                         json!({
-                            "path":path,"exists":audio.chain.contains(path),
+                            "path":path,"original_exists":audio.chain.contains(path),
+                            "available":audio.source_file_available(path),
                             "decoded":audio.clips.contains_key(&sound_path_key(path))
                         })
                     })
                     .collect();
-                anyhow::ensure!(kit.flags & sound_kit_flags::LOOPING == 0,
-                    "Rune sound stage is looping in these archives; add authoritative aura lifetime before accepting it");
+                anyhow::ensure!(
+                    kit.flags & sound_kit_flags::LOOPING == 0,
+                    "Rune sound stage is looping in these archives; add authoritative aura lifetime before accepting it"
+                );
                 if stage != "state"
                     && kit
                         .files
@@ -1635,7 +1889,7 @@ fn verify_rune_audio(audio: &mut WowAudio, output: &Path) -> Result<Value> {
         seen.len() == RuneKind::ALL.len(),
         "Did not exercise all three original runes"
     );
-    let report = json!({"passed":true,"routes":routes,
+    let report = json!({"passed":true,"routes":routes,"region_id":region.key(),
         "coverage":"real MPQ + real core RuneCollected events from deterministic isolated runs + silent offline PCM",
         "human_listening_verified":false});
     std::fs::write(
@@ -1786,10 +2040,11 @@ fn verify_source_behavior(
     fixture.projectiles.clear();
     reset(audio, &mut fixture)?;
     let step_kit = audio.footsteps.kit_ids().into_iter().find(|id| {
-        audio
-            .kits
-            .get(*id)
-            .is_some_and(|kit| kit.files.iter().any(|(p, _)| audio.chain.contains(p)))
+        audio.kits.get(*id).is_some_and(|kit| {
+            kit.files
+                .iter()
+                .any(|(p, _)| audio.source_file_available(p))
+        })
     });
     anyhow::ensure!(step_kit.is_some(), "original outdoor footstep kit missing");
     audio.play_kit_in_lane(
@@ -1865,6 +2120,34 @@ fn write_wav(path: &Path, frames: &[[f32; 2]]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_verification_uses_explicit_selected_region_rules() {
+        use survivors_core::{ClassId, Config, RegionId, Simulation, FIXED_DT};
+        for region in RegionId::ALL {
+            let manifest = json!({"region":{"region_id":region.key()}});
+            let selected = verification_region(&manifest).unwrap();
+            assert_eq!(selected, region);
+            let mut sim = Simulation::with_config(42, Config::for_content(ClassId::Mage, selected));
+            sim.command(Command::Start).unwrap();
+            sim.command(Command::Move(Vec2::new(1., 0.))).unwrap();
+            sim.step(FIXED_DT);
+            let snapshot = sim.snapshot();
+            assert_eq!(snapshot.region_id, region);
+            assert!(!snapshot.guardians.lairs.is_empty());
+            let range = match region {
+                RegionId::Elwynn => 609..=611,
+                RegionId::Duskwood => 709..=711,
+            };
+            assert!(snapshot
+                .guardians
+                .lairs
+                .iter()
+                .all(|lair| range.contains(&lair.archetype_id)));
+        }
+        assert!(verification_region(&json!({"region":{"region_id":"unavailable"}})).is_err());
+        assert!(verification_region(&json!({"region":{}})).is_err());
+    }
 
     #[test]
     #[ignore = "requires original local MPQs; validates two-map creature/ambience replacement without restarting transport"]

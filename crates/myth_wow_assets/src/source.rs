@@ -28,15 +28,28 @@ struct SourceState {
 }
 pub struct WowSource {
     state: Mutex<SourceState>,
+    supplemental: wow_import::SupplementalSource,
     pub data: PathBuf,
     pub fingerprint: String,
     pub provenance: Value,
 }
 impl WowSource {
     pub fn open(data: &Path) -> Result<Self> {
+        Self::open_with_policy(data, None)
+    }
+    #[cfg(test)]
+    fn open_with_supplemental(data: &Path, base_path: Option<PathBuf>) -> Result<Self> {
+        Self::open_with_policy(data, Some(base_path))
+    }
+    fn open_with_policy(data: &Path, base_override: Option<Option<PathBuf>>) -> Result<Self> {
         let data = std::fs::canonicalize(data)
             .with_context(|| format!("opening MPQ source {}", data.display()))?;
         let chain = Chain::open(&data)?;
+        let supplemental = match base_override {
+            Some(path) => wow_import::SupplementalSource::from_path(&chain, path.as_deref())?,
+            None => wow_import::SupplementalSource::from_environment(&chain)?,
+        };
+        let base_path = supplemental.base_path().map(Path::to_owned);
         let mut paths = if data.is_dir() {
             std::fs::read_dir(&data)?
                 .filter_map(|r| r.ok().map(|e| e.path()))
@@ -73,8 +86,25 @@ impl WowSource {
             digest.update(name.as_bytes());
             digest.update(chain.read(name)?);
         }
+        // Only the exact audited model/skin/audio paths may use a compatible
+        // local client. Hash the same pinned bytes used by consumers so a repaired
+        // installation or changed optional base invalidates actor/region caches.
+        let mut supplemental_provenance = Vec::new();
+        digest.update(b"missing-dependency-snapshot-v2");
+        digest.update(serde_json::to_vec(&base_path)?);
+        for name in wow_import::SUPPLEMENTAL_ASSET_PATHS {
+            digest.update(name.as_bytes());
+            if let Ok(bytes) = supplemental.read(&chain, name) {
+                digest.update([1]);
+                digest.update(&bytes);
+                supplemental_provenance.push(json!({"path":name,"available":true,"archive":supplemental.archive(&chain,name),"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(&bytes))}));
+            } else {
+                digest.update([0]);
+                supplemental_provenance.push(json!({"path":name,"available":false}));
+            }
+        }
         let fingerprint = format!("{:x}", digest.finalize());
-        let provenance = json!({"format":"myth-native-v1","source_snapshot":fingerprint,"fingerprint_policy":"SHA256 of archive path/size/mtime snapshot plus appearance DBC contents; not full MPQ checksums","archives":archives,"cache":"in-memory only; source reopened every process","benilla_commit":"7a403d0506fc4958f9aedb1f358d8032e3720240"});
+        let provenance = json!({"format":"myth-native-v1","source_snapshot":fingerprint,"fingerprint_policy":"SHA256 of archive path/size/mtime snapshot plus appearance DBC contents and immutable exact supplemental dependency bytes; not full MPQ checksums","archives":archives,"supplemental_base":base_path,"supplemental_policy":"Primary paths and delete markers always win; exact allowlist only. Supplemental models/textures use the compatible MPQ chain; supplemental audio uses only sound.MPQ to avoid local patch audio re-encodes. Missing optional audio does not discard model recovery.","supplemental_dependencies":supplemental_provenance,"cache":"in-memory only; source reopened every process","benilla_commit":"7a403d0506fc4958f9aedb1f358d8032e3720240"});
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,
@@ -84,6 +114,7 @@ impl WowSource {
                 appearances: VecDeque::new(),
             }),
             data,
+            supplemental,
             fingerprint,
             provenance,
         })
@@ -95,6 +126,23 @@ impl WowSource {
             .map_err(|_| anyhow!("MPQ source lock poisoned"))?
             .chain)
     }
+    pub fn read_actor_source_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        self.supplemental.read_actor(&state.chain, path)
+    }
+    pub fn read_supplemental_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        self.supplemental.read(&state.chain, path)
+    }
+    pub fn supplemental_snapshot(&self) -> wow_import::SupplementalSource {
+        self.supplemental.clone()
+    }
     pub fn actor(&self, name: &str) -> Result<Arc<DecodedModel>> {
         let mut state = self
             .state
@@ -103,7 +151,11 @@ impl WowSource {
         if let Some(model) = state.actors.get(name) {
             return Ok(model.clone());
         }
-        let mut decoded = wow_import::decode_selected_models(&mut state.chain, Some(&[name]))?;
+        let mut decoded = wow_import::decode_selected_models_with_supplemental(
+            &mut state.chain,
+            Some(&[name]),
+            &self.supplemental,
+        )?;
         let model = Arc::new(
             decoded
                 .remove(name)
@@ -146,9 +198,11 @@ impl WowSource {
             .filter(|name| !state.actors.contains_key(*name))
             .collect();
         if !missing.is_empty() {
-            for (key, model) in
-                wow_import::decode_selected_models(&mut state.chain, Some(&missing))?
-            {
+            for (key, model) in wow_import::decode_selected_models_with_supplemental(
+                &mut state.chain,
+                Some(&missing),
+                &self.supplemental,
+            )? {
                 state.actors.insert(key, Arc::new(model));
             }
         }
@@ -236,6 +290,49 @@ impl WowSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires installed survivors and compatible local WoW MPQs"]
+    fn optional_source_availability_changes_snapshot_without_env_mutation() {
+        let data = Path::new(r"Data");
+        let enabled = WowSource::open_with_supplemental(
+            data,
+            Some(PathBuf::from(
+                r"WoW-1.12.1/Data",
+            )),
+        )
+        .unwrap();
+        let disabled = WowSource::open_with_supplemental(data, None).unwrap();
+        assert_ne!(enabled.fingerprint, disabled.fingerprint);
+        let on = enabled.provenance["supplemental_dependencies"]
+            .as_array()
+            .unwrap();
+        let off = disabled.provenance["supplemental_dependencies"]
+            .as_array()
+            .unwrap();
+        assert_eq!(on.len(), wow_import::SUPPLEMENTAL_ASSET_PATHS.len());
+        assert!(
+            on.iter()
+                .all(|v| v["available"] == true
+                    && v["sha256"].as_str().is_some_and(|s| s.len() == 64))
+        );
+        assert!(off.iter().all(|v| v["available"] == false));
+        assert_eq!(
+            enabled.provenance["archives"],
+            disabled.provenance["archives"]
+        );
+        // Disabled is a real per-source policy, not only a different hash.
+        // Neither decoding nor later bounds/portrait reads can rediscover base.
+        for role in ["enemy_9600", "enemy_9607"] {
+            let restored = enabled.actor(role).unwrap();
+            let proxy = disabled.actor(role).unwrap();
+            assert_eq!(restored.metadata["source_missing"], false);
+            assert_eq!(proxy.metadata["source_missing"], true);
+            let path = restored.metadata["source_m2"].as_str().unwrap();
+            assert!(enabled.read_actor_source_bytes(path).is_ok());
+            assert!(disabled.read_actor_source_bytes(path).is_err());
+        }
+    }
 
     #[test]
     #[ignore = "requires installed MPQ files (MYTH_WOW_DATA)"]

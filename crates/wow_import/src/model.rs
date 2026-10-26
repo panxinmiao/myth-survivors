@@ -26,7 +26,10 @@ use serde_json::{json, Value};
 mod character;
 #[path = "model/native.rs"]
 mod native;
+#[path = "model/supplemental.rs"]
+mod supplemental;
 pub use native::{DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel, DecodedTexture};
+pub use supplemental::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
 
 const SAMPLE_HZ: f32 = 30.0;
 
@@ -95,7 +98,7 @@ pub fn export_selected_models(
     out: &Path,
     only: Option<&[&str]>,
 ) -> Result<Value> {
-    export_selected_models_inner(chain, out, only, None, None)
+    export_selected_models_inner(chain, out, only, None, None, None)
 }
 
 /// Export the same animated human Mage rig with an authoritative display loadout.
@@ -113,6 +116,7 @@ pub(crate) fn export_mage_loadout(
         Some(&["mage"]),
         Some((displays, sheathed, show_helmet, 8)),
         None,
+        None,
     )?;
     Ok(models["mage"].take())
 }
@@ -123,10 +127,26 @@ fn export_selected_models_inner(
     only: Option<&[&str]>,
     wardrobe: Option<([u32; 9], bool, bool, u8)>,
     mut decoded: Option<&mut BTreeMap<String, DecodedModel>>,
+    supplemental: Option<&SupplementalSource>,
 ) -> Result<Value> {
     if decoded.is_none() {
         fs::create_dir_all(out)?;
     }
+    let automatic;
+    let supplemental = if let Some(snapshot) = supplemental {
+        snapshot
+    } else {
+        automatic = if only.is_none_or(|roles| {
+            roles
+                .iter()
+                .any(|r| matches!(*r, "enemy_9600" | "enemy_9607"))
+        }) {
+            SupplementalSource::from_environment(chain)?
+        } else {
+            SupplementalSource::default()
+        };
+        &automatic
+    };
     let catalog = load_creature_catalog(chain)?;
     let create = benilla_formats::CharCreateCatalog::load(chain)?;
     let mage_display = create
@@ -203,9 +223,15 @@ fn export_selected_models_inner(
             .model(display)
             .context("required creature display missing")?;
         let source = model_path(&creature.model_path);
+        let recovered = if matches!(name, "enemy_9600" | "enemy_9607") {
+            supplemental::recover(chain, &source, &creature.textures, supplemental)?
+        } else {
+            None
+        };
         if matches!(name, "enemy_9600" | "enemy_9607")
             && !chain.contains(&source)
             && !chain.contains(&creature.model_path)
+            && recovered.is_none()
         {
             let (_, entry, _, scale) = AUX_DISPLAYS
                 .iter()
@@ -226,7 +252,11 @@ fn export_selected_models_inner(
             );
             continue;
         }
-        let bytes = chain.read(&source)?;
+        let bytes = if let Some(recovered) = &recovered {
+            recovered.bytes.clone()
+        } else {
+            chain.read(&source)?
+        };
         let skeleton = parse_m2_skeleton(&bytes)?;
         ensure!(!skeleton.bones.is_empty(), "{source}: missing skeleton");
         let all = parse_m2_animations(&bytes);
@@ -249,7 +279,11 @@ fn export_selected_models_inner(
             bindings.insert(clip.into(), json!({"requested_id":id,"resolved_id":resolved,"direction_flags":direction,"sequence_index":animation.seq_index,"duration":animation.duration,"blend_time":animation.blend_time,"move_speed":animation.move_speed,"looping":animation.looping}));
             selected.push((clip, animation.clone()));
         }
-        let mut meshes = load_m2_mesh_skinned(chain, &source, &creature.textures)?;
+        let mut meshes = if let Some(recovered) = &recovered {
+            recovered.meshes.clone()
+        } else {
+            load_m2_mesh_skinned(chain, &source, &creature.textures)?
+        };
         ensure!(
             meshes.iter().all(|mesh| !mesh.welded_billboard),
             "{source}: non-separable billboard skin requires a palette adapter"
@@ -293,11 +327,14 @@ fn export_selected_models_inner(
                     .any(|(key, _, _, _)| *key == name),
         };
         let filename = format!("{name}.glb");
-        let textures = dressed
+        let mut textures = dressed
             .as_ref()
             .map(|d| &d.textures)
             .cloned()
             .unwrap_or_default();
+        if let Some(recovered) = &recovered {
+            textures.extend(recovered.textures.clone());
+        }
         let mut native_model = if decoded.is_some() {
             Some(
                 native::decode(chain, &meshes, Some(&rig), &textures)
@@ -322,6 +359,26 @@ fn export_selected_models_inner(
         info["source_archive"] = json!(chain
             .find_file_archive(&source)
             .map(|p| p.display().to_string()));
+        if let Some(recovered) = &recovered {
+            info["source_missing"] = json!(false);
+            info["source_archive"] = recovered.provenance["source_archive"].clone();
+            info["supplemental_recovery"] = recovered.provenance.clone();
+            // These overrides carry decoded source bytes, not composited art.
+            if let Some(textures) = info["textures"].as_array_mut() {
+                for texture in textures {
+                    if let Some(dep) = recovered.provenance["dependencies"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|d| d["path"] == texture["source_blp"])
+                    {
+                        texture["source_archive"] = dep["archive"].clone();
+                        texture["source_bytes"] = dep["bytes"].clone();
+                        texture["composited"] = json!(false);
+                    }
+                }
+            }
+        }
         info["display_id"] = json!(display);
         info["display_scale"] = json!(creature.scale);
         info["skin_variations"] = json!(creature.textures);
@@ -1311,7 +1368,24 @@ pub fn decode_selected_models(
     only: Option<&[&str]>,
 ) -> Result<BTreeMap<String, DecodedModel>> {
     let mut result = BTreeMap::new();
-    export_selected_models_inner(chain, Path::new("."), only, None, Some(&mut result))?;
+    export_selected_models_inner(chain, Path::new("."), only, None, Some(&mut result), None)?;
+    Ok(result)
+}
+/// Same decode using the caller's immutable optional-source policy and bytes.
+pub fn decode_selected_models_with_supplemental(
+    chain: &mut Chain,
+    only: Option<&[&str]>,
+    supplemental: &SupplementalSource,
+) -> Result<BTreeMap<String, DecodedModel>> {
+    let mut result = BTreeMap::new();
+    export_selected_models_inner(
+        chain,
+        Path::new("."),
+        only,
+        None,
+        Some(&mut result),
+        Some(supplemental),
+    )?;
     Ok(result)
 }
 pub fn decode_mage_appearance(
@@ -1341,6 +1415,7 @@ pub fn decode_character_appearance(
             class_id,
         )),
         Some(&mut result),
+        None,
     )?;
     result.remove("mage").context("decoded mage missing")
 }

@@ -102,6 +102,8 @@ struct Area {
 }
 #[derive(Clone, Copy, Debug)]
 struct Hit {
+    /// Presentation-only association, never copied onto triggered hits.
+    attack_id: Option<u64>,
     target: EntityId,
     skill: SkillId,
     damage: f32,
@@ -911,9 +913,7 @@ impl Simulation {
         self.tick_areas(&mut hits);
         self.tick_projectiles(&mut hits);
         self.tick_warrior(&mut hits);
-        for hit in hits {
-            self.apply_hit(hit);
-        }
+        self.apply_queued_hits(hits);
         self.step_amulets();
         self.collect_gems();
         if self.phase == Phase::Playing {
@@ -1555,6 +1555,7 @@ impl Simulation {
             for target in targets {
                 let (damage, critical) = self.roll_damage(damage);
                 hits.push(Hit {
+                    attack_id: None,
                     target,
                     skill,
                     damage,
@@ -1599,6 +1600,7 @@ impl Simulation {
                             && enemy.position.distance(impact) <= p.radius + enemy.radius)
                     {
                         hits.push(Hit {
+                            attack_id: None,
                             target: enemy.id,
                             skill: p.skill,
                             damage: p.damage,
@@ -1613,7 +1615,21 @@ impl Simulation {
         });
     }
 
+    fn apply_queued_hits(&mut self, hits: Vec<Hit>) {
+        for hit in hits {
+            self.apply_hit(hit);
+        }
+        for (attack_id, (skill, hits)) in std::mem::take(&mut self.warrior.attack_outcomes) {
+            self.events.push(Event::MeleeAttackResolved {
+                attack_id,
+                skill,
+                hits,
+            });
+        }
+    }
+
     fn apply_hit(&mut self, hit: Hit) {
+        let attack = hit.attack_id;
         let mut hit = self.warrior_adjust_hit(self.talent_adjust_hit(hit));
         hit.damage = self.ward_adjusted_damage(hit.target, hit.damage);
         let Some(i) = self.enemies.iter().position(|e| e.id == hit.target) else {
@@ -1648,6 +1664,18 @@ impl Simulation {
             critical: hit.critical,
             skill: hit.skill,
         });
+        if let Some((_, outcomes)) = attack.and_then(|id| self.warrior.attack_outcomes.get_mut(&id))
+        {
+            outcomes.push(MeleeHitOutcome {
+                target: enemy.id,
+                position: enemy.position,
+                creature_source_id: enemy
+                    .boss_id
+                    .map_or(enemy.archetype_id, |id| id.original_id()),
+                damage: hit.damage,
+                critical: hit.critical,
+            });
+        }
         self.resolve_enemy_death(i);
         self.talent_on_hit(hit, talent_position, talent_max_hp, talent_killed);
         self.warrior_on_hit(hit, talent_position, talent_max_hp, talent_killed);

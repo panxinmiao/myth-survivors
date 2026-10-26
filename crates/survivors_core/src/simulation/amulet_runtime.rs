@@ -713,6 +713,7 @@ mod tests {
     }
     fn hit(target: EntityId, skill: SkillId, damage: f32) -> Hit {
         Hit {
+            attack_id: None,
             target,
             skill,
             damage,

@@ -317,6 +317,7 @@ fn complete_original_timeline_uses_exact_ticks_and_final_death_can_leave_earlier
     assert_eq!(sim.elapsed(), 962.0);
     let final_id = sim.bosses.last().unwrap().entity_id.unwrap();
     let lethal = Hit {
+        attack_id: None,
         target: final_id,
         skill: SkillId::Fireball,
         damage: 1e8,
