@@ -1875,7 +1875,23 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 vec![]
             };
             let mut events = events;
-            if matches!(action, Some("hover" | "hover-cycle")) && frame >= 48 {
+            let talent_hover = options.capture_ui.as_deref() == Some("talents")
+                && matches!(action, Some("hover" | "hover-cycle"))
+                && frame >= 48;
+            if talent_hover {
+                let index = if action == Some("hover-cycle") {
+                    [13, 29, 38][((frame - 48) / 36) % 3]
+                } else {
+                    29 // Locked Frost node: preview must work without learning it.
+                };
+                let screen = myth::egui::egui::Rect::from_min_size(
+                    myth::egui::egui::Pos2::ZERO,
+                    myth::egui::egui::vec2(options.size.0 as f32, options.size.1 as f32),
+                );
+                let rect = armory_ui::ArmoryUi::talent_node_bounds(screen, index)
+                    .expect("capture fixture references an existing talent");
+                events.push(myth::egui::egui::Event::PointerMoved(rect.center()));
+            } else if matches!(action, Some("hover" | "hover-cycle")) && frame >= 48 {
                 // Follow reported spell-card bounds; equipment's symmetric
                 // three-card fixture uses its left/right quarter centers.
                 let stats = game_ui.stats();
@@ -1907,6 +1923,12 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 game_ui.draw(root, &state)
             });
+            if talent_hover {
+                if intent.command.is_some() {
+                    return Err("talent hover unexpectedly emitted a gameplay command".into());
+                }
+                ui_interaction = serde_json::json!({"source":"headless egui PointerMoved -> immediate talent details","presentation_time":presentation_time,"preview":game_ui.stats()["talent_preview"],"command":null,"profile_unchanged":simulation.snapshot().talents.profile==visual_start.talents.profile});
+            }
             if let Some(command) = intent.command {
                 let before = state.clone();
                 simulation.command(command)?;

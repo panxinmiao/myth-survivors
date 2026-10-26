@@ -39,6 +39,7 @@ const UI_NAMES: &[&str] = &[
     "QUESTCOMPLETED",
     "igSpellBookOpen",
     "igSpellBookClose",
+    "gsCharacterSelectionEnterWorld",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -620,9 +621,16 @@ impl WowAudio {
         listener: [f32; 3],
         orientation: [f32; 4],
     ) {
+        let entering_world =
+            self.run.is_some() && self.phase == Phase::Menu && snapshot.phase != Phase::Menu;
         if self.run != Some(snapshot.run_id) {
             self.stopped_on_reset += self.loops.len() as u64;
-            self.engine.stop_all();
+            // The music controller owns its streams and source-authored fades.
+            // Start increments run_id too: stopping Music here would truncate
+            // the login theme before its 3-second world-entry handoff.
+            for bus in [Bus::Ui, Bus::Sfx, Bus::Ambience] {
+                self.engine.stop_bus(bus);
+            }
             self.loops.clear();
             self.channels.clear();
             self.visual_flights.clear();
@@ -666,6 +674,11 @@ impl WowAudio {
             snapshot.phase != Phase::Menu,
             dt,
         );
+        if entering_world {
+            // CharacterSelect_EnterWorld in the original MPQ GlueXML. Emit
+            // after run cleanup, exactly once on the committed transition.
+            self.ui("gsCharacterSelectionEnterWorld");
+        }
         self.channels.retain(|s| self.engine.is_playing(s.voice));
         self.seen_missiles.retain(|_, until| *until > self.now);
         let y = snapshot.hero.ground_y + 1.;

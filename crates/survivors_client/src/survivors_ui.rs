@@ -131,7 +131,8 @@ impl SurvivorsUi {
 
     pub fn stats(&self) -> serde_json::Value {
         serde_json::json!({"backend":"Azeroth Survivors egui overlay","icons":self.icons.keys().collect::<Vec<_>>(),
-            "authority":"survivors_core snapshot; commands returned after layout","portrait_loaded":self.portrait.is_some(),"localization":texts::provenance(),"layout":self.evidence,"battlefield_hud":self.battlefield_hud.evidence()})
+            "authority":"survivors_core snapshot; commands returned after layout","portrait_loaded":self.portrait.is_some(),"localization":texts::provenance(),"layout":self.evidence,"battlefield_hud":self.battlefield_hud.evidence(),
+            "talent_preview":self.equipment.armory.talent_preview_index().map(|index|serde_json::json!({"index":index,"name":survivors_core::MAGE_TALENTS[index].name_zh}))})
     }
 
     /// Repeated egui layout is harmless: the returned intent is committed once by

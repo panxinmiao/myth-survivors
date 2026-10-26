@@ -1,6 +1,7 @@
 //! Source-data armory and Mage talent trees. All mutations are core commands.
 use benilla_formats::Chain;
 use myth::egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use myth_ui_native::{Easing, Tween};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -23,6 +24,7 @@ pub struct ArmoryUi {
     selected_codex: Option<String>,
     discoveries: BTreeSet<String>,
     selected_talent: usize,
+    talent_hover: Vec<Tween>,
     resume_on_close: bool,
     icons: BTreeMap<String, egui::TextureHandle>,
     gear_icons: BTreeMap<GearId, String>,
@@ -40,6 +42,10 @@ impl ArmoryUi {
             selected_codex: None,
             discoveries: BTreeSet::new(),
             selected_talent: 0,
+            talent_hover: vec![
+                Tween::new(0., 0., 0., 0., Easing::EaseOutCubic);
+                MAGE_TALENTS.len()
+            ],
             icons: BTreeMap::new(),
             gear_icons: BTreeMap::new(),
             preview: None,
@@ -147,6 +153,15 @@ impl ArmoryUi {
     pub fn open_run_talents(&mut self) {
         self.open_tab(4);
         self.resume_on_close = true;
+    }
+    pub fn talent_preview_index(&self) -> Option<usize> {
+        (self.open && self.tab == 4).then_some(self.selected_talent)
+    }
+    /// Uses the same logical canvas as the displayed tree, including letterboxing.
+    pub fn talent_node_bounds(screen: Rect, index: usize) -> Option<Rect> {
+        let s = (screen.width() / 1600.).min(screen.height() / 900.);
+        let origin = screen.center() - Vec2::new(800., 450.) * s;
+        talent_node_rect(origin, s, index)
     }
     pub fn draw(&mut self, root: &mut egui::Ui, state: &Snapshot) -> crate::ui::Intent {
         let mut intent = crate::ui::Intent::default();
@@ -1314,6 +1329,46 @@ impl ArmoryUi {
         let p = ui.painter().clone();
         let profile = TalentProfile::from_snapshot(state.talents.profile.clone())
             .expect("validated core talents");
+        let now = ui.input(|input| input.time);
+        let mut hover_amounts = vec![0.; MAGE_TALENTS.len()];
+        // Resolve preview before painting any node, so its highlight and the
+        // details pane both follow the pointer in this frame. Leaving the tree
+        // keeps the last preview available for the Learn / Forget buttons.
+        for node in &MAGE_TALENTS {
+            let response = ui.interact(
+                talent_node_rect(o, s, node.index).expect("known talent node"),
+                egui::Id::new(("talent", node.index)),
+                Sense::click(),
+            );
+            if response.hovered() || response.clicked() || response.secondary_clicked() {
+                self.selected_talent = node.index;
+            }
+            let hover = &mut self.talent_hover[node.index];
+            let target = if response.hovered() { 1. } else { 0. };
+            if hover.to != target {
+                // Screenshot-matched Myth timings; these are presentation
+                // tuning values, not recovered original-client constants.
+                hover.retarget(
+                    target,
+                    now,
+                    if response.hovered() { 0.16 } else { 0.20 },
+                    Easing::EaseOutCubic,
+                );
+            }
+            hover_amounts[node.index] = hover.sample(now);
+            if !hover.finished(now) {
+                ui.ctx().request_repaint();
+            }
+            // Hover only changes presentation. Mutations remain explicit
+            // click intents, committed by Simulation after the final UI pass.
+            if state.phase == survivors_core::Phase::Menu {
+                if response.clicked() && profile.can_learn(node.index).is_ok() {
+                    intent.command = Some(Command::LearnTalent { index: node.index });
+                } else if response.secondary_clicked() && profile.can_unlearn(node.index).is_ok() {
+                    intent.command = Some(Command::UnlearnTalent { index: node.index });
+                }
+            }
+        }
         for (tree, name) in ["奥术", "火焰", "冰霜"].iter().enumerate() {
             let x = 40. + tree as f32 * 402.;
             panel(&p, box_at(o, s, x, 110., 383., 770.), s);
@@ -1380,13 +1435,25 @@ impl ArmoryUi {
             for node in MAGE_TALENTS.iter().filter(|n| n.tree == tree) {
                 let rank = profile.ranks()[node.index];
                 let can = profile.can_learn(node.index).is_ok();
-                let r = Rect::from_center_size(position(node.index), Vec2::splat(43. * s));
-                if self.selected_talent == node.index {
-                    p.rect_filled(
-                        r.expand(5. * s),
-                        5. * s,
-                        Color32::from_rgba_unmultiplied(226, 181, 59, 90),
-                    );
+                let amount = hover_amounts[node.index];
+                // The icon, frame and rank badge move as one visual group.
+                // Hit geometry and font sizes never follow the animation.
+                let r = talent_node_rect(o, s, node.index)
+                    .expect("known talent node")
+                    .translate(Vec2::new(0., -3. * s * amount));
+                if amount > 0. {
+                    for layer in (1..=8).rev() {
+                        p.rect_filled(
+                            r.expand(layer as f32 * 1.6 * s),
+                            (3. + layer as f32 * 1.1) * s,
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                204,
+                                87,
+                                ((13. - layer as f32) * amount).round() as u8,
+                            ),
+                        );
+                    }
                 }
                 self.icon(
                     &p,
@@ -1413,33 +1480,14 @@ impl ArmoryUi {
                     ),
                     egui::StrokeKind::Outside,
                 );
-                let response =
-                    ui.interact(r, egui::Id::new(("talent", node.index)), Sense::click());
-                if response.clicked() || response.secondary_clicked() {
-                    self.selected_talent = node.index;
-                    // Only emit intent here. The final layout pass commits it
-                    // through Simulation, which rechecks rank/dependency rules.
-                    if state.phase == survivors_core::Phase::Menu {
-                        if response.clicked() && can {
-                            intent.command = Some(Command::LearnTalent { index: node.index });
-                        } else if response.secondary_clicked()
-                            && profile.can_unlearn(node.index).is_ok()
-                        {
-                            intent.command = Some(Command::UnlearnTalent { index: node.index });
-                        }
-                    }
+                if amount > 0. {
+                    p.rect_stroke(
+                        r.expand(s),
+                        3. * s,
+                        Stroke::new(s, GOLD.gamma_multiply(amount)),
+                        egui::StrokeKind::Outside,
+                    );
                 }
-                response.on_hover_text(if state.phase == survivors_core::Phase::Menu {
-                    format!(
-                        "{}  {rank}/{}\n左键：学习一等级\n右键：遗忘一等级",
-                        node.name_zh, node.max_rank
-                    )
-                } else {
-                    format!(
-                        "{}  {rank}/{}\n冒险中的天赋只读",
-                        node.name_zh, node.max_rank
-                    )
-                });
                 let text_rect = Rect::from_center_size(r.right_bottom(), Vec2::new(35., 16.) * s);
                 p.rect_filled(text_rect, 2. * s, Color32::BLACK);
                 label(
@@ -1665,24 +1713,14 @@ impl ArmoryUi {
         {
             intent.command = Some(Command::UnlearnTalent { index: node.index });
         }
-        if state.phase == survivors_core::Phase::Menu {
-            label(
+        if state.phase == survivors_core::Phase::Menu && rank > 0 && !can_unlearn {
+            paragraph(
                 &p,
-                o + Vec2::new(1263., 793.) * s,
-                "左键学习 · 右键遗忘",
+                box_at(o, s, 1263., 793., 280., 46.),
+                "其它已学天赋依赖此点，无法遗忘。请先遗忘依赖它的天赋。",
                 14. * s,
-                DIM,
-                Align2::LEFT_CENTER,
+                Color32::from_rgb(245, 91, 47),
             );
-            if rank > 0 && !can_unlearn {
-                paragraph(
-                    &p,
-                    box_at(o, s, 1263., 817., 280., 46.),
-                    "其它已学天赋依赖此点，无法遗忘。请先遗忘依赖它的天赋。",
-                    14. * s,
-                    Color32::from_rgb(245, 91, 47),
-                );
-            }
         }
     }
     fn gear_icon(&self, p: &egui::Painter, id: GearId, r: Rect) {
@@ -1878,6 +1916,15 @@ fn gear_description(id: GearId) -> String {
         .collect::<Vec<_>>()
         .join("  ")
 }
+fn talent_node_rect(o: Pos2, s: f32, index: usize) -> Option<Rect> {
+    let node = MAGE_TALENTS.get(index)?;
+    let center = o + Vec2::new(
+        97. + node.tree as f32 * 402. + node.column as f32 * 88.,
+        198. + node.row as f32 * 74.,
+    ) * s;
+    Some(Rect::from_center_size(center, Vec2::splat(43. * s)))
+}
+
 fn box_at(o: Pos2, s: f32, x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(o + Vec2::new(x, y) * s, Vec2::new(w, h) * s)
 }
@@ -1987,11 +2034,29 @@ mod tests {
         sim: &survivors_core::Simulation,
         events: Vec<egui::Event>,
     ) -> Option<Command> {
+        frame_output(ctx, ui_state, sim, events).0
+    }
+    fn frame_output(
+        ctx: &egui::Context,
+        ui_state: &mut ArmoryUi,
+        sim: &survivors_core::Simulation,
+        events: Vec<egui::Event>,
+    ) -> (Option<Command>, egui::FullOutput) {
+        frame_output_at(ctx, ui_state, sim, events, None)
+    }
+    fn frame_output_at(
+        ctx: &egui::Context,
+        ui_state: &mut ArmoryUi,
+        sim: &survivors_core::Simulation,
+        events: Vec<egui::Event>,
+        time: Option<f64>,
+    ) -> (Option<Command>, egui::FullOutput) {
         let mut command = None;
-        let _ = ctx.run_ui(
+        let output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.))),
                 events,
+                time,
                 ..Default::default()
             },
             |ui| {
@@ -2001,7 +2066,7 @@ mod tests {
                 }
             },
         );
-        command
+        (command, output)
     }
     fn click(
         ctx: &egui::Context,
@@ -2052,6 +2117,130 @@ mod tests {
             40. + n.tree as f32 * 402. + 57. + n.column as f32 * 88.,
             198. + n.row as f32 * 74.,
         )
+    }
+    #[test]
+    fn talent_hover_immediately_previews_details_without_commands_or_delay() {
+        let ctx = egui::Context::default();
+        let mut ui = ArmoryUi::empty();
+        ui.open_tab(4);
+        let mut sim = survivors_core::Simulation::new(7);
+        sim.restore_talents(survivors_core::TalentProfileSnapshot {
+            total_xp: 175,
+            ..Default::default()
+        })
+        .unwrap();
+        let before = sim.snapshot().talents;
+        // Finish the egui Area's initial size/visibility pass. This is layout
+        // warmup, not a hover timer; each subsequent move previews immediately.
+        frame(&ctx, &mut ui, &sim, vec![]);
+        frame(&ctx, &mut ui, &sim, vec![]);
+        // One PointerMoved frame, with no button event or tooltip-delay wait.
+        // Include a locked node: its explanation must still be previewable.
+        for index in [13, 2, 26] {
+            let (command, output) = frame_output(
+                &ctx,
+                &mut ui,
+                &sim,
+                vec![egui::Event::PointerMoved(talent_position(index))],
+            );
+            assert!(command.is_none());
+            assert_eq!(ui.talent_preview_index(), Some(index));
+            let details: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.pos.x >= 1260. => {
+                        Some(text.galley.job.text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(details.contains(&MAGE_TALENTS[index].name_zh));
+            assert!(details.contains(&MAGE_TALENTS[index].description(1).as_str()));
+            assert!(!details.iter().any(|text| text.contains("左键学习")));
+            assert_eq!(sim.snapshot().talents, before);
+        }
+        assert!(frame(
+            &ctx,
+            &mut ui,
+            &sim,
+            vec![egui::Event::PointerMoved(Pos2::new(1500., 850.))]
+        )
+        .is_none());
+        assert_eq!(ui.talent_preview_index(), Some(26));
+        assert!(frame(&ctx, &mut ui, &sim, vec![egui::Event::PointerGone]).is_none());
+        assert_eq!(ui.talent_preview_index(), Some(26));
+        assert_eq!(sim.snapshot().talents, before);
+    }
+    #[test]
+    fn talent_hover_on_open_does_not_require_a_second_pointer_move() {
+        let ctx = egui::Context::default();
+        let mut ui = ArmoryUi::empty();
+        ui.open_tab(4);
+        let sim = survivors_core::Simulation::new(7);
+        assert!(frame(
+            &ctx,
+            &mut ui,
+            &sim,
+            vec![egui::Event::PointerMoved(talent_position(26))]
+        )
+        .is_none());
+        // The new Area resolves its first layout, then the parked pointer is
+        // recognized automatically, with no new movement or click required.
+        assert!(frame(&ctx, &mut ui, &sim, vec![]).is_none());
+        assert!(frame(&ctx, &mut ui, &sim, vec![]).is_none());
+        assert_eq!(ui.talent_preview_index(), Some(26));
+    }
+    #[test]
+    fn talent_hover_eases_and_fades_for_locked_and_max_rank_nodes() {
+        let ctx = egui::Context::default();
+        let mut ui = ArmoryUi::empty();
+        ui.open_tab(4);
+        let mut sim = survivors_core::Simulation::new(7);
+        sim.restore_talents(survivors_core::TalentProfileSnapshot {
+            total_xp: 10_000,
+            ..Default::default()
+        })
+        .unwrap();
+        for _ in 0..MAGE_TALENTS[13].max_rank {
+            sim.command(Command::LearnTalent { index: 13 }).unwrap();
+        }
+        let before = sim.snapshot().talents;
+        frame_output_at(&ctx, &mut ui, &sim, vec![], Some(0.));
+        frame_output_at(&ctx, &mut ui, &sim, vec![], Some(0.01));
+        for (i, index) in [2, 13].into_iter().enumerate() {
+            let start = 1. + i as f64;
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.));
+            let bounds = ArmoryUi::talent_node_bounds(screen, index).unwrap();
+            assert!(frame_output_at(
+                &ctx,
+                &mut ui,
+                &sim,
+                vec![egui::Event::PointerMoved(bounds.center())],
+                Some(start)
+            )
+            .0
+            .is_none());
+            assert_eq!(ui.talent_hover[index].sample(start), 0.);
+            assert!(ui.talent_hover[index].sample(start + 0.08) > 0.5);
+            frame_output_at(&ctx, &mut ui, &sim, vec![], Some(start + 0.2));
+            assert_eq!(ui.talent_hover[index].sample(start + 0.2), 1.);
+            assert_eq!(ArmoryUi::talent_node_bounds(screen, index), Some(bounds));
+            frame_output_at(
+                &ctx,
+                &mut ui,
+                &sim,
+                vec![egui::Event::PointerMoved(Pos2::new(1500., 850.))],
+                Some(start + 0.21),
+            );
+            assert_eq!(ui.talent_hover[index].to, 0.);
+            assert!(ui.talent_hover[index].sample(start + 0.31) > 0.);
+            assert!(ui.talent_hover[index].sample(start + 0.31) < 0.5);
+            frame_output_at(&ctx, &mut ui, &sim, vec![], Some(start + 0.5));
+            assert_eq!(ui.talent_hover[index].sample(start + 0.5), 0.);
+            assert_eq!(ui.talent_preview_index(), Some(index));
+            assert_eq!(sim.snapshot().talents, before);
+        }
     }
     #[test]
     fn talent_icons_learn_on_left_and_forget_on_right_through_core() {

@@ -21,6 +21,13 @@ use std::{
 const MUSIC_FADE: Duration = Duration::from_secs(4);
 const WORLD_FADE: Duration = Duration::from_millis(250);
 const MAX_ENCODED: usize = 16 * 1024 * 1024;
+// GlueParent.lua / AccountLogin.lua / CharacterSelect.lua in the original MPQs.
+const GLUE_THEME: &str = r"Sound\Music\GlueScreenMusic\wow_main_theme.mp3";
+// Pinned benilla sound/glue.rs: the theme uses MusicVolume * 0.8 and the world
+// load-drained transition fades it over 3 seconds. Myth's first world snapshot
+// is the equivalent handoff: its current scene has already finished loading.
+const GLUE_VOLUME: f32 = 0.8;
+const GLUE_FADE: Duration = Duration::from_secs(3);
 
 fn phase(minute: u16) -> usize {
     usize::from(!(330..1260).contains(&(minute % 1440)))
@@ -72,6 +79,7 @@ impl Schedule {
 enum Slot {
     Zone,
     Lua,
+    Glue,
 }
 struct Opening {
     serial: u64,
@@ -143,6 +151,9 @@ pub(super) struct MusicController {
     lua: Option<VoiceId>,
     lua_path: Option<String>,
     lua_waiting: Option<String>,
+    glue: Option<VoiceId>,
+    glue_requested: bool,
+    glue_retry_at: f64,
     automatic_enabled: bool,
     opening: Vec<Opening>,
     serial: u64,
@@ -177,6 +188,9 @@ impl MusicController {
             lua: None,
             lua_path: None,
             lua_waiting: None,
+            glue: None,
+            glue_requested: false,
+            glue_retry_at: 0.,
             automatic_enabled: true,
             opening: vec![],
             serial: 0,
@@ -208,9 +222,22 @@ impl MusicController {
         if self.run.is_some_and(|old| old != run) || (self.in_world && !in_world) {
             self.leave_world(engine);
         }
+        if !self.in_world && in_world {
+            self.leave_glue(engine);
+        }
         self.run = Some(run);
         self.in_world = in_world;
         self.minute = minute;
+        // This cold-entry check is intentional: WowAudio starts in Phase::Menu,
+        // so relying on a phase-change event would silence the first screen.
+        if !in_world
+            && self.automatic_enabled
+            && !self.glue_requested
+            && self.now >= self.glue_retry_at
+        {
+            self.glue_requested = self.request(Slot::Glue, GLUE_THEME.into(), GLUE_VOLUME, 0, None)
+                || self.failures.contains_key(GLUE_THEME);
+        }
         if in_world && self.automatic_enabled && area != self.area {
             self.area = area;
             let resolved = area.and_then(|id| self.areas.resolve(id));
@@ -284,6 +311,9 @@ impl MusicController {
             return;
         }
         self.automatic_enabled = enabled;
+        if !enabled {
+            self.leave_glue(engine);
+        }
         self.opening.retain(|p| p.slot != Slot::Zone);
         if let Some(old) = self.zone.take() {
             engine.stop_voice(old);
@@ -384,6 +414,9 @@ impl MusicController {
             if opening.slot == Slot::Zone && (!self.in_world || self.lua_live()) {
                 continue;
             }
+            if opening.slot == Slot::Glue && (self.in_world || !self.automatic_enabled) {
+                continue;
+            }
             let stream = match result.stream {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -402,10 +435,21 @@ impl MusicController {
             ) {
                 Ok(voice) => voice,
                 // Capacity is transient; do not permanently blacklist this path.
-                Err(_) => continue,
+                Err(_) => {
+                    if opening.slot == Slot::Glue {
+                        // A short-lived voice/stream budget limit must not
+                        // silence this menu forever. Bound archive retries
+                        // while old world-entry streams finish their fades.
+                        self.glue_requested = false;
+                        self.glue_retry_at = self.now + 0.25;
+                    }
+                    continue;
+                }
             };
             *self.played.entry(opening.path.clone()).or_default() += 1;
-            if opening.slot == Slot::Lua {
+            if opening.slot == Slot::Glue {
+                self.glue = Some(voice);
+            } else if opening.slot == Slot::Lua {
                 if let Some(old) = self.zone.take() {
                     engine.stop_voice_fade(old, MUSIC_FADE);
                 }
@@ -435,12 +479,21 @@ impl MusicController {
         }
         self.lua_path = None;
         self.lua_waiting = None;
-        self.opening.clear();
+        self.opening.retain(|p| p.slot == Slot::Glue);
         self.schedule = Schedule::default();
         self.area = None;
         self.current_path.clear();
         self.current_kit = 0;
         // Intro throttle is process-global in the source and survives a restart.
+    }
+
+    fn leave_glue(&mut self, engine: &mut AudioEngine) {
+        if let Some(voice) = self.glue.take() {
+            engine.stop_voice_fade(voice, GLUE_FADE);
+        }
+        self.opening.retain(|p| p.slot != Slot::Glue);
+        self.glue_requested = false;
+        self.glue_retry_at = 0.;
     }
 
     pub(super) fn evidence(&self) -> Value {
@@ -455,6 +508,9 @@ impl MusicController {
             "zone_path": self.current_path, "zone_kit": self.current_kit, "lua_path": self.lua_path,
             "opening": self.opening.len(), "stale_opens_discarded": self.stale_opens,
             "automatic_enabled": self.automatic_enabled, "lua_waiting": self.lua_waiting,
+            "glue_theme": GLUE_THEME, "glue_requested": self.glue_requested,
+            "glue_retry_at": self.glue_retry_at,
+            "glue_volume": GLUE_VOLUME, "glue_fade_out_ms": GLUE_FADE.as_millis(),
             "played": self.played, "failures": self.failures,
             "streaming": true, "fade_out_ms": 4000, "fade_in_ms": 0,
         })
@@ -556,5 +612,262 @@ mod tests {
         engine.stop_all();
         engine.render_offline_frames(4800).unwrap();
         assert_eq!(engine.stats().active_streams, 0);
+    }
+
+    /// Real archive/decode acceptance including the host's run-ID cleanup. No
+    /// audio device, profile writes, gameplay mutation by audio, or UI injection.
+    #[test]
+    #[ignore = "requires original local MPQ assets; set MYTH_WOW_DATA"]
+    fn installed_login_theme_and_enter_world_follow_real_menu_lifecycle() {
+        use super::super::WowAudio;
+        use survivors_core::{Command, Simulation};
+
+        fn sync(audio: &mut WowAudio, sim: &Simulation) {
+            let hash = sim.state_hash();
+            audio.sync(&sim.snapshot(), &[], 0.01, [0.; 3], [0., 0., 0., 1.]);
+            assert_eq!(sim.state_hash(), hash, "audio must not mutate the core");
+        }
+        fn render(engine: &mut AudioEngine, frames: usize) -> Vec<[f32; 2]> {
+            let mut pcm = Vec::with_capacity(frames);
+            while pcm.len() < frames {
+                // Let Kira's streaming decoder keep up with the offline sink.
+                std::thread::sleep(Duration::from_millis(2));
+                pcm.extend(
+                    engine
+                        .render_offline_frames((frames - pcm.len()).min(256))
+                        .unwrap(),
+                );
+            }
+            pcm
+        }
+        fn wait_theme(audio: &mut WowAudio, sim: &Simulation) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while audio.music.glue.is_none() && std::time::Instant::now() < deadline {
+                sync(audio, sim);
+                render(&mut audio.engine, 256);
+            }
+            assert!(audio.music.glue.is_some(), "{}", audio.music.evidence());
+        }
+
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = serde_json::from_slice(
+            &std::fs::read(root.join("cache/original-client/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let output = root.join("artifacts/login-audio");
+        std::fs::create_dir_all(&output).unwrap();
+        let mut audio = WowAudio::new(Path::new(&data), &manifest, false).unwrap();
+        let glue_lua = String::from_utf8(
+            audio
+                .chain
+                .read(r"Interface\GlueXML\GlueParent.lua")
+                .unwrap(),
+        )
+        .unwrap();
+        let select_lua = String::from_utf8(
+            audio
+                .chain
+                .read(r"Interface\GlueXML\CharacterSelect.lua")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(glue_lua.contains(&GLUE_THEME.replace('\\', "\\\\")));
+        assert!(select_lua.contains("PlaySound(\"gsCharacterSelectionEnterWorld\")"));
+        let cue = audio
+            .kits
+            .interface_sound("gsCharacterSelectionEnterWorld")
+            .unwrap();
+        let cue_id = cue.id;
+        let cue_path = cue.files[0].0.clone();
+        let cue_volume = cue.volume;
+        assert_eq!(cue_id, 809);
+        assert_eq!(cue_volume, 0.4);
+
+        // Capture the actual original enter-world clip separately from music.
+        let mut cue_engine = AudioEngine::silent(myth_audio::AudioConfig {
+            master_volume: 1.,
+            ..Default::default()
+        });
+        let clip = cue_engine
+            .load_clip(&audio.chain.read(&cue_path).unwrap())
+            .unwrap();
+        cue_engine
+            .play(
+                clip,
+                Playback {
+                    bus: Bus::Ui,
+                    volume: cue_volume,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cue_pcm = render(&mut cue_engine, 48_000);
+        let cue_peak = super::super::peak(&cue_pcm);
+        assert!(cue_peak > 0.001);
+        super::super::write_wav(&output.join("enter-world.wav"), &cue_pcm).unwrap();
+
+        let mut settings = crate::settings::AudioSettings {
+            master: 1.,
+            music: 1.,
+            ui: 0.,
+            sfx: 0.,
+            ambience: 0.,
+        };
+        audio.apply_settings(&settings);
+        let mut sim = Simulation::new(6026);
+        assert_eq!(sim.snapshot().phase, survivors_core::Phase::Menu);
+        assert_eq!(audio.phase, survivors_core::Phase::Menu);
+        wait_theme(&mut audio, &sim);
+        let voice = audio.music.glue.unwrap();
+        audio.engine.pause_world(true);
+        let theme_pcm = render(&mut audio.engine, 144_000);
+        let theme_peak = super::super::peak(&theme_pcm);
+        assert!(theme_peak > 0.001, "login stream opened without music PCM");
+        super::super::write_wav(&output.join("login-theme.wav"), &theme_pcm).unwrap();
+        for _ in 0..40 {
+            sync(&mut audio, &sim);
+        }
+        assert_eq!(
+            audio.music.glue,
+            Some(voice),
+            "same menu must not restart theme"
+        );
+        assert_eq!(audio.music.played[GLUE_THEME], 1);
+
+        settings.music = 0.;
+        audio.apply_settings(&settings);
+        render(&mut audio.engine, 4800);
+        let muted = render(&mut audio.engine, 4800);
+        assert!(super::super::peak(&muted) < 0.00001);
+        settings.music = 1.;
+        audio.apply_settings(&settings);
+        render(&mut audio.engine, 4800);
+        assert_eq!(
+            audio.music.glue,
+            Some(voice),
+            "volume changes must not restart music"
+        );
+        assert_eq!(audio.music.played[GLUE_THEME], 1);
+
+        let menu_run = sim.snapshot().run_id;
+        sim.command(Command::Start).unwrap();
+        assert_ne!(sim.snapshot().run_id, menu_run);
+        let before_cue = audio.plays.get(&cue_id.to_string()).copied().unwrap_or(0);
+        sync(&mut audio, &sim);
+        assert!(audio.music.glue.is_none());
+        assert_eq!(audio.plays[&cue_id.to_string()] - before_cue, 1);
+        sync(&mut audio, &sim);
+        assert_eq!(audio.plays[&cue_id.to_string()] - before_cue, 1);
+        // Isolate the already-armed glue fade from a possible area music open.
+        // This does not stop the fading glue voice (its handle was released).
+        audio.music.set_automatic_enabled(&mut audio.engine, false);
+        let fade_pcm = render(&mut audio.engine, 4800);
+        assert_eq!(
+            audio.engine.stats().active_streams,
+            1,
+            "run reset must preserve the 3-second glue fade"
+        );
+        assert!(
+            super::super::peak(&fade_pcm) > 0.001,
+            "theme was hard-cut on Start"
+        );
+        render(&mut audio.engine, 148_800);
+        assert_eq!(audio.engine.stats().active_streams, 0);
+
+        audio.music.set_automatic_enabled(&mut audio.engine, true);
+        sim.command(Command::ReturnToMenu).unwrap();
+        wait_theme(&mut audio, &sim);
+        assert_eq!(audio.music.played[GLUE_THEME], 2);
+        sim.command(Command::Start).unwrap();
+        sync(&mut audio, &sim);
+        // Control worker delivery so this is a deterministic late-open test,
+        // independent of MPQ cache/disk speed and worker scheduling.
+        let (request_send, request_receive) = mpsc::sync_channel(1);
+        let (result_send, result_receive) = mpsc::sync_channel(1);
+        audio.music.worker = OpenWorker {
+            send: request_send,
+            receive: result_receive,
+        };
+        sim.command(Command::ReturnToMenu).unwrap();
+        sync(&mut audio, &sim); // queued archive request
+        let delayed = request_receive.try_recv().unwrap();
+        sim.command(Command::Start).unwrap();
+        sync(&mut audio, &sim); // invalidate before the result can land
+        result_send
+            .send(OpenResult {
+                serial: delayed.serial,
+                stream: Ok(PreparedStream::from_bytes(Arc::from(
+                    audio.chain.read(GLUE_THEME).unwrap(),
+                ))
+                .unwrap()),
+            })
+            .unwrap();
+        for _ in 0..50 {
+            render(&mut audio.engine, 256);
+            sync(&mut audio, &sim);
+        }
+        assert!(audio.music.glue.is_none());
+        assert!(!audio.music.glue_requested);
+        assert_eq!(
+            audio.music.played[GLUE_THEME], 2,
+            "stale menu open landed in world"
+        );
+        audio.engine.stop_all();
+        render(&mut audio.engine, 4800);
+        assert_eq!(audio.engine.stats().active_streams, 0);
+        // A transient capacity failure must recover in the SAME menu, without
+        // requiring the user to start a run or change audio settings.
+        let mut retry_music = MusicController::new(Path::new(&data)).unwrap();
+        let mut limited = AudioEngine::silent(myth_audio::AudioConfig {
+            max_voices: 1,
+            ..Default::default()
+        });
+        let blocker_clip = limited.load_pcm(&[[0.01; 2]; 4800], 48_000).unwrap();
+        let blocker = limited
+            .play(
+                blocker_clip,
+                Playback {
+                    bus: Bus::Ui,
+                    looped: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while retry_music.glue_retry_at == 0. && std::time::Instant::now() < deadline {
+            retry_music.update(&mut limited, 0, None, 720, false, 0.01);
+            render(&mut limited, 256);
+        }
+        assert!(retry_music.glue_retry_at > retry_music.now);
+        assert!(retry_music.glue.is_none());
+        assert!(!retry_music.glue_requested);
+        limited.stop_voice(blocker);
+        render(&mut limited, 4800);
+        while retry_music.glue.is_none() && std::time::Instant::now() < deadline {
+            retry_music.update(&mut limited, 0, None, 720, false, 0.01);
+            render(&mut limited, 256);
+        }
+        assert!(
+            retry_music.glue.is_some(),
+            "same-menu retry did not recover"
+        );
+        assert_eq!(retry_music.played[GLUE_THEME], 1);
+        limited.stop_all();
+        render(&mut limited, 4800);
+        assert_eq!(limited.stats().active_streams, 0);
+        let report = json!({"passed":true,"source":"original MPQ GlueXML + pinned benilla sound/glue.rs",
+            "theme_peak":theme_peak,"enter_world_peak":cue_peak,"enter_world_kit":cue_id,
+            "enter_world_file":cue_path,"enter_world_volume":cue_volume,
+            "initial_menu":true,"same_menu_does_not_restart":true,"music_mute_and_resume":true,
+            "world_pause_keeps_music":true,"real_start_run_id_handoff":true,"world_entry_cue_once":true,
+            "return_to_menu_restarts":true,"stale_menu_request_discarded":true,
+            "temporary_stream_capacity_retries_same_menu":true,
+            "stop_releases_streams":true,"music":audio.music.evidence(),"human_listening_verified":false});
+        std::fs::write(
+            output.join("login-audio.json"),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
     }
 }
