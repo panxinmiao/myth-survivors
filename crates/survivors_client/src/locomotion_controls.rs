@@ -1,12 +1,13 @@
 //! Pinned benilla player/input.rs semantics, decoded before the fixed-step core.
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
-use std::collections::BTreeSet;
+use crate::settings::{Action, Bindings};
+use std::collections::BTreeMap;
 use survivors_core::MovementInput;
 use winit::{event::ElementState, keyboard::KeyCode};
 
 #[derive(Default)]
 pub struct LocomotionControls {
-    held: BTreeSet<KeyCode>,
+    held: BTreeMap<KeyCode, Action>,
     jump: bool,
     walking: bool,
     run_id: Option<u64>,
@@ -26,35 +27,49 @@ impl LocomotionControls {
     }
     /// UI gates presses, but releases always reach this table. Edges are kept
     /// only until the next application update, never through a modal/focus loss.
+    #[cfg(test)]
     pub fn key(&mut self, code: KeyCode, state: ElementState, repeat: bool, allowed: bool) -> bool {
+        self.key_bound(code, state, repeat, allowed, &Bindings::default())
+    }
+    pub fn key_bound(
+        &mut self,
+        code: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        allowed: bool,
+        bindings: &Bindings,
+    ) -> bool {
+        // Physical identity is retained so releasing one alias cannot release
+        // another held key, and a release still clears an old binding.
+        if state == ElementState::Released && self.held.remove(&code).is_some() {
+            return true;
+        }
+        let Some(action) = bindings.action(code) else {
+            return false;
+        };
         if !matches!(
-            code,
-            KeyCode::KeyW
-                | KeyCode::KeyS
-                | KeyCode::KeyA
-                | KeyCode::KeyD
-                | KeyCode::KeyQ
-                | KeyCode::KeyE
-                | KeyCode::ArrowUp
-                | KeyCode::ArrowDown
-                | KeyCode::ArrowLeft
-                | KeyCode::ArrowRight
-                | KeyCode::Space
-                | KeyCode::NumpadDivide
+            action,
+            Action::MoveForward
+                | Action::MoveBackward
+                | Action::TurnLeft
+                | Action::TurnRight
+                | Action::StrafeLeft
+                | Action::StrafeRight
+                | Action::Jump
+                | Action::ToggleWalk
         ) {
             return false;
         }
         if state == ElementState::Released {
-            self.held.remove(&code);
             return true;
         }
         if !allowed || repeat {
             return true;
         }
-        if self.held.insert(code) {
-            match code {
-                KeyCode::Space => self.jump = true,
-                KeyCode::NumpadDivide => self.walking = !self.walking,
+        if self.held.insert(code, action).is_none() {
+            match action {
+                Action::Jump => self.jump = true,
+                Action::ToggleWalk => self.walking = !self.walking,
                 _ => {}
             }
         }
@@ -67,28 +82,27 @@ impl LocomotionControls {
     pub fn camera_command(&self) -> u32 {
         use crate::camera::follow_command as c;
         let mut bits = 0;
-        for (keys, bit) in [
-            ([KeyCode::KeyW, KeyCode::ArrowUp], c::FORWARD),
-            ([KeyCode::KeyS, KeyCode::ArrowDown], c::BACKWARD),
-            ([KeyCode::KeyQ, KeyCode::KeyQ], c::STRAFE_LEFT),
-            ([KeyCode::KeyE, KeyCode::KeyE], c::STRAFE_RIGHT),
-            ([KeyCode::KeyA, KeyCode::ArrowLeft], c::TURN_LEFT),
-            ([KeyCode::KeyD, KeyCode::ArrowRight], c::TURN_RIGHT),
+        for (action, bit) in [
+            (Action::MoveForward, c::FORWARD),
+            (Action::MoveBackward, c::BACKWARD),
+            (Action::StrafeLeft, c::STRAFE_LEFT),
+            (Action::StrafeRight, c::STRAFE_RIGHT),
+            (Action::TurnLeft, c::TURN_LEFT),
+            (Action::TurnRight, c::TURN_RIGHT),
         ] {
-            if keys.iter().any(|k| self.held.contains(k)) {
+            if self.held.values().any(|a| *a == action) {
                 bits |= bit;
             }
         }
         bits
     }
     pub fn movement(&self, mouse_look: bool, both_buttons: bool, camera_yaw: f32) -> MovementInput {
-        let key = |a, b| self.held.contains(&a) || self.held.contains(&b);
-        let left = key(KeyCode::KeyA, KeyCode::ArrowLeft);
-        let right = key(KeyCode::KeyD, KeyCode::ArrowRight);
-        let fwd = key(KeyCode::KeyW, KeyCode::ArrowUp);
-        let back = key(KeyCode::KeyS, KeyCode::ArrowDown);
-        let strafe = (self.held.contains(&KeyCode::KeyE) as i8
-            - self.held.contains(&KeyCode::KeyQ) as i8) as f32
+        let held = |action| self.held.values().any(|a| *a == action);
+        let left = held(Action::TurnLeft);
+        let right = held(Action::TurnRight);
+        let fwd = held(Action::MoveForward);
+        let back = held(Action::MoveBackward);
+        let strafe = (held(Action::StrafeRight) as i8 - held(Action::StrafeLeft) as i8) as f32
             + if mouse_look {
                 (right as i8 - left as i8) as f32
             } else {
@@ -150,5 +164,142 @@ mod tests {
         assert!(c.movement(false, false, 0.).walking);
         c.sync_run(2);
         assert!(!c.movement(false, false, 0.).walking);
+    }
+    #[test]
+    fn rebind_uses_only_new_physical_key_and_keeps_arrow_alias_independent() {
+        let mut bindings = Bindings::default();
+        bindings.rebind(Action::MoveForward, KeyCode::KeyF).unwrap();
+        let mut c = LocomotionControls::default();
+        assert!(!c.key_bound(KeyCode::KeyW, ElementState::Pressed, false, true, &bindings));
+        assert_eq!(c.movement(false, false, 0.).forward, 0.);
+        for key in [KeyCode::KeyF, KeyCode::ArrowUp] {
+            assert!(c.key_bound(key, ElementState::Pressed, false, true, &bindings));
+        }
+        assert_eq!(c.movement(false, false, 0.).forward, 1.);
+        c.key_bound(
+            KeyCode::KeyF,
+            ElementState::Released,
+            false,
+            true,
+            &bindings,
+        );
+        assert_eq!(
+            c.movement(false, false, 0.).forward,
+            1.,
+            "releasing one alias must not cancel another held key"
+        );
+        c.key_bound(
+            KeyCode::ArrowUp,
+            ElementState::Released,
+            false,
+            true,
+            &bindings,
+        );
+        assert_eq!(c.movement(false, false, 0.).forward, 0.);
+        assert_eq!(c.camera_command(), 0);
+    }
+    #[test]
+    fn blocked_modal_still_releases_old_binding_without_accepting_new_presses() {
+        let mut bindings = Bindings::default();
+        bindings.rebind(Action::MoveForward, KeyCode::KeyF).unwrap();
+        let mut c = LocomotionControls::default();
+        c.key_bound(KeyCode::KeyF, ElementState::Pressed, false, true, &bindings);
+        c.key_bound(
+            KeyCode::ArrowUp,
+            ElementState::Pressed,
+            false,
+            true,
+            &bindings,
+        );
+        bindings.rebind(Action::MoveForward, KeyCode::KeyG).unwrap();
+        assert!(c.key_bound(
+            KeyCode::KeyF,
+            ElementState::Released,
+            false,
+            false,
+            &bindings
+        ));
+        assert_eq!(c.movement(false, false, 0.).forward, 1.);
+        assert!(c.key_bound(
+            KeyCode::ArrowUp,
+            ElementState::Released,
+            false,
+            false,
+            &bindings
+        ));
+        assert_eq!(c.movement(false, false, 0.).forward, 0.);
+        assert!(c.key_bound(
+            KeyCode::KeyG,
+            ElementState::Pressed,
+            false,
+            false,
+            &bindings
+        ));
+        assert_eq!(c.camera_command(), 0);
+        c.key_bound(
+            KeyCode::KeyG,
+            ElementState::Released,
+            false,
+            false,
+            &bindings,
+        );
+        assert_eq!(c.movement(false, false, 0.).forward, 0.);
+        c.key_bound(KeyCode::KeyG, ElementState::Pressed, false, true, &bindings);
+        assert_eq!(c.movement(false, false, 0.).forward, 1.);
+    }
+    #[test]
+    fn rebound_jump_and_walk_are_edges_and_modal_cancel_drops_pending_jump() {
+        let mut bindings = Bindings::default();
+        bindings.rebind(Action::Jump, KeyCode::KeyJ).unwrap();
+        bindings.rebind(Action::ToggleWalk, KeyCode::KeyK).unwrap();
+        let mut c = LocomotionControls::default();
+        assert!(!c.key_bound(
+            KeyCode::Space,
+            ElementState::Pressed,
+            false,
+            true,
+            &bindings
+        ));
+        assert!(!c.key_bound(
+            KeyCode::NumpadDivide,
+            ElementState::Pressed,
+            false,
+            true,
+            &bindings
+        ));
+        c.key_bound(KeyCode::KeyJ, ElementState::Pressed, false, true, &bindings);
+        assert!(c.take_jump());
+        c.key_bound(KeyCode::KeyJ, ElementState::Pressed, true, true, &bindings);
+        c.key_bound(KeyCode::KeyJ, ElementState::Pressed, false, true, &bindings);
+        assert!(
+            !c.take_jump(),
+            "repeat or duplicate press without release cannot jump again"
+        );
+        c.key_bound(
+            KeyCode::KeyJ,
+            ElementState::Released,
+            false,
+            false,
+            &bindings,
+        );
+        c.key_bound(
+            KeyCode::KeyJ,
+            ElementState::Pressed,
+            false,
+            false,
+            &bindings,
+        );
+        assert!(!c.take_jump());
+        c.key_bound(KeyCode::KeyJ, ElementState::Pressed, false, true, &bindings);
+        c.key_bound(KeyCode::KeyK, ElementState::Pressed, false, true, &bindings);
+        assert!(c.movement(false, false, 0.).walking);
+        c.key_bound(KeyCode::KeyK, ElementState::Pressed, true, true, &bindings);
+        assert!(c.movement(false, false, 0.).walking);
+        c.cancel();
+        assert!(
+            !c.take_jump(),
+            "opening a modal discards an unconsumed jump edge"
+        );
+        assert_eq!(c.camera_command(), 0);
     }
 }

@@ -144,6 +144,9 @@ pub(crate) struct WowAudio {
 }
 
 impl WowAudio {
+    pub(crate) fn apply_settings(&mut self, settings: &crate::settings::AudioSettings) {
+        crate::settings_runtime::apply_audio(&mut self.engine, settings);
+    }
     pub(crate) fn new(data: &Path, manifest: &Value, audible: bool) -> Result<Self> {
         let mut chain = bf::open_chain(data)?;
         let kits = bf::load_sound_kit_catalog(&mut chain)?;

@@ -12,10 +12,23 @@ pub struct Intent {
     /// authoritative command is submitted after its selection animation.
     pub choice_acknowledgement: Option<Command>,
     pub quit: bool,
+    pub open_settings: bool,
     /// Logical screen rectangles actually occupied by the current HUD. The
     /// native camera routes world drags around these, never around egui's
     /// full-window root Ui.
     pub pointer_regions: Vec<egui::Rect>,
+}
+
+impl Intent {
+    /// Opening a blocking client modal wins over the menu's global Enter/R
+    /// shortcuts in the same frame; otherwise a paused run could resume behind it.
+    pub fn resolve_modal_priority(&mut self) {
+        if self.open_settings {
+            self.command = None;
+            self.choice_acknowledgement = None;
+            self.quit = false;
+        }
+    }
 }
 
 pub fn configure(context: &egui::Context) {
@@ -52,4 +65,29 @@ pub fn configure(context: &egui::Context) {
         .text_styles
         .insert(egui::TextStyle::Small, FontId::proportional(13.0));
     context.set_global_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_options_suppresses_same_frame_start_resume_and_quit() {
+        for command in [Command::Start, Command::TogglePause, Command::Restart] {
+            let mut intent = Intent {
+                command: Some(command),
+                open_settings: true,
+                quit: true,
+                ..Default::default()
+            };
+            intent.resolve_modal_priority();
+            assert!(intent.open_settings && intent.command.is_none() && !intent.quit);
+        }
+        let mut normal = Intent {
+            command: Some(Command::TogglePause),
+            ..Default::default()
+        };
+        normal.resolve_modal_priority();
+        assert_eq!(normal.command, Some(Command::TogglePause));
+    }
 }

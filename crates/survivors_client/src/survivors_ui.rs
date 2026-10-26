@@ -31,9 +31,13 @@ pub struct SurvivorsUi {
     input_frame: u64,
     evidence: serde_json::Value,
     character_rect: Option<Rect>,
+    control_hint: String,
 }
 
 impl SurvivorsUi {
+    pub fn set_control_hint(&mut self, text: String) {
+        self.control_hint = text;
+    }
     pub fn set_discoveries(&mut self, ids: &[survivors_core::JewelryId]) {
         self.equipment.armory.set_discoveries(ids);
     }
@@ -94,6 +98,7 @@ impl SurvivorsUi {
             input_frame: u64::MAX,
             evidence: serde_json::Value::Null,
             character_rect: None,
+            control_hint: slice("controls.movement").into(),
         })
     }
 
@@ -430,10 +435,22 @@ impl SurvivorsUi {
         {
             intent.quit = true;
         }
+        if gold_button(
+            ui,
+            layout.quit.translate(Vec2::new(-138. * s, 0.)),
+            "选项",
+            s * 0.8,
+            true,
+            "azeroth_options",
+        )
+        .clicked()
+        {
+            intent.open_settings = true;
+        }
         text(
             &p,
             Pos2::new(c, layout.top + 853. * s),
-            slice("controls.movement"),
+            &self.control_hint,
             14. * s,
             MUTED,
         );
@@ -1196,10 +1213,10 @@ impl SurvivorsUi {
         let s = s
             .max(0.85)
             .min((screen.width() - 48.).max(1.) / 440.)
-            .min((screen.height() - 48.).max(1.) / 438.);
+            .min((screen.height() - 48.).max(1.) / 496.);
         let p = ui.painter().clone();
         let c = screen.center();
-        let panel = Rect::from_center_size(c, Vec2::new(440., 438.) * s);
+        let panel = Rect::from_center_size(c, Vec2::new(440., 496.) * s);
         menu_panel(&p, panel, s);
         badge(
             &p,
@@ -1234,7 +1251,7 @@ impl SurvivorsUi {
             15. * s,
             PAPER,
         );
-        let buttons = [215., 273., 331.].map(|y| {
+        let buttons = [215., 273., 331., 389.].map(|y| {
             Rect::from_center_size(
                 Pos2::new(c.x, panel.top() + y * s),
                 Vec2::new(316., 44.) * s,
@@ -1257,9 +1274,12 @@ impl SurvivorsUi {
         if pressed(ui.ctx(), egui::Key::R) {
             intent.command = Some(Command::Restart);
         }
+        if gold_button(ui, buttons[1], "选项", s * 0.9, true, "azeroth_options").clicked() {
+            intent.open_settings = true;
+        }
         if gold_button(
             ui,
-            buttons[1],
+            buttons[2],
             "返回角色选择（结束本局）",
             s * 0.82,
             true,
@@ -1271,7 +1291,7 @@ impl SurvivorsUi {
         }
         if gold_button(
             ui,
-            buttons[2],
+            buttons[3],
             tr("menu.quit"),
             s * 0.9,
             true,
@@ -1895,6 +1915,7 @@ mod tests {
             input_frame: u64::MAX,
             evidence: serde_json::Value::Null,
             character_rect: None,
+            control_hint: slice("controls.movement").into(),
         }
     }
     fn key_frame(

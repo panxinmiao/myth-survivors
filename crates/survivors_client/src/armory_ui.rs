@@ -153,7 +153,12 @@ impl ArmoryUi {
         let ctx = root.ctx().clone();
         let screen = ctx.content_rect();
         if !self.open {
-            egui::Area::new(egui::Id::new("armory-entry"))
+            let entry_id = egui::Id::new("armory-entry");
+            // The menu canvas is also Foreground and egui preserves its raised
+            // order after clicks. Drawing this Area last alone does not put its
+            // buttons above that full-screen hit region on the next frame.
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, entry_id));
+            egui::Area::new(entry_id)
                 .order(egui::Order::Foreground)
                 .fixed_pos(Pos2::new(screen.left() + 25., screen.bottom() - 65.))
                 .show(&ctx, |ui| {
@@ -1410,9 +1415,31 @@ impl ArmoryUi {
                 );
                 let response =
                     ui.interact(r, egui::Id::new(("talent", node.index)), Sense::click());
-                if response.clicked() {
+                if response.clicked() || response.secondary_clicked() {
                     self.selected_talent = node.index;
+                    // Only emit intent here. The final layout pass commits it
+                    // through Simulation, which rechecks rank/dependency rules.
+                    if state.phase == survivors_core::Phase::Menu {
+                        if response.clicked() && can {
+                            intent.command = Some(Command::LearnTalent { index: node.index });
+                        } else if response.secondary_clicked()
+                            && profile.can_unlearn(node.index).is_ok()
+                        {
+                            intent.command = Some(Command::UnlearnTalent { index: node.index });
+                        }
+                    }
                 }
+                response.on_hover_text(if state.phase == survivors_core::Phase::Menu {
+                    format!(
+                        "{}  {rank}/{}\n左键：学习一等级\n右键：遗忘一等级",
+                        node.name_zh, node.max_rank
+                    )
+                } else {
+                    format!(
+                        "{}  {rank}/{}\n冒险中的天赋只读",
+                        node.name_zh, node.max_rank
+                    )
+                });
                 let text_rect = Rect::from_center_size(r.right_bottom(), Vec2::new(35., 16.) * s);
                 p.rect_filled(text_rect, 2. * s, Color32::BLACK);
                 label(
@@ -1624,8 +1651,7 @@ impl ArmoryUi {
         {
             intent.command = Some(Command::LearnTalent { index: node.index });
         }
-        let mut test = profile.clone();
-        let can_unlearn = test.unlearn(node.index).is_ok();
+        let can_unlearn = profile.can_unlearn(node.index).is_ok();
         if button(
             ui,
             box_at(o, s, 1350., 735., 75., 34.),
@@ -1638,6 +1664,25 @@ impl ArmoryUi {
         .clicked()
         {
             intent.command = Some(Command::UnlearnTalent { index: node.index });
+        }
+        if state.phase == survivors_core::Phase::Menu {
+            label(
+                &p,
+                o + Vec2::new(1263., 793.) * s,
+                "左键学习 · 右键遗忘",
+                14. * s,
+                DIM,
+                Align2::LEFT_CENTER,
+            );
+            if rank > 0 && !can_unlearn {
+                paragraph(
+                    &p,
+                    box_at(o, s, 1263., 817., 280., 46.),
+                    "其它已学天赋依赖此点，无法遗忘。请先遗忘依赖它的天赋。",
+                    14. * s,
+                    Color32::from_rgb(245, 91, 47),
+                );
+            }
         }
     }
     fn gear_icon(&self, p: &egui::Painter, id: GearId, r: Rect) {
@@ -1961,6 +2006,15 @@ mod tests {
         sim: &survivors_core::Simulation,
         p: Pos2,
     ) -> Option<Command> {
+        click_button(ctx, ui, sim, p, egui::PointerButton::Primary)
+    }
+    fn click_button(
+        ctx: &egui::Context,
+        ui: &mut ArmoryUi,
+        sim: &survivors_core::Simulation,
+        p: Pos2,
+        button: egui::PointerButton,
+    ) -> Option<Command> {
         frame(ctx, ui, sim, vec![]);
         frame(ctx, ui, sim, vec![egui::Event::PointerMoved(p)]);
         frame(
@@ -1971,7 +2025,7 @@ mod tests {
                 egui::Event::PointerMoved(p),
                 egui::Event::PointerButton {
                     pos: p,
-                    button: egui::PointerButton::Primary,
+                    button,
                     pressed: true,
                     modifiers: egui::Modifiers::NONE,
                 },
@@ -1983,11 +2037,96 @@ mod tests {
             sim,
             vec![egui::Event::PointerButton {
                 pos: p,
-                button: egui::PointerButton::Primary,
+                button,
                 pressed: false,
                 modifiers: egui::Modifiers::NONE,
             }],
         )
+    }
+    fn talent_position(index: usize) -> Pos2 {
+        let n = MAGE_TALENTS[index];
+        Pos2::new(
+            40. + n.tree as f32 * 402. + 57. + n.column as f32 * 88.,
+            198. + n.row as f32 * 74.,
+        )
+    }
+    #[test]
+    fn talent_icons_learn_on_left_and_forget_on_right_through_core() {
+        let ctx = egui::Context::default();
+        let mut ui = ArmoryUi::empty();
+        ui.open_tab(4);
+        let mut sim = survivors_core::Simulation::new(7);
+        sim.restore_talents(survivors_core::TalentProfileSnapshot {
+            total_xp: 175,
+            ..Default::default()
+        })
+        .unwrap();
+        let pos = talent_position(13);
+        let cmd = click(&ctx, &mut ui, &sim, pos).unwrap();
+        assert_eq!(cmd, Command::LearnTalent { index: 13 });
+        assert_eq!(ui.selected_talent, 13);
+        assert_eq!(sim.snapshot().talents.spent_points, 0);
+        sim.command(cmd).unwrap();
+        assert_eq!(sim.snapshot().talents.spent_points, 1);
+        assert!(frame(&ctx, &mut ui, &sim, vec![]).is_none());
+        let cmd = click_button(&ctx, &mut ui, &sim, pos, egui::PointerButton::Secondary).unwrap();
+        assert_eq!(cmd, Command::UnlearnTalent { index: 13 });
+        assert_eq!(sim.snapshot().talents.spent_points, 1);
+        sim.command(cmd).unwrap();
+        assert_eq!(sim.snapshot().talents.available_points, 2);
+        assert!(click_button(&ctx, &mut ui, &sim, pos, egui::PointerButton::Secondary).is_none());
+    }
+    #[test]
+    fn talent_icon_shortcuts_block_locked_learning_and_dependency_removal() {
+        let ctx = egui::Context::default();
+        let mut ui = ArmoryUi::empty();
+        ui.open_tab(4);
+        let mut sim = survivors_core::Simulation::new(7);
+        sim.restore_talents(survivors_core::TalentProfileSnapshot {
+            total_xp: 10_000,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(click(&ctx, &mut ui, &sim, talent_position(2)).is_none());
+        for _ in 0..5 {
+            sim.command(Command::LearnTalent { index: 0 }).unwrap();
+        }
+        sim.command(Command::LearnTalent { index: 2 }).unwrap();
+        let before = sim.snapshot().talents;
+        assert!(click_button(
+            &ctx,
+            &mut ui,
+            &sim,
+            talent_position(0),
+            egui::PointerButton::Secondary
+        )
+        .is_none());
+        assert_eq!(sim.snapshot().talents, before);
+        // The same rule remains authoritative if a caller bypasses the UI.
+        assert_eq!(
+            sim.command(Command::UnlearnTalent { index: 0 }),
+            Err(survivors_core::CommandError::InvalidChoice)
+        );
+        assert_eq!(sim.snapshot().talents, before);
+        let cmd = click_button(
+            &ctx,
+            &mut ui,
+            &sim,
+            talent_position(2),
+            egui::PointerButton::Secondary,
+        )
+        .unwrap();
+        sim.command(cmd).unwrap();
+        let cmd = click_button(
+            &ctx,
+            &mut ui,
+            &sim,
+            talent_position(0),
+            egui::PointerButton::Secondary,
+        )
+        .unwrap();
+        sim.command(cmd).unwrap();
+        assert_eq!(sim.snapshot().talents.spent_points, 4);
     }
     #[test]
     fn talent_pointer_learn_switch_and_unlearn_commit_through_core() {
@@ -2051,11 +2190,21 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        sim.command(Command::LearnTalent { index: 0 }).unwrap();
         sim.command(Command::Start).unwrap();
         sim.command(Command::TogglePause).unwrap();
         ui.open_run_talents();
         let before = sim.snapshot();
         assert!(click(&ctx, &mut ui, &sim, Pos2::new(1298., 750.)).is_none());
+        assert!(click(&ctx, &mut ui, &sim, talent_position(0)).is_none());
+        assert!(click_button(
+            &ctx,
+            &mut ui,
+            &sim,
+            talent_position(0),
+            egui::PointerButton::Secondary
+        )
+        .is_none());
         let command = frame(
             &ctx,
             &mut ui,

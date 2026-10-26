@@ -13,6 +13,8 @@ mod equipment_ui;
 mod locomotion_controls;
 mod locomotion_verify;
 mod motion_verify;
+mod settings;
+mod settings_runtime;
 mod survivors_ui;
 mod ui;
 mod unit_portrait;
@@ -21,6 +23,7 @@ mod wow_actor_pose;
 mod wow_assets;
 mod wow_attachments;
 mod wow_audio;
+mod wow_cursor;
 mod wow_effect_pass;
 mod wow_ui;
 mod wow_world;
@@ -166,6 +169,10 @@ struct Game {
     survivors_ui: survivors_ui::SurvivorsUi,
     benilla: benilla_view::BenillaView,
     audio: Option<wow_audio::WowAudio>,
+    wow_cursor: wow_cursor::WowCursor,
+    client_settings: settings::ClientSettings,
+    settings_ui: settings::SettingsUi,
+    settings_store: Option<settings::SettingsStore>,
     character_preview: character_preview::CharacterPreview,
     target_portrait: unit_portrait::UnitPortrait,
     appearance: appearance_runtime::AppearanceRuntime,
@@ -415,7 +422,7 @@ impl AppHandler for Game {
         if let Some(directory) = &options.smoke {
             std::fs::create_dir_all(directory).expect("smoke directory");
         }
-        let audio = match wow_audio::WowAudio::new(
+        let mut audio = match wow_audio::WowAudio::new(
             &options.data,
             &options.package.as_ref().unwrap().manifest,
             options.audio_enabled,
@@ -429,6 +436,30 @@ impl AppHandler for Game {
                 None
             }
         };
+        let directory = options
+            .profile_directory
+            .clone()
+            .or_else(|| options.smoke.as_ref().map(|p| p.join("settings")))
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/profile")
+            });
+        let mut settings_store = Some(settings::SettingsStore::new(&directory));
+        let client_settings = match settings_store.as_ref().unwrap().load() {
+            Ok(settings) => settings,
+            Err(error) => {
+                profile_warning = Some(format!(
+                    "选项读取失败：{error}。本次使用默认选项，保留原设置文件。"
+                ));
+                settings_store = None;
+                settings::ClientSettings::default()
+            }
+        };
+        settings_runtime::apply_video(engine, window, &client_settings.video);
+        survivors_ui.set_control_hint(client_settings.bindings.movement_hint());
+        if let Some(audio) = &mut audio {
+            audio.apply_settings(&client_settings.audio);
+        }
+        let wow_cursor = wow_cursor::WowCursor::new(ui.context(), &options.data);
         Self {
             simulation,
             profile_store,
@@ -442,6 +473,10 @@ impl AppHandler for Game {
             survivors_ui,
             benilla,
             audio,
+            wow_cursor,
+            client_settings,
+            settings_ui: settings::SettingsUi::default(),
+            settings_store,
             character_preview,
             target_portrait,
             appearance,
@@ -466,16 +501,36 @@ impl AppHandler for Game {
         let Some(event) = event.downcast_ref::<winit::event::WindowEvent>() else {
             return false;
         };
-        // egui-winit unconditionally consumes Tab to focus its first widget.
-        // Reserve it for targeting while playing with no existing UI focus;
-        // do not enqueue that Tab in egui or it would focus the Pause button.
-        let target_tab = matches!(event,
+        self.wow_cursor.event(window, event);
+        if self.settings_ui.is_open() {
+            let capturing = self.settings_ui.is_capturing();
+            if !(capturing && matches!(event, winit::event::WindowEvent::KeyboardInput { .. })) {
+                self.ui.handle_input(native(window), event);
+            }
+            self.settings_ui.event(event);
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            if matches!(
+                event,
+                winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                resize_ui(&mut self.ui, engine, window);
+                let (w, h) = engine.size();
+                self.world.resize(engine, w as f32 / h.max(1) as f32);
+            }
+            return !matches!(event, winit::event::WindowEvent::CloseRequested);
+        }
+        // egui-winit consumes Tab for focus navigation. Gameplay bindings,
+        // including a remapped Tab, win when no widget already owns keyboard focus.
+        let gameplay_key = matches!(event,
             winit::event::WindowEvent::KeyboardInput { event, .. }
-            if event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Tab)
+            if matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(code) if self.client_settings.bindings.action(code).is_some())
                 && self.simulation.snapshot().phase == Phase::Playing
                 && !self.ui.context().egui_wants_keyboard_input());
-        let consumed = !target_tab && self.ui.handle_input(native(window), event);
+        let consumed = !gameplay_key && self.ui.handle_input(native(window), event);
         let stock_consumed = self.simulation.snapshot().phase == Phase::Playing
+            && !matches!(event, winit::event::WindowEvent::KeyboardInput { .. })
             && self
                 .benilla
                 .ui
@@ -520,7 +575,8 @@ impl AppHandler for Game {
                 let s = self.simulation.snapshot();
                 self.locomotion_controls.sync_run(s.run_id);
                 if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
-                    if code == winit::keyboard::KeyCode::Tab
+                    let action = self.client_settings.bindings.action(code);
+                    if action == Some(settings::Action::NextTarget)
                         && event.state == winit::event::ElementState::Pressed
                         && !event.repeat
                         && s.phase == Phase::Playing
@@ -549,11 +605,12 @@ impl AppHandler for Game {
                         println!("selected_target={selected:?}");
                         return true;
                     }
-                    if self.locomotion_controls.key(
+                    if self.locomotion_controls.key_bound(
                         code,
                         event.state,
                         event.repeat,
                         s.phase == Phase::Playing && !consumed && !stock_consumed,
+                        &self.client_settings.bindings,
                     ) {
                         // The encounter gate consumes a valid movement press edge.
                         // A press and release may both precede the next rendered
@@ -576,17 +633,32 @@ impl AppHandler for Game {
                         }
                         return true;
                     }
-                }
-                if camera_enabled
-                    && event.state == winit::event::ElementState::Pressed
-                    && !event.repeat
-                    && (event.physical_key
-                        == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Home)
-                        || event.logical_key
-                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Home))
-                {
-                    self.camera_controls.reset();
-                    return true;
+                    if event.state == winit::event::ElementState::Pressed
+                        && !event.repeat
+                        && !consumed
+                        && !stock_consumed
+                    {
+                        match action {
+                            Some(settings::Action::Character) if s.phase == Phase::Playing => {
+                                self.benilla.ui.toggle_character()
+                            }
+                            Some(settings::Action::Character) if s.phase == Phase::Menu => {
+                                self.survivors_ui.open_armory(0)
+                            }
+                            Some(settings::Action::Talents) if s.phase == Phase::Playing => {
+                                self.submit(Command::TogglePause);
+                                self.survivors_ui.open_run_talents();
+                            }
+                            Some(settings::Action::Talents) if s.phase == Phase::Menu => {
+                                self.survivors_ui.open_armory(4)
+                            }
+                            Some(settings::Action::ResetCamera) if camera_enabled => {
+                                self.camera_controls.reset()
+                            }
+                            _ => return false,
+                        }
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -655,8 +727,13 @@ impl AppHandler for Game {
             self.phase_age = 0.0;
         }
         self.phase_age += frame.dt;
-        let camera_action = if matches!(before.phase, Phase::Menu | Phase::Playing) {
-            let action = self.camera_controls.take();
+        let camera_action = if matches!(before.phase, Phase::Menu | Phase::Playing)
+            && !self.settings_ui.is_open()
+        {
+            let action = settings_runtime::camera_input(
+                self.camera_controls.take(),
+                &self.client_settings.camera,
+            );
             self.world.camera_input(action);
             (action != camera::CameraInput::default()).then_some(action)
         } else {
@@ -787,7 +864,7 @@ impl AppHandler for Game {
             command: self.locomotion_controls.camera_command()
                 | self.camera_controls.follow_command(),
             look_held: self.camera_controls.dragging(),
-            enabled: snapshot.phase == Phase::Playing,
+            enabled: snapshot.phase == Phase::Playing && self.client_settings.camera.auto_follow,
         });
         self.world.sync(engine, &snapshot, &events, presentation_dt);
         if let Some(audio) = &mut self.audio {
@@ -842,31 +919,98 @@ impl AppHandler for Game {
                 )
             }));
         let input = self.ui.begin_frame(native(window));
-        let (intent, output) = input.run(|root| {
-            self.benilla
-                .draw_combat_text(root.ctx(), engine, &self.world);
-            let mut intent = self.survivors_ui.draw(root, &snapshot);
-            if let Some(error) = self
-                .appearance
-                .error()
-                .or(self.world.mage_appearance_error())
-            {
-                myth::egui::egui::Window::new("角色外观加载提示").show(root.ctx(), |ui| {
-                    ui.label(error);
-                });
-            }
-            if let Some(warning) = &self.profile_warning {
-                if let Some(window) =
-                    myth::egui::egui::Window::new("装备存档提示").show(root.ctx(), |ui| {
-                        ui.label(warning);
-                    })
+        let ((mut intent, settings_intent), output) =
+            input.run(|root| {
+                self.benilla
+                    .draw_combat_text(root.ctx(), engine, &self.world);
+                let (mut intent, settings_intent) = if self.settings_ui.is_open() {
+                    (
+                        ui::Intent {
+                            pointer_regions: vec![root.ctx().content_rect()],
+                            ..Default::default()
+                        },
+                        self.settings_ui.draw(root.ctx()),
+                    )
+                } else {
+                    (
+                        self.survivors_ui.draw(root, &snapshot),
+                        settings::SettingsIntent::default(),
+                    )
+                };
+                if let Some(error) = self
+                    .appearance
+                    .error()
+                    .or(self.world.mage_appearance_error())
                 {
-                    intent.pointer_regions.push(window.response.rect);
+                    if let Some(response) =
+                        myth::egui::egui::Window::new("角色外观加载提示").show(root.ctx(), |ui| {
+                            ui.label(error);
+                        })
+                    {
+                        intent.pointer_regions.push(response.response.rect);
+                    }
                 }
-            }
-            intent
-        });
+                if let Some(warning) = &self.profile_warning {
+                    if let Some(window) =
+                        myth::egui::egui::Window::new("本机设置与存档提示").show(root.ctx(), |ui| {
+                            ui.label(warning);
+                        })
+                    {
+                        intent.pointer_regions.push(window.response.rect);
+                    }
+                }
+                let scale = window.scale_factor().max(0.01);
+                let mut regions = intent.pointer_regions.clone();
+                regions.extend(
+                    self.benilla.ui.pointer_regions().into_iter().map(|r| {
+                        myth::egui::egui::Rect::from_min_max(r.min / scale, r.max / scale)
+                    }),
+                );
+                self.wow_cursor.draw(
+                    root.ctx(),
+                    &snapshot,
+                    &self.world,
+                    engine,
+                    &regions,
+                    self.camera_controls.dragging(),
+                );
+                (intent, settings_intent)
+            });
         self.ui.end_frame(native(window), output);
+        self.wow_cursor.finish_frame(window);
+        intent.resolve_modal_priority();
+        if let Some(settings) = settings_intent.apply {
+            let result = self
+                .settings_store
+                .as_ref()
+                .ok_or_else(|| "当前设置文件读取失败，为保留原文件，本次不能覆盖。".to_string())
+                .and_then(|store| store.save(&settings));
+            if result.is_ok() {
+                settings_runtime::apply_video(engine, window, &settings.video);
+                if let Some(audio) = &mut self.audio {
+                    audio.apply_settings(&settings.audio);
+                }
+                self.locomotion_controls.cancel();
+                self.camera_controls.cancel();
+                self.client_settings = settings;
+                self.survivors_ui
+                    .set_control_hint(self.client_settings.bindings.movement_hint());
+                println!("client_settings_applied={:?}", self.client_settings);
+            }
+            self.settings_ui.apply_result(result);
+        } else if settings_intent.close {
+            self.settings_ui.dismiss();
+            println!("client_settings_cancelled=true");
+        }
+        if intent.open_settings {
+            if self.simulation.snapshot().phase == Phase::Playing {
+                self.submit(Command::TogglePause);
+            }
+            self.settings_ui.open(&self.client_settings);
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            println!("client_settings_opened=true");
+        }
         let mut regions = intent.pointer_regions;
         {
             let benilla = &self.benilla;

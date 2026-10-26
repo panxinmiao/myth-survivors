@@ -1,0 +1,319 @@
+use super::model::{key_label, Action, ClientSettings};
+use myth::egui::egui::{self, Color32, RichText, Stroke, Vec2};
+use winit::{
+    event::{ElementState, WindowEvent},
+    keyboard::{KeyCode, PhysicalKey},
+};
+
+const GOLD: Color32 = Color32::from_rgb(241, 202, 100);
+const MUTED: Color32 = Color32::from_rgb(171, 158, 112);
+const PAPER: Color32 = Color32::from_rgb(232, 226, 205);
+
+#[derive(Clone, Default)]
+pub struct SettingsIntent {
+    pub apply: Option<ClientSettings>,
+    pub close: bool,
+}
+
+#[derive(Default)]
+pub struct SettingsUi {
+    open: bool,
+    draft: ClientSettings,
+    tab: usize,
+    capture: Option<Action>,
+    message: Option<String>,
+    pending: SettingsIntent,
+}
+impl SettingsUi {
+    pub fn open(&mut self, settings: &ClientSettings) {
+        self.open = true;
+        self.draft = settings.clone();
+        self.capture = None;
+        self.message = None;
+        self.pending = SettingsIntent::default();
+    }
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    pub fn is_capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+    pub fn dismiss(&mut self) {
+        self.open = false;
+        self.capture = None;
+        self.pending = SettingsIntent::default();
+    }
+    pub fn apply_result(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.dismiss(),
+            Err(e) => {
+                self.message = Some(e);
+                self.pending = SettingsIntent::default();
+            }
+        }
+    }
+    /// Consume all modal keys before camera/character/gameplay routing. Physical
+    /// capture is independent of text input, and Escape always remains available.
+    pub fn event(&mut self, event: &WindowEvent) -> bool {
+        if !self.open {
+            return false;
+        }
+        if let WindowEvent::KeyboardInput { event, .. } = event {
+            if event.state == ElementState::Pressed && !event.repeat {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    self.key_pressed(code);
+                }
+            }
+            return true;
+        }
+        false
+    }
+    fn key_pressed(&mut self, code: KeyCode) {
+        if code == KeyCode::Escape {
+            if self.capture.take().is_some() {
+                self.message = None;
+            } else {
+                self.pending.close = true;
+            }
+            return;
+        }
+        if let Some(action) = self.capture {
+            match self.draft.bindings.rebind(action, code) {
+                Ok(()) => {
+                    self.capture = None;
+                    self.message = None;
+                }
+                Err(e) => self.message = Some(e),
+            }
+        }
+    }
+    /// Repeated egui layout passes must retain the same intent. The host calls
+    /// apply_result/dismiss exactly once after the completed layout pass.
+    pub fn draw(&mut self, ctx: &egui::Context) -> SettingsIntent {
+        if !self.open {
+            return SettingsIntent::default();
+        }
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 48.).clamp(300., 900.);
+        let height = (screen.height() - 48.).clamp(350., 660.);
+        let origin = screen.center() - Vec2::new(width, height) * 0.5;
+        let layer = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("settings-dim"),
+        ));
+        layer.rect_filled(screen, 0., Color32::from_black_alpha(155));
+        egui::Area::new(egui::Id::new("client-options"))
+            .order(egui::Order::Foreground).fixed_pos(origin).show(ctx,|ui| {
+                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(15,12,7,249))
+                    .stroke(Stroke::new(1.0_f32,Color32::from_rgb(123,94,37)))
+                    .corner_radius(10).inner_margin(24).show(ui,|ui| {
+                        ui.set_width(width-48.);
+                        ui.visuals_mut().override_text_color=Some(PAPER);
+                        ui.spacing_mut().item_spacing=Vec2::new(12.,8.);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("选项").size(31.).color(GOLD));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
+                                if button(ui,"关闭",70.).clicked() {self.pending.close=true;}
+                            });
+                        });
+                        ui.label(RichText::new("调整你的冒险体验").color(MUTED).size(14.));
+                        ui.add_space(5.);
+                        ui.horizontal_wrapped(|ui| {
+                            for (index,label) in ["控制","按键设置","声音","图像"].into_iter().enumerate() {
+                                let selected=self.tab==index;
+                                if ui.add(egui::Button::new(RichText::new(label).size(18.).color(if selected {GOLD} else {MUTED}))
+                                    .fill(if selected {Color32::from_rgb(59,24,14)} else {Color32::from_rgb(24,19,11)})
+                                    .stroke(Stroke::new(1.0_f32,if selected {GOLD} else {Color32::from_rgb(85,66,30)}))
+                                    .min_size(Vec2::new(116.,38.))).clicked() {
+                                    self.tab=index;self.capture=None;self.message=None;
+                                }
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().id_salt("client-options-scroll")
+                            .auto_shrink([false, false])
+                            .max_height((height-294.).max(100.)).min_scrolled_height((height-294.).max(100.)).show(ui,|ui| {
+                                match self.tab {
+                                    0 => {
+                                        ui.label(RichText::new("镜头").color(GOLD).size(20.));
+                                        row(ui,"鼠标视角灵敏度",|ui| {ui.add(egui::Slider::new(&mut self.draft.camera.mouse_sensitivity,0.2..=3.).fixed_decimals(1).suffix(" ×"));});
+                                        ui.checkbox(&mut self.draft.camera.invert_y,"反转鼠标视角的垂直方向");
+                                        ui.checkbox(&mut self.draft.camera.auto_follow,"移动时自动回正镜头");
+                                        ui.add_space(10.);
+                                        ui.label(RichText::new("左键拖动观察，右键拖动转向，同时按住双键前进。滚轮缩放。")
+                                            .color(MUTED).size(14.));
+                                    }
+                                    1 => {
+                                        ui.label(RichText::new("点击按键后，按下新的键盘按键。Esc 取消绑定。冲突按键需要先改绑。")
+                                            .color(MUTED).size(14.));
+                                        ui.add_space(6.);
+                                        egui::Grid::new("client-options-bindings").num_columns(2).spacing(Vec2::new(28.,8.)).show(ui,|ui| {
+                                            for action in Action::ALL {
+                                                ui.label(RichText::new(action.label()).size(17.));
+                                                let label=if self.capture==Some(action) {"请按一个键…".into()} else {key_label(self.draft.bindings.key(action))};
+                                                if button(ui,&label,150.).clicked() { self.capture=Some(action);self.message=None; }
+                                                ui.end_row();
+                                            }
+                                        });
+                                        ui.add_space(8.);
+                                        ui.label(RichText::new("Esc、回车、R、1 / 2 / 3 保留给菜单和选卡。方向键保留为移动及菜单导航。")
+                                            .color(MUTED).size(13.));
+                                    }
+                                    2 => {
+                                        ui.label(RichText::new("音量").color(GOLD).size(20.));
+                                        volume(ui,"主音量",&mut self.draft.audio.master);
+                                        volume(ui,"音乐",&mut self.draft.audio.music);
+                                        volume(ui,"音效",&mut self.draft.audio.sfx);
+                                        volume(ui,"环境声音",&mut self.draft.audio.ambience);
+                                        volume(ui,"界面声音",&mut self.draft.audio.ui);
+                                    }
+                                    _ => {
+                                        ui.label(RichText::new("显示").color(GOLD).size(20.));
+                                        ui.checkbox(&mut self.draft.video.fullscreen,"无边框全屏");
+                                        ui.checkbox(&mut self.draft.video.vsync,"垂直同步");
+                                        ui.add_space(8.);
+                                        ui.label(RichText::new("画面效果").color(GOLD).size(20.));
+                                        ui.checkbox(&mut self.draft.video.fxaa,"抗锯齿（FXAA）");
+                                        ui.checkbox(&mut self.draft.video.bloom,"泛光效果");
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        if let Some(message)=&self.message {ui.label(RichText::new(message).color(Color32::from_rgb(255,115,84)).size(14.));}
+                        else {ui.label(RichText::new(if self.capture.is_some() {"正在等待按键；Esc 取消。"} else {"应用后生效并保存；取消会放弃本次更改。"}).color(MUTED).size(14.));}
+                        ui.horizontal(|ui| {
+                            if button(ui,"恢复默认",116.).clicked() {self.draft=ClientSettings::default();self.capture=None;self.message=None;}
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
+                                if button(ui,"取消",100.).clicked() {self.pending.close=true;}
+                                if ui.add_enabled(self.capture.is_none(),egui::Button::new(RichText::new("应用").color(GOLD).size(18.))
+                                    .fill(Color32::from_rgb(56,17,12)).stroke(Stroke::new(1.0_f32,GOLD)).min_size(Vec2::new(100.,36.))).clicked() {
+                                    self.pending.apply=Some(self.draft.clone());
+                                }
+                            });
+                        });
+                    });
+            });
+        self.pending.clone()
+    }
+}
+fn button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(GOLD).size(17.))
+            .fill(Color32::from_rgb(41, 18, 12))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(137, 103, 40)))
+            .min_size(Vec2::new(width, 34.)),
+    )
+}
+fn row(ui: &mut egui::Ui, label: &str, body: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [155., 30.],
+            egui::Label::new(RichText::new(label).size(17.)),
+        );
+        body(ui);
+    });
+}
+fn volume(ui: &mut egui::Ui, label: &str, value: &mut f32) {
+    let mut percent = *value * 100.;
+    row(ui, label, |ui| {
+        if ui
+            .add(
+                egui::Slider::new(&mut percent, 0.0..=100.)
+                    .fixed_decimals(0)
+                    .suffix(" %"),
+            )
+            .changed()
+        {
+            *value = percent / 100.;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_tabs_fit_small_and_standard_client_windows() {
+        for size in [Vec2::new(960., 640.), Vec2::new(1440., 900.)] {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut ui = SettingsUi::default();
+            ui.open(&ClientSettings::default());
+            for tab in 0..4 {
+                ui.tab = tab;
+                // Warm the Area sizing pass before checking its painted bounds.
+                for _ in 0..2 {
+                    let _ = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |root| {
+                            ui.draw(root.ctx());
+                        },
+                    );
+                }
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |root| {
+                        ui.draw(root.ctx());
+                    },
+                );
+                let panel = ctx
+                    .memory(|memory| memory.area_rect(egui::Id::new("client-options")))
+                    .expect("settings Area measured");
+                assert!(
+                    screen.contains_rect(panel),
+                    "tab {tab}, {size:?}, panel {panel:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn capture_escape_and_modal_escape_are_distinct_and_cancel_preserves_applied_settings() {
+        let live = ClientSettings::default();
+        let mut ui = SettingsUi::default();
+        ui.open(&live);
+        ui.capture = Some(Action::Jump);
+        ui.key_pressed(KeyCode::KeyW);
+        assert_eq!(ui.capture, Some(Action::Jump));
+        assert!(ui.message.is_some());
+        ui.key_pressed(KeyCode::Escape);
+        assert!(ui.capture.is_none());
+        assert!(!ui.pending.close);
+        ui.capture = Some(Action::Jump);
+        ui.key_pressed(KeyCode::KeyJ);
+        assert_eq!(ui.draft.bindings.key(Action::Jump), KeyCode::KeyJ);
+        assert_eq!(live.bindings.key(Action::Jump), KeyCode::Space);
+        ui.key_pressed(KeyCode::Escape);
+        assert!(ui.pending.close);
+        ui.dismiss();
+        ui.open(&live);
+        assert_eq!(ui.draft, live);
+    }
+    #[test]
+    fn pending_apply_survives_repeated_layout_and_errors_remain_reviewable() {
+        let mut ui = SettingsUi::default();
+        ui.open(&ClientSettings::default());
+        ui.draft.audio.master = 0.2;
+        ui.pending.apply = Some(ui.draft.clone());
+        let context = egui::Context::default();
+        for _ in 0..2 {
+            let _ = context.run_ui(egui::RawInput::default(), |root| {
+                assert_eq!(
+                    ui.draw(root.ctx()).apply.as_ref().unwrap().audio.master,
+                    0.2
+                );
+            });
+        }
+        ui.apply_result(Err("disk full".into()));
+        assert!(ui.is_open());
+        assert!(ui.pending.apply.is_none());
+        assert!(ui.message.is_some());
+        ui.apply_result(Ok(()));
+        assert!(!ui.is_open());
+    }
+}

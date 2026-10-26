@@ -2,6 +2,8 @@
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
 mod haze;
 mod markers;
+mod picking;
+pub(crate) use picking::WorldHover;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -1708,6 +1710,18 @@ impl WowWorld {
     /// World-space click against the same imported model bounds/scale as rendering.
     /// Terrain occlusion prevents selecting a creature through a hill.
     pub fn pick_enemy(&self, engine: &Engine, pixel: [f32; 2], size: (u32, u32)) -> Option<u64> {
+        self.pick_enemy_hit(engine, pixel, size).map(|(id, _)| id)
+    }
+
+    fn pick_enemy_hit(
+        &self,
+        engine: &Engine,
+        pixel: [f32; 2],
+        size: (u32, u32),
+    ) -> Option<(u64, f32)> {
+        if size.0 == 0 || size.1 == 0 || !pixel.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let (eye, _, vp) = self.view_frame(engine);
         let h = vp.inverse()
             * Vec4::new(
@@ -1762,14 +1776,12 @@ impl WowWorld {
             }
         }
         hits.sort_by(|a, b| a.1.total_cmp(&b.1));
-        hits.into_iter()
-            .find(|(_, distance)| {
-                (1..(*distance).ceil() as usize).all(|step| {
-                    let p = eye + direction * step as f32;
-                    p.y + 0.1 >= self.ground(CoreVec2::new(p.x, p.z))
-                })
+        hits.into_iter().find(|(_, distance)| {
+            (1..(*distance).ceil() as usize).all(|step| {
+                let p = eye + direction * step as f32;
+                p.y + 0.1 >= self.ground(CoreVec2::new(p.x, p.z))
             })
-            .map(|(id, _)| id)
+        })
     }
     pub fn enemy_portrait_role(&self, id: u64) -> Option<String> {
         self.enemies.get(&id).map(|a| a.role.clone())

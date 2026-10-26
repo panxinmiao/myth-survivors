@@ -118,15 +118,21 @@ impl TalentProfile {
         self.profile.loadouts[self.profile.active_loadout as usize][index] += 1;
         Ok(())
     }
-    pub fn unlearn(&mut self, index: usize) -> Result<(), TalentError> {
+    /// Preview the same whole-loadout validation used when removing one rank.
+    /// Both explicit prerequisite arrows and lower-row point requirements must
+    /// remain valid for every learned talent, not only direct dependents.
+    pub fn can_unlearn(&self, index: usize) -> Result<(), TalentError> {
         let rank = *self.ranks().get(index).ok_or(TalentError::InvalidIndex)?;
         if rank == 0 {
             return Err(TalentError::InvalidRank);
         }
         let mut next = *self.ranks();
         next[index] -= 1;
-        validate(&next, self.earned_points()).map_err(|_| TalentError::DependentTalent)?;
-        self.profile.loadouts[self.profile.active_loadout as usize] = next;
+        validate(&next, self.earned_points()).map_err(|_| TalentError::DependentTalent)
+    }
+    pub fn unlearn(&mut self, index: usize) -> Result<(), TalentError> {
+        self.can_unlearn(index)?;
+        self.profile.loadouts[self.profile.active_loadout as usize][index] -= 1;
         Ok(())
     }
     pub fn reset(&mut self) {
@@ -390,6 +396,52 @@ mod tests {
         let mut bad = p.snapshot();
         bad.loadouts[0][4] = 1;
         assert!(TalentProfile::from_snapshot(bad).is_err());
+    }
+    #[test]
+    fn unlearn_preview_rejects_explicit_dependency_without_spending_or_changing_loadouts() {
+        let mut p = earned(51);
+        for (index, rank) in [(0, 5), (1, 5), (2, 3), (3, 5), (4, 1), (5, 3), (8, 1)] {
+            for _ in 0..rank {
+                p.learn(index).unwrap();
+            }
+        }
+        // Removing Arcane Concentration still leaves enough lower-row points
+        // for Presence of Mind, but breaks its explicit prerequisite arrow.
+        let before = p.snapshot();
+        assert_eq!(p.can_unlearn(4), Err(TalentError::DependentTalent));
+        assert_eq!(p.snapshot(), before);
+        assert_eq!(p.unlearn(4), Err(TalentError::DependentTalent));
+        assert_eq!(p.snapshot(), before);
+        p.unlearn(8).unwrap();
+        assert_eq!(p.can_unlearn(4), Ok(()));
+        p.unlearn(4).unwrap();
+        assert_eq!(p.available_points(), 30);
+    }
+    #[test]
+    fn unlearn_rejects_tier_orphan_even_when_same_row_has_many_points() {
+        let mut p = earned(51);
+        for (index, rank) in [(0, 5), (2, 3), (3, 5)] {
+            for _ in 0..rank {
+                p.learn(index).unwrap();
+            }
+        }
+        let before = p.snapshot();
+        assert_eq!(p.can_unlearn(0), Err(TalentError::DependentTalent));
+        assert_eq!(p.unlearn(0), Err(TalentError::DependentTalent));
+        assert_eq!(p.snapshot(), before);
+        assert_eq!(p.can_unlearn(TALENT_COUNT), Err(TalentError::InvalidIndex));
+        assert_eq!(p.can_unlearn(1), Err(TalentError::InvalidRank));
+        assert_eq!(p.snapshot(), before);
+        // Extra lower-row points make a rank removable without deleting the
+        // higher-row talents. Other loadouts retain their independent ranks.
+        p.select_loadout(1).unwrap();
+        p.learn(13).unwrap();
+        p.select_loadout(0).unwrap();
+        p.learn(1).unwrap();
+        p.unlearn(0).unwrap();
+        assert_eq!(p.ranks()[0], 4);
+        assert_eq!(p.ranks()[2], 3);
+        assert_eq!(p.snapshot().loadouts[1][13], 1);
     }
     #[test]
     fn loadouts_are_independent_and_reset_is_free() {

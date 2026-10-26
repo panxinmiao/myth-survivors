@@ -1,0 +1,542 @@
+use serde_json::{json, Value};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use winit::keyboard::KeyCode;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub enum Action {
+    MoveForward,
+    MoveBackward,
+    TurnLeft,
+    TurnRight,
+    StrafeLeft,
+    StrafeRight,
+    Jump,
+    ToggleWalk,
+    NextTarget,
+    Character,
+    Talents,
+    ResetCamera,
+}
+impl Action {
+    pub const ALL: [Self; 12] = [
+        Self::MoveForward,
+        Self::MoveBackward,
+        Self::TurnLeft,
+        Self::TurnRight,
+        Self::StrafeLeft,
+        Self::StrafeRight,
+        Self::Jump,
+        Self::ToggleWalk,
+        Self::NextTarget,
+        Self::Character,
+        Self::Talents,
+        Self::ResetCamera,
+    ];
+    pub const fn label(self) -> &'static str {
+        [
+            "前进",
+            "后退",
+            "向左转",
+            "向右转",
+            "向左平移",
+            "向右平移",
+            "跳跃",
+            "切换走 / 跑",
+            "选择下一个敌人",
+            "角色面板",
+            "天赋面板",
+            "重置镜头",
+        ][self as usize]
+    }
+    fn id(self) -> &'static str {
+        [
+            "move_forward",
+            "move_backward",
+            "turn_left",
+            "turn_right",
+            "strafe_left",
+            "strafe_right",
+            "jump",
+            "toggle_walk",
+            "next_target",
+            "character",
+            "talents",
+            "reset_camera",
+        ][self as usize]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bindings {
+    keys: [KeyCode; 12],
+}
+impl Default for Bindings {
+    fn default() -> Self {
+        use KeyCode::*;
+        Self {
+            keys: [
+                KeyW,
+                KeyS,
+                KeyA,
+                KeyD,
+                KeyQ,
+                KeyE,
+                Space,
+                NumpadDivide,
+                Tab,
+                KeyC,
+                KeyN,
+                Home,
+            ],
+        }
+    }
+}
+impl Bindings {
+    pub fn key(&self, action: Action) -> KeyCode {
+        self.keys[action as usize]
+    }
+    pub fn movement_hint(&self) -> String {
+        let label = |action| key_label(self.key(action));
+        format!(
+            "{}/{} 前进后退 · {}/{} 转向 · {}/{} 侧移 · {} 跳跃 · 鼠标自由视角",
+            label(Action::MoveForward),
+            label(Action::MoveBackward),
+            label(Action::TurnLeft),
+            label(Action::TurnRight),
+            label(Action::StrafeLeft),
+            label(Action::StrafeRight),
+            label(Action::Jump)
+        )
+    }
+    /// Arrow movement aliases remain fixed and cannot collide with rebindings.
+    pub fn action(&self, key: KeyCode) -> Option<Action> {
+        match key {
+            KeyCode::ArrowUp => Some(Action::MoveForward),
+            KeyCode::ArrowDown => Some(Action::MoveBackward),
+            KeyCode::ArrowLeft => Some(Action::TurnLeft),
+            KeyCode::ArrowRight => Some(Action::TurnRight),
+            _ => Action::ALL.into_iter().find(|a| self.key(*a) == key),
+        }
+    }
+    pub fn rebind(&mut self, action: Action, key: KeyCode) -> Result<(), String> {
+        if !allowed_keys().contains(&key) {
+            return Err("该按键保留给菜单、选卡或方向键导航，请选择其它按键。".into());
+        }
+        if let Some(other) = Action::ALL
+            .into_iter()
+            .find(|a| *a != action && self.key(*a) == key)
+        {
+            return Err(format!(
+                "{} 已用于“{}”，请先更改该操作的按键。",
+                key_label(key),
+                other.label()
+            ));
+        }
+        self.keys[action as usize] = key;
+        Ok(())
+    }
+}
+
+fn allowed_keys() -> &'static [KeyCode] {
+    use KeyCode::*;
+    &[
+        KeyA,
+        KeyB,
+        KeyC,
+        KeyD,
+        KeyE,
+        KeyF,
+        KeyG,
+        KeyH,
+        KeyI,
+        KeyJ,
+        KeyK,
+        KeyL,
+        KeyM,
+        KeyN,
+        KeyO,
+        KeyP,
+        KeyQ,
+        KeyS,
+        KeyT,
+        KeyU,
+        KeyV,
+        KeyW,
+        KeyX,
+        KeyY,
+        KeyZ,
+        Digit4,
+        Digit5,
+        Digit6,
+        Digit7,
+        Digit8,
+        Digit9,
+        Digit0,
+        Space,
+        Tab,
+        Home,
+        End,
+        Insert,
+        Delete,
+        PageUp,
+        PageDown,
+        Backspace,
+        F1,
+        F2,
+        F3,
+        F4,
+        F5,
+        F6,
+        F7,
+        F8,
+        F9,
+        F10,
+        F11,
+        F12,
+        Numpad0,
+        Numpad1,
+        Numpad2,
+        Numpad3,
+        Numpad4,
+        Numpad5,
+        Numpad6,
+        Numpad7,
+        Numpad8,
+        Numpad9,
+        NumpadDivide,
+        NumpadMultiply,
+        NumpadSubtract,
+        NumpadAdd,
+        NumpadDecimal,
+        BracketLeft,
+        BracketRight,
+        Backslash,
+        Semicolon,
+        Quote,
+        Comma,
+        Period,
+        Slash,
+        Minus,
+        Equal,
+        Backquote,
+    ]
+}
+pub(super) fn key_label(key: KeyCode) -> String {
+    match key {
+        KeyCode::Space => "空格".into(),
+        KeyCode::NumpadDivide => "小键盘 /".into(),
+        _ => {
+            let s = format!("{key:?}");
+            s.strip_prefix("Key")
+                .or_else(|| s.strip_prefix("Digit"))
+                .unwrap_or(&s)
+                .to_owned()
+        }
+    }
+}
+fn parse_key(s: &str) -> Option<KeyCode> {
+    allowed_keys()
+        .iter()
+        .copied()
+        .find(|key| format!("{key:?}") == s)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioSettings {
+    pub master: f32,
+    pub music: f32,
+    pub sfx: f32,
+    pub ambience: f32,
+    pub ui: f32,
+}
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            master: 0.65,
+            music: 1.,
+            sfx: 1.,
+            ambience: 1.,
+            ui: 1.,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoSettings {
+    pub vsync: bool,
+    pub fullscreen: bool,
+    pub bloom: bool,
+    pub fxaa: bool,
+}
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self {
+            vsync: true,
+            fullscreen: false,
+            bloom: true,
+            fxaa: false,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraSettings {
+    pub mouse_sensitivity: f32,
+    pub invert_y: bool,
+    pub auto_follow: bool,
+}
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self {
+            mouse_sensitivity: 1.,
+            invert_y: false,
+            auto_follow: true,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClientSettings {
+    pub audio: AudioSettings,
+    pub video: VideoSettings,
+    pub camera: CameraSettings,
+    pub bindings: Bindings,
+}
+impl ClientSettings {
+    fn validate(&self) -> Result<(), String> {
+        for value in [
+            self.audio.master,
+            self.audio.music,
+            self.audio.sfx,
+            self.audio.ambience,
+            self.audio.ui,
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err("音量必须介于 0% 和 100%。".into());
+            }
+        }
+        if !self.camera.mouse_sensitivity.is_finite()
+            || !(0.2..=3.).contains(&self.camera.mouse_sensitivity)
+        {
+            return Err("鼠标灵敏度必须介于 0.2 和 3.0。".into());
+        }
+        for action in Action::ALL {
+            let key = self.bindings.key(action);
+            if !allowed_keys().contains(&key)
+                || Action::ALL
+                    .into_iter()
+                    .any(|a| a != action && self.bindings.key(a) == key)
+            {
+                return Err("按键设置包含保留键或重复绑定。".into());
+            }
+        }
+        Ok(())
+    }
+    fn to_json(&self) -> Value {
+        let bindings: serde_json::Map<String, Value> = Action::ALL
+            .into_iter()
+            .map(|a| (a.id().into(), json!(format!("{:?}", self.bindings.key(a)))))
+            .collect();
+        json!({"format":"myth-survivors-client-settings", "version":1,
+            "audio":{"master":self.audio.master,"music":self.audio.music,"sfx":self.audio.sfx,"ambience":self.audio.ambience,"ui":self.audio.ui},
+            "video":{"vsync":self.video.vsync,"fullscreen":self.video.fullscreen,"bloom":self.video.bloom,"fxaa":self.video.fxaa},
+            "camera":{"mouse_sensitivity":self.camera.mouse_sensitivity,"invert_y":self.camera.invert_y,"auto_follow":self.camera.auto_follow},
+            "bindings":bindings})
+    }
+    fn from_json(v: &Value) -> Result<Self, String> {
+        if v["format"] != "myth-survivors-client-settings" || v["version"] != 1 {
+            return Err("设置文件格式或版本不受支持；原文件已保留。".into());
+        }
+        let f = |group: &str, field: &str| {
+            v[group][field]
+                .as_f64()
+                .map(|x| x as f32)
+                .ok_or_else(|| format!("设置缺少有效字段 {group}.{field}"))
+        };
+        let b = |group: &str, field: &str| {
+            v[group][field]
+                .as_bool()
+                .ok_or_else(|| format!("设置缺少有效字段 {group}.{field}"))
+        };
+        let mut result = Self {
+            audio: AudioSettings {
+                master: f("audio", "master")?,
+                music: f("audio", "music")?,
+                sfx: f("audio", "sfx")?,
+                ambience: f("audio", "ambience")?,
+                ui: f("audio", "ui")?,
+            },
+            video: VideoSettings {
+                vsync: b("video", "vsync")?,
+                fullscreen: b("video", "fullscreen")?,
+                bloom: b("video", "bloom")?,
+                fxaa: b("video", "fxaa")?,
+            },
+            camera: CameraSettings {
+                mouse_sensitivity: f("camera", "mouse_sensitivity")?,
+                invert_y: b("camera", "invert_y")?,
+                auto_follow: b("camera", "auto_follow")?,
+            },
+            bindings: Bindings::default(),
+        };
+        for action in Action::ALL {
+            result.bindings.keys[action as usize] = v["bindings"][action.id()]
+                .as_str()
+                .and_then(parse_key)
+                .ok_or_else(|| format!("设置中的 {} 按键无效。", action.label()))?;
+        }
+        result.validate()?;
+        Ok(result)
+    }
+}
+
+pub struct SettingsStore {
+    path: PathBuf,
+}
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+impl SettingsStore {
+    pub fn new(profile_dir: &Path) -> Self {
+        Self {
+            path: profile_dir.join("client-settings.json"),
+        }
+    }
+    pub fn load(&self) -> Result<ClientSettings, String> {
+        match read(&self.path) {
+            Ok(Some(s)) => Ok(s),
+            Ok(None) => Ok(ClientSettings::default()),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn save(&self, settings: &ClientSettings) -> Result<(), String> {
+        settings.validate()?;
+        // Recheck on every save: a future-version/corrupt user file is never silently overwritten.
+        if read(&self.path)?.is_some() {
+            let bytes = fs::read(&self.path).map_err(|e| e.to_string())?;
+            atomic_write(&self.path.with_extension("json.bak"), &bytes)?;
+        }
+        atomic_write(
+            &self.path,
+            &serde_json::to_vec_pretty(&settings.to_json()).map_err(|e| e.to_string())?,
+        )
+    }
+}
+fn read(path: &Path) -> Result<Option<ClientSettings>, String> {
+    match fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(meta) if meta.len() > 65536 => return Err("设置文件过大；原文件已保留。".into()),
+        _ => {}
+    }
+    let value = serde_json::from_slice::<Value>(&fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("无法读取设置，原文件已保留：{e}"))?;
+    ClientSettings::from_json(&value).map(Some)
+}
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| "无效设置目录".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = parent.join(format!(
+        ".settings-{}-{}.tmp",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        drop(out);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("无法保存设置：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rebind_is_transactional_and_keeps_menu_escape_and_arrow_aliases() {
+        let mut b = Bindings::default();
+        let before = b.clone();
+        assert!(b.rebind(Action::Jump, KeyCode::KeyW).is_err());
+        assert!(b.rebind(Action::Jump, KeyCode::Escape).is_err());
+        assert!(b.rebind(Action::Jump, KeyCode::ArrowUp).is_err());
+        assert_eq!(b, before);
+        b.rebind(Action::Jump, KeyCode::KeyJ).unwrap();
+        assert_eq!(b.action(KeyCode::Space), None);
+        assert_eq!(b.action(KeyCode::KeyJ), Some(Action::Jump));
+        assert_eq!(b.action(KeyCode::ArrowUp), Some(Action::MoveForward));
+    }
+    #[test]
+    fn strict_settings_roundtrip_and_invalid_data() {
+        let mut s = ClientSettings::default();
+        s.audio.music = 0.24;
+        s.video.fullscreen = true;
+        s.bindings
+            .rebind(Action::MoveForward, KeyCode::KeyI)
+            .unwrap();
+        assert_eq!(ClientSettings::from_json(&s.to_json()).unwrap(), s);
+        let mut v = s.to_json();
+        v["version"] = json!(2);
+        assert!(ClientSettings::from_json(&v).is_err());
+        let mut v = s.to_json();
+        v["audio"]["music"] = json!(1.1);
+        assert!(ClientSettings::from_json(&v).is_err());
+        let mut v = s.to_json();
+        v["bindings"]["jump"] = json!("KeyI");
+        assert!(ClientSettings::from_json(&v).is_err());
+        s.camera.mouse_sensitivity = f32::NAN;
+        assert!(s.validate().is_err());
+    }
+    #[test]
+    fn saves_are_isolated_backed_up_and_refuse_future_or_corrupt_files() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/settings-tests")
+            .join(format!(
+                "myth-settings-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+        let store = SettingsStore::new(&dir);
+        let first = ClientSettings::default();
+        assert_eq!(store.load().unwrap(), first);
+        store.save(&first).unwrap();
+        let original = fs::read(&store.path).unwrap();
+        fs::write(dir.join("equipment-v1.json"), b"preserve equipment").unwrap();
+        let mut next = first.clone();
+        next.audio.master = 0.;
+        store.save(&next).unwrap();
+        assert_eq!(store.load().unwrap(), next);
+        assert_eq!(
+            fs::read(store.path.with_extension("json.bak")).unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::read(dir.join("equipment-v1.json")).unwrap(),
+            b"preserve equipment"
+        );
+        for bytes in [
+            b"{broken".to_vec(),
+            serde_json::to_vec(&json!({"format":"myth-survivors-client-settings","version":99}))
+                .unwrap(),
+        ] {
+            fs::write(&store.path, &bytes).unwrap();
+            assert!(store.load().is_err());
+            assert!(store.save(&first).is_err());
+            assert_eq!(fs::read(&store.path).unwrap(), bytes);
+        }
+        // Only files explicitly made by this test are removed; no recursive deletion.
+        for p in [
+            &store.path,
+            &store.path.with_extension("json.bak"),
+            &dir.join("equipment-v1.json"),
+        ] {
+            fs::remove_file(p).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+}

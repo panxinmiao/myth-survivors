@@ -646,6 +646,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn armory_entry_remains_clickable_above_a_raised_full_screen_menu() {
+        let ctx = egui::Context::default();
+        let mut equipment = EquipmentUi::empty();
+        let snapshot = survivors_core::Simulation::new(4).snapshot();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.));
+        let canvas = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("test-menu-canvas"));
+        let mut frame = |events| {
+            let mut entry = None;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::Area::new(canvas.id)
+                        .order(canvas.order)
+                        .fixed_pos(screen.min)
+                        .show(&ctx, |ui| {
+                            ui.set_min_size(screen.size());
+                            ui.interact(
+                                screen,
+                                egui::Id::new("test-menu-background"),
+                                Sense::click(),
+                            );
+                        });
+                    let intent = equipment.draw(root, &snapshot);
+                    entry = intent.pointer_regions.first().copied();
+                },
+            );
+            entry.unwrap()
+        };
+        frame(vec![]);
+        // A click elsewhere in the main menu raises its Area. The armory entry
+        // must reclaim its own hit layer instead of becoming visually present
+        // but unreachable beneath the transparent full-screen canvas.
+        ctx.move_to_top(canvas);
+        frame(vec![]);
+        // Area's initial sizing pass is constrained using its default 400px
+        // height; use the final visible button rect, not that temporary rect.
+        let entry = frame(vec![]);
+        let point = entry.center();
+        assert_eq!(
+            ctx.layer_id_at(point),
+            Some(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("armory-entry")
+            ))
+        );
+        frame(vec![egui::Event::PointerMoved(point)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(equipment.armory_open());
+    }
+
+    #[test]
     fn reference_reward_modal_fills_compact_view_without_losing_controls() {
         for (w, h) in [(960., 540.), (1316., 756.), (1600., 900.), (2560., 1440.)] {
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
