@@ -9,6 +9,7 @@ pub mod equipment_runtime;
 pub mod guardians;
 mod mage;
 mod racial_runtime;
+mod rune_runtime;
 mod talents_runtime;
 use equipment_runtime::LootState;
 
@@ -128,6 +129,7 @@ pub struct Simulation {
     talents: TalentProfile,
     talent_runtime: talents_runtime::TalentRuntimeState,
     racial: racial_runtime::RacialRuntime,
+    runes: rune_runtime::RuneRuntime,
     loot: LootState,
     amulet_runtime: amulet_runtime::AmuletRuntime,
     boss_horde: boss_horde::BossHordeState,
@@ -256,6 +258,7 @@ impl Simulation {
             talents: TalentProfile::default(),
             talent_runtime: Default::default(),
             racial: Default::default(),
+            runes: Default::default(),
             loot: LootState::default(),
             amulet_runtime: Default::default(),
             boss_horde: Default::default(),
@@ -585,6 +588,7 @@ impl Simulation {
         self.loot = LootState::default();
         self.amulet_runtime = Default::default();
         self.racial = Default::default();
+        self.runes = Default::default();
         self.guardians = Default::default();
         self.boss_horde = Default::default();
         self.hero_shield = 0.0;
@@ -702,6 +706,7 @@ impl Simulation {
             .combined(self.gear.bonuses().stats)
             .combined(self.talents.bonuses().stats);
         base.combined(self.racial_bonuses(base.buff_strength))
+            .combined(self.rune_bonuses())
     }
     fn max_hp(&self) -> f32 {
         (self.config.hero_hp
@@ -847,6 +852,7 @@ impl Simulation {
             gear: self.gear.snapshot(),
             talents: self.talent_snapshot(),
             racial: self.racial_snapshot(),
+            runes: self.rune_snapshot(),
             endless: self.endless,
             loot: self.loot.snapshot(),
             seed: self.seed,
@@ -882,6 +888,7 @@ impl Simulation {
         self.step_amulets();
         self.collect_gems();
         if self.phase == Phase::Playing {
+            self.step_runes();
             self.step_equipment_pickups();
         }
         if self.hp <= 0.0 {
@@ -2258,6 +2265,7 @@ impl Simulation {
         h.u64(self.endless as u64);
         self.hash_talents(&mut h);
         self.hash_racial(&mut h);
+        self.hash_runes(&mut h);
         for boss in &self.bosses {
             h.u64(boss.id as u64);
             h.u64(boss.spawned as u64);

@@ -3534,6 +3534,7 @@ dependencies = [
  "serde_json",
  "survivors_core",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
  "wow_import",
 ]

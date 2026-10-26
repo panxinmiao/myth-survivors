@@ -3,7 +3,7 @@
   "exe_sha256": "0258b8a43d9ba3170b15e5fc07a646a606eb2972a5dd6aa0e6349a07ec390e2c",
   "embedded_json_offset": "0x728f50d",
   "full_catalog_entries": 2929,
-  "included_entries": 58,
+  "included_entries": 62,
   "extracted_catalog_sha256": "b546398f45a76e12b50fa31284412edc240f6d6d28253b1a6e0c9d38154e9158",
   "original_keys": [
     "Level Up!",
@@ -23,6 +23,10 @@
     "end.level",
     "end.damage_dealt",
     "hud.kills",
+    "hud.gold",
+    "hud.loot",
+    "hud.new_in_collection",
+    "hud.already_collected",
     "ability.frostbolt.name",
     "ability.frost_nova.name",
     "ability.blizzard.name",
@@ -72,5 +76,7 @@
     "Five boss and twelve ordinary enemy definitions and baseline growth/upgrade formulas are recovered from original PE data and code.",
     "Rarity weights and boss actions are restored. Collision, targeting and presentation use game-specific adapters.",
     "All thirteen mage spells are available with six learned slots; the current region is Elwynn and the current character is a Human female Mage."
-  ]
+  ],
+  "runtime_catalog_sha256": "c1d040ae04f01266a1d437096d1d166610dac81dccf19eb008ddb3d63143debd",
+  "hud_feedback_extraction": "scripts/extract_original_hud_feedback.py"
 }

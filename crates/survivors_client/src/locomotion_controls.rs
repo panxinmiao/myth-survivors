@@ -302,4 +302,57 @@ mod tests {
         );
         assert_eq!(c.camera_command(), 0);
     }
+    #[test]
+    fn binding_takeover_changes_action_without_leaving_the_old_movement_held() {
+        let mut bindings = Bindings::default();
+        let mut c = LocomotionControls::default();
+        c.key_bound(KeyCode::KeyW, ElementState::Pressed, false, true, &bindings);
+        assert_eq!(c.movement(false, false, 0.).forward, 1.);
+        // The client clears held inputs when opening/applying its modal.
+        c.cancel();
+        assert_eq!(
+            bindings.rebind(Action::Jump, KeyCode::KeyW).unwrap(),
+            Some(Action::MoveForward)
+        );
+        c.key_bound(KeyCode::KeyW, ElementState::Pressed, false, true, &bindings);
+        assert!(c.take_jump());
+        assert_eq!(c.movement(false, false, 0.).forward, 0.);
+        assert_eq!(c.camera_command(), 0);
+        assert!(!c.key_bound(
+            KeyCode::Space,
+            ElementState::Pressed,
+            false,
+            true,
+            &bindings
+        ));
+        c.key_bound(
+            KeyCode::KeyW,
+            ElementState::Released,
+            false,
+            true,
+            &bindings,
+        );
+        // Fixed arrow aliases remain an available way to move the hero.
+        c.key_bound(
+            KeyCode::ArrowUp,
+            ElementState::Pressed,
+            false,
+            true,
+            &bindings,
+        );
+        assert_eq!(c.movement(false, false, 0.).forward, 1.);
+        c.cancel();
+        // Taking the key back clears Jump; it does not secretly restore Space.
+        bindings.rebind(Action::MoveForward, KeyCode::KeyW).unwrap();
+        c.key_bound(KeyCode::KeyW, ElementState::Pressed, false, true, &bindings);
+        assert_eq!(c.movement(false, false, 0.).forward, 1.);
+        assert!(!c.take_jump());
+        assert!(!c.key_bound(
+            KeyCode::Space,
+            ElementState::Pressed,
+            false,
+            true,
+            &bindings
+        ));
+    }
 }

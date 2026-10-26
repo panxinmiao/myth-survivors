@@ -11,6 +11,8 @@ mod geometry;
 mod ground;
 #[path = "benilla_effects/pose.rs"]
 mod pose;
+#[path = "benilla_effects/world_objects.rs"]
+mod world_objects;
 
 use crate::wow_effect_pass::{FxBatch, FxBlend, FxFrame, FxTexture, FxVertex};
 use anyhow::{Context, Result};
@@ -279,6 +281,16 @@ impl Model {
             .map_or(1., |a| a.duration.max(0.02))
     }
     fn clock(&self, i: &Instance) -> (Option<&ModelAnimation>, f32) {
+        if let Some(clock) = i.object_clock {
+            let clip = clock
+                .slot
+                .and_then(|slot| self.animations.iter().find(|clip| clip.seq_index == slot));
+            let age = if clock.frozen { 0. } else { i.age };
+            return (
+                clip,
+                clip.map_or(age, |clip| sequence_time(age, clip.duration, clip.looping)),
+            );
+        }
         // benilla CMissile owns one sequence, not CEffect's Birth/Hold/Decay stages.
         // InFlight 144 wins where present; otherwise Stand/first, respecting its M2 loop bit.
         // In particular a clamping flight must not re-arm its burst tracks every second.
@@ -373,6 +385,9 @@ struct Trail {
     age: f32,
 }
 struct Instance {
+    world_object: Option<world_objects::Key>,
+    object_clock: Option<world_objects::Clock>,
+    rune_aura: Option<survivors_core::RuneKind>,
     model: usize,
     stage: Stage,
     age: f32,
@@ -406,6 +421,7 @@ struct VolleyFlight {
 }
 
 pub struct BenillaEffects {
+    world_objects: world_objects::WorldObjects,
     textures: Vec<FxTexture>,
     texture_paths: Vec<String>,
     models: Vec<Model>,
@@ -442,6 +458,7 @@ impl BenillaEffects {
         let radii = bf::load_spell_radii(&mut chain)?;
         let visuals = bf::load_spell_visual_catalog(&mut chain)?;
         let mut out = Self {
+            world_objects: world_objects::WorldObjects::default(),
             textures: vec![FxTexture {
                 width: 1,
                 height: 1,
@@ -495,6 +512,9 @@ impl BenillaEffects {
                 // Big Belly guardian's ground slam; the boss-only catalog does
                 // not contain this original guardian spell.
                 (None, 6524),
+                (None, 23451),
+                (None, 23505),
+                (None, 23493),
             ])
         {
             let mut visual = Spell::default();
@@ -563,6 +583,7 @@ impl BenillaEffects {
                 out.boss_spells.insert(id, visual);
             }
         }
+        out.load_world_objects(&mut chain)?;
         out.model_report=json!(out.models.iter().map(|m|json!({
             "source":m.path,"meshes":m.meshes.len(),"bones":m.skeleton.bones.len(),
             "emitters":m.emitters.len(),"ribbons":m.ribbons.len(),
@@ -693,7 +714,7 @@ impl BenillaEffects {
         self.target = target;
     }
     pub fn stats(&self) -> Value {
-        json!({"backend":"benilla 7a403d05 raw M2 runtime + Myth effect pass","source_models":self.model_report,"source_spells":self.spells.iter().map(|s|&s.source).collect::<Vec<_>>(),"ground_projection":{"last_frame_batches":self.projected_batches,"last_frame_triangles":self.projected_triangles,"qualification":"source ground_quad on world/base attachment only","receiver":"original ADT triangles clipped to posed source rectangle and vertical slab","raster_bias":32768},"boss_visual_spells":self.boss_spells.keys().collect::<Vec<_>>(),"boss_casts":self.boss_casts,"source_spell_radii":self.spells.iter().map(|s|s.source_radius).collect::<Vec<_>>(),"textures":self.texture_paths,"active_instances":self.instances.len(),"active_missiles":self.instances.iter().filter(|i|i.projectile.is_some()&&i.decay_age.is_none()).map(|i|json!({"projectile":i.projectile,"source":self.models[i.model].path,"position":[i.transform.w_axis.x,i.transform.w_axis.y,i.transform.w_axis.z]})).collect::<Vec<_>>(),"active_geometry_particles":self.instances.iter().flat_map(|i|self.models[i.model].emitters.iter().zip(&i.pools)).filter(|(e,_)|e.geometry.is_some()).map(|(_,p)|p.particles.len()).sum::<usize>(),"active_particles":self.instances.iter().flat_map(|i|&i.pools).map(|p|p.particles.len()).sum::<usize>(),"spawned_particles":self.spawned_particles,"spawned_instances":self.spawned_instances,"ribbon_edges":self.ribbon_edges,"attachment_samples":self.attachment_samples,"missing_attachment_samples":self.attachment_misses,"missile_height_attachment_samples":self.missile_height_samples,"missile_height_fallbacks":self.missile_height_fallbacks,"missile_contract":"Arcane: exact-target immediate GO volley, independent .12-index delayed core damage; other spells: core XZ/lifetime. Source 0x16 launch to 0x0f target; missing target uses ground+0.9","dropped_visuals":self.dropped,"casts":SkillId::ALL.into_iter().map(|id|(id.definition().key,self.casts[id.index()])).collect::<BTreeMap<_,_>>(),"limits":{"instances":MAX_INSTANCES,"particles":MAX_PARTICLES,"per_emitter":MAX_POOL,"geometry_draws_per_emitter":geometry::MAX_DRAW_PARTICLES},"clock_contract":"instant core Cast emits release; no invented precast duration or delayed damage","source_subsets":{"bone_animation":true,"uv_animation":true,"ribbons":true,"raw_atlas":true,"additive_blend":true,"geometry_particles":true,"geometry_lighting":false,"geometry_environment_uv":false,"geometry_second_texture_stage":false,"recursive_emitters":false,"sound":false}})
+        json!({"world_objects":self.world_objects.report(&self.instances),"backend":"benilla 7a403d05 raw M2 runtime + Myth effect pass","source_models":self.model_report,"source_spells":self.spells.iter().map(|s|&s.source).collect::<Vec<_>>(),"ground_projection":{"last_frame_batches":self.projected_batches,"last_frame_triangles":self.projected_triangles,"qualification":"source ground_quad on world/base attachment only","receiver":"original ADT triangles clipped to posed source rectangle and vertical slab","raster_bias":32768},"boss_visual_spells":self.boss_spells.keys().collect::<Vec<_>>(),"boss_casts":self.boss_casts,"source_spell_radii":self.spells.iter().map(|s|s.source_radius).collect::<Vec<_>>(),"textures":self.texture_paths,"active_instances":self.instances.len(),"active_missiles":self.instances.iter().filter(|i|i.projectile.is_some()&&i.decay_age.is_none()).map(|i|json!({"projectile":i.projectile,"source":self.models[i.model].path,"position":[i.transform.w_axis.x,i.transform.w_axis.y,i.transform.w_axis.z]})).collect::<Vec<_>>(),"active_geometry_particles":self.instances.iter().flat_map(|i|self.models[i.model].emitters.iter().zip(&i.pools)).filter(|(e,_)|e.geometry.is_some()).map(|(_,p)|p.particles.len()).sum::<usize>(),"active_particles":self.instances.iter().flat_map(|i|&i.pools).map(|p|p.particles.len()).sum::<usize>(),"spawned_particles":self.spawned_particles,"spawned_instances":self.spawned_instances,"ribbon_edges":self.ribbon_edges,"attachment_samples":self.attachment_samples,"missing_attachment_samples":self.attachment_misses,"missile_height_attachment_samples":self.missile_height_samples,"missile_height_fallbacks":self.missile_height_fallbacks,"missile_contract":"Arcane: exact-target immediate GO volley, independent .12-index delayed core damage; other spells: core XZ/lifetime. Source 0x16 launch to 0x0f target; missing target uses ground+0.9","dropped_visuals":self.dropped,"casts":SkillId::ALL.into_iter().map(|id|(id.definition().key,self.casts[id.index()])).collect::<BTreeMap<_,_>>(),"limits":{"instances":MAX_INSTANCES,"particles":MAX_PARTICLES,"per_emitter":MAX_POOL,"geometry_draws_per_emitter":geometry::MAX_DRAW_PARTICLES},"clock_contract":"instant core Cast emits release; no invented precast duration or delayed damage","source_subsets":{"bone_animation":true,"uv_animation":true,"ribbons":true,"raw_atlas":true,"additive_blend":true,"geometry_particles":true,"geometry_lighting":false,"geometry_environment_uv":false,"geometry_second_texture_stage":false,"recursive_emitters":false,"sound":false}})
     }
     #[allow(clippy::too_many_arguments)] // Source instance placement and three independent lifetime owners.
     fn spawn(
@@ -713,6 +734,9 @@ impl BenillaEffects {
         let source = &self.models[model];
         self.serial = self.serial.wrapping_add(1);
         self.instances.push(Instance {
+            world_object: None,
+            object_clock: None,
+            rune_aura: None,
             model,
             stage,
             age: 0.,
@@ -811,8 +835,12 @@ impl BenillaEffects {
         } else {
             0.
         };
+        self.sync_world_objects(snapshot, ground);
         for event in events {
             match event {
+                Event::RuneCollected { kind, position, .. } => {
+                    self.rune_collected(*kind, *position, snapshot, ground)
+                }
                 Event::Cast {
                     skill,
                     origin,
@@ -1162,7 +1190,21 @@ impl BenillaEffects {
         let mut visual_arrivals = Vec::new();
         for instance in &mut self.instances {
             let model = &self.models[instance.model];
+            let dt = if instance.object_clock.is_some_and(|clock| clock.frozen) {
+                0.
+            } else {
+                dt
+            };
             instance.age += dt;
+            if let Some(kind) = instance.rune_aura {
+                instance.duration = instance.age
+                    + snapshot
+                        .runes
+                        .buffs
+                        .iter()
+                        .find(|buff| buff.kind == kind)
+                        .map_or(0., |buff| buff.remaining);
+            }
             if instance.stage == Stage::Precast
                 && instance.attached.is_some_and(|(actor, _)| {
                     actor.is_some_and(|id| {

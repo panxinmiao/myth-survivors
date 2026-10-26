@@ -1,7 +1,9 @@
 //! Original WoW cursor pictures and world context, adapted from pinned benilla
-//! `cursor.rs` / `target/cursor_mode.rs`. Myth's Window trait does not expose the
-//! ActiveEventLoop needed to create a hardware cursor, so the final egui layer
-//! draws source pixels and explicitly owns native visibility for that frame.
+//! `cursor.rs` / `target/cursor_mode.rs`. Windows uses an owned OS cursor on this
+//! game's window, so pointer motion does not wait for a rendered game frame.
+//! The final egui picture remains a fallback for other platforms or API failure.
+#[cfg(windows)]
+mod native_windows;
 use benilla_formats::Chain;
 use myth::{app::Window, egui::egui, prelude::Engine};
 use std::{collections::BTreeMap, error::Error, path::Path};
@@ -114,18 +116,26 @@ fn display(
 
 pub(crate) struct WowCursor {
     images: BTreeMap<CursorKind, egui::TextureHandle>,
+    #[cfg(windows)]
+    native: Option<native_windows::NativeCursors>,
     position: Option<[f32; 2]>,
     focused: bool,
     frame_display: Display,
+    hovered: Option<WorldHover>,
 }
 impl WowCursor {
-    pub fn new(ctx: &egui::Context, data: &Path) -> Self {
+    pub fn new(ctx: &egui::Context, data: &Path, window: &dyn Window) -> Self {
         let mut cursor = Self {
             images: BTreeMap::new(),
+            #[cfg(windows)]
+            native: None,
             position: None,
             focused: true,
             frame_display: Display::Native,
+            hovered: None,
         };
+        #[cfg(windows)]
+        let mut native_pixels = Vec::new();
         match Chain::open(data) {
             Ok(chain) => {
                 for kind in CursorKind::ALL {
@@ -139,6 +149,8 @@ impl WowCursor {
                                     egui::TextureOptions::LINEAR,
                                 ),
                             );
+                            #[cfg(windows)]
+                            native_pixels.push((kind, size, rgba));
                         }
                         Err(error) => {
                             eprintln!("source cursor {} unavailable: {error}", kind.stem())
@@ -148,6 +160,18 @@ impl WowCursor {
             }
             Err(error) => eprintln!("source cursor archive unavailable: {error}"),
         }
+        #[cfg(windows)]
+        match native_windows::NativeCursors::new(crate::native(window), &native_pixels) {
+            Ok(native) => {
+                cursor.native = Some(native);
+                println!("source_cursor_backend=windows-native");
+            }
+            Err(error) => {
+                eprintln!("native cursor unavailable; using software fallback: {error}");
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = window;
         cursor
     }
 
@@ -159,6 +183,7 @@ impl WowCursor {
                 self.focused = *focused;
                 if !focused {
                     self.position = None;
+                    self.hovered = None;
                     self.restore(window);
                 }
             }
@@ -168,6 +193,7 @@ impl WowCursor {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.position = None;
+                self.hovered = None;
                 self.restore(window);
             }
             _ => {}
@@ -190,20 +216,26 @@ impl WowCursor {
             .position
             .map(|p| egui::pos2(p[0] / scale, p[1] / scale));
         let over_ui = point.is_none_or(|p| regions.iter().any(|r| r.contains(p)));
-        let kind = if over_ui || dragging {
-            CursorKind::Point
+        self.hovered = if over_ui || dragging || !self.focused || snapshot.phase != Phase::Playing {
+            None
         } else {
-            classify(
-                snapshot,
-                self.position
-                    .and_then(|p| world.hover_object(engine, snapshot, p, engine.size())),
-            )
+            self.position
+                .and_then(|p| world.hover_object(engine, snapshot, p, engine.size()))
         };
+        let kind = classify(snapshot, self.hovered);
         self.frame_display = display(self.focused, point.is_some(), dragging, kind, |k| {
             self.images.contains_key(&k)
         });
         match self.frame_display {
             Display::Software(kind) => {
+                // egui's own cursor request must remain stable. It must neither
+                // hide the native custom cursor nor change it to a link hand.
+                // finish_frame reapplies our shape after egui platform output;
+                // WM_SETCURSOR keeps the same shape between game frames.
+                if self.native_available(kind) {
+                    ctx.set_cursor_icon(egui::CursorIcon::Default);
+                    return;
+                }
                 let texture = &self.images[&kind];
                 // benilla cursor.rs: hotspot (0,0), no atlas crop or Y flip.
                 // Preserve authored physical size across DPI/egui scaling.
@@ -234,14 +266,51 @@ impl WowCursor {
     pub fn finish_frame(&self, window: &dyn Window) {
         if self.frame_display == Display::Native || !self.focused || self.position.is_none() {
             self.restore(window);
+        } else if let Display::Software(kind) = self.frame_display {
+            #[cfg(windows)]
+            if let Some(native) = self.native.as_ref().filter(|n| n.available(kind)) {
+                window.set_cursor_visible(true);
+                native.select(kind);
+                return;
+            }
+            #[cfg(not(windows))]
+            let _ = kind;
+            self.suspend_native();
+            window.set_cursor_visible(false);
         } else {
+            self.suspend_native();
             window.set_cursor_visible(false);
         }
     }
 
+    /// The final layout's world pick, shared by the cursor and model feedback.
+    pub(crate) fn hovered(&self) -> Option<WorldHover> {
+        self.hovered
+    }
+
     fn restore(&self, window: &dyn Window) {
+        self.suspend_native();
         window.set_cursor_visible(true);
         window.set_cursor_icon(myth::app::CursorIcon::Default);
+    }
+
+    fn native_available(&self, kind: CursorKind) -> bool {
+        #[cfg(windows)]
+        {
+            self.native.as_ref().is_some_and(|n| n.available(kind))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = kind;
+            false
+        }
+    }
+
+    fn suspend_native(&self) {
+        #[cfg(windows)]
+        if let Some(native) = &self.native {
+            native.suspend();
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 mod appearance_runtime;
 mod armory_ui;
 mod azeroth_verify;
+mod battlefield_boundary;
 mod benilla_effects;
 mod benilla_view;
 mod camera;
@@ -13,6 +14,7 @@ mod equipment_ui;
 mod locomotion_controls;
 mod locomotion_verify;
 mod motion_verify;
+mod pointer_routing;
 mod settings;
 mod settings_runtime;
 mod survivors_ui;
@@ -177,6 +179,7 @@ struct Game {
     target_portrait: unit_portrait::UnitPortrait,
     appearance: appearance_runtime::AppearanceRuntime,
     camera_controls: camera_controls::CameraControls,
+    pointer_routing: pointer_routing::PointerRouting,
     locomotion_controls: locomotion_controls::LocomotionControls,
     options: Options,
     phase: Phase,
@@ -443,6 +446,9 @@ impl AppHandler for Game {
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/profile")
             });
+        if let Err(error) = survivors_ui.configure_hud_profile(&directory) {
+            profile_warning.get_or_insert(error);
+        }
         let mut settings_store = Some(settings::SettingsStore::new(&directory));
         let client_settings = match settings_store.as_ref().unwrap().load() {
             Ok(settings) => settings,
@@ -459,7 +465,7 @@ impl AppHandler for Game {
         if let Some(audio) = &mut audio {
             audio.apply_settings(&client_settings.audio);
         }
-        let wow_cursor = wow_cursor::WowCursor::new(ui.context(), &options.data);
+        let wow_cursor = wow_cursor::WowCursor::new(ui.context(), &options.data, window);
         Self {
             simulation,
             profile_store,
@@ -481,6 +487,7 @@ impl AppHandler for Game {
             target_portrait,
             appearance,
             camera_controls: camera_controls::CameraControls::default(),
+            pointer_routing: pointer_routing::PointerRouting::default(),
             locomotion_controls: locomotion_controls::LocomotionControls::default(),
             options,
             phase: Phase::Menu,
@@ -502,7 +509,15 @@ impl AppHandler for Game {
             return false;
         };
         self.wow_cursor.event(window, event);
+        self.pointer_routing
+            .observe_position(event, window.scale_factor());
         if self.settings_ui.is_open() {
+            if self.pointer_routing.cancel() {
+                self.benilla.ui.on_event(
+                    &winit::event::WindowEvent::Focused(false),
+                    window.scale_factor() as f64,
+                );
+            }
             let capturing = self.settings_ui.is_capturing();
             if !(capturing && matches!(event, winit::event::WindowEvent::KeyboardInput { .. })) {
                 self.ui.handle_input(native(window), event);
@@ -528,19 +543,45 @@ impl AppHandler for Game {
             if matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(code) if self.client_settings.bindings.action(code).is_some())
                 && self.simulation.snapshot().phase == Phase::Playing
                 && !self.ui.context().egui_wants_keyboard_input());
-        let consumed = !gameplay_key && self.ui.handle_input(native(window), event);
-        let stock_consumed = self.simulation.snapshot().phase == Phase::Playing
-            && !matches!(event, winit::event::WindowEvent::KeyboardInput { .. })
-            && self
-                .benilla
-                .ui
-                .on_event(event, window.scale_factor() as f64);
         let camera_enabled = matches!(
             self.simulation.snapshot().phase,
             Phase::Menu | Phase::Playing
         );
-        let camera_consumed =
-            self.camera_controls
+        // The first press owns the whole gesture. A draggable egui HUD can
+        // overlap FrameXML, and moving out of its rectangle must not hand the
+        // release to a stock button or turn it into a world/camera gesture.
+        let route = self.pointer_routing.route(
+            event,
+            window.scale_factor(),
+            &self.benilla.ui.pointer_regions(),
+            camera_enabled,
+            self.simulation.snapshot().phase == Phase::Playing,
+        );
+        if route.clear_stock {
+            self.benilla.ui.on_event(
+                &winit::event::WindowEvent::Focused(false),
+                window.scale_factor() as f64,
+            );
+        }
+        let consumed = !gameplay_key && route.egui && self.ui.handle_input(native(window), event);
+        if route.stock {
+            if let Some(motion) = self
+                .pointer_routing
+                .stock_pointer_event(event, window.scale_factor())
+            {
+                self.benilla
+                    .ui
+                    .on_event(&motion, window.scale_factor() as f64);
+            }
+        }
+        let stock_consumed = route.stock
+            && self
+                .benilla
+                .ui
+                .on_event(event, window.scale_factor() as f64);
+        let camera_consumed = (route.camera || !camera_enabled)
+            && self
+                .camera_controls
                 .event(event, camera_enabled, window.scale_factor() as f64);
         if let Some(point) = self.camera_controls.take_click() {
             if self.simulation.snapshot().phase == Phase::Playing && !stock_consumed && !consumed {
@@ -664,7 +705,7 @@ impl AppHandler for Game {
             }
             _ => {}
         }
-        consumed || stock_consumed || camera_consumed
+        consumed || stock_consumed || camera_consumed || route.ui_owned
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
@@ -848,6 +889,8 @@ impl AppHandler for Game {
         } else {
             frame.dt
         };
+        self.survivors_ui
+            .observe_events(&snapshot, &events, presentation_dt);
         if before.phase == Phase::Playing
             && snapshot.run_id == before.run_id
             && !self.camera_controls.dragging()
@@ -961,6 +1004,9 @@ impl AppHandler for Game {
                 }
                 let scale = window.scale_factor().max(0.01);
                 let mut regions = intent.pointer_regions.clone();
+                if self.pointer_routing.ui_captured() {
+                    regions.push(root.ctx().content_rect());
+                }
                 regions.extend(
                     self.benilla.ui.pointer_regions().into_iter().map(|r| {
                         myth::egui::egui::Rect::from_min_max(r.min / scale, r.max / scale)
@@ -978,6 +1024,15 @@ impl AppHandler for Game {
             });
         self.ui.end_frame(native(window), output);
         self.wow_cursor.finish_frame(window);
+        self.world.update_interaction_feedback(
+            engine,
+            &snapshot,
+            self.wow_cursor.hovered(),
+            self.benilla.ui.selected_target(),
+        );
+        if let Err(error) = self.survivors_ui.persist_hud_layout() {
+            self.profile_warning.get_or_insert(error);
+        }
         intent.resolve_modal_priority();
         if let Some(settings) = settings_intent.apply {
             let result = self
@@ -1011,6 +1066,8 @@ impl AppHandler for Game {
             self.locomotion_controls.cancel();
             println!("client_settings_opened=true");
         }
+        self.pointer_routing
+            .set_egui_regions(intent.pointer_regions.clone());
         let mut regions = intent.pointer_regions;
         {
             let benilla = &self.benilla;
@@ -1500,6 +1557,42 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             view.after_animation(&engine, &world);
         }
         preview_state = Some(state);
+    } else if matches!(options.capture_ui.as_deref(), Some("feedback" | "boundary")) {
+        simulation.command(Command::Start)?;
+        let mut state = simulation.snapshot();
+        state.phase = Phase::Playing;
+        state.waiting_for_movement = false;
+        // Explicit render fixtures; the authoritative simulation and profile are untouched.
+        if options.capture_ui.as_deref() == Some("boundary") {
+            state.hero.position = RuleVec2::new(0., -118.);
+            state.hero.ground_y = world.ground(state.hero.position);
+        } else {
+            state.runes.pickups = survivors_core::RuneKind::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| survivors_core::RunePickupSnapshot {
+                    id: 91_000 + i as u64,
+                    kind,
+                    position: state.hero.position + RuleVec2::new((i as f32 - 1.) * 5., -7.),
+                })
+                .collect();
+            state.runes.buffs = [
+                survivors_core::RuneKind::Speed,
+                survivors_core::RuneKind::Berserking,
+            ]
+            .into_iter()
+            .map(|kind| survivors_core::RuneBuffSnapshot {
+                kind,
+                duration: kind.definition().duration,
+                remaining: 8.,
+            })
+            .collect();
+        }
+        for _ in 0..120 {
+            world.sync(&mut engine, &state, &[], survivors_core::FIXED_DT);
+            engine.update(survivors_core::FIXED_DT);
+        }
+        preview_state = Some(state);
     } else if matches!(options.capture_ui.as_deref(), Some("markers" | "decals")) {
         // Presentation-only fixture: no command or simulation-state mutation.
         let (mut state, events) =
@@ -1660,6 +1753,24 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             view.ui.update(&state, 0., options.size);
         }
     }
+    if options.capture_ui.as_deref() == Some("feedback") {
+        if let Some(game_ui) = &mut survivors_ui {
+            game_ui.observe_events(
+                &state,
+                &[
+                    survivors_core::Event::GearLooted {
+                        id: survivors_core::GearId::from_parts(0, 0).unwrap(),
+                        is_new: true,
+                    },
+                    survivors_core::Event::GearLooted {
+                        id: survivors_core::GearId::from_parts(1, 0).unwrap(),
+                        is_new: false,
+                    },
+                ],
+                0.,
+            );
+        }
+    }
     let mut ui_interaction = serde_json::Value::Null;
     let mut ui_sequence = Vec::new();
     let ui_frames = if capture_ui.is_some() {
@@ -1673,7 +1784,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         let presentation_time = frame as f32 / 60.;
         if matches!(
             options.capture_ui.as_deref(),
-            Some("markers" | "decals" | "bosscast" | "castfx")
+            Some("markers" | "decals" | "bosscast" | "castfx" | "feedback" | "boundary")
         ) {
             // Isolated presentation sampling. Gameplay never sees these cloned times.
             // Decal acceptance includes a paused interval and explicit despawn.
@@ -1723,6 +1834,13 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         engine.update(0.0);
+        let selected = benilla.as_ref().and_then(|view| view.ui.selected_target());
+        let hovered = if options.capture_ui.as_deref() == Some("guardian") {
+            selected.map(wow_world::WorldHover::Enemy)
+        } else {
+            None
+        };
+        world.update_interaction_feedback(&mut engine, &state, hovered, selected);
         if let (Some(portrait), Some(view)) = (&mut target_portrait, &mut benilla) {
             portrait.request(
                 view.ui
@@ -1736,6 +1854,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             benilla.after_animation(&engine, &world);
         }
         if let (Some(ui), Some(game_ui)) = (&mut capture_ui, &mut survivors_ui) {
+            game_ui.observe_events(&state, &[], survivors_core::FIXED_DT);
             let action = options
                 .capture_ui_motion
                 .as_deref()
@@ -1851,6 +1970,12 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             "motion":motion_verify::snapshot(&state),"motion_scenario":options.motion_scenario,
             "benilla":benilla.as_ref().map(|b|b.stats()),"target_portrait":target_portrait.as_ref().map(|p|p.stats()),
             "fixture":if matches!(options.capture_ui.as_deref(),Some("guardian"|"bosscast"|"castfx")) {Some("presentation-only guardian HP, position and awake fixture; optional cloned cast/hazard timer and source event; no gameplay damage; actual source target portrait and FrameXML".to_owned())} else if options.capture_ui.as_deref()==Some("buffs") {Some("presentation-only shield156 and Perception6/10sec snapshot; original BuffFrame reads same native feed".to_owned())} else if options.capture_ui.as_deref()==Some("equipment") {Some("presentation-only frozen original equipment offer; real core UI command transactions tested separately".to_owned())} else if matches!(options.capture_ui.as_deref(), Some("markers"|"decals")) {Some("presentation-only synthetic four hazard shapes and three pickup kinds; no rule mutation or native interaction acceptance".to_owned())} else if options.fall_lab {Some("explicit 20-yard triangle platform above imported ground; real core contacts, no snapshot edits".to_owned())} else {options.effect.map(|s|format!("presentation-only synthetic {s:?}; no rule mutation"))},
+            "world_feedback_fixture":match options.capture_ui.as_deref() {
+                Some("feedback")=>Some("presentation-only three original rune models, two timed buffs, one new and one duplicate GearLooted notification; no rule or profile mutation"),
+                Some("boundary")=>Some("presentation-only hero at (0,-118), original circular zone beacons; no movement-rule validation"),
+                Some("guardian")=>Some("presentation-only selected and hovered guardian; common native materials, ray and original decal pass"),
+                _=>None,
+            },
             "phase":format!("{:?}",state.phase),"presentation_seconds":options.capture_ui_time,"ui_motion":options.capture_ui_motion,"ui_interaction":ui_interaction,"survivors_ui":survivors_ui.as_ref().map(|ui|ui.stats()),
             "capture_scope":if capture_ui.is_some(){"Myth full final surface: world, spells, stock FrameXML HUD and real survivors egui dialogs"}else if benilla.is_some(){"Myth final surface with benilla effects and stock FrameXML UI; no egui survivors dialogs"}else{"Myth GPU final LDR scene; no egui overlays"}
         }))?,
@@ -1933,6 +2058,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--help" {
+            println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
             println!("Myth Survivors — one current client\n  --assets DIR --data WOW_DATA_DIR\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU rules acceptance, no assets)\n  --verify-level DIR (CPU imported level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
             return Ok(());
         }
@@ -2062,6 +2188,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         | "victory"
                         | "target"
                         | "guardian"
+                        | "feedback"
+                        | "boundary"
                         | "combat"
                         | "collection"
                         | "drops"

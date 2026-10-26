@@ -74,7 +74,7 @@ impl Action {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bindings {
-    keys: [KeyCode; 12],
+    keys: [Option<KeyCode>; 12],
 }
 impl Default for Bindings {
     fn default() -> Self {
@@ -93,12 +93,13 @@ impl Default for Bindings {
                 KeyC,
                 KeyN,
                 Home,
-            ],
+            ]
+            .map(Some),
         }
     }
 }
 impl Bindings {
-    pub fn key(&self, action: Action) -> KeyCode {
+    pub fn key(&self, action: Action) -> Option<KeyCode> {
         self.keys[action as usize]
     }
     pub fn movement_hint(&self) -> String {
@@ -121,25 +122,24 @@ impl Bindings {
             KeyCode::ArrowDown => Some(Action::MoveBackward),
             KeyCode::ArrowLeft => Some(Action::TurnLeft),
             KeyCode::ArrowRight => Some(Action::TurnRight),
-            _ => Action::ALL.into_iter().find(|a| self.key(*a) == key),
+            _ => Action::ALL.into_iter().find(|a| self.key(*a) == Some(key)),
         }
     }
-    pub fn rebind(&mut self, action: Action, key: KeyCode) -> Result<(), String> {
+    /// A requested binding owns the key. The displaced action becomes unbound,
+    /// rather than swapping to the requested action's previous key. Menu escape
+    /// and fixed arrow aliases remain outside the configurable binding table.
+    pub fn rebind(&mut self, action: Action, key: KeyCode) -> Result<Option<Action>, String> {
         if !allowed_keys().contains(&key) {
             return Err("该按键保留给菜单、选卡或方向键导航，请选择其它按键。".into());
         }
-        if let Some(other) = Action::ALL
+        let displaced = Action::ALL
             .into_iter()
-            .find(|a| *a != action && self.key(*a) == key)
-        {
-            return Err(format!(
-                "{} 已用于“{}”，请先更改该操作的按键。",
-                key_label(key),
-                other.label()
-            ));
+            .find(|a| *a != action && self.key(*a) == Some(key));
+        if let Some(other) = displaced {
+            self.keys[other as usize] = None;
         }
-        self.keys[action as usize] = key;
-        Ok(())
+        self.keys[action as usize] = Some(key);
+        Ok(displaced)
     }
 }
 
@@ -227,11 +227,12 @@ fn allowed_keys() -> &'static [KeyCode] {
         Backquote,
     ]
 }
-pub(super) fn key_label(key: KeyCode) -> String {
+pub(super) fn key_label(key: Option<KeyCode>) -> String {
     match key {
-        KeyCode::Space => "空格".into(),
-        KeyCode::NumpadDivide => "小键盘 /".into(),
-        _ => {
+        None => "未绑定".into(),
+        Some(KeyCode::Space) => "空格".into(),
+        Some(KeyCode::NumpadDivide) => "小键盘 /".into(),
+        Some(key) => {
             let s = format!("{key:?}");
             s.strip_prefix("Key")
                 .or_else(|| s.strip_prefix("Digit"))
@@ -324,11 +325,13 @@ impl ClientSettings {
             return Err("鼠标灵敏度必须介于 0.2 和 3.0。".into());
         }
         for action in Action::ALL {
-            let key = self.bindings.key(action);
+            let Some(key) = self.bindings.key(action) else {
+                continue;
+            };
             if !allowed_keys().contains(&key)
                 || Action::ALL
                     .into_iter()
-                    .any(|a| a != action && self.bindings.key(a) == key)
+                    .any(|a| a != action && self.bindings.key(a) == Some(key))
             {
                 return Err("按键设置包含保留键或重复绑定。".into());
             }
@@ -338,7 +341,12 @@ impl ClientSettings {
     fn to_json(&self) -> Value {
         let bindings: serde_json::Map<String, Value> = Action::ALL
             .into_iter()
-            .map(|a| (a.id().into(), json!(format!("{:?}", self.bindings.key(a)))))
+            .map(|a| {
+                (
+                    a.id().into(),
+                    json!(self.bindings.key(a).map(|key| format!("{key:?}"))),
+                )
+            })
             .collect();
         json!({"format":"myth-survivors-client-settings", "version":1,
             "audio":{"master":self.audio.master,"music":self.audio.music,"sfx":self.audio.sfx,"ambience":self.audio.ambience,"ui":self.audio.ui},
@@ -383,10 +391,16 @@ impl ClientSettings {
             bindings: Bindings::default(),
         };
         for action in Action::ALL {
-            result.bindings.keys[action as usize] = v["bindings"][action.id()]
-                .as_str()
-                .and_then(parse_key)
-                .ok_or_else(|| format!("设置中的 {} 按键无效。", action.label()))?;
+            // Decode the complete table before validation; never use rebind()
+            // here, as doing so would silently repair duplicate/corrupt files.
+            result.bindings.keys[action as usize] = match v["bindings"].get(action.id()) {
+                Some(Value::Null) => None,
+                Some(Value::String(key)) => Some(
+                    parse_key(key)
+                        .ok_or_else(|| format!("设置中的 {} 按键无效。", action.label()))?,
+                ),
+                _ => return Err(format!("设置缺少有效的 {} 按键字段。", action.label())),
+            };
         }
         result.validate()?;
         Ok(result)
@@ -459,17 +473,37 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
-    fn rebind_is_transactional_and_keeps_menu_escape_and_arrow_aliases() {
+    fn rebind_takes_over_existing_key_and_keeps_menu_escape_and_arrow_aliases() {
         let mut b = Bindings::default();
         let before = b.clone();
-        assert!(b.rebind(Action::Jump, KeyCode::KeyW).is_err());
         assert!(b.rebind(Action::Jump, KeyCode::Escape).is_err());
         assert!(b.rebind(Action::Jump, KeyCode::ArrowUp).is_err());
         assert_eq!(b, before);
-        b.rebind(Action::Jump, KeyCode::KeyJ).unwrap();
+        assert_eq!(
+            b.rebind(Action::Jump, KeyCode::KeyW).unwrap(),
+            Some(Action::MoveForward)
+        );
+        assert_eq!(b.key(Action::MoveForward), None);
+        assert_eq!(b.key(Action::Jump), Some(KeyCode::KeyW));
+        assert_eq!(b.action(KeyCode::KeyW), Some(Action::Jump));
         assert_eq!(b.action(KeyCode::Space), None);
-        assert_eq!(b.action(KeyCode::KeyJ), Some(Action::Jump));
         assert_eq!(b.action(KeyCode::ArrowUp), Some(Action::MoveForward));
+        assert!(b.movement_hint().starts_with("未绑定/S"));
+        assert_eq!(b.rebind(Action::Jump, KeyCode::KeyW).unwrap(), None);
+        assert_eq!(b.key(Action::MoveForward), None);
+        assert_eq!(
+            b.rebind(Action::MoveForward, KeyCode::KeyW).unwrap(),
+            Some(Action::Jump)
+        );
+        assert_eq!(b.key(Action::Jump), None);
+        assert_eq!(b.action(KeyCode::KeyW), Some(Action::MoveForward));
+        assert_eq!(
+            b.action(KeyCode::Space),
+            None,
+            "takeover must not swap old keys"
+        );
+        b.rebind(Action::Jump, KeyCode::KeyJ).unwrap();
+        assert_eq!(b.action(KeyCode::KeyJ), Some(Action::Jump));
     }
     #[test]
     fn strict_settings_roundtrip_and_invalid_data() {
@@ -489,6 +523,28 @@ mod tests {
         let mut v = s.to_json();
         v["bindings"]["jump"] = json!("KeyI");
         assert!(ClientSettings::from_json(&v).is_err());
+        let mut v = s.to_json();
+        v["bindings"].as_object_mut().unwrap().remove("jump");
+        assert!(
+            ClientSettings::from_json(&v).is_err(),
+            "missing is not explicit unbound"
+        );
+        let mut v = s.to_json();
+        v["bindings"]["jump"] = json!(false);
+        assert!(ClientSettings::from_json(&v).is_err());
+        let old = ClientSettings::default().to_json();
+        assert_eq!(old["bindings"]["jump"], json!("Space"));
+        assert_eq!(
+            ClientSettings::from_json(&old).unwrap(),
+            ClientSettings::default()
+        );
+        s.bindings.rebind(Action::Jump, KeyCode::KeyI).unwrap();
+        s.bindings.rebind(Action::Talents, KeyCode::KeyC).unwrap();
+        let transferred = s.to_json();
+        assert!(transferred["bindings"]["move_forward"].is_null());
+        assert!(transferred["bindings"]["character"].is_null());
+        assert_eq!(transferred["bindings"]["jump"], json!("KeyI"));
+        assert_eq!(ClientSettings::from_json(&transferred).unwrap(), s);
         s.camera.mouse_sensitivity = f32::NAN;
         assert!(s.validate().is_err());
     }
@@ -509,8 +565,13 @@ mod tests {
         fs::write(dir.join("equipment-v1.json"), b"preserve equipment").unwrap();
         let mut next = first.clone();
         next.audio.master = 0.;
+        next.bindings.rebind(Action::Jump, KeyCode::KeyW).unwrap();
         store.save(&next).unwrap();
         assert_eq!(store.load().unwrap(), next);
+        assert_eq!(
+            store.load().unwrap().bindings.key(Action::MoveForward),
+            None
+        );
         assert_eq!(
             fs::read(store.path.with_extension("json.bak")).unwrap(),
             original

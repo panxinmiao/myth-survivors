@@ -160,6 +160,7 @@ impl WowAudio {
             .map(|s| s.definition().spell_id)
             .chain(survivors_core::BOSS_VISUAL_SPELLS.iter().copied())
             .chain([6524, 15284, 20549, 20600, 15237, 12654])
+            .chain(survivors_core::RuneKind::ALL.map(|kind| kind.definition().spell_id))
         {
             if let Some(stages) = spell_table.get(id).and_then(|s| visuals.stages(s.visual)) {
                 let sound = |kit| visuals.kit(kit).and_then(|k| k.sound);
@@ -853,6 +854,14 @@ impl WowAudio {
                 } if !ended => {
                     self.once(self.spell(spell_id).cast, point(position), Some(HERO_OWNER))
                 }
+                Event::RuneCollected { kind, .. } if !ended => {
+                    // The original collector emits an immediate self-spell. Resolve
+                    // its actual Cast/Impact sound kits; no generic pickup substitute.
+                    // The three original rune spells have no looping sound stage.
+                    let sounds = self.spell(kind.definition().spell_id);
+                    self.once(sounds.cast, hero, Some(HERO_OWNER));
+                    self.once(sounds.impact, hero, Some(HERO_OWNER));
+                }
                 Event::AmuletHit {
                     spell_id, position, ..
                 } if !ended => self.once(self.spell(spell_id).impact, point(position), None),
@@ -1074,6 +1083,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     let snapshot = sim.snapshot();
     let immutable = snapshot.clone();
     let source_behavior = verify_source_behavior(&mut audio, &snapshot, output)?;
+    let rune_audio = verify_rune_audio(&mut audio, output)?;
     let ambience = audio.ambience;
     // Isolate every route: a background bed must not make a missing spell pass.
     audio.ambience = 0;
@@ -1327,7 +1337,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         && terminal_death_peak > 0.0001
         && terminal_finished;
     let report = json!({"supported_routes_passed":supported_routes_passed,
-        "source_behavior":source_behavior,"missing_path_audit":source_file_audit,
+        "source_behavior":source_behavior,"rune_audio":rune_audio,"missing_path_audit":source_file_audit,
         "full_source_coverage":full_source_coverage,"missing_source_files":missing_source_files,
         "read_or_decode_failures":read_or_decode_failures,
         "coverage":"read-only MPQ decode + Kira offline PCM; optional bounded device exercise",
@@ -1351,6 +1361,176 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         "supported audio routes or requested device failed; inspect audio-acceptance.json"
     );
     Ok(())
+}
+
+/// Real MPQ assets and real core pickup events, with a silent mixer. This is a
+/// rule-driven diagnostic fixture, not human hearing or native input acceptance.
+fn verify_rune_audio(audio: &mut WowAudio, output: &Path) -> Result<Value> {
+    use survivors_core::{Config, RuneKind, Simulation, FIXED_DT};
+    let ambience = audio.ambience;
+    audio.ambience = 0;
+    let mut seen = HashSet::new();
+    let mut routes = Vec::new();
+    // Deterministic independent test runs; never read/write a player's profile.
+    for seed in 1..=64 {
+        let mut sim = Simulation::with_config(
+            seed,
+            Config {
+                max_enemies: 0,
+                bosses: vec![],
+                obstacles: vec![],
+                ..Config::default()
+            },
+        );
+        sim.command(Command::Start)?;
+        sim.command(Command::Move(Vec2::new(1., 0.)))?;
+        sim.command(Command::Move(Vec2::ZERO))?;
+        for _ in 0..2400 {
+            sim.step(FIXED_DT);
+        }
+        sim.drain_events();
+        let initial = sim.snapshot();
+        let pickup = initial
+            .runes
+            .pickups
+            .first()
+            .context("rune fixture did not spawn at 40s")?;
+        let kind = pickup.kind;
+        if seen.contains(&(kind as u8)) {
+            continue;
+        }
+        let destination = pickup.position;
+        let id = pickup.id;
+        let mut collected = None;
+        for _ in 0..600 {
+            sim.command(Command::Move(
+                (destination - sim.snapshot().hero.position).normalized(),
+            ))?;
+            sim.step(FIXED_DT);
+            if let Some(event) = sim
+                .drain_events()
+                .into_iter()
+                .find(|e| matches!(e, Event::RuneCollected { id: found, .. } if *found == id))
+            {
+                collected = Some(event);
+                break;
+            }
+        }
+        let event = collected.context("rune fixture failed to collect its spawned rune")?;
+        let state_hash = sim.state_hash();
+        let mut snapshot = sim.snapshot();
+        // Isolate sound from unrelated persistent visual areas/missiles, without
+        // feeding the diagnostic snapshot back into the simulation.
+        snapshot.projectiles.clear();
+        snapshot.areas.clear();
+        snapshot.hero.shield = 0.;
+        audio.engine.stop_all();
+        audio.loops.clear();
+        audio.channels.clear();
+        audio.visual_flights.clear();
+        audio.seen_missiles.clear();
+        audio.engine.render_offline_frames(2400)?;
+        let listener = [
+            snapshot.hero.position.x,
+            snapshot.hero.ground_y + 1.,
+            snapshot.hero.position.z,
+        ];
+        audio.sync(&snapshot, &[], 0., listener, [0., 0., 0., 1.]);
+        let before = audio.engine.stats().played;
+        let sounds = audio.spell(kind.definition().spell_id);
+        let mut stages = Vec::new();
+        let mut expected_voices = 0;
+        for (stage, sound) in [
+            ("cast", sounds.cast),
+            ("impact", sounds.impact),
+            ("state", sounds.state),
+        ] {
+            if let Some(kit) = sound.and_then(|id| audio.kits.get(id)) {
+                let files: Vec<_> = kit
+                    .files
+                    .iter()
+                    .map(|(path, _)| {
+                        json!({
+                            "path":path,"exists":audio.chain.contains(path),
+                            "decoded":audio.clips.contains_key(&sound_path_key(path))
+                        })
+                    })
+                    .collect();
+                anyhow::ensure!(kit.flags & sound_kit_flags::LOOPING == 0,
+                    "Rune sound stage is looping in these archives; add authoritative aura lifetime before accepting it");
+                if stage != "state"
+                    && kit
+                        .files
+                        .iter()
+                        .any(|(p, _)| audio.clips.contains_key(&sound_path_key(p)))
+                {
+                    expected_voices += 1;
+                }
+                stages.push(json!({"stage":stage,"kit":kit.id,"flags":kit.flags,"files":files}));
+            }
+        }
+        audio.sync(&snapshot, &[event], 0., listener, [0., 0., 0., 1.]);
+        let played = audio.engine.stats().played - before;
+        let pcm = audio.engine.render_offline_frames(48_000)?;
+        let pcm_peak = peak(&pcm);
+        let after = audio.engine.stats().played;
+        for _ in 0..3 {
+            audio.sync(&snapshot, &[], 0., listener, [0., 0., 0., 1.]);
+        }
+        let no_replay = after == audio.engine.stats().played;
+        let no_held_voice = audio.loops.is_empty();
+        let passed = played == expected_voices
+            && no_replay
+            && no_held_voice
+            && sim.state_hash() == state_hash
+            && if expected_voices == 0 {
+                pcm_peak == 0.
+            } else {
+                pcm_peak > 0.0001
+            };
+        let status = if sounds.cast.is_none() && sounds.impact.is_none() {
+            "no_sound_authored_for_cast_or_impact"
+        } else if expected_voices == 0 {
+            "authored_files_missing_from_original_archives"
+        } else {
+            "offline_pcm_verified"
+        };
+        write_wav(
+            &output.join(format!("rune-{}.wav", kind.definition().spell_id)),
+            &pcm,
+        )?;
+        routes.push(json!({"kind":format!("{kind:?}"),"spell":kind.definition().spell_id,
+            "status":status,"stages":stages,"played":played,"expected_available_voices":expected_voices,
+            "peak":pcm_peak,"repeated_snapshot_did_not_replay":no_replay,
+            "no_looping_stage_or_held_voice":no_held_voice,"core_unchanged":sim.state_hash()==state_hash,
+            "passed":passed}));
+        anyhow::ensure!(
+            passed,
+            "Rune audio route failed: {}",
+            routes.last().unwrap()
+        );
+        seen.insert(kind as u8);
+        if seen.len() == RuneKind::ALL.len() {
+            break;
+        }
+    }
+    audio.engine.stop_all();
+    audio.loops.clear();
+    audio.channels.clear();
+    audio.engine.render_offline_frames(2400)?;
+    audio.ambience = ambience;
+    anyhow::ensure!(
+        seen.len() == RuneKind::ALL.len(),
+        "Did not exercise all three original runes"
+    );
+    let report = json!({"passed":true,"routes":routes,
+        "coverage":"real MPQ + real core RuneCollected events from deterministic isolated runs + silent offline PCM",
+        "human_listening_verified":false});
+    std::fs::write(
+        output.join("rune-audio.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    Ok(report)
 }
 
 fn verify_source_behavior(

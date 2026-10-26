@@ -9,6 +9,7 @@ use survivors_core::{
     Command, Phase, SkillId, Snapshot, UpgradeAction, UpgradeChoice, UpgradeKind, UpgradeRarity,
 };
 
+mod battlefield_hud;
 pub(crate) mod choice_motion;
 pub(crate) mod native_cards;
 pub(crate) mod texts;
@@ -21,6 +22,7 @@ const MUTED: Color32 = Color32::from_rgb(166, 151, 108);
 const PAPER: Color32 = Color32::from_rgb(224, 218, 192);
 
 pub struct SurvivorsUi {
+    battlefield_hud: battlefield_hud::BattlefieldHud,
     equipment: crate::equipment_ui::EquipmentUi,
     icons: BTreeMap<&'static str, egui::TextureHandle>,
     portrait: Option<egui::TextureHandle>,
@@ -35,6 +37,16 @@ pub struct SurvivorsUi {
 }
 
 impl SurvivorsUi {
+    pub fn configure_hud_profile(&mut self, profile: &Path) -> Result<(), String> {
+        self.battlefield_hud.configure_profile(profile)
+    }
+    pub fn persist_hud_layout(&mut self) -> Result<(), String> {
+        self.battlefield_hud.persist()
+    }
+    /// Feed drained core events once outside layout, including duplicate loot.
+    pub fn observe_events(&mut self, state: &Snapshot, events: &[survivors_core::Event], dt: f32) {
+        self.battlefield_hud.observe(state, events, dt);
+    }
     pub fn set_control_hint(&mut self, text: String) {
         self.control_hint = text;
     }
@@ -88,6 +100,7 @@ impl SurvivorsUi {
             );
         }
         Ok(Self {
+            battlefield_hud: battlefield_hud::BattlefieldHud::default(),
             equipment: crate::equipment_ui::EquipmentUi::new(ctx, data)?,
             icons,
             portrait: None,
@@ -118,12 +131,16 @@ impl SurvivorsUi {
 
     pub fn stats(&self) -> serde_json::Value {
         serde_json::json!({"backend":"Azeroth Survivors egui overlay","icons":self.icons.keys().collect::<Vec<_>>(),
-            "authority":"survivors_core snapshot; commands returned after layout","portrait_loaded":self.portrait.is_some(),"localization":texts::provenance(),"layout":self.evidence})
+            "authority":"survivors_core snapshot; commands returned after layout","portrait_loaded":self.portrait.is_some(),"localization":texts::provenance(),"layout":self.evidence,"battlefield_hud":self.battlefield_hud.evidence()})
     }
 
     /// Repeated egui layout is harmless: the returned intent is committed once by
     /// the caller. No simulation, offer or RNG is mutated here.
     pub fn draw(&mut self, root: &mut egui::Ui, state: &Snapshot) -> UiIntents {
+        if !self.equipment.armory_open() {
+            self.battlefield_hud
+                .draw_toasts(root.ctx(), state, &self.equipment.armory);
+        }
         if state.phase != Phase::LevelUp {
             self.motion.reset();
         }
@@ -910,34 +927,12 @@ impl SurvivorsUi {
                 GOLD,
             );
         }
-        // Clear of the original minimap, which remains anchored to the top right.
-        let status = Rect::from_min_size(
-            Pos2::new(screen.right() - 430. * s, screen.top() + 12. * s),
-            Vec2::new(190., 42.) * s,
-        );
-        shadow_text(
-            p,
-            status.center_top() + Vec2::new(0., 10.) * s,
-            &format!(
-                "{} {}   {} {}",
-                tr("hud.kills"),
-                state.kills,
-                slice("hud.enemies"),
-                state.enemies.len()
-            ),
-            14. * s,
-            GOLD,
-        );
-        let pause = Rect::from_min_size(
-            Pos2::new(screen.right() - 122. * s, screen.bottom() - 104. * s),
-            Vec2::new(96., 32.) * s,
-        );
-        if gold_button(root, pause, slice("hud.pause"), s, true, "azeroth_pause").clicked()
-            || pressed(root.ctx(), egui::Key::Escape)
-        {
+        intent
+            .pointer_regions
+            .push(self.battlefield_hud.draw_tally(root, state, s));
+        if pressed(root.ctx(), egui::Key::Escape) {
             intent.command = Some(Command::TogglePause);
         }
-        intent.pointer_regions.push(pause);
         if state.waiting_for_movement {
             shadow_text(
                 p,
@@ -1905,6 +1900,7 @@ mod tests {
             );
         }
         SurvivorsUi {
+            battlefield_hud: battlefield_hud::BattlefieldHud::default(),
             equipment: crate::equipment_ui::EquipmentUi::empty(),
             icons,
             portrait: None,

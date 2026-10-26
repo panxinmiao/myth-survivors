@@ -160,7 +160,9 @@ impl Simulation {
     pub(super) fn settle_gear_drops(&mut self) {
         for id in std::mem::take(&mut self.loot.gear_drops) {
             self.loot.run_gear_drops.push(id);
-            if self.gear.grant(id) {
+            let is_new = self.gear.grant(id);
+            self.events.push(Event::GearLooted { id, is_new });
+            if is_new {
                 self.loot.new_gear_drops.push(id);
                 self.events.push(Event::GearGranted { id });
             }
@@ -660,6 +662,15 @@ mod tests {
         assert_eq!(s.loot.new_gear_drops, vec![id]);
         s.settle_gear_drops();
         assert_eq!(s.loot.snapshot().gear_drops, vec![id, id]);
+        let receipts: Vec<_> = s
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::GearLooted { id, is_new } => Some((*id, *is_new)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(receipts, vec![(id, true), (id, false)]);
         s.finish(true);
         let r = s.result.as_ref().unwrap();
         assert_eq!(r.gear_drops, vec![id, id]);

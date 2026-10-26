@@ -9,6 +9,10 @@ const GOLD: Color32 = Color32::from_rgb(241, 202, 100);
 const MUTED: Color32 = Color32::from_rgb(171, 158, 112);
 const PAPER: Color32 = Color32::from_rgb(232, 226, 205);
 
+#[cfg(test)]
+#[path = "hover_tests.rs"]
+mod hover_tests;
+
 #[derive(Clone, Default)]
 pub struct SettingsIntent {
     pub apply: Option<ClientSettings>,
@@ -22,6 +26,7 @@ pub struct SettingsUi {
     tab: usize,
     capture: Option<Action>,
     message: Option<String>,
+    message_error: bool,
     pending: SettingsIntent,
 }
 impl SettingsUi {
@@ -30,6 +35,7 @@ impl SettingsUi {
         self.draft = settings.clone();
         self.capture = None;
         self.message = None;
+        self.message_error = false;
         self.pending = SettingsIntent::default();
     }
     pub fn is_open(&self) -> bool {
@@ -48,6 +54,7 @@ impl SettingsUi {
             Ok(()) => self.dismiss(),
             Err(e) => {
                 self.message = Some(e);
+                self.message_error = true;
                 self.pending = SettingsIntent::default();
             }
         }
@@ -79,11 +86,22 @@ impl SettingsUi {
         }
         if let Some(action) = self.capture {
             match self.draft.bindings.rebind(action, code) {
-                Ok(()) => {
+                Ok(displaced) => {
                     self.capture = None;
-                    self.message = None;
+                    self.message_error = false;
+                    self.message = displaced.map(|previous| {
+                        format!(
+                            "{} 已绑定到“{}”；“{}”的原绑定已清除。",
+                            key_label(Some(code)),
+                            action.label(),
+                            previous.label()
+                        )
+                    });
                 }
-                Err(e) => self.message = Some(e),
+                Err(e) => {
+                    self.message = Some(e);
+                    self.message_error = true;
+                }
             }
         }
     }
@@ -144,7 +162,7 @@ impl SettingsUi {
                                             .color(MUTED).size(14.));
                                     }
                                     1 => {
-                                        ui.label(RichText::new("点击按键后，按下新的键盘按键。Esc 取消绑定。冲突按键需要先改绑。")
+                                        ui.label(RichText::new("点击按键后按下新键；已占用的按键会转移到当前操作，原操作变为未绑定。Esc 取消。")
                                             .color(MUTED).size(14.));
                                         ui.add_space(6.);
                                         egui::Grid::new("client-options-bindings").num_columns(2).spacing(Vec2::new(28.,8.)).show(ui,|ui| {
@@ -179,7 +197,7 @@ impl SettingsUi {
                                 }
                             });
                         ui.separator();
-                        if let Some(message)=&self.message {ui.label(RichText::new(message).color(Color32::from_rgb(255,115,84)).size(14.));}
+                        if let Some(message)=&self.message {ui.label(RichText::new(message).color(if self.message_error {Color32::from_rgb(255,115,84)} else {GOLD}).size(14.));}
                         else {ui.label(RichText::new(if self.capture.is_some() {"正在等待按键；Esc 取消。"} else {"应用后生效并保存；取消会放弃本次更改。"}).color(MUTED).size(14.));}
                         ui.horizontal(|ui| {
                             if button(ui,"恢复默认",116.).clicked() {self.draft=ClientSettings::default();self.capture=None;self.message=None;}
@@ -278,7 +296,7 @@ mod tests {
         let mut ui = SettingsUi::default();
         ui.open(&live);
         ui.capture = Some(Action::Jump);
-        ui.key_pressed(KeyCode::KeyW);
+        ui.key_pressed(KeyCode::KeyR);
         assert_eq!(ui.capture, Some(Action::Jump));
         assert!(ui.message.is_some());
         ui.key_pressed(KeyCode::Escape);
@@ -286,10 +304,31 @@ mod tests {
         assert!(!ui.pending.close);
         ui.capture = Some(Action::Jump);
         ui.key_pressed(KeyCode::KeyJ);
-        assert_eq!(ui.draft.bindings.key(Action::Jump), KeyCode::KeyJ);
-        assert_eq!(live.bindings.key(Action::Jump), KeyCode::Space);
+        assert_eq!(ui.draft.bindings.key(Action::Jump), Some(KeyCode::KeyJ));
+        assert_eq!(live.bindings.key(Action::Jump), Some(KeyCode::Space));
         ui.key_pressed(KeyCode::Escape);
         assert!(ui.pending.close);
+        ui.dismiss();
+        ui.open(&live);
+        assert_eq!(ui.draft, live);
+    }
+    #[test]
+    fn binding_takeover_is_explained_and_cancel_does_not_unbind_live_action() {
+        let live = ClientSettings::default();
+        let mut ui = SettingsUi::default();
+        ui.open(&live);
+        ui.capture = Some(Action::Jump);
+        ui.key_pressed(KeyCode::KeyW);
+        assert_eq!(ui.capture, None);
+        assert_eq!(ui.draft.bindings.key(Action::MoveForward), None);
+        assert_eq!(ui.draft.bindings.key(Action::Jump), Some(KeyCode::KeyW));
+        let message = ui.message.as_deref().unwrap();
+        assert!(message.contains("跳跃") && message.contains("前进") && message.contains("已清除"));
+        assert_eq!(
+            key_label(ui.draft.bindings.key(Action::MoveForward)),
+            "未绑定"
+        );
+        assert_eq!(live.bindings.key(Action::MoveForward), Some(KeyCode::KeyW));
         ui.dismiss();
         ui.open(&live);
         assert_eq!(ui.draft, live);

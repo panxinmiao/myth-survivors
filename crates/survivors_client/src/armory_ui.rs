@@ -1686,8 +1686,11 @@ impl ArmoryUi {
         }
     }
     fn gear_icon(&self, p: &egui::Painter, id: GearId, r: Rect) {
+        self.gear_icon_tinted(p, id, r, Color32::WHITE);
+    }
+    pub(crate) fn gear_icon_tinted(&self, p: &egui::Painter, id: GearId, r: Rect, tint: Color32) {
         if let Some(icon) = self.gear_icons.get(&id) {
-            self.icon(p, icon, r, Color32::WHITE);
+            self.icon(p, icon, r, tint);
         }
     }
     fn icon(&self, p: &egui::Painter, name: &str, r: Rect, tint: Color32) {

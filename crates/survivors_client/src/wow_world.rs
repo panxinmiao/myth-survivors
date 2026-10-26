@@ -1,6 +1,7 @@
 //! Myth view of the authoritative survivors snapshot using local WoW imports.
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
 mod haze;
+mod interaction;
 mod markers;
 mod picking;
 pub(crate) use picking::WorldHover;
@@ -388,6 +389,7 @@ pub struct WowWorld {
     camera: NodeHandle,
     haze: myth::renderer::graph::core::TemplateFullscreenPass,
     markers: markers::WorldMarkers,
+    interaction: interaction::InteractionFeedback,
     aspect: f32,
     camera_target: Vec3,
     camera_eye: Vec3,
@@ -587,11 +589,13 @@ impl WowWorld {
             .assets
             .materials
             .add(UnlitMaterial::new(Vec4::new(0.12, 0.92, 0.68, 1.)));
+        let interaction = interaction::InteractionFeedback::load(data, &package.manifest)?;
         let mut world = Self {
             package,
             camera,
             haze,
             markers,
+            interaction,
             aspect,
             camera_target: target,
             camera_eye: pose.eye,
@@ -1611,6 +1615,7 @@ impl WowWorld {
             "static_instances_loaded":self.statics.iter().filter(|s|s.node.is_some()).count(),
             "static_instances_requested":self.statics.len(),
             "encounter_markers":self.markers.stats(),
+            "interaction_feedback":self.interaction_stats(),
             "equipped_appearance":{"key":self.mage_appearance_key,"pending":self.pending_mage_appearance.as_ref().map(|p|&p.key),"error":self.mage_appearance_error,"body_anchor_y":self.mage_asset.min_y,"policy":"keep old actor until new prefab/clip/pose validation passes"},
             "static_instances_within_view_distance":self.statics.iter().filter(|prop|prop.visible).count(),
             "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"haze_start":haze::START,"haze_opaque":haze::OPAQUE,"active":self.inspection.is_none(),"qualification":"Myth distance visibility adapter; source ADT terrain beyond original battlefield"},
@@ -1698,7 +1703,16 @@ impl WowWorld {
             .scene_manager
             .active_scene()
             .and_then(|s| s.camera(self.camera))
-            .map(|c| c.unjittered_view_projection_matrix())
+            .and_then(|c| {
+                // sync() has already moved the camera and actors, but Myth's
+                // transform flush runs later. Never combine last frame's VP
+                // with this frame's eye: near-plane unprojection magnifies
+                // even one movement step into a large ray-direction error.
+                let pose = Affine3A::from_mat4(
+                    Mat4::look_at_rh(self.camera_eye, self.camera_target, Vec3::Y).inverse(),
+                );
+                c.unjittered_view_projection_for_world(&pose)
+            })
             .unwrap_or(Mat4::IDENTITY);
         (self.camera_eye, self.camera_target, vp)
     }
@@ -1713,76 +1727,6 @@ impl WowWorld {
         self.pick_enemy_hit(engine, pixel, size).map(|(id, _)| id)
     }
 
-    fn pick_enemy_hit(
-        &self,
-        engine: &Engine,
-        pixel: [f32; 2],
-        size: (u32, u32),
-    ) -> Option<(u64, f32)> {
-        if size.0 == 0 || size.1 == 0 || !pixel.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let (eye, _, vp) = self.view_frame(engine);
-        let h = vp.inverse()
-            * Vec4::new(
-                pixel[0] / size.0 as f32 * 2. - 1.,
-                1. - pixel[1] / size.1 as f32 * 2.,
-                0.5,
-                1.,
-            );
-        let direction = (h.truncate() / h.w - eye).normalize();
-        let mut hits = Vec::new();
-        for (id, actor) in &self.enemies {
-            let model = &self.package.manifest["models"][&actor.role];
-            let bounds = if model["idle_bounds"].is_object() {
-                &model["idle_bounds"]
-            } else {
-                &model["bounds"]
-            };
-            let xyz = |key: &str| -> Option<Vec3> {
-                Some(Vec3::new(
-                    bounds[key][0].as_f64()? as f32,
-                    bounds[key][1].as_f64()? as f32,
-                    bounds[key][2].as_f64()? as f32,
-                ))
-            };
-            let (Some(min), Some(max)) = (xyz("min"), xyz("max")) else {
-                continue;
-            };
-            let inverse = Mat4::from_scale_rotation_translation(
-                Vec3::splat(actor.scale),
-                Quat::from_rotation_y(actor.facing),
-                actor.position,
-            )
-            .inverse();
-            let o = inverse.transform_point3(eye);
-            let d = inverse.transform_vector3(direction);
-            let mut near: f32 = 0.;
-            let mut far = f32::INFINITY;
-            for i in 0..3 {
-                if d[i].abs() < 1e-6 {
-                    if o[i] < min[i] || o[i] > max[i] {
-                        far = -1.;
-                    }
-                } else {
-                    let a = (min[i] - o[i]) / d[i];
-                    let b = (max[i] - o[i]) / d[i];
-                    near = near.max(a.min(b));
-                    far = far.min(a.max(b));
-                }
-            }
-            if far >= near {
-                hits.push((*id, near));
-            }
-        }
-        hits.sort_by(|a, b| a.1.total_cmp(&b.1));
-        hits.into_iter().find(|(_, distance)| {
-            (1..(*distance).ceil() as usize).all(|step| {
-                let p = eye + direction * step as f32;
-                p.y + 0.1 >= self.ground(CoreVec2::new(p.x, p.z))
-            })
-        })
-    }
     pub fn enemy_portrait_role(&self, id: u64) -> Option<String> {
         self.enemies.get(&id).map(|a| a.role.clone())
     }

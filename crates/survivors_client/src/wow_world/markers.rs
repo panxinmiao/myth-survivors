@@ -1,7 +1,7 @@
 //! Source-recovered encounter decals and WoW pickups. Every lifetime and
 //! collision shape remains core-owned; projected terrain is presentation only.
 #[path = "markers_decal.rs"]
-mod decal;
+pub(super) mod decal;
 #[path = "markers_fx.rs"]
 mod fx;
 #[path = "markers_masks.rs"]
@@ -245,6 +245,11 @@ impl WorldMarkers {
                     .set_position_vec(p + Vec3::Y * 2.1);
             }
         }
+    }
+    pub(super) fn loot_roots(&self, id: u64) -> Vec<NodeHandle> {
+        self.loot
+            .get(&id)
+            .map_or_else(Vec::new, |v| v.nodes.clone())
     }
     pub fn textures() -> Vec<FxTexture> {
         masks::textures()

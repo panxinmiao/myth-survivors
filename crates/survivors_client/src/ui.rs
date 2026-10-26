@@ -53,6 +53,20 @@ pub fn configure(context: &egui::Context) {
     style.visuals.panel_fill = INK;
     style.visuals.window_fill = Color32::from_rgba_unmultiplied(17, 28, 40, 248);
     style.visuals.selection.bg_fill = Color32::from_rgb(38, 100, 123);
+    // egui 0.34 computes Button inner_margin from the state stroke BEFORE a
+    // caller's .stroke(...) override. Different default widths therefore move
+    // fixed-stroke labels on hover and reflow neighbouring rows. Keep geometry
+    // invariant; the source-inspired widgets may still vary color/glow.
+    for visuals in [
+        &mut style.visuals.widgets.noninteractive,
+        &mut style.visuals.widgets.inactive,
+        &mut style.visuals.widgets.hovered,
+        &mut style.visuals.widgets.active,
+        &mut style.visuals.widgets.open,
+    ] {
+        visuals.bg_stroke.width = 1.;
+        visuals.expansion = 0.;
+    }
     style.spacing.button_padding = Vec2::new(18.0, 10.0);
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style

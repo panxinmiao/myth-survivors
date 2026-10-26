@@ -15,6 +15,7 @@ pub use gear::*;
 mod equipment;
 pub use equipment::*;
 mod racial;
+mod runes;
 mod spells;
 mod talents;
 pub use encounter::{
@@ -22,6 +23,7 @@ pub use encounter::{
     RangedAttack,
 };
 pub use racial::*;
+pub use runes::*;
 pub use simulation::boss_horde::{
     BossActionKind, BossCombatSnapshot, EnemyHazardSnapshot, HazardShape, HordeSnapshot,
     BOSS_VISUAL_SPELLS,
@@ -634,6 +636,7 @@ pub struct Snapshot {
     pub gear: GearProfileSnapshot,
     pub talents: TalentSnapshot,
     pub racial: RacialSnapshot,
+    pub runes: RuneSnapshot,
     pub endless: bool,
     pub loot: LootSnapshot,
     pub seed: u64,
@@ -643,6 +646,12 @@ pub struct Snapshot {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    RuneCollected {
+        id: EntityId,
+        kind: RuneKind,
+        position: Vec2,
+        healed: f32,
+    },
     RacialActivated {
         spell_id: u32,
         position: Vec2,
@@ -695,6 +704,11 @@ pub enum Event {
     },
     GearGranted {
         id: GearId,
+    },
+    /// One persistent-loot receipt per actual drop, including already-owned items.
+    GearLooted {
+        id: GearId,
+        is_new: bool,
     },
     GearEquipped {
         slot: usize,

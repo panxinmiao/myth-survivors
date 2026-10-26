@@ -54,6 +54,44 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
     auras
 }
 
+fn rune_auras(s: &Snapshot, now: f64, spells: &benilla_formats::SpellCatalog) -> Vec<PlayerAura> {
+    if s.phase == Phase::Menu || s.hero.hp <= 0. {
+        return Vec::new();
+    }
+    s.runes
+        .buffs
+        .iter()
+        .filter(|buff| buff.remaining > 0.)
+        .map(|buff| {
+            let def = buff.kind.definition();
+            PlayerAura {
+                state: AuraState {
+                    spell_id: def.spell_id,
+                    name: Some(def.name_zh.into()),
+                    icon: spells
+                        .get(def.spell_id)
+                        .and_then(|spell| spell.icon.clone()),
+                    count: 1,
+                    level: s.hero.level.min(u8::MAX as u32) as u8,
+                    helpful: true,
+                    duration: buff.duration.into(),
+                    expiration_time: now + f64::from(buff.remaining),
+                    ..Default::default()
+                },
+                description: match buff.kind {
+                    survivors_core::RuneKind::Speed => {
+                        format!("移动速度提高 {:.0}%。", def.magnitude * 100.)
+                    }
+                    survivors_core::RuneKind::Berserking => {
+                        format!("造成的伤害提高 {:.0}%。", def.magnitude * 100.)
+                    }
+                    survivors_core::RuneKind::Restoration => "恢复生命值。".into(),
+                },
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct CastDisplay {
     owner: u64,
@@ -149,6 +187,7 @@ impl StatusFeed {
         // Feed after the one normal UiScript tick: expiry equals the current
         // snapshot remainder exactly, including pause, level-up and capture.
         self.auras = player_auras(s, script.now());
+        self.auras.extend(rune_auras(s, script.now(), &self.spells));
         let aura_ids: Vec<_> = self.auras.iter().map(|a| a.state.spell_id).collect();
         let changed = aura_ids != self.aura_ids;
         self.aura_ids = aura_ids;
@@ -289,6 +328,83 @@ mod tests {
     }
     #[test]
     #[ignore = "reads installed original FrameXML and local fonts"]
+    fn stock_rune_buffs_follow_core_expiry_and_original_icons() {
+        let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
+        let mut s = snapshot();
+        s.runes.buffs = vec![
+            survivors_core::RuneBuffSnapshot {
+                kind: survivors_core::RuneKind::Speed,
+                duration: 10.,
+                remaining: 7.,
+            },
+            survivors_core::RuneBuffSnapshot {
+                kind: survivors_core::RuneKind::Berserking,
+                duration: 15.,
+                remaining: 11.,
+            },
+        ];
+        ui.update(&s, 0., (1600, 900));
+        assert!(ui.script.eval::<bool>("return BuffButton0:IsShown() and BuffButton1:IsShown() and not BuffButton2:IsShown()").unwrap());
+        for (index, buff) in s.runes.buffs.iter().enumerate() {
+            let icon = ui
+                .status
+                .spells
+                .get(buff.kind.definition().spell_id)
+                .unwrap()
+                .icon
+                .as_ref()
+                .unwrap();
+            let expected = icon.replace('/', "\\").to_lowercase();
+            let actual = ui
+                .script
+                .eval::<String>(&format!("return GetPlayerBuffTexture({index})"))
+                .unwrap();
+            assert_eq!(actual.replace('/', "\\").to_lowercase(), expected);
+            assert_eq!(
+                ui.script
+                    .eval::<f64>(&format!("return GetPlayerBuffTimeLeft({index})"))
+                    .unwrap(),
+                f64::from(buff.remaining)
+            );
+        }
+        ui.script.run("GameTooltip:SetOwner(BuffButton0, 'ANCHOR_BOTTOMLEFT'); GameTooltip:SetPlayerBuff(0)").unwrap();
+        assert!(ui
+            .script
+            .eval::<String>("return GameTooltipTextLeft2:GetText()")
+            .unwrap()
+            .contains("60"));
+        s.phase = Phase::Paused;
+        for _ in 0..4 {
+            ui.update(&s, 0.25, (1600, 900));
+        }
+        assert_eq!(
+            ui.script
+                .eval::<f64>("return GetPlayerBuffTimeLeft(0)")
+                .unwrap(),
+            7.
+        );
+        s.runes.buffs.remove(0);
+        ui.update(&s, 0., (1600, 900));
+        assert!(ui
+            .script
+            .eval::<bool>("return BuffButton0:IsShown() and not BuffButton1:IsShown()")
+            .unwrap());
+        assert_eq!(
+            ui.script
+                .eval::<f64>("return GetPlayerBuffTimeLeft(0)")
+                .unwrap(),
+            11.
+        );
+        s.runes.buffs.clear();
+        ui.update(&s, 0., (1600, 900));
+        assert!(ui
+            .script
+            .eval::<bool>("return not BuffButton0:IsShown()")
+            .unwrap());
+        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+    }
+    #[test]
+    #[ignore = "reads installed original FrameXML and local fonts"]
     fn stock_buff_widgets_show_tooltips_and_freeze_duration_while_paused() {
         let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
         let mut s = snapshot();
@@ -314,7 +430,7 @@ mod tests {
             })
             .fold(f32::INFINITY, f32::min);
         assert!(
-            (top - 35. * 900. / 768.).abs() < 0.01,
+            (top - 13. * 900. / 768.).abs() < 0.01,
             "GPU buff top was {top}"
         );
         assert!(ui.script.eval::<bool>("return BuffFrame:IsShown() and BuffButton0:IsShown() and BuffButton1:IsShown() and not BuffButton2:IsShown()").unwrap());
@@ -334,7 +450,7 @@ mod tests {
             (ui.script
                 .eval::<f64>("return BuffButton0:GetTop()")
                 .unwrap()
-                - 733.)
+                - 755.)
                 .abs()
                 < 0.01
         );
@@ -356,7 +472,7 @@ mod tests {
             (ui.script
                 .eval::<f64>("return BuffButton0:GetTop()")
                 .unwrap()
-                - 733.)
+                - 755.)
                 .abs()
                 < 0.01
         );

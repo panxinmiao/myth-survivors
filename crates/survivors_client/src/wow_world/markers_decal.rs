@@ -6,7 +6,7 @@ use crate::wow_effect_pass::FxVertex;
 use myth::prelude::Vec3;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Plane {
+pub(in crate::wow_world) struct Plane {
     pub n: Vec3,
     pub d: f32,
 }
@@ -23,7 +23,7 @@ impl Plane {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Projector {
+pub(in crate::wow_world) struct Projector {
     pub origin: Vec3,
     pub x: Vec3,
     pub z: Vec3,
@@ -35,12 +35,12 @@ pub(super) struct Projector {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct Geometry {
+pub(in crate::wow_world) struct Geometry {
     pub vertices: Vec<FxVertex>,
     pub indices: Vec<u32>,
 }
 
-pub(super) fn clip(poly: &[Vec3], plane: Plane) -> Vec<Vec3> {
+pub(in crate::wow_world) fn clip(poly: &[Vec3], plane: Plane) -> Vec<Vec3> {
     let mut next = Vec::with_capacity(poly.len() + 1);
     for (a, b) in poly
         .iter()
@@ -134,12 +134,12 @@ impl Projector {
 }
 
 /// Source arc tessellation: 2 cm maximum sagitta, pi/8 maximum angular step.
-pub(super) fn arc_segments(radius: f32, span: f32) -> usize {
+pub(in crate::wow_world) fn arc_segments(radius: f32, span: f32) -> usize {
     let step = (2. * (1. - 0.02 / radius.max(0.04)).acos()).min(std::f32::consts::FRAC_PI_8);
     (span.abs() / step).ceil().clamp(3., 160.) as usize
 }
 
-pub(super) fn ring_hole(center: Vec3, x: Vec3, z: Vec3, radius: f32) -> Vec<Plane> {
+pub(in crate::wow_world) fn ring_hole(center: Vec3, x: Vec3, z: Vec3, radius: f32) -> Vec<Plane> {
     if radius <= 0. {
         return Vec::new();
     }

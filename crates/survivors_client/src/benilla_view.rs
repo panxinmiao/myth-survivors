@@ -14,6 +14,7 @@ pub struct BenillaView {
     effects: BenillaEffects,
     pass: WowEffectPass,
     telegraph_texture_base: usize,
+    selection_texture_base: usize,
     attachments: AttachmentLibrary,
     pub ui: WowUi,
     pub combat_text: crate::combat_text::CombatText,
@@ -30,6 +31,8 @@ impl BenillaView {
         let mut textures = effects.textures().to_vec();
         let telegraph_texture_base = textures.len();
         textures.extend(WowWorld::telegraph_textures());
+        let selection_texture_base = textures.len();
+        textures.extend(WowWorld::selection_textures(data)?);
         let pass = WowEffectPass::new(textures);
         let attachments = AttachmentLibrary::load(data, &package.manifest)?;
         let mut ui = WowUi::new(data, size)?;
@@ -46,6 +49,7 @@ impl BenillaView {
             effects,
             pass,
             telegraph_texture_base,
+            selection_texture_base,
             attachments,
             ui,
             combat_text: Default::default(),
@@ -81,6 +85,9 @@ impl BenillaView {
         }
         self.ui.set_facing(world.hero_facing());
         let mut frame = world.telegraph_frame(self.telegraph_texture_base);
+        frame
+            .batches
+            .extend(world.selection_frame(self.selection_texture_base).batches);
         frame.batches.extend(
             self.effects
                 .frame(eye, target, &|min, max| world.ground_triangles(min, max))

@@ -69,19 +69,11 @@ function MythSurvivorsLayoutActionBar()
 end
 
 -- Original BuffFrame buttons, duration formatting, expiry pulse and tooltips.
--- Only the anchor changes to leave space for the Survivors counters above it.
+-- Keep the original UIParent/TemporaryEnchantFrame anchor. The tally is movable.
 SHOW_BUFF_DURATIONS="1"
-TemporaryEnchantFrame:ClearAllPoints()
-TemporaryEnchantFrame:SetPoint("TOPRIGHT",UIParent,"TOPRIGHT",-205,-35)
 BuffFrame:Show()
 BuffButtons_UpdatePositions()
 function MythSurvivorsRefreshBuffDurations()
-  -- UIParent's stock frame manager may restore its -13 top anchor during
-  -- world/target events. Apply our counter-safe anchor after that pass.
-  TemporaryEnchantFrame:ClearAllPoints()
-  TemporaryEnchantFrame:SetPoint("TOPRIGHT",UIParent,"TOPRIGHT",-205,-35)
-  BuffFrame:ClearAllPoints()
-  BuffFrame:SetPoint("TOPRIGHT",TemporaryEnchantFrame,"TOPRIGHT",0,0)
   -- Stock UNIT_LEVEL hides talents below level 10, including target updates.
   -- Survivors' cross-run talent profile is available from the first level.
   TalentMicroButton:Enable()
