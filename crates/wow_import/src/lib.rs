@@ -6,3 +6,12 @@ mod wardrobe;
 // Keep only supported high-level exports public; GLB construction stays private.
 pub use model::{export_models, export_pickup_models, export_selected_models, export_static_model};
 pub use wardrobe::{export_mage_appearance, MageAppearanceExport, MageAppearanceRequest};
+
+pub use model::{
+    decode_mage_appearance, decode_pickup_models, decode_selected_models, decode_static_model,
+    DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel, DecodedTexture,
+};
+
+pub use model::export_decoded_static_model;
+
+pub mod native_region;

@@ -16,16 +16,19 @@ pub struct CharacterPreview {
     root: Option<NodeHandle>,
     idle: String,
     frame: u64,
-    pending: Option<(PrefabHandle, String)>,
+    pending: Option<(myth_wow_assets::PublishedModel, String)>,
+    appearance_lease: Option<myth_wow_assets::PublishedModel>,
 }
 impl CharacterPreview {
     pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
         let renderer = engine.renderer.create_offscreen_view(512, 640)?;
         let model = &package.manifest["models"]["mage"];
-        let path = package.asset_path(model["glb"].as_str().ok_or("mage preview glb")?)?;
-        let prefab = engine
-            .assets
-            .load_gltf(path.to_string_lossy().replace('\\', "/"));
+        let prefab = package.prefab(
+            &engine.assets,
+            model["asset_key"]
+                .as_str()
+                .ok_or("mage preview asset key")?,
+        )?;
         let mut scene = Scene::new();
         scene
             .background
@@ -54,21 +57,20 @@ impl CharacterPreview {
                 .into(),
             frame: 0,
             pending: None,
+            appearance_lease: None,
         })
     }
     pub fn queue_appearance(
         &mut self,
         engine: &Engine,
-        appearance: &wow_import::MageAppearanceExport,
+        appearance: &myth_wow_assets::NativeAppearance,
     ) -> Result<(), Box<dyn Error>> {
         let idle = appearance.model["clips"]["idle"]
             .as_str()
             .ok_or("appearance preview idle")?
             .to_owned();
-        let prefab = engine
-            .assets
-            .load_gltf(appearance.glb.to_string_lossy().replace('\\', "/"));
-        self.pending = Some((prefab, idle));
+        let lease = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
+        self.pending = Some((lease, idle));
         Ok(())
     }
     pub fn ready(&self) -> bool {
@@ -84,8 +86,8 @@ impl CharacterPreview {
             })
     }
     pub fn render(&mut self, engine: &Engine, rotation: f32, dt: f32) {
-        if let Some((handle, idle)) = &self.pending {
-            if let Some(prefab) = engine.assets.prefabs.get(*handle) {
+        if let Some((lease, idle)) = &self.pending {
+            if let Some(prefab) = engine.assets.prefabs.get(lease.handle) {
                 let root = self.scene.instantiate(prefab.as_ref());
                 if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
                     mixer.play(idle);
@@ -93,8 +95,9 @@ impl CharacterPreview {
                 if let Some(old) = self.root.replace(root) {
                     self.scene.remove_node(old);
                 }
-                self.prefab = *handle;
+                self.prefab = lease.handle;
                 self.idle = idle.clone();
+                self.appearance_lease = Some(lease.clone());
                 self.pending = None;
             }
         }

@@ -420,12 +420,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "byteorder"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
-
-[[package]]
 name = "byteorder-lite"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1634,12 +1628,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inflections"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
-
-[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2003,45 +1991,6 @@ dependencies = [
  "myth_render",
  "myth_resources",
  "myth_scene",
- "myth_scene_io",
-]
-
-[[package]]
-name = "myth-gltf"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b06bf3811b17464350b635bb80bfb59f99e7b2630480136128f825abd548a6da"
-dependencies = [
- "base64",
- "byteorder",
- "image",
- "myth-gltf-json",
- "serde_json",
- "urlencoding",
-]
-
-[[package]]
-name = "myth-gltf-derive"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7514c856977bfbf363d090fe7ec7cba141f5d51c6ef2e4ba8eaac8fa088cbbf"
-dependencies = [
- "inflections",
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
-name = "myth-gltf-json"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e9d862e08adea4fd1eb900109c6a2a54208cf6290ee7abe82d88f29b630216e"
-dependencies = [
- "myth-gltf-derive",
- "serde",
- "serde_derive",
- "serde_json",
 ]
 
 [[package]]
@@ -2095,7 +2044,6 @@ dependencies = [
  "image",
  "js-sys",
  "log",
- "myth-gltf",
  "myth_animation",
  "myth_core",
  "myth_resources",
@@ -2245,26 +2193,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "myth_scene_io"
-version = "0.3.0"
-dependencies = [
- "glam 0.32.1",
- "myth_animation",
- "myth_assets",
- "myth_core",
- "myth_resources",
- "myth_scene",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.18",
- "uuid",
- "wgpu",
-]
-
-[[package]]
 name = "myth_ui_native"
 version = "0.1.0"
+
+[[package]]
+name = "myth_wow_assets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "benilla-adt",
+ "benilla-blp",
+ "benilla-dbc",
+ "benilla-formats",
+ "benilla-m2",
+ "benilla-wmo",
+ "glam 0.32.1",
+ "image",
+ "myth-engine",
+ "serde_json",
+ "sha2",
+ "wgpu",
+ "wow_import",
+]
 
 [[package]]
 name = "naga"
@@ -3530,13 +3480,13 @@ dependencies = [
  "myth-engine",
  "myth_audio",
  "myth_ui_native",
+ "myth_wow_assets",
  "pollster",
  "serde_json",
  "survivors_core",
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
- "wow_import",
 ]
 
 [[package]]
@@ -3896,12 +3846,6 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
-
-[[package]]
-name = "urlencoding"
-version = "2.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "utf8_iter"

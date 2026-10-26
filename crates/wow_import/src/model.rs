@@ -6,7 +6,11 @@
 //! the playable actor keeps independent joints for layered source animation.
 //! Generated Blizzard art belongs in the local cache.
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+};
 
 use anyhow::{bail, ensure, Context, Result};
 use benilla_formats::{
@@ -20,6 +24,9 @@ use serde_json::{json, Value};
 
 #[path = "model/character.rs"]
 mod character;
+#[path = "model/native.rs"]
+mod native;
+pub use native::{DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel, DecodedTexture};
 
 const SAMPLE_HZ: f32 = 30.0;
 
@@ -62,7 +69,7 @@ pub fn export_selected_models(
     out: &Path,
     only: Option<&[&str]>,
 ) -> Result<Value> {
-    export_selected_models_inner(chain, out, only, None)
+    export_selected_models_inner(chain, out, only, None, None)
 }
 
 /// Export the same animated human Mage rig with an authoritative display loadout.
@@ -73,8 +80,13 @@ pub(crate) fn export_mage_loadout(
     displays: [u32; 9],
     sheathed: bool,
 ) -> Result<Value> {
-    let mut models =
-        export_selected_models_inner(chain, out, Some(&["mage"]), Some((displays, sheathed)))?;
+    let mut models = export_selected_models_inner(
+        chain,
+        out,
+        Some(&["mage"]),
+        Some((displays, sheathed)),
+        None,
+    )?;
     Ok(models["mage"].take())
 }
 
@@ -83,8 +95,11 @@ fn export_selected_models_inner(
     out: &Path,
     only: Option<&[&str]>,
     wardrobe: Option<([u32; 9], bool)>,
+    mut decoded: Option<&mut BTreeMap<String, DecodedModel>>,
 ) -> Result<Value> {
-    fs::create_dir_all(out)?;
+    if decoded.is_none() {
+        fs::create_dir_all(out)?;
+    }
     let catalog = load_creature_catalog(chain)?;
     let create = benilla_formats::CharCreateCatalog::load(chain)?;
     let mage_display = create
@@ -158,9 +173,15 @@ fn export_selected_models_inner(
         let source = model_path(&creature.model_path);
         if name == "enemy_9600" && !chain.contains(&source) && !chain.contains(&creature.model_path)
         {
-            result.insert(name.into(), missing_egg_proxy(out, &source)?);
+            if let Some(sink) = decoded.as_deref_mut() {
+                let proxy = native::missing_egg(&source)?;
+                result.insert(name.into(), proxy.metadata.clone());
+                sink.insert(name.into(), proxy);
+            } else {
+                result.insert(name.into(), missing_egg_proxy(out, &source)?);
+            }
             eprintln!(
-                "Source resource absent: {source}; explicit egg-sac proxy exported (display10056)"
+                "Source resource absent: {source}; explicit egg-sac proxy constructed (display10056)"
             );
             continue;
         }
@@ -219,13 +240,23 @@ fn export_selected_models_inner(
             .map(|d| &d.textures)
             .cloned()
             .unwrap_or_default();
-        let mut info =
-            write_model_with_textures(chain, &meshes, Some(&rig), &out.join(&filename), &textures)?;
+        let mut native_model = if decoded.is_some() {
+            Some(native::decode(chain, &meshes, Some(&rig), &textures)?)
+        } else {
+            None
+        };
+        let mut info = if let Some(model) = &native_model {
+            model.metadata.clone()
+        } else {
+            write_model_with_textures(chain, &meshes, Some(&rig), &out.join(&filename), &textures)?
+        };
         info["idle_bounds"] = posed_bounds(&meshes, &rig)?;
         if let Some(dressed) = dressed {
             info["appearance"] = dressed.provenance;
         }
-        info["glb"] = json!(filename);
+        if decoded.is_none() {
+            info["glb"] = json!(filename);
+        }
         info["source_m2"] = json!(source);
         info["source_archive"] = json!(chain
             .find_file_archive(&source)
@@ -265,6 +296,12 @@ fn export_selected_models_inner(
             } else {
                 "Original summon table VA146cc35e8: entry9600, display10056, scale0.7"
             });
+        }
+        if let Some(model) = native_model.as_mut() {
+            model.metadata = info.clone();
+        }
+        if let (Some(sink), Some(model)) = (decoded.as_deref_mut(), native_model) {
+            sink.insert(name.into(), model);
         }
         result.insert(name.into(), info);
     }
@@ -338,7 +375,7 @@ fn skeleton_provenance(skeleton: &Skeleton) -> Value {
 
 /// Shared static prop adapter for the region importer. The first idle frame is
 /// baked into M2 geometry, including the source's unusual parent transforms.
-pub fn export_static_model(chain: &mut Chain, source: &str, destination: &Path) -> Result<Value> {
+fn prepare_static_meshes(chain: &mut Chain, source: &str) -> Result<Vec<RenderSubmesh>> {
     let mut meshes = load_object_model(chain, source)?;
     let normalized = model_path(source);
     if normalized.to_ascii_lowercase().ends_with(".m2") {
@@ -387,6 +424,11 @@ pub fn export_static_model(chain: &mut Chain, source: &str, destination: &Path) 
             }
         }
     }
+    Ok(meshes)
+}
+
+pub fn export_static_model(chain: &mut Chain, source: &str, destination: &Path) -> Result<Value> {
+    let meshes = prepare_static_meshes(chain, source)?;
     let mut value = export_submeshes(chain, &meshes, destination)?;
     value["source"] = json!(source);
     Ok(value)
@@ -1184,6 +1226,95 @@ pub fn export_pickup_models(chain: &mut Chain, out: &Path) -> Result<Value> {
     info["identity_source"] =
         json!("AzerothSurvivors SHA0258b8a4 VA1459543a0 + source GameObjectDisplayInfo.dbc row259");
     Ok(json!({"cache":info}))
+}
+
+/// Decode from MPQ directly into renderer-independent native buffers. No export or file IO.
+pub fn decode_selected_models(
+    chain: &mut Chain,
+    only: Option<&[&str]>,
+) -> Result<BTreeMap<String, DecodedModel>> {
+    let mut result = BTreeMap::new();
+    export_selected_models_inner(chain, Path::new("."), only, None, Some(&mut result))?;
+    Ok(result)
+}
+pub fn decode_mage_appearance(
+    chain: &mut Chain,
+    request: crate::MageAppearanceRequest,
+) -> Result<DecodedModel> {
+    let mut result = BTreeMap::new();
+    export_selected_models_inner(
+        chain,
+        Path::new("."),
+        Some(&["mage"]),
+        Some((request.display_ids, request.weapon_sheathed)),
+        Some(&mut result),
+    )?;
+    result.remove("mage").context("decoded mage missing")
+}
+pub fn decode_static_model(chain: &mut Chain, source: &str) -> Result<DecodedModel> {
+    let meshes = prepare_static_meshes(chain, source)?;
+    let mut result = native::decode(chain, &meshes, None, &HashMap::new())?;
+    result.metadata["source"] = json!(source);
+    result.metadata["source_archive"] = json!(chain
+        .find_file_archive(&model_path(source))
+        .map(|p| p.display().to_string()));
+    Ok(result)
+}
+pub fn decode_pickup_models(chain: &mut Chain) -> Result<BTreeMap<String, DecodedModel>> {
+    let catalog = benilla_formats::load_gameobject_catalog(chain)?;
+    let source = catalog
+        .model_path(259)
+        .context("GameObjectDisplayInfo 259 missing")?
+        .to_owned();
+    ensure!(
+        source.to_ascii_lowercase().contains("treasurechest01"),
+        "Unexpected chest source {source}"
+    );
+    let mut model = decode_static_model(chain, &source)?;
+    model.metadata["source_m2"] = json!(model_path(&source));
+    model.metadata["gameobject_display_id"] = json!(259);
+    model.metadata["gameobject_entry"] = json!(9005);
+    model.metadata["world_scale"] = json!(1.0);
+    model.metadata["identity_source"] =
+        json!("AzerothSurvivors SHA0258b8a4 VA1459543a0 + source GameObjectDisplayInfo.dbc row259");
+    Ok(BTreeMap::from([("cache".into(), model)]))
+}
+
+/// Optional offline diagnostic export of a decoded static model. Runtime never calls this.
+pub fn export_decoded_static_model(
+    chain: &mut Chain,
+    model: &DecodedModel,
+    destination: &Path,
+) -> Result<Value> {
+    ensure!(
+        model.bones.is_empty(),
+        "static diagnostic exporter does not accept animated models"
+    );
+    let mut meshes = model.meshes.clone();
+    for mesh in &mut meshes {
+        for p in &mut mesh.positions {
+            *p = [-p[2], -p[0], p[1]];
+        }
+        for n in &mut mesh.normals {
+            *n = [-n[2], -n[0], n[1]];
+        }
+    }
+    let overrides = model
+        .textures
+        .iter()
+        .map(|(name, texture)| {
+            (
+                name.clone(),
+                benilla_formats::BlpMipChain {
+                    width: texture.width,
+                    height: texture.height,
+                    texels: benilla_formats::BlpTexels::Rgba8Unorm,
+                    mips: texture.mips.clone(),
+                },
+            )
+        })
+        .collect();
+    write_model_with_textures(chain, &meshes, None, destination, &overrides)
 }
 
 #[cfg(test)]

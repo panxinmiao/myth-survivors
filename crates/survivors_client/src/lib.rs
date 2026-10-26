@@ -177,6 +177,7 @@ struct Game {
     settings_store: Option<settings::SettingsStore>,
     character_preview: character_preview::CharacterPreview,
     target_portrait: unit_portrait::UnitPortrait,
+    player_portrait: unit_portrait::UnitPortrait,
     appearance: appearance_runtime::AppearanceRuntime,
     camera_controls: camera_controls::CameraControls,
     pointer_routing: pointer_routing::PointerRouting,
@@ -378,12 +379,6 @@ impl AppHandler for Game {
         ui::configure(ui.context());
         let mut survivors_ui = survivors_ui::SurvivorsUi::new(ui.context(), &options.data)
             .expect("survivors UI assets");
-        let portrait = options.assets.join("ui/portrait.png");
-        if portrait.is_file() {
-            survivors_ui
-                .set_portrait(ui.context(), &portrait)
-                .expect("same-hero portrait");
-        }
         let mut benilla = benilla_view::BenillaView::new(
             &options.data,
             options.package.as_ref().unwrap(),
@@ -394,15 +389,25 @@ impl AppHandler for Game {
             .combat_text
             .install_font(ui.context(), &options.data)
             .expect("original damage font");
-        let target_portrait = unit_portrait::UnitPortrait::new(
-            engine,
-            options.package.as_ref().unwrap(),
-            &options.data,
-        )
-        .expect("target portrait");
+        let target_portrait =
+            unit_portrait::UnitPortrait::new(engine, options.package.as_ref().unwrap())
+                .expect("target portrait");
         benilla
             .ui
             .set_target_portrait(target_portrait.texture_view());
+        let mut player_portrait =
+            unit_portrait::UnitPortrait::new(engine, options.package.as_ref().unwrap())
+                .expect("source player portrait");
+        player_portrait.request(Some("mage".into()));
+        benilla
+            .ui
+            .set_player_portrait(player_portrait.texture_view());
+        let player_portrait_id = ui.register_native_texture(
+            &gpu.device,
+            &player_portrait.texture_view(),
+            wgpu::FilterMode::Linear,
+        );
+        survivors_ui.set_portrait(player_portrait_id);
         println!("benilla_boot={}", benilla.stats());
         let character_preview =
             character_preview::CharacterPreview::new(engine, options.package.as_ref().unwrap())
@@ -417,10 +422,9 @@ impl AppHandler for Game {
         );
         survivors_ui.set_preview(preview_id);
         survivors_ui.set_discoveries(&discovered_jewelry);
-        let mut appearance = appearance_runtime::AppearanceRuntime::new(
-            options.data.clone(),
-            options.assets.join("wardrobe"),
-        );
+        let mut appearance = appearance_runtime::AppearanceRuntime::new(Arc::clone(
+            &options.package.as_ref().unwrap().source,
+        ));
         appearance.request(&saved_gear.equipped);
         if let Some(directory) = &options.smoke {
             std::fs::create_dir_all(directory).expect("smoke directory");
@@ -485,6 +489,7 @@ impl AppHandler for Game {
             settings_store,
             character_preview,
             target_portrait,
+            player_portrait,
             appearance,
             camera_controls: camera_controls::CameraControls::default(),
             pointer_routing: pointer_routing::PointerRouting::default(),
@@ -750,6 +755,10 @@ impl AppHandler for Game {
                 .and_then(|_| {
                     self.character_preview
                         .queue_appearance(engine, &ready.preview)
+                })
+                .and_then(|_| {
+                    self.player_portrait
+                        .queue_mage_appearance(engine, &ready.world)
                 });
             if let Err(error) = result {
                 eprintln!("appearance_queue_failed={error}");
@@ -1178,6 +1187,10 @@ impl AppHandler for Game {
         self.benilla
             .ui
             .set_target_portrait_ready(self.target_portrait.ready());
+        self.player_portrait.render(engine);
+        self.benilla
+            .ui
+            .set_player_portrait_ready(self.player_portrait.ready());
         if self.survivors_ui.preview_visible() || !self.character_preview.ready() {
             let rotation = if self.benilla.ui.character_rect().is_some() {
                 self.benilla.ui.character_facing()
@@ -1249,11 +1262,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         .then(|| capture_ui::CaptureUi::new(&engine, options.size));
     let mut survivors_ui = if let Some(ui) = &capture_ui {
         ui::configure(&ui.context);
-        let mut game_ui = survivors_ui::SurvivorsUi::new(&ui.context, &options.data)?;
-        let portrait = options.assets.join("ui/portrait.png");
-        if portrait.is_file() {
-            game_ui.set_portrait(&ui.context, &portrait)?;
-        }
+        let game_ui = survivors_ui::SurvivorsUi::new(&ui.context, &options.data)?;
         if let Some(view) = &mut benilla {
             view.combat_text.install_font(&ui.context, &options.data)?;
         }
@@ -1262,12 +1271,22 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let mut target_portrait = if let Some(view) = &mut benilla {
-        let portrait = unit_portrait::UnitPortrait::new(
-            &engine,
-            options.package.as_ref().unwrap(),
-            &options.data,
-        )?;
+        let portrait =
+            unit_portrait::UnitPortrait::new(&engine, options.package.as_ref().unwrap())?;
         view.ui.set_target_portrait(portrait.texture_view());
+        Some(portrait)
+    } else {
+        None
+    };
+    let mut player_portrait = if let Some(view) = &mut benilla {
+        let mut portrait =
+            unit_portrait::UnitPortrait::new(&engine, options.package.as_ref().unwrap())?;
+        portrait.request(Some("mage".into()));
+        view.ui.set_player_portrait(portrait.texture_view());
+        if let (Some(ui), Some(game_ui)) = (&mut capture_ui, &mut survivors_ui) {
+            let id = ui.register_preview(&engine, &portrait.texture_view());
+            game_ui.set_portrait(id);
+        }
         Some(portrait)
     } else {
         None
@@ -1354,25 +1373,27 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 .gear
                 .equipped
                 .map(|id| id.map_or(0, |v| v.definition().display_id));
-            let request = wow_import::MageAppearanceRequest {
+            let request = myth_wow_assets::MageAppearanceRequest {
                 display_ids,
                 weapon_sheathed: false,
             };
-            let appearance = wow_import::export_mage_appearance(
-                &options.data,
-                &options.assets.join("wardrobe"),
-                request,
-            )?;
+            let appearance = options
+                .package
+                .as_ref()
+                .unwrap()
+                .source
+                .mage_appearance(request)?;
             preview.queue_appearance(&engine, &appearance)?;
-            let world_appearance = wow_import::export_mage_appearance(
-                &options.data,
-                &options.assets.join("wardrobe"),
-                wow_import::MageAppearanceRequest {
+            let world_appearance = options.package.as_ref().unwrap().source.mage_appearance(
+                myth_wow_assets::MageAppearanceRequest {
                     display_ids,
                     weapon_sheathed: true,
                 },
             )?;
             world.queue_mage_appearance(&engine, &world_appearance)?;
+            if let Some(portrait) = &mut player_portrait {
+                portrait.queue_mage_appearance(&engine, &world_appearance)?;
+            }
             let loading = Instant::now();
             while !preview.ready()
                 || world.mage_appearance_key() != Some(world_appearance.key.as_str())
@@ -1850,6 +1871,10 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             portrait.render(&engine);
             view.ui.set_target_portrait_ready(portrait.ready());
         }
+        if let (Some(portrait), Some(view)) = (&mut player_portrait, &mut benilla) {
+            portrait.render(&engine);
+            view.ui.set_player_portrait_ready(portrait.ready());
+        }
         if let Some(benilla) = &mut benilla {
             benilla.after_animation(&engine, &world);
         }
@@ -1991,6 +2016,9 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             "hero":[state.hero.position.x,state.hero.position.z],"scene":world.stats(),"picking_probe":picking_probe,
             "motion":motion_verify::snapshot(&state),"motion_scenario":options.motion_scenario,
             "benilla":benilla.as_ref().map(|b|b.stats()),"target_portrait":target_portrait.as_ref().map(|p|p.stats()),
+            "player_portrait":player_portrait.as_ref().map(|p|p.stats()),
+            "native_assets":options.package.as_ref().map(|p|p.manifest["source"].clone()),
+            "native_loading":options.package.as_ref().map(|p|p.manifest["native_loading"].clone()),
             "fixture":if matches!(options.capture_ui.as_deref(),Some("guardian"|"bosscast"|"castfx")) {Some("presentation-only guardian HP, position and awake fixture; optional cloned cast/hazard timer and source event; no gameplay damage; actual source target portrait and FrameXML".to_owned())} else if options.capture_ui.as_deref()==Some("buffs") {Some("presentation-only shield156 and Perception6/10sec snapshot; original BuffFrame reads same native feed".to_owned())} else if options.capture_ui.as_deref()==Some("equipment") {Some("presentation-only frozen original equipment offer; real core UI command transactions tested separately".to_owned())} else if matches!(options.capture_ui.as_deref(), Some("markers"|"decals")) {Some("presentation-only synthetic four hazard shapes and three pickup kinds; no rule mutation or native interaction acceptance".to_owned())} else if options.fall_lab {Some("explicit 20-yard triangle platform above imported ground; real core contacts, no snapshot edits".to_owned())} else {options.effect.map(|s|format!("presentation-only synthetic {s:?}; no rule mutation"))},
             "world_feedback_fixture":match options.capture_ui.as_deref() {
                 Some("feedback")=>Some("presentation-only three original rune models, two timed buffs, one new and one duplicate GearLooted notification; no rule or profile mutation"),
@@ -2061,7 +2089,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let mut options = Options {
         seed: 42,
-        assets: PathBuf::from("cache/original-client"),
+        assets: PathBuf::from("cache/native-wow"),
         data: std::env::var_os("WOW_DATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"Data")),
@@ -2081,7 +2109,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
-            println!("Myth Survivors — one current client\n  --assets DIR --data WOW_DATA_DIR\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU rules acceptance, no assets)\n  --verify-level DIR (CPU imported level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
+            println!("Myth Survivors — one current client\n  --data WOW_DATA_DIR (native MPQ resources, no import step)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU rules acceptance, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
             return Ok(());
         }
         let value = args
@@ -2255,7 +2283,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if options.input_lab && (options.capture.is_some() || options.smoke.is_some()) {
         return Err("--input-lab is only a standalone native locomotion input fixture".into());
     }
-    let mut package = wow_assets::WowPackage::load(&options.assets)?;
+    let source_started = Instant::now();
+    println!(
+        "Loading native WoW resources from {}",
+        options.data.display()
+    );
+    let mut package = wow_assets::WowPackage::load(&options.data, &options.assets)?;
+    package.manifest["source"]["decode_seconds"] =
+        serde_json::json!(source_started.elapsed().as_secs_f64());
+    package.manifest["source"]["native_models"] = serde_json::json!(package.models.len());
+    package.manifest["source"]["disk_cache_required"] = serde_json::json!(false);
+    println!("native_assets={}", package.manifest["source"]);
     package.config.hero_speed = 7.;
     if options.input_lab {
         package.config.max_enemies = 0;

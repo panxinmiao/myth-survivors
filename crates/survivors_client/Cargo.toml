@@ -12,7 +12,7 @@ path = "src/main.rs"
 survivors_core.workspace = true
 myth_audio.workspace = true
 myth_ui_native.workspace = true
-wow_import = { path = "../wow_import" }
+myth_wow_assets.workspace = true
 myth.workspace = true
 winit.workspace = true
 pollster.workspace = true

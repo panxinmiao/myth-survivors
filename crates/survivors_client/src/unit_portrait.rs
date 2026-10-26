@@ -1,19 +1,24 @@
-//! Stock unit-frame portrait: imported creature, authored M2 cameraLookup[0].
+//! Stock unit-frame portrait: native MPQ creature, authored M2 cameraLookup[0].
 //! The retained offscreen scene is presentation only and shares Myth's device.
 use crate::wow_assets::WowPackage;
-use benilla_formats::{parse_m2_portrait_camera, Chain};
+use benilla_formats::parse_m2_portrait_camera;
 use myth::{
     prelude::*,
     renderer::{renderer::FrameTime, view::ViewInstance, Renderer},
     resources::Input,
 };
-use std::{collections::BTreeMap, error::Error, path::Path};
+use std::{collections::BTreeMap, error::Error};
 
 struct Model {
     prefab: PrefabHandle,
     idle: String,
     camera: Camera,
     authored: bool,
+}
+struct PendingAppearance {
+    key: String,
+    idle: String,
+    resource: myth_wow_assets::PublishedModel,
 }
 pub struct UnitPortrait {
     renderer: Renderer,
@@ -23,30 +28,34 @@ pub struct UnitPortrait {
     requested: Option<String>,
     loaded: Option<String>,
     root: Option<NodeHandle>,
+    appearance_key: Option<String>,
+    appearance: Option<myth_wow_assets::PublishedModel>,
+    pending_appearance: Option<PendingAppearance>,
     frame: u64,
 }
 fn convert(v: [f32; 3]) -> Vec3 {
     Vec3::new(-v[1], v[2], -v[0])
 }
 impl UnitPortrait {
-    pub fn new(engine: &Engine, package: &WowPackage, data: &Path) -> Result<Self, Box<dyn Error>> {
+    pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
         let renderer = engine.renderer.create_offscreen_view(128, 128)?;
-        let chain = Chain::open(data)?;
         let mut models = BTreeMap::new();
         for (role, model) in package.manifest["models"]
             .as_object()
             .ok_or("portrait models")?
         {
-            if role == "mage" || model["source_missing"].as_bool() == Some(true) {
+            if model["source_missing"].as_bool() == Some(true) {
                 continue;
             }
-            let Some(glb) = model["glb"].as_str() else {
+            let Some(key) = model["asset_key"].as_str() else {
                 continue;
             };
             let Some(source) = model["source_m2"].as_str() else {
                 continue;
             };
-            let source_camera = parse_m2_portrait_camera(&chain.read(source)?);
+            let source_camera = package
+                .source
+                .with_chain(|chain| Ok(parse_m2_portrait_camera(&chain.read(source)?)))?;
             let (eye, target, fovy, near, roll) = if let Some(c) = source_camera {
                 // benilla portrait/framing.rs corrected the older formats comment:
                 // the portrait target is square; the M2 field is a diagonal FOV.
@@ -77,12 +86,7 @@ impl UnitPortrait {
             models.insert(
                 role.clone(),
                 Model {
-                    prefab: engine.assets.load_gltf(
-                        package
-                            .asset_path(glb)?
-                            .to_string_lossy()
-                            .replace('\\', "/"),
-                    ),
+                    prefab: package.prefab(&engine.assets, key)?,
                     idle: model["clips"]["idle"].as_str().unwrap_or("idle").into(),
                     camera,
                     authored: source_camera.is_some(),
@@ -107,11 +111,48 @@ impl UnitPortrait {
             requested: None,
             loaded: None,
             root: None,
+            appearance_key: None,
+            appearance: None,
+            pending_appearance: None,
             frame: 0,
         })
     }
     pub fn request(&mut self, role: Option<String>) {
         self.requested = role;
+    }
+    /// The same native equipped actor is shared with the world/armory. Source
+    /// portrait framing belongs to the body M2 and remains stable through gear
+    /// changes. Keep the old portrait until the replacement prefab is ready.
+    pub fn queue_mage_appearance(
+        &mut self,
+        engine: &Engine,
+        appearance: &myth_wow_assets::NativeAppearance,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.appearance_key.as_deref() == Some(appearance.key.as_str()) {
+            self.pending_appearance = None;
+            return Ok(());
+        }
+        if self
+            .pending_appearance
+            .as_ref()
+            .is_some_and(|p| p.key == appearance.key)
+        {
+            return Ok(());
+        }
+        if !self.models.contains_key("mage") {
+            return Err("mage portrait model missing".into());
+        }
+        let idle = appearance.model["clips"]["idle"]
+            .as_str()
+            .ok_or("mage portrait idle missing")?
+            .to_owned();
+        let resource = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
+        self.pending_appearance = Some(PendingAppearance {
+            key: appearance.key.clone(),
+            idle,
+            resource,
+        });
+        Ok(())
     }
     pub fn ready(&self) -> bool {
         self.requested.is_some() && self.requested == self.loaded
@@ -127,6 +168,29 @@ impl UnitPortrait {
     }
     pub fn render(&mut self, engine: &Engine) {
         let Some(role) = &self.requested else { return };
+        if role == "mage" {
+            let replacement = self
+                .pending_appearance
+                .as_ref()
+                .and_then(|pending| engine.assets.prefabs.get(pending.resource.handle));
+            if let Some(prefab) = replacement {
+                let pending = self.pending_appearance.take().unwrap();
+                let root = self.scene.instantiate(prefab.as_ref());
+                if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
+                    mixer.play(&pending.idle);
+                }
+                if let Some(old) = self.root.replace(root) {
+                    self.scene.remove_node(old);
+                }
+                let model = self.models.get_mut("mage").unwrap();
+                model.prefab = pending.resource.handle;
+                model.idle = pending.idle;
+                self.appearance_key = Some(pending.key);
+                // Retire the previous lease only after its nodes are removed.
+                self.appearance = Some(pending.resource);
+                self.loaded = Some("mage".into());
+            }
+        }
         let Some(model) = self.models.get(role) else {
             return;
         };
@@ -161,6 +225,6 @@ impl UnitPortrait {
         self.frame += 1;
     }
     pub fn stats(&self) -> serde_json::Value {
-        serde_json::json!({"requested":self.requested,"loaded":self.loaded,"authored_camera":self.loaded.as_ref().and_then(|r|self.models.get(r)).is_some_and(|m|m.authored),"renders":self.frame})
+        serde_json::json!({"requested":self.requested,"loaded":self.loaded,"appearance":self.appearance_key,"pending_appearance":self.pending_appearance.as_ref().map(|p|&p.key),"authored_camera":self.loaded.as_ref().and_then(|r|self.models.get(r)).is_some_and(|m|m.authored),"renders":self.frame,"asset_path":"native MPQ -> Myth prefab"})
     }
 }

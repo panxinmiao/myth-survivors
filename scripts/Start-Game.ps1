@@ -9,7 +9,6 @@ $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $taskExe = Join-Path $taskRoot 'target\release\myth-survivors.exe'
 if (-not (Test-Path -LiteralPath $taskExe -PathType Leaf)) { throw 'Run scripts/Build.ps1 first.' }
-if (-not (Test-Path -LiteralPath (Join-Path $taskRoot 'cache\original-client\manifest.json'))) { throw 'Run scripts/Import-Client.ps1 first.' }
 if (-not (Test-Path -LiteralPath $Data -PathType Container)) { throw "Missing original client Data: $Data" }
 $taskExisting = @(Get-Process -Name 'myth-survivors' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $taskExe })
 if ($taskExisting.Count) { Write-Output "Already running. PID: $($taskExisting.Id -join ', ')"; return }

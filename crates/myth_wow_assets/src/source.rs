@@ -1,0 +1,216 @@
+//! An opened MPQ snapshot and bounded, thread-safe CPU decode caches.
+use anyhow::{anyhow, Context, Result};
+use benilla_formats::Chain;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::UNIX_EPOCH,
+};
+use wow_import::{DecodedModel, MageAppearanceRequest};
+
+const APPEARANCE_CAPACITY: usize = 8;
+#[derive(Clone, Debug)]
+pub struct NativeAppearance {
+    pub key: String,
+    pub model: Value,
+    pub decoded: Arc<DecodedModel>,
+}
+struct SourceState {
+    chain: Chain,
+    actors: BTreeMap<String, Arc<DecodedModel>>,
+    statics: BTreeMap<String, Arc<DecodedModel>>,
+    pickups: Option<BTreeMap<String, Arc<DecodedModel>>>,
+    appearances: VecDeque<NativeAppearance>,
+}
+pub struct WowSource {
+    state: Mutex<SourceState>,
+    pub data: PathBuf,
+    pub fingerprint: String,
+    pub provenance: Value,
+}
+impl WowSource {
+    pub fn open(data: &Path) -> Result<Self> {
+        let data = std::fs::canonicalize(data)
+            .with_context(|| format!("opening MPQ source {}", data.display()))?;
+        let chain = Chain::open(&data)?;
+        let mut paths = if data.is_dir() {
+            std::fs::read_dir(&data)?
+                .filter_map(|r| r.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|s| s.eq_ignore_ascii_case("mpq")))
+                .collect::<Vec<_>>()
+        } else {
+            vec![data.clone()]
+        };
+        paths.sort();
+        let mut archives = Vec::new();
+        let mut digest = Sha256::new();
+        digest.update(b"myth-native-v1;benilla-7a403d0506fc4958f9aedb1f358d8032e3720240");
+        for path in paths {
+            let meta = std::fs::metadata(&path)?;
+            let modified = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
+            let name = path.to_string_lossy().to_string();
+            digest.update(name.as_bytes());
+            digest.update(meta.len().to_le_bytes());
+            digest.update(modified.to_le_bytes());
+            archives.push(
+                json!({"path":name,"bytes":meta.len(),"modified_unix_ns":modified.to_string()}),
+            );
+        }
+        // Hash the actual DBC bytes used to resolve bodies and equipment as well as
+        // archive metadata. This is a session identity, not a full archive checksum.
+        for name in [
+            r"DBFilesClient\CreatureDisplayInfo.dbc",
+            r"DBFilesClient\CreatureModelData.dbc",
+            r"DBFilesClient\ItemDisplayInfo.dbc",
+            r"DBFilesClient\ChrRaces.dbc",
+        ] {
+            digest.update(name.as_bytes());
+            digest.update(chain.read(name)?);
+        }
+        let fingerprint = format!("{:x}", digest.finalize());
+        let provenance = json!({"format":"myth-native-v1","source_snapshot":fingerprint,"fingerprint_policy":"SHA256 of archive path/size/mtime snapshot plus appearance DBC contents; not full MPQ checksums","archives":archives,"cache":"in-memory only; source reopened every process","benilla_commit":"7a403d0506fc4958f9aedb1f358d8032e3720240"});
+        Ok(Self {
+            state: Mutex::new(SourceState {
+                chain,
+                actors: BTreeMap::new(),
+                statics: BTreeMap::new(),
+                pickups: None,
+                appearances: VecDeque::new(),
+            }),
+            data,
+            fingerprint,
+            provenance,
+        })
+    }
+    pub fn with_chain<T>(&self, f: impl FnOnce(&mut Chain) -> Result<T>) -> Result<T> {
+        f(&mut self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?
+            .chain)
+    }
+    pub fn actor(&self, name: &str) -> Result<Arc<DecodedModel>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        if let Some(model) = state.actors.get(name) {
+            return Ok(model.clone());
+        }
+        let mut decoded = wow_import::decode_selected_models(&mut state.chain, Some(&[name]))?;
+        let model = Arc::new(
+            decoded
+                .remove(name)
+                .with_context(|| format!("unknown actor {name}"))?,
+        );
+        state.actors.insert(name.into(), model.clone());
+        Ok(model)
+    }
+    pub fn actors(&self) -> Result<BTreeMap<String, Arc<DecodedModel>>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        let names = [
+            "mage",
+            "monster",
+            "hogger",
+            "mother_fang",
+            "rhahk_zor",
+            "mr_smite",
+            "edwin_van_cleef",
+            "enemy_600",
+            "enemy_601",
+            "enemy_602",
+            "enemy_603",
+            "enemy_604",
+            "enemy_605",
+            "enemy_606",
+            "enemy_607",
+            "enemy_608",
+            "enemy_609",
+            "enemy_610",
+            "enemy_611",
+            "sheep",
+            "enemy_9600",
+            "water_elemental",
+        ];
+        let missing: Vec<_> = names
+            .into_iter()
+            .filter(|name| !state.actors.contains_key(*name))
+            .collect();
+        if !missing.is_empty() {
+            for (key, model) in
+                wow_import::decode_selected_models(&mut state.chain, Some(&missing))?
+            {
+                state.actors.insert(key, Arc::new(model));
+            }
+        }
+        Ok(state.actors.clone())
+    }
+    pub fn static_model(&self, path: &str) -> Result<Arc<DecodedModel>> {
+        let key = path.replace('/', "\\").to_ascii_lowercase();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        if let Some(model) = state.statics.get(&key) {
+            return Ok(model.clone());
+        }
+        let model = Arc::new(wow_import::decode_static_model(&mut state.chain, path)?);
+        state.statics.insert(key, model.clone());
+        Ok(model)
+    }
+    pub fn pickups(&self) -> Result<BTreeMap<String, Arc<DecodedModel>>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        if state.pickups.is_none() {
+            state.pickups = Some(
+                wow_import::decode_pickup_models(&mut state.chain)?
+                    .into_iter()
+                    .map(|(k, v)| (k, Arc::new(v)))
+                    .collect(),
+            );
+        }
+        Ok(state.pickups.as_ref().unwrap().clone())
+    }
+    /// Intended for the client's single background appearance worker. The shared
+    /// lock serializes MPQ decoding; at most eight completed looks stay resident.
+    pub fn mage_appearance(&self, request: MageAppearanceRequest) -> Result<NativeAppearance> {
+        let mut digest = Sha256::new();
+        digest.update(self.fingerprint.as_bytes());
+        for id in request.display_ids {
+            digest.update(id.to_le_bytes());
+        }
+        digest.update([u8::from(request.weapon_sheathed)]);
+        let key = format!("mage-{:x}", digest.finalize());
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        if let Some(i) = state.appearances.iter().position(|a| a.key == key) {
+            let result = state.appearances.remove(i).unwrap();
+            state.appearances.push_back(result.clone());
+            return Ok(result);
+        }
+        let mut decoded = wow_import::decode_mage_appearance(&mut state.chain, request)?;
+        decoded.metadata["source_snapshot"] = json!(self.fingerprint);
+        decoded.metadata["wardrobe_cache_key"] = json!(key);
+        decoded.metadata["asset_key"] = json!(key);
+        let result = NativeAppearance {
+            key,
+            model: decoded.metadata.clone(),
+            decoded: Arc::new(decoded),
+        };
+        state.appearances.push_back(result.clone());
+        while state.appearances.len() > APPEARANCE_CAPACITY {
+            state.appearances.pop_front();
+        }
+        Ok(result)
+    }
+}

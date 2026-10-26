@@ -78,17 +78,27 @@ fn airborne_base_hold_blocks_old_transplant_but_keeps_new_request_routing() {
     assert_eq!(clock.samples(), vec![(0.3, 8.)]);
 }
 
-fn local_inputs() -> (std::path::PathBuf, std::path::PathBuf, Value) {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let cache = std::env::var_os("MYTH_WOW_CACHE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| root.join("cache/original-client"));
-    let manifest: Value =
-        serde_json::from_slice(&std::fs::read(cache.join("manifest.json")).unwrap()).unwrap();
-    let data = std::env::var_os("WOW_DATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| r"Data".into());
-    (cache, data, manifest)
+fn local_inputs() -> (
+    Arc<myth_wow_assets::DecodedModel>,
+    std::path::PathBuf,
+    Value,
+) {
+    static MAGE: std::sync::OnceLock<(std::path::PathBuf, Arc<myth_wow_assets::DecodedModel>)> =
+        std::sync::OnceLock::new();
+    let (data, mage) = MAGE.get_or_init(|| {
+        let data = std::env::var_os("MYTH_WOW_DATA")
+            .or_else(|| std::env::var_os("WOW_DATA"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| r"Data".into());
+        let mut chain = Chain::open(&data).unwrap();
+        let mage = myth_wow_assets::decode_selected_models(&mut chain, Some(&["mage"]))
+            .unwrap()
+            .remove("mage")
+            .unwrap();
+        (data, Arc::new(mage))
+    });
+    let manifest = serde_json::json!({"models":{"mage":mage.metadata}});
+    (mage.clone(), data.clone(), manifest)
 }
 
 fn local_source() -> Arc<ActorPoseSource> {
@@ -97,10 +107,10 @@ fn local_source() -> Arc<ActorPoseSource> {
 }
 
 #[test]
-#[ignore = "requires local WoW M2 and imported manifest; run explicitly for motion acceptance"]
+#[ignore = "requires local WoW MPQs; run explicitly for motion acceptance"]
 fn actual_mage_mask_changes_torso_but_keeps_every_lower_model_matrix() {
     let source = local_source();
-    // Current imported actor is the original client's HumanFemale display 50.
+    // The current native actor is the original client's HumanFemale display 50.
     // Its authored SpineLow (key bone 4) is joint 21, not the old BloodElf's 13.
     assert!(source.source.ends_with("HumanFemale.m2"));
     assert_eq!(source.skeleton.bones[21].key_bone, 4);
@@ -128,7 +138,7 @@ fn actual_mage_mask_changes_torso_but_keeps_every_lower_model_matrix() {
 }
 
 #[test]
-#[ignore = "requires local WoW M2 and imported manifest; runs Myth scene without GPU"]
+#[ignore = "requires local WoW MPQs; runs Myth scene without GPU"]
 fn after_animation_updates_real_bone_worlds_before_same_frame_attachments() {
     let source = local_source();
     let mut scene = Scene::new();
@@ -201,50 +211,24 @@ fn after_animation_updates_real_bone_worlds_before_same_frame_attachments() {
     assert!(scene.behavior_diagnostics().is_empty());
 }
 
-/// Independent GLB accessor reader, so this compares the shipped baked data
-/// against source-local evaluation, not another call to the runtime sampler.
-fn glb_floats(json: &Value, bin: &[u8], accessor: usize, row: usize) -> Vec<f32> {
-    let a = &json["accessors"][accessor];
-    assert_eq!(a["componentType"], 5126);
-    let width = match a["type"].as_str().unwrap() {
-        "SCALAR" => 1,
-        "VEC3" => 3,
-        "VEC4" => 4,
-        other => panic!("unexpected baked accessor {other}"),
-    };
-    assert!(row < a["count"].as_u64().unwrap() as usize);
-    let view = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
-    let stride = view["byteStride"].as_u64().unwrap_or(width * 4) as usize;
-    let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize
-        + a["byteOffset"].as_u64().unwrap_or(0) as usize
-        + row * stride;
-    (0..width as usize)
-        .map(|c| f32::from_le_bytes(bin[offset + c * 4..offset + c * 4 + 4].try_into().unwrap()))
-        .collect()
-}
-
+/// Compare source-local M2 evaluation with the native publication's complete
+/// sampled tracks. This exercises the CPU decoder without a generated GLB or
+/// renderer and retains the all-bones/all-frames motion acceptance coverage.
 #[test]
-#[ignore = "requires local WoW M2 and actual exported GLB; checks every baked sample"]
-fn base_source_pose_matches_every_exported_glb_sample_before_layering() {
-    let (cache, data, manifest) = local_inputs();
+#[ignore = "requires local WoW MPQs; checks every native animation sample"]
+fn base_source_pose_matches_every_native_sample_before_layering() {
+    let (mage, data, manifest) = local_inputs();
     let source = ActorPoseSource::load(&data, &manifest).unwrap();
-    let bytes =
-        std::fs::read(cache.join(manifest["models"]["mage"]["glb"].as_str().unwrap())).unwrap();
-    assert_eq!(&bytes[0..4], b"glTF");
-    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    let json: Value = serde_json::from_slice(&bytes[20..20 + json_len]).unwrap();
-    let bin = &bytes[20 + json_len + 8..];
+    assert_eq!(mage.bones.len(), source.skeleton.bones.len());
+    assert!(mage.bones.iter().all(|bone| bone.parent.is_none()));
     let c = math::basis();
     let ci = c.inverse();
     let mut sample_count = 0;
     let mut max_error = 0.0f32;
-    for animation in json["animations"].as_array().unwrap() {
-        let name = animation["name"].as_str().unwrap();
-        let samplers = animation["samplers"].as_array().unwrap();
-        let input = samplers[0]["input"].as_u64().unwrap() as usize;
-        let count = json["accessors"][input]["count"].as_u64().unwrap() as usize;
-        for row in 0..count {
-            let time = glb_floats(&json, bin, input, row)[0];
+    for animation in &mage.clips {
+        let name = animation.name.as_str();
+        assert_eq!(animation.bones.len(), mage.bones.len());
+        for (row, &time) in animation.times.iter().enumerate() {
             let clock = CastClock {
                 time,
                 ..Default::default()
@@ -258,36 +242,13 @@ fn base_source_pose_matches_every_exported_glb_sample_before_layering() {
                     "enhanced base changed source pose"
                 );
             }
-            let mut baked = vec![(Vec3::ONE, Quat::IDENTITY, Vec3::ZERO); models.len()];
-            for channel in animation["channels"].as_array().unwrap() {
-                let node = channel["target"]["node"].as_u64().unwrap() as usize;
-                let bone = json["nodes"][node]["name"]
-                    .as_str()
-                    .unwrap()
-                    .strip_prefix("m2_bone_")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap();
-                let sampler = &samplers[channel["sampler"].as_u64().unwrap() as usize];
-                assert_eq!(sampler["input"].as_u64().unwrap() as usize, input);
-                let values = glb_floats(
-                    &json,
-                    bin,
-                    sampler["output"].as_u64().unwrap() as usize,
-                    row,
-                );
-                match channel["target"]["path"].as_str().unwrap() {
-                    "translation" => baked[bone].2 = Vec3::from_slice(&values),
-                    "rotation" => baked[bone].1 = Quat::from_slice(&values),
-                    "scale" => baked[bone].0 = Vec3::from_slice(&values),
-                    path => panic!("unexpected baked path {path}"),
-                }
-            }
-            for (bone, (model, (scale, rotation, translation))) in
-                models.iter().zip(baked).enumerate()
-            {
+            for (bone, (model, track)) in models.iter().zip(&animation.bones).enumerate() {
                 let actual = c * *model * ci;
-                let expected = Mat4::from_scale_rotation_translation(scale, rotation, translation);
+                let expected = Mat4::from_scale_rotation_translation(
+                    track.scales[row],
+                    track.rotations[row],
+                    track.translations[row],
+                );
                 let error = matrix_error(actual, expected);
                 max_error = max_error.max(error);
                 assert!(error < 0.002, "{name}/{time} bone {bone} error {error}");
@@ -295,7 +256,7 @@ fn base_source_pose_matches_every_exported_glb_sample_before_layering() {
             }
         }
     }
-    eprintln!("source/GLB parity: {sample_count} bone samples, max error {max_error}");
+    eprintln!("source/native parity: {sample_count} bone samples, max error {max_error}");
     assert!(sample_count > 10_000);
 }
 

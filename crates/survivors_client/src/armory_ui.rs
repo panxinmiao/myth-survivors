@@ -1436,21 +1436,19 @@ impl ArmoryUi {
                 let rank = profile.ranks()[node.index];
                 let can = profile.can_learn(node.index).is_ok();
                 let amount = hover_amounts[node.index];
-                // The icon, frame and rank badge move as one visual group.
-                // Hit geometry and font sizes never follow the animation.
-                let r = talent_node_rect(o, s, node.index)
-                    .expect("known talent node")
-                    .translate(Vec2::new(0., -3. * s * amount));
+                // Hover only fades a subtle halo. Icon, frame, rank badge and
+                // hit geometry all remain stationary, with unchanged sizes.
+                let r = talent_node_rect(o, s, node.index).expect("known talent node");
                 if amount > 0. {
-                    for layer in (1..=8).rev() {
+                    for layer in (1..=6).rev() {
                         p.rect_filled(
-                            r.expand(layer as f32 * 1.6 * s),
+                            r.expand(layer as f32 * 1.3 * s),
                             (3. + layer as f32 * 1.1) * s,
                             Color32::from_rgba_unmultiplied(
                                 255,
                                 204,
                                 87,
-                                ((13. - layer as f32) * amount).round() as u8,
+                                ((10. - layer as f32) * 0.7 * amount).round() as u8,
                             ),
                         );
                     }

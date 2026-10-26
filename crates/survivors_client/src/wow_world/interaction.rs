@@ -439,12 +439,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "reads installed WoW MPQ and current local import manifest"]
+    #[ignore = "reads installed WoW MPQs; set MYTH_WOW_DATA"]
     fn installed_selection_texture_and_model_footprints_load() {
         let data = std::env::var_os("MYTH_WOW_DATA").expect("MYTH_WOW_DATA required");
-        let manifest =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cache/original-client/manifest.json");
-        let manifest: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+        let source = myth_wow_assets::WowSource::open(Path::new(&data)).unwrap();
+        let models: serde_json::Map<String, Value> = source
+            .actors()
+            .unwrap()
+            .into_iter()
+            .map(|(role, model)| (role, model.metadata.clone()))
+            .collect();
+        let manifest = serde_json::json!({"models":models});
         let feedback = InteractionFeedback::load(Path::new(&data), &manifest).unwrap();
         assert!(feedback.footprints.len() >= 15);
         assert!(feedback

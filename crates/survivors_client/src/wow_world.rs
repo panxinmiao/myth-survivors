@@ -221,6 +221,7 @@ struct ModelAsset {
 struct PendingMageAppearance {
     key: String,
     model: ModelAsset,
+    lease: myth_wow_assets::PublishedModel,
 }
 
 #[derive(Default)]
@@ -400,6 +401,7 @@ pub struct WowWorld {
     mage_asset: ModelAsset,
     pending_mage_appearance: Option<PendingMageAppearance>,
     mage_appearance_key: Option<String>,
+    mage_appearance_lease: Option<myth_wow_assets::PublishedModel>,
     mage_appearance_error: Option<String>,
     monster_asset: ModelAsset,
     enemy_assets: BTreeMap<String, ModelAsset>,
@@ -467,11 +469,11 @@ impl WowWorld {
         }
         let motion_source = ActorPoseSource::load(data, &package.manifest)?;
         let region = &package.manifest["region"];
-        let terrain = region["glb"]
+        let terrain = region["asset_key"]
             .as_str()
-            .ok_or_else(|| invalid("region.glb missing"))?;
+            .ok_or_else(|| invalid("native terrain key missing"))?;
         let mut statics = vec![StaticView {
-            prefab: load_prefab(engine, &package, terrain),
+            prefab: load_prefab(engine, &package, terrain)?,
             source: terrain.to_owned(),
             position: Vec3::ZERO,
             rotation: Quat::IDENTITY,
@@ -482,11 +484,11 @@ impl WowWorld {
         }];
         if let Some(layers) = region["terrain_surroundings"].as_array() {
             for layer in layers {
-                let path = layer["glb"]
+                let path = layer["asset_key"]
                     .as_str()
-                    .ok_or_else(|| invalid("surrounding terrain.glb missing"))?;
+                    .ok_or_else(|| invalid("surrounding terrain key missing"))?;
                 statics.push(StaticView {
-                    prefab: load_prefab(engine, &package, path),
+                    prefab: load_prefab(engine, &package, path)?,
                     source: path.to_owned(),
                     position: Vec3::ZERO,
                     rotation: Quat::IDENTITY,
@@ -497,15 +499,12 @@ impl WowWorld {
                 });
             }
         }
-        let mut shared = BTreeMap::<String, PrefabHandle>::new();
         if let Some(instances) = region["instances"].as_array() {
             for instance in instances {
-                let path = instance["glb"]
+                let path = instance["asset_key"]
                     .as_str()
-                    .ok_or_else(|| invalid("region instance glb missing"))?;
-                let handle = *shared
-                    .entry(path.into())
-                    .or_insert_with(|| load_prefab(engine, &package, path));
+                    .ok_or_else(|| invalid("region instance native key missing"))?;
+                let handle = load_prefab(engine, &package, path)?;
                 let rotation = array4(&instance["rotation"])
                     .map(Quat::from_array)
                     .unwrap_or(Quat::IDENTITY)
@@ -533,9 +532,10 @@ impl WowWorld {
         let camera_solids = load_camera_solids(&package)?;
         let haze = haze::create(engine);
         let chest = &package.manifest["pickups"]["cache"];
-        let chest_prefab = chest["glb"]
+        let chest_prefab = chest["asset_key"]
             .as_str()
-            .map(|path| load_prefab(engine, &package, path));
+            .map(|path| load_prefab(engine, &package, path))
+            .transpose()?;
         let markers = markers::WorldMarkers::new(
             &engine.assets,
             chest_prefab,
@@ -606,6 +606,7 @@ impl WowWorld {
             mage_asset,
             pending_mage_appearance: None,
             mage_appearance_key: None,
+            mage_appearance_lease: None,
             mage_appearance_error: None,
             monster_asset,
             enemy_assets,
@@ -647,23 +648,25 @@ impl WowWorld {
     pub fn queue_mage_appearance(
         &mut self,
         engine: &Engine,
-        appearance: &wow_import::MageAppearanceExport,
+        appearance: &myth_wow_assets::NativeAppearance,
     ) -> Result<(), Box<dyn Error>> {
-        if self.mage_appearance_key.as_deref() == Some(appearance.key.as_str())
-            || self
-                .pending_mage_appearance
-                .as_ref()
-                .is_some_and(|p| p.key == appearance.key)
+        if self.mage_appearance_key.as_deref() == Some(appearance.key.as_str()) {
+            self.pending_mage_appearance = None;
+            return Ok(());
+        }
+        if self
+            .pending_mage_appearance
+            .as_ref()
+            .is_some_and(|p| p.key == appearance.key)
         {
             return Ok(());
         }
-        let prefab = engine
-            .assets
-            .load_gltf(appearance.glb.to_string_lossy().replace('\\', "/"));
-        let model = model_asset_from_value(prefab, &appearance.model, 1.0)?;
+        let lease = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
+        let model = model_asset_from_value(lease.handle, &appearance.model, 1.0)?;
         self.pending_mage_appearance = Some(PendingMageAppearance {
             key: appearance.key.clone(),
             model,
+            lease,
         });
         self.mage_appearance_error = None;
         Ok(())
@@ -830,7 +833,7 @@ impl WowWorld {
         }
         if let Some(pending) = self.pending_mage_appearance.as_ref() {
             if let Some(error) = assets.prefabs.get_error(pending.model.prefab) {
-                let message = format!("Equipped hero glTF: {error}");
+                let message = format!("Equipped hero native prefab: {error}");
                 eprintln!("{message}");
                 self.mage_appearance_error = Some(message);
                 self.pending_mage_appearance = None;
@@ -878,6 +881,8 @@ impl WowWorld {
                     self.hero_pose = Some(pose);
                     self.mage_asset = pending.model;
                     self.mage_appearance_key = Some(pending.key);
+                    // Old scene nodes are gone; release their resources only now.
+                    self.mage_appearance_lease = Some(pending.lease);
                     self.mage_appearance_error = None;
                 }
                 Err(error) => {
@@ -1873,10 +1878,7 @@ fn segment_intersects_box(start: Vec3, end: Vec3, min: Vec3, max: Vec3) -> bool 
 }
 
 fn load_camera_solids(package: &WowPackage) -> Result<Vec<[Vec3; 3]>, Box<dyn Error>> {
-    let relative = package.manifest["region"]["collision"]
-        .as_str()
-        .ok_or_else(|| invalid("camera collision source missing"))?;
-    let source: Value = serde_json::from_slice(&std::fs::read(package.asset_path(relative)?)?)?;
+    let source = &package.collision;
     let meshes = source["static_meshes"]
         .as_array()
         .ok_or_else(|| invalid("camera collision static meshes missing"))?;
@@ -2009,13 +2011,12 @@ fn array4(value: &Value) -> Option<[f32; 4]> {
         value.get(3)?.as_f64()? as f32,
     ])
 }
-fn load_prefab(engine: &Engine, package: &WowPackage, path: &str) -> PrefabHandle {
-    let path = package
-        .asset_path(path)
-        .expect("validated package asset path");
-    engine
-        .assets
-        .load_gltf(path.to_string_lossy().replace('\\', "/"))
+fn load_prefab(
+    engine: &Engine,
+    package: &WowPackage,
+    key: &str,
+) -> Result<PrefabHandle, Box<dyn Error>> {
+    Ok(package.prefab(&engine.assets, key)?)
 }
 fn load_model(
     engine: &Engine,
@@ -2024,10 +2025,10 @@ fn load_model(
     scale: f32,
 ) -> Result<ModelAsset, Box<dyn Error>> {
     let value = &package.manifest["models"][role];
-    let path = value["glb"]
+    let path = value["asset_key"]
         .as_str()
-        .ok_or_else(|| invalid("model GLB missing"))?;
-    model_asset_from_value(load_prefab(engine, package, path), value, scale)
+        .ok_or_else(|| invalid("native model key missing"))?;
+    model_asset_from_value(load_prefab(engine, package, path)?, value, scale)
 }
 fn model_asset_from_value(
     prefab: PrefabHandle,

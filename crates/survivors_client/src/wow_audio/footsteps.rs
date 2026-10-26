@@ -289,13 +289,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed original MPQs and imported manifest"]
+    #[ignore = "requires installed original MPQs; set MYTH_WOW_DATA"]
     fn real_animation_keys_resolve_original_terrain_kits() {
-        let manifest: Value = serde_json::from_slice(
-            &std::fs::read("../../cache/original-client/manifest.json").unwrap(),
-        )
-        .unwrap();
-        let mut steps = Footsteps::new(Path::new("Data"), &manifest).unwrap();
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+        let source = myth_wow_assets::WowSource::open(Path::new(&data)).unwrap();
+        let mage = source.actor("mage").unwrap();
+        let manifest = serde_json::json!({
+            "models":{"mage":mage.metadata},
+            "region":myth_wow_assets::region::region_source_metadata(512.).unwrap(),
+        });
+        let mut steps = Footsteps::new(Path::new(&data), &manifest).unwrap();
         assert_eq!(steps.class, 7);
         assert!(steps.missing_tiles.is_empty(), "{}", steps.evidence());
         assert!(!steps.kit_ids().is_empty());

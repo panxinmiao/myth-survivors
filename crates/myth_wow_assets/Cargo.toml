@@ -1,0 +1,21 @@
+[package]
+name = "myth_wow_assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+myth.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+image.workspace = true
+wgpu.workspace = true
+benilla-formats.workspace = true
+benilla-m2.workspace = true
+benilla-blp.workspace = true
+benilla-adt.workspace = true
+benilla-wmo.workspace = true
+benilla-dbc.workspace = true
+wow_import = { path = "../wow_import" }
+sha2 = "0.10.9"

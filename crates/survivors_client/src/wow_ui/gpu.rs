@@ -29,6 +29,7 @@ pub(super) struct Gpu {
     textures: Vec<GpuTexture>,
     character_group: Option<wgpu::BindGroup>,
     target_group: Option<wgpu::BindGroup>,
+    player_group: Option<wgpu::BindGroup>,
     vertices: wgpu::Buffer,
     vertex_capacity: u64,
     shader: wgpu::ShaderModule,
@@ -47,6 +48,8 @@ pub(super) struct RenderData {
     character_preview_dirty: bool,
     target_portrait: Option<wgpu::TextureView>,
     target_portrait_dirty: bool,
+    player_portrait: Option<wgpu::TextureView>,
+    player_portrait_dirty: bool,
     draws: Vec<Draw>,
     size: (u32, u32),
     submitted: u64,
@@ -54,6 +57,9 @@ pub(super) struct RenderData {
 impl RenderData {
     pub(super) fn has_target_portrait(&self) -> bool {
         self.target_portrait.is_some()
+    }
+    pub(super) fn has_player_portrait(&self) -> bool {
+        self.player_portrait.is_some()
     }
     pub(super) fn has_character_preview(&self) -> bool {
         self.character_preview.is_some()
@@ -68,6 +74,10 @@ pub struct WowUiNode<'a> {
     format: wgpu::TextureFormat,
 }
 impl WowUi {
+    pub fn set_player_portrait(&mut self, view: wgpu::TextureView) {
+        self.render.player_portrait = Some(view);
+        self.render.player_portrait_dirty = true;
+    }
     pub fn set_target_portrait(&mut self, view: wgpu::TextureView) {
         self.render.target_portrait = Some(view);
         self.render.target_portrait_dirty = true;
@@ -183,6 +193,27 @@ impl<'a> PassNode<'a> for WowUiNode<'a> {
                 })
             });
             self.pass.target_portrait_dirty = false;
+        }
+        if self.pass.player_portrait_dirty
+            || (self.pass.player_portrait.is_some() && gpu.player_group.is_none())
+        {
+            gpu.player_group = self.pass.player_portrait.as_ref().map(|view| {
+                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("WoW PlayerFrame live portrait"),
+                    layout: &gpu.texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                        },
+                    ],
+                })
+            });
+            self.pass.player_portrait_dirty = false;
         }
         for tex in self.pass.textures.iter().skip(gpu.textures.len()) {
             let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
@@ -345,6 +376,11 @@ impl<'a> PassNode<'a> for WowUiNode<'a> {
                         continue;
                     };
                     group
+                } else if d.texture == super::PLAYER_PORTRAIT_TEXTURE {
+                    let Some(group) = gpu.player_group.as_ref() else {
+                        continue;
+                    };
+                    group
                 } else {
                     &gpu.textures[d.texture].group
                 };
@@ -450,6 +486,7 @@ impl Gpu {
             textures: Vec::new(),
             character_group: None,
             target_group: None,
+            player_group: None,
             vertices,
             vertex_capacity: 4096,
             shader,

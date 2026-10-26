@@ -25,7 +25,7 @@ pub struct SurvivorsUi {
     battlefield_hud: battlefield_hud::BattlefieldHud,
     equipment: crate::equipment_ui::EquipmentUi,
     icons: BTreeMap<&'static str, egui::TextureHandle>,
-    portrait: Option<egui::TextureHandle>,
+    portrait: Option<egui::TextureId>,
     focus: usize,
     keyboard_focus: bool,
     motion: ChoiceMotion,
@@ -116,17 +116,8 @@ impl SurvivorsUi {
     }
 
     /// Use the same Myth-rendered character portrait as the in-game unit frame.
-    pub fn set_portrait(&mut self, ctx: &egui::Context, path: &Path) -> Result<(), Box<dyn Error>> {
-        let image = image::open(path)?.to_rgba8();
-        self.portrait = Some(ctx.load_texture(
-            "azeroth:hero-portrait",
-            egui::ColorImage::from_rgba_unmultiplied(
-                [image.width() as usize, image.height() as usize],
-                image.as_raw(),
-            ),
-            egui::TextureOptions::LINEAR,
-        ));
-        Ok(())
+    pub fn set_portrait(&mut self, texture: egui::TextureId) {
+        self.portrait = Some(texture);
     }
 
     pub fn stats(&self) -> serde_json::Value {
@@ -318,7 +309,7 @@ impl SurvivorsUi {
             egui::StrokeKind::Inside,
         );
         if let Some(texture) = &self.portrait {
-            p.image(texture.id(), portrait, full_uv(), Color32::WHITE);
+            p.image(*texture, portrait, full_uv(), Color32::WHITE);
         } else {
             self.named_icon(&p, "Spell_Fire_FlameBolt", portrait.shrink(40. * s), s);
         }

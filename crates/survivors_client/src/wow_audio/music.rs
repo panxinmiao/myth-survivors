@@ -651,10 +651,12 @@ mod tests {
 
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let manifest = serde_json::from_slice(
-            &std::fs::read(root.join("cache/original-client/manifest.json")).unwrap(),
-        )
-        .unwrap();
+        let source = myth_wow_assets::WowSource::open(Path::new(&data)).unwrap();
+        let mage = source.actor("mage").unwrap();
+        let manifest = serde_json::json!({
+            "models":{"mage":mage.metadata},
+            "region":myth_wow_assets::region::region_source_metadata(512.).unwrap(),
+        });
         let output = root.join("artifacts/login-audio");
         std::fs::create_dir_all(&output).unwrap();
         let mut audio = WowAudio::new(Path::new(&data), &manifest, false).unwrap();

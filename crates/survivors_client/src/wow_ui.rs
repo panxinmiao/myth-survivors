@@ -37,6 +37,7 @@ const FULL_UV: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
 /// The single same-device live character view, outside the uploaded BLP atlas.
 const CHARACTER_PREVIEW_TEXTURE: usize = usize::MAX;
 const TARGET_PORTRAIT_TEXTURE: usize = usize::MAX - 1;
+const PLAYER_PORTRAIT_TEXTURE: usize = usize::MAX - 2;
 
 fn spell_binding(skill: SkillId) -> (u32, &'static str, &'static str) {
     let definition = skill.definition();
@@ -125,7 +126,7 @@ pub struct WowUi {
     pointer_regions: Vec<egui::Rect>,
     pointer: (f32, f32),
     captured: bool,
-    portrait: Option<usize>,
+    player_portrait_ready: bool,
     selected_target: Option<u64>,
     last_target: Option<u64>,
     target_run: Option<u64>,
@@ -307,7 +308,7 @@ impl WowUi {
             pointer_regions: Vec::new(),
             pointer: (0., 0.),
             captured: false,
-            portrait: None,
+            player_portrait_ready: false,
             selected_target: None,
             last_target: None,
             target_run: None,
@@ -348,12 +349,6 @@ impl WowUi {
         Ok(ui)
     }
 
-    /// Same mage rendered by Myth; a real static portrait rather than an icon.
-    pub fn set_portrait(&mut self, path: &Path) -> UiResult<()> {
-        let img = image::open(path)?.into_rgba8();
-        self.portrait = Some(self.push_texture(img.width(), img.height(), img.into_raw()));
-        Ok(())
-    }
     pub fn set_map_origin(&mut self, wow_x: f32, wow_y: f32) {
         self.map_origin = [wow_x, wow_y];
     }
@@ -424,6 +419,12 @@ impl WowUi {
     pub fn set_target_portrait_ready(&mut self, ready: bool) {
         if self.target_portrait_ready != ready {
             self.target_portrait_ready = ready;
+            self.rebuild();
+        }
+    }
+    pub fn set_player_portrait_ready(&mut self, ready: bool) {
+        if self.player_portrait_ready != ready {
+            self.player_portrait_ready = ready;
             self.rebuild();
         }
     }
@@ -680,7 +681,7 @@ impl WowUi {
         json!({"backend":"benilla FrameXML/Lua on Myth GPU","pin":PIN,"stock_files":self.loaded_files,
             "stock_frames":self.loaded_frames,"draw_quads":self.draws.len(),"textures":self.textures.len(),
             "glyphs":self.glyphs.len(),"font_fallback":self.fonts.borrow().stats(),"missing_textures":self.missing,"script_errors":self.errors,
-            "portrait":"static same-mage Myth render","portrait_loaded":self.portrait.is_some(),
+            "portrait":"live native MPQ mage with source M2 camera","portrait_loaded":self.render.has_player_portrait() && self.player_portrait_ready,
             "character_model":{"backend":"same-device retained texture in FrameXML painter order",
                 "registered":self.render.has_character_preview(),
                 "draw_quads":self.draws.iter().filter(|d|d.texture==CHARACTER_PREVIEW_TEXTURE).count(),
@@ -828,7 +829,8 @@ impl WowUi {
                         (self.render.has_target_portrait() && self.target_portrait_ready)
                             .then_some(TARGET_PORTRAIT_TEXTURE)
                     } else {
-                        self.portrait
+                        (self.render.has_player_portrait() && self.player_portrait_ready)
+                            .then_some(PLAYER_PORTRAIT_TEXTURE)
                     }
                 } else {
                     path.as_ref().and_then(|p| self.texture(p)).or_else(|| {

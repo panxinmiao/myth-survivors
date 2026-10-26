@@ -1,15 +1,15 @@
-//! One serial source-conversion worker. Core owns equipment; this owns cache work.
-use std::{
-    path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
+//! One serial native source-decode worker. Core owns equipment; no GLB is written.
+use myth_wow_assets::{MageAppearanceRequest, NativeAppearance, WowSource};
+use std::sync::{
+    mpsc::{self, Receiver, Sender},
+    Arc,
 };
 use survivors_core::GearId;
-use wow_import::{export_mage_appearance, MageAppearanceExport, MageAppearanceRequest};
 
 pub struct AppearanceReady {
     pub display_ids: [u32; 9],
-    pub world: MageAppearanceExport,
-    pub preview: MageAppearanceExport,
+    pub world: NativeAppearance,
+    pub preview: NativeAppearance,
 }
 
 struct Reply {
@@ -28,7 +28,7 @@ pub struct AppearanceRuntime {
 }
 
 impl AppearanceRuntime {
-    pub fn new(data: PathBuf, cache: PathBuf) -> Self {
+    pub fn new(source: Arc<WowSource>) -> Self {
         let (requests, work) = mpsc::channel::<[u32; 9]>();
         let (done, replies) = mpsc::channel::<Reply>();
         std::thread::Builder::new()
@@ -36,27 +36,19 @@ impl AppearanceRuntime {
             .spawn(move || {
                 while let Ok(mut display_ids) = work.recv() {
                     // Collapse changes made during a previous conversion. A single
-                    // worker writes cache files; never spawn per frame/equip click.
+                    // worker decodes source models; never spawn per frame/equip click.
                     while let Ok(newer) = work.try_recv() {
                         display_ids = newer;
                     }
                     let result = (|| -> anyhow::Result<AppearanceReady> {
-                        let world = export_mage_appearance(
-                            &data,
-                            &cache,
-                            MageAppearanceRequest {
-                                display_ids,
-                                weapon_sheathed: true,
-                            },
-                        )?;
-                        let preview = export_mage_appearance(
-                            &data,
-                            &cache,
-                            MageAppearanceRequest {
-                                display_ids,
-                                weapon_sheathed: false,
-                            },
-                        )?;
+                        let world = source.mage_appearance(MageAppearanceRequest {
+                            display_ids,
+                            weapon_sheathed: true,
+                        })?;
+                        let preview = source.mage_appearance(MageAppearanceRequest {
+                            display_ids,
+                            weapon_sheathed: false,
+                        })?;
                         Ok(AppearanceReady {
                             display_ids,
                             world,

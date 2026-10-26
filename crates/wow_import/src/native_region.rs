@@ -1,0 +1,789 @@
+//! The real Elwynn starting region from the installed client encounter table. No client installation files are written.
+//!
+//! Terrain/M2 decoding is reused from the community's pure Rust `benilla-formats`.
+//! MCLY/MCAL layers are composited in their original order (the terrain shader's
+//! three successive mixes), then MCSH darkens the baked albedo. Myth supplies light.
+//! This adapter deliberately retains both exact source triangles and the narrower
+//! walk-height projection needed by the current two-dimensional survivors rules.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use crate::DecodedModel;
+use anyhow::{ensure, Context, Result};
+use benilla_formats::{
+    accumulate_wmo_group_camera_collision, accumulate_wmo_group_collision, adt_to_tile_mesh,
+    load_m2_collision_hull, parse_wmo_root, Chain, ChunkMesh, CollisionMesh, Doodad, WmoInstance,
+    CHUNK_SIZE, TERRAIN_LAYER_TILES, TILE_SIZE,
+};
+use glam::{Mat3, Quat, Vec3};
+use serde_json::{json, Value};
+
+const CENTER_X: f32 = -9396.0;
+const CENTER_Y: f32 = -633.0;
+const CENTER_Z: f32 = 68.0;
+const DEFAULT_RENDER_HALF: f32 = 512.0;
+const PLAY_HALF: f32 = 140.0;
+const CAMERA_HALF: f32 = 184.0;
+
+const WALK_LOW: f32 = -0.35;
+const WALK_HIGH: f32 = 1.9;
+
+#[derive(Clone, Copy)]
+struct Vertex {
+    p: Vec3,
+    n: Vec3,
+}
+
+struct Texture {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+pub struct NativeRegion {
+    pub metadata: Value,
+    pub collision: Value,
+    pub models: BTreeMap<String, Arc<DecodedModel>>,
+}
+
+/// Source-space region identity for minimap/audio lookups that do not need any
+/// geometry. This is the same bounded tile list used by `decode_region`.
+pub fn region_source_metadata(render_half: f32) -> Result<Value> {
+    ensure!(
+        render_half.is_finite()
+            && (DEFAULT_RENDER_HALF..=768.).contains(&render_half)
+            && render_half.fract() == 0.,
+        "visual region half size must be an integer in 512..=768; gameplay stays 140"
+    );
+    let tile = |coordinate: f32| (32.0 - coordinate / TILE_SIZE).floor() as i32;
+    let mut adts = Vec::new();
+    for tx in tile(CENTER_Y + render_half)..=tile(CENTER_Y - render_half) {
+        for ty in tile(CENTER_X + render_half)..=tile(CENTER_X - render_half) {
+            adts.push(format!(r"World\Maps\Azeroth\Azeroth_{tx}_{ty}.adt"));
+        }
+    }
+    Ok(
+        json!({"center_wow":[CENTER_X,CENTER_Y,CENTER_Z], "adts":adts,
+        "half_size":PLAY_HALF, "render_half_size":render_half}),
+    )
+}
+
+/// Decode the current encounter directly from MPQ. No exported file is read or
+/// written: meshes, RGBA terrain and collision are returned together so the
+/// visible ground and authoritative movement geometry share the same source.
+pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion> {
+    let source_metadata = region_source_metadata(render_half)?;
+    let bake_size = 4096;
+    let grid_side = (PLAY_HALF * 2.) as usize + 1;
+    let mut models = BTreeMap::new();
+    let mut chunks = Vec::new();
+    let mut doodads = BTreeMap::<u32, Doodad>::new();
+    let mut wmos = BTreeMap::<u32, WmoInstance>::new();
+    let adts: Vec<String> = source_metadata["adts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    // ADT X follows world Y and ADT Y follows world X. Retain source placement IDs.
+    for path in &adts {
+        let tile = adt_to_tile_mesh(&chain.read(path)?)?;
+        chunks.extend(tile.chunks);
+        for w in tile.wmos {
+            wmos.entry(w.unique_id).or_insert(w);
+        }
+        for d in tile.doodads {
+            doodads.entry(d.unique_id).or_insert(d);
+        }
+    }
+    // Height lookup uses the exact MCVT fan, with a small barycentric tolerance
+    // solely for floating-point seams; holes remain holes.
+    let spawn_ground_wow =
+        height_at(&chunks, CENTER_X, CENTER_Y).context("Elwynn spawn has no ADT ground")?;
+    let center_z = CENTER_Z;
+    let center = [CENTER_X, CENTER_Y, center_z];
+    let selected: Vec<&ChunkMesh> = chunks
+        .iter()
+        .filter(|c| chunk_overlaps(c, render_half))
+        .collect();
+    ensure!(!selected.is_empty(), "no Elwynn terrain chunks selected");
+
+    let mut vertices = Vec::<Vertex>::new();
+    let mut indices = Vec::<u32>::new();
+    for chunk in &selected {
+        for tri in chunk.indices.as_chunks::<3>().0 {
+            let mut polygon: Vec<Vertex> = tri
+                .iter()
+                .map(|&i| {
+                    let i = i as usize;
+                    Vertex {
+                        p: local(chunk.positions[i], center),
+                        n: axis(chunk.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]))
+                            .normalize_or_zero(),
+                    }
+                })
+                .collect();
+            for (axis_index, sign) in [(0, 1.0), (0, -1.0), (2, 1.0), (2, -1.0)] {
+                polygon = clip_polygon(&polygon, |v| render_half - sign * v.p[axis_index]);
+            }
+            if polygon.len() < 3 {
+                continue;
+            }
+            for i in 1..polygon.len() - 1 {
+                let t = [polygon[0], polygon[i], polygon[i + 1]];
+                if (t[1].p - t[0].p).cross(t[2].p - t[0].p).length_squared() < 1.0e-10 {
+                    continue;
+                }
+                let first = vertices.len() as u32;
+                vertices.extend(t);
+                indices.extend([first, first + 1, first + 2]);
+            }
+        }
+    }
+    ensure!(!indices.is_empty(), "empty real terrain export");
+    let texture_names: BTreeSet<String> = selected
+        .iter()
+        .flat_map(|c| c.layer_textures.iter().cloned())
+        .collect();
+    let mut textures = BTreeMap::new();
+    let mut texture_details = Vec::new();
+    for name in &texture_names {
+        // Pinned benilla-assets/src/adt.rs::read_layer prefers the _s variant.
+        // The standalone original client omits many matte copies entirely.
+        // RGB is the terrain albedo; alpha is a sheen mask, not transparency.
+        let specular = format!(
+            "{}_s.blp",
+            name.trim_end_matches(".blp").trim_end_matches(".BLP")
+        );
+        let source = if chain.contains(&specular) {
+            &specular
+        } else {
+            name
+        };
+        let decoded = benilla_blp::decode(
+            &chain
+                .read(source)
+                .with_context(|| format!("terrain texture {source} (ADT {name})"))?,
+        )?;
+        let mip = decoded
+            .mips
+            .first()
+            .context("terrain BLP has no first mip")?;
+        ensure!(
+            mip.rgba.len() == mip.width as usize * mip.height as usize * 4,
+            "terrain BLP size mismatch"
+        );
+        texture_details.push(json!({"adt_reference":name,"source":source,"width":mip.width,"height":mip.height,"specular_variant":source == &specular,"alpha_usage":"source sheen mask; RGB baked, specular lighting not reproduced"}));
+        textures.insert(
+            name.clone(),
+            Texture {
+                width: mip.width as usize,
+                height: mip.height as usize,
+                pixels: mip.rgba.clone(),
+            },
+        );
+    }
+    let chunk_lookup: BTreeMap<_, _> = selected
+        .iter()
+        .map(|chunk| {
+            let p = chunk.positions[0];
+            (
+                chunk_key(p[0] - CHUNK_SIZE * 0.5, p[1] - CHUNK_SIZE * 0.5),
+                *chunk,
+            )
+        })
+        .collect();
+    let bake = |half: f32| -> Result<(Vec<u8>, usize)> {
+        let mut rgba = vec![0u8; bake_size as usize * bake_size as usize * 4];
+        let mut uncovered_pixels = 0usize;
+        for row in 0..bake_size {
+            for col in 0..bake_size {
+                let x = -half + (col as f32 + 0.5) * (2.0 * half / bake_size as f32);
+                let z = -half + (row as f32 + 0.5) * (2.0 * half / bake_size as f32);
+                let wx = CENTER_X - z;
+                let wy = CENTER_Y - x;
+                let chunk = chunk_lookup
+                    .get(&chunk_key(wx, wy))
+                    .copied()
+                    .filter(|c| chunk_uv(c, wx, wy).is_some())
+                    .or_else(|| {
+                        selected
+                            .iter()
+                            .copied()
+                            .find(|c| chunk_uv(c, wx, wy).is_some())
+                    });
+                let color = if let Some(c) = chunk {
+                    bake_pixel(c, &textures, wx, wy)?
+                } else {
+                    uncovered_pixels += 1;
+                    [0, 0, 0, 255]
+                };
+                let pixel = (row as usize * bake_size as usize + col as usize) * 4;
+                rgba[pixel..pixel + 4].copy_from_slice(&color);
+            }
+        }
+        ensure!(
+            uncovered_pixels == 0,
+            "terrain bake had {uncovered_pixels} uncovered pixels"
+        );
+        Ok((rgba, uncovered_pixels))
+    };
+    // Keep the existing 4096px detail around the player. The outer landscape
+    // has its own texture and non-overlapping ring mesh, so widening the view
+    // does not blur the combat ground or create coplanar z-fighting.
+    let (rgba, uncovered_pixels) = bake(PLAY_HALF)?;
+    let (inner_vertices, inner_indices) =
+        terrain_section(&vertices, [-PLAY_HALF, -PLAY_HALF, PLAY_HALF, PLAY_HALF]);
+    models.insert(
+        "terrain/elwynn".into(),
+        Arc::new(terrain_model(
+            "Elwynn real ADT terrain",
+            &inner_vertices,
+            &inner_indices,
+            rgba,
+            bake_size,
+            PLAY_HALF,
+        )?),
+    );
+    let (outer_rgba, outer_uncovered_pixels) = bake(render_half)?;
+    let mut outer_vertices = Vec::new();
+    let mut outer_indices = Vec::new();
+    for rect in [
+        [-render_half, -render_half, -PLAY_HALF, render_half],
+        [PLAY_HALF, -render_half, render_half, render_half],
+        [-PLAY_HALF, -render_half, PLAY_HALF, -PLAY_HALF],
+        [-PLAY_HALF, PLAY_HALF, PLAY_HALF, render_half],
+    ] {
+        let (v, i) = terrain_section(&vertices, rect);
+        let offset = outer_vertices.len() as u32;
+        outer_vertices.extend(v);
+        outer_indices.extend(i.into_iter().map(|i| i + offset));
+    }
+    models.insert(
+        "terrain/elwynn-surroundings".into(),
+        Arc::new(terrain_model(
+            "Elwynn surrounding ADT terrain",
+            &outer_vertices,
+            &outer_indices,
+            outer_rgba,
+            bake_size,
+            render_half,
+        )?),
+    );
+
+    let mut heights = Vec::<Option<f32>>::with_capacity(grid_side * grid_side);
+    let mut missing_playable_samples = 0;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for row in 0..grid_side {
+        for col in 0..grid_side {
+            let x = col as f32 - PLAY_HALF;
+            let z = row as f32 - PLAY_HALF;
+            let h = height_at(&chunks, CENTER_X - z, CENTER_Y - x).map(|h| h - center_z);
+            if let Some(y) = h {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            if x.abs() <= PLAY_HALF && z.abs() <= PLAY_HALF && h.is_none() {
+                missing_playable_samples += 1;
+            }
+            heights.push(h);
+        }
+    }
+    ensure!(
+        missing_playable_samples == 0,
+        "playable area contains {missing_playable_samples} missing terrain samples"
+    );
+
+    let mut instances = Vec::new();
+    let mut static_meshes = Vec::new();
+    let mut blockers = Vec::new();
+    let mut decoded_models = BTreeMap::<String, (String, Value)>::new();
+    let mut omitted_noncollidable = 0;
+    let mut static_triangles = 0usize;
+    for d in doodads.values() {
+        let p = local(d.position, center);
+        if p.x.abs() > render_half || p.z.abs() > render_half {
+            continue;
+        }
+        let hull = load_m2_collision_hull(chain, &d.model)
+            .with_context(|| format!("collision hull {}", d.model))?;
+        // Outdoor structural props are the explicit imported subset; decorative
+        // ground clutter without a collision hull is left to a later clutter pass.
+        if hull.is_empty() {
+            omitted_noncollidable += 1;
+            continue;
+        }
+        let (file, validation) = if let Some(decoded) = decoded_models.get(&d.model) {
+            decoded.clone()
+        } else {
+            let stem = d
+                .model
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or("prop")
+                .split('.')
+                .next()
+                .unwrap_or("prop");
+            let file = format!("props/{}-{stem}", decoded_models.len());
+            let decoded = crate::decode_static_model(chain, &d.model)?;
+            let stats = decoded.metadata.clone();
+            models.insert(file.clone(), Arc::new(decoded));
+            decoded_models.insert(d.model.clone(), (file.clone(), stats.clone()));
+            (file, stats)
+        };
+        let rotation = placement_rotation(d.rotation);
+        let transformed: Vec<Vec3> = hull
+            .positions
+            .iter()
+            .map(|&v| p + rotation * axis(v) * d.scale)
+            .collect();
+        ensure!(
+            transformed.iter().all(|v| v.is_finite()),
+            "nonfinite static collision"
+        );
+        if let Some((lo, hi)) = walking_bounds(&chunks, center, &transformed, &hull.indices) {
+            blockers.push(json!({
+                "center":[(lo.x+hi.x)*0.5,(lo.z+hi.z)*0.5],
+                "half_size":[((hi.x-lo.x)*0.5).max(0.03),((hi.z-lo.z)*0.5).max(0.03)],
+                "source":d.model,"unique_id":d.unique_id,
+                "method":"AABB of original M2 collision triangles clipped to ground-relative walking slab",
+                "walk_height_band":[WALK_LOW,WALK_HIGH]
+            }));
+        }
+        if camera_bounds(transformed.iter().copied()) {
+            static_triangles += hull.indices.len() / 3;
+            static_meshes.push(json!({"source":d.model,"unique_id":d.unique_id,
+                "positions":transformed.iter().map(|p| p.to_array()).collect::<Vec<_>>(),"indices":hull.indices}));
+        }
+        instances.push(json!({"asset_key":file,"source":d.model,"unique_id":d.unique_id,"position":p.to_array(),
+            "rotation":rotation.to_array(),"scale":d.scale,"source_euler_degrees":d.rotation,"validation":validation}));
+    }
+    // Buildings retain source camera collision and physical collision. Physical
+    // hulls intersecting the ground walking band also block the outdoor rules;
+    // this does not expose unimplemented interiors or allow walking through walls.
+    let mut building_models = BTreeMap::<String, (String, Value)>::new();
+    let mut building_instances = 0;
+    let mut building_triangles = 0;
+    for w in wmos.values() {
+        let p = local(w.position, center);
+        if p.x.abs() > render_half + 40. || p.z.abs() > render_half + 40. {
+            continue;
+        }
+        let (file, validation) = if let Some(decoded) = building_models.get(&w.model) {
+            decoded.clone()
+        } else {
+            let stem = w
+                .model
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or("building")
+                .split('.')
+                .next()
+                .unwrap_or("building");
+            let file = format!("buildings/{}-{stem}", building_models.len());
+            let decoded = crate::decode_static_model(chain, &w.model)?;
+            let validation = decoded.metadata.clone();
+            models.insert(file.clone(), Arc::new(decoded));
+            building_models.insert(w.model.clone(), (file.clone(), validation.clone()));
+            (file, validation)
+        };
+        let rotation = placement_rotation(w.rotation);
+        let physical = building_collision(chain, &w.model, false)?;
+        let physical_positions: Vec<_> = physical
+            .positions
+            .iter()
+            .map(|&v| p + rotation * axis(v))
+            .collect();
+        if let Some((lo, hi)) =
+            walking_bounds(&chunks, center, &physical_positions, &physical.indices)
+        {
+            blockers.push(json!({"center":[(lo.x+hi.x)*0.5,(lo.z+hi.z)*0.5],
+                "half_size":[((hi.x-lo.x)*0.5).max(0.03),((hi.z-lo.z)*0.5).max(0.03)],
+                "source":w.model,"unique_id":w.unique_id,"kind":"wmo",
+                "method":"AABB of physical WMO collision clipped to ground-relative walking slab",
+                "walk_height_band":[WALK_LOW,WALK_HIGH]}));
+        }
+        let hull = building_collision(chain, &w.model, true)?;
+        let positions: Vec<_> = hull
+            .positions
+            .iter()
+            .map(|&v| (p + rotation * axis(v)).to_array())
+            .collect();
+        ensure!(
+            positions.iter().flatten().all(|v| v.is_finite()),
+            "nonfinite building collision"
+        );
+        if camera_bounds(positions.iter().map(|p| Vec3::from(*p))) {
+            building_triangles += hull.indices.len() / 3;
+            static_meshes.push(json!({"source":w.model,"unique_id":w.unique_id,"kind":"wmo","purpose":"camera collision; separate physical hull projects outdoor walking blockers","filter":"MOPY NOCAMCOLLIDE skipped; DETAIL overhangs retained","positions":positions,"indices":hull.indices}));
+        }
+        instances.push(json!({"asset_key":file,"source":w.model,"unique_id":w.unique_id,"kind":"wmo","position":p.to_array(),"rotation":rotation.to_array(),"scale":1.,"source_euler_degrees":w.rotation,"doodad_set":w.doodad_set,"validation":validation}));
+        building_instances += 1;
+    }
+    ensure!(
+        !instances.is_empty() && !blockers.is_empty(),
+        "real region needs at least one actual static prop and collision blocker"
+    );
+    // The original encounter spawn is the origin. Verify its actual ADT support
+    // and a clear one-yard start margin against every imported blocker.
+    let start = [0.0f32, 0.0];
+    ensure!(
+        ground_local(&chunks, center, start[0], start[1]).is_some(),
+        "start has no terrain"
+    );
+    for b in &blockers {
+        let c = b["center"].as_array().unwrap();
+        let h = b["half_size"].as_array().unwrap();
+        ensure!(
+            (start[0] - c[0].as_f64().unwrap() as f32).abs() > h[0].as_f64().unwrap() as f32 + 1.0
+                || (start[1] - c[1].as_f64().unwrap() as f32).abs()
+                    > h[1].as_f64().unwrap() as f32 + 1.0,
+            "start overlaps prop {}",
+            b["unique_id"]
+        );
+    }
+    let ground_positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.p.to_array()).collect();
+    let collision = json!({"schema":1,"coordinate_system":"local XZ ground, +Y up, yards; C(wow-center)=(-dy,dz,-dx)",
+        "center_wow":center,
+        "ground":{"positions":ground_positions,"indices":indices,"source":format!("ADT MCVT fan triangles, holes retained, clipped to {}x{} yards", render_half*2.,render_half*2.)},
+        "heightfield":{"min":[-PLAY_HALF,-PLAY_HALF],"max":[PLAY_HALF,PLAY_HALF],"columns":grid_side,"rows":grid_side,"cell_size":1.0,
+            "heights":heights,"order":"rows along +local Z, columns along +local X; null = no terrain; Y relative to center_wow[2]"},
+        "static_meshes":static_meshes,"projected_blockers":blockers,
+        "limitations":["Rules use axis-aligned projections, which conservatively fill diagonal fence and irregular hull gaps.",
+            "Ground height is ADT only. This outdoor slice does not implement WMO interiors, floors, stairs or 3D character-controller contact.",
+            "Full static hull triangles are retained for future narrow-phase collision; current rules clip hulls to a -0.35..1.9 yard ground-relative walking band."]});
+    let source_chunks: Vec<Value> = selected.iter().map(|c| json!({"index_x":c.index_x,"index_y":c.index_y,"northwest_wow":c.positions[0],"area_id":c.area_id,
+        "holes":c.holes,"layers":c.layer_textures,"has_alpha":c.alpha_map.is_some(),"has_shadow":c.shadow.is_some()})).collect();
+    let validation = json!({"terrain_vertices":vertices.len(),"terrain_triangles":indices.len()/3,"texture_sources":textures.len(),
+            "baked_texture_width":bake_size,"baked_texture_height":bake_size,"uncovered_texture_pixels":uncovered_pixels,
+            "outer_uncovered_texture_pixels":outer_uncovered_pixels,"inner_terrain_triangles":inner_indices.len()/3,"surrounding_terrain_triangles":outer_indices.len()/3,
+            "heightfield_samples":grid_side*grid_side,"missing_playable_ground_samples":missing_playable_samples,
+            "ground_y_range":[min_y,max_y],"static_instances":instances.len(),"distinct_static_models":decoded_models.len()+building_models.len(),
+            "static_collision_triangles":static_triangles+building_triangles,"wmo_instances":building_instances,"wmo_collision_triangles":building_triangles,"projected_blockers":blockers.len(),"omitted_noncollidable_clutter":omitted_noncollidable});
+    let view_contract = json!({"maximum_player_radius":130.0,"maximum_camera_boom":42.0,"haze_start":160.0,"haze_opaque":300.0,"minimum_edge_distance_from_camera":render_half-130.0-42.0,"kind":"Myth outdoor visibility adapter; source ADT surroundings, not recovered original fog"});
+    let terrain_surroundings = json!([{"asset_key":"terrain/elwynn-surroundings","inner_half_size":PLAY_HALF,"outer_half_size":render_half}]);
+    let metadata = json!({"name":"Elwynn Forest — The Defias Uprising","asset_key":"terrain/elwynn",
+        "terrain_surroundings":terrain_surroundings,
+        "collision_source":"source ADT/M2/WMO, decoded in memory",
+        "center_wow":center,"coordinate_transform":"local=(-wowY+centerY,wowZ-centerZ,-wowX+centerX)","unit":"yard",
+        "half_size":PLAY_HALF,"render_half_size":render_half,"start_local":start,
+        "view_contract":view_contract,
+        "original_spawn_wow":[CENTER_X,CENTER_Y,CENTER_Z],"spawn_ground_wow_z":spawn_ground_wow,
+        "source_encounter":"Original EXE Elwynn row0x6cbf910: spawn(-9396,-633,68), radius120",
+        "gameplay_bounds":{"shape":"circle","origin":[0.0,0.0],"radius":120.0,"boundary_buffer":10.0,"reentry_buffer":6.0,"source":"original movement code: distance > radius+10 projects to radius+6"},
+        "playable_bounds":{"min":[-PLAY_HALF,-PLAY_HALF],"max":[PLAY_HALF,PLAY_HALF]},
+        "adts":adts,"chunks":source_chunks,"textures":texture_details,"instances":instances,"obstacles":blockers,
+        "validation":validation,
+        "limitations":collision["limitations"],
+        "rendering_limits":[
+            "MCLY/MCAL/MCSH composited to two CPU RGBA atlases; source sheen-mask specular is not reproduced.",
+            "ADT liquid layers and terrain detail-doodad scatter are not rendered.",
+            "M2 props without collision hulls remain omitted, matching the established outdoor region subset.",
+            "WMO root/group geometry and camera/physical hulls are decoded; interiors, portals and internal doodad sets are not assembled. Placement doodad_set is retained as source metadata."]});
+    Ok(NativeRegion {
+        metadata,
+        collision,
+        models,
+    })
+}
+
+fn chunk_key(world_x: f32, world_y: f32) -> (i32, i32) {
+    (
+        (world_y / CHUNK_SIZE).floor() as i32,
+        (world_x / CHUNK_SIZE).floor() as i32,
+    )
+}
+
+fn camera_bounds(points: impl Iterator<Item = Vec3>) -> bool {
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for p in points {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    hi.x >= -CAMERA_HALF && lo.x <= CAMERA_HALF && hi.z >= -CAMERA_HALF && lo.z <= CAMERA_HALF
+}
+
+fn terrain_section(source: &[Vertex], rect: [f32; 4]) -> (Vec<Vertex>, Vec<u32>) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for triangle in source.as_chunks::<3>().0 {
+        let mut polygon = triangle.to_vec();
+        for (axis, sign, limit) in [
+            (0, -1., -rect[0]),
+            (2, -1., -rect[1]),
+            (0, 1., rect[2]),
+            (2, 1., rect[3]),
+        ] {
+            polygon = clip_polygon(&polygon, |v| limit - sign * v.p[axis]);
+        }
+        for i in 1..polygon.len().saturating_sub(1) {
+            let tri = [polygon[0], polygon[i], polygon[i + 1]];
+            if (tri[1].p - tri[0].p)
+                .cross(tri[2].p - tri[0].p)
+                .length_squared()
+                < 1.0e-10
+            {
+                continue;
+            }
+            let first = vertices.len() as u32;
+            vertices.extend(tri);
+            indices.extend([first, first + 1, first + 2]);
+        }
+    }
+    (vertices, indices)
+}
+
+fn walking_bounds(
+    chunks: &[ChunkMesh],
+    center: [f32; 3],
+    positions: &[Vec3],
+    indices: &[u32],
+) -> Option<(Vec3, Vec3)> {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for triangle in indices.as_chunks::<3>().0 {
+        let polygon: Vec<_> = triangle
+            .iter()
+            .map(|&i| Vertex {
+                p: positions[i as usize],
+                n: Vec3::Y,
+            })
+            .collect();
+        let distance =
+            |v: Vertex| v.p.y - ground_local(chunks, center, v.p.x, v.p.z).unwrap_or(v.p.y + 1000.);
+        let polygon = clip_polygon(&polygon, |v| distance(v) - WALK_LOW);
+        let polygon = clip_polygon(&polygon, |v| WALK_HIGH - distance(v));
+        for v in polygon {
+            lo = lo.min(v.p);
+            hi = hi.max(v.p);
+        }
+    }
+    (lo.is_finite()
+        && hi.is_finite()
+        && hi.x >= -PLAY_HALF
+        && lo.x <= PLAY_HALF
+        && hi.z >= -PLAY_HALF
+        && lo.z <= PLAY_HALF)
+        .then_some((lo, hi))
+}
+
+fn building_collision(chain: &mut Chain, path: &str, camera: bool) -> Result<CollisionMesh> {
+    let path = path.to_ascii_lowercase();
+    let root = parse_wmo_root(&chain.read(&path)?)?;
+    let stem = path.strip_suffix(".wmo").context("WMO suffix missing")?;
+    let (mut positions, mut indices) = (Vec::new(), Vec::new());
+    for group in 0..root.group_count() {
+        let bytes = chain.read(&format!("{stem}_{group:03}.wmo"))?;
+        if camera {
+            accumulate_wmo_group_camera_collision(&bytes, &mut positions, &mut indices);
+        } else {
+            accumulate_wmo_group_collision(&bytes, &mut positions, &mut indices);
+        }
+    }
+    Ok(CollisionMesh { positions, indices })
+}
+
+fn axis(p: [f32; 3]) -> Vec3 {
+    Vec3::new(-p[1], p[2], -p[0])
+}
+fn local(p: [f32; 3], center: [f32; 3]) -> Vec3 {
+    axis([p[0] - center[0], p[1] - center[1], p[2] - center[2]])
+}
+
+// Same createPlacementMatrix and basis conjugation as the community adapter's
+// benilla-assets/src/coords.rs, without importing its Bevy/render dependencies.
+fn placement_rotation(r: [f32; 3]) -> Quat {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let q = Quat::from_rotation_x(FRAC_PI_2)
+        * Quat::from_rotation_y(r[1].to_radians() - PI)
+        * Quat::from_rotation_z(-r[0].to_radians())
+        * Quat::from_rotation_x(r[2].to_radians() - FRAC_PI_2);
+    let basis = Quat::from_mat3(&Mat3::from_cols(
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    ));
+    (basis * q * basis.inverse()).normalize()
+}
+
+fn chunk_overlaps(c: &ChunkMesh, half: f32) -> bool {
+    let p = c.positions[0];
+    p[0] >= CENTER_X - half
+        && p[0] - CHUNK_SIZE <= CENTER_X + half
+        && p[1] >= CENTER_Y - half
+        && p[1] - CHUNK_SIZE <= CENTER_Y + half
+}
+
+fn chunk_uv(c: &ChunkMesh, wx: f32, wy: f32) -> Option<[f32; 2]> {
+    let p = c.positions.first()?;
+    let u = (p[1] - wy) / CHUNK_SIZE;
+    let v = (p[0] - wx) / CHUNK_SIZE;
+    (u >= -1.0e-5 && v >= -1.0e-5 && u <= 1.0 + 1.0e-5 && v <= 1.0 + 1.0e-5)
+        .then_some([u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)])
+}
+
+fn height_at(chunks: &[ChunkMesh], wx: f32, wy: f32) -> Option<f32> {
+    for c in chunks {
+        if chunk_uv(c, wx, wy).is_none() {
+            continue;
+        }
+        if let Some(h) = c.height_at([wx, wy, 0.0]) {
+            return Some(h);
+        }
+        // Exact seam coordinates can acquire a negative 1e-7 barycentric weight
+        // from the snapped source lattice. Only existing indexed triangles count.
+        for t in c.indices.as_chunks::<3>().0 {
+            let a = c.positions[t[0] as usize];
+            let b = c.positions[t[1] as usize];
+            let d = c.positions[t[2] as usize];
+            let den = (b[1] - d[1]) * (a[0] - d[0]) + (d[0] - b[0]) * (a[1] - d[1]);
+            if den.abs() < 1.0e-9 {
+                continue;
+            }
+            let u = ((b[1] - d[1]) * (wx - d[0]) + (d[0] - b[0]) * (wy - d[1])) / den;
+            let v = ((d[1] - a[1]) * (wx - d[0]) + (a[0] - d[0]) * (wy - d[1])) / den;
+            let w = 1.0 - u - v;
+            if u >= -1.0e-4 && v >= -1.0e-4 && w >= -1.0e-4 {
+                return Some(u * a[2] + v * b[2] + w * d[2]);
+            }
+        }
+    }
+    None
+}
+
+fn ground_local(chunks: &[ChunkMesh], center: [f32; 3], x: f32, z: f32) -> Option<f32> {
+    height_at(chunks, center[0] - z, center[1] - x).map(|h| h - center[2])
+}
+
+fn clip_polygon(input: &[Vertex], distance: impl Fn(Vertex) -> f32) -> Vec<Vertex> {
+    let mut result = Vec::new();
+    if input.is_empty() {
+        return result;
+    }
+    let mut previous = *input.last().unwrap();
+    let mut pd = distance(previous);
+    for &current in input {
+        let cd = distance(current);
+        if (pd >= 0.0) != (cd >= 0.0) {
+            let t = (pd / (pd - cd)).clamp(0.0, 1.0);
+            result.push(Vertex {
+                p: previous.p.lerp(current.p, t),
+                n: previous.n.lerp(current.n, t).normalize_or_zero(),
+            });
+        }
+        if cd >= 0.0 {
+            result.push(current);
+        }
+        previous = current;
+        pd = cd;
+    }
+    result
+}
+
+fn sample(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    uv: [f32; 2],
+    wrap: bool,
+) -> [f32; 4] {
+    let x = uv[0] * width as f32 - 0.5;
+    let y = uv[1] * height as f32 - 0.5;
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let tx = x - x.floor();
+    let ty = y - y.floor();
+    let fetch = |x: i32, y: i32, c: usize| {
+        if c >= channels {
+            return 255.0;
+        }
+        let x = if wrap {
+            x.rem_euclid(width as i32)
+        } else {
+            x.clamp(0, width as i32 - 1)
+        } as usize;
+        let y = if wrap {
+            y.rem_euclid(height as i32)
+        } else {
+            y.clamp(0, height as i32 - 1)
+        } as usize;
+        pixels[(y * width + x) * channels + c] as f32
+    };
+    std::array::from_fn(|c| {
+        let a = fetch(ix, iy, c) * (1.0 - tx) + fetch(ix + 1, iy, c) * tx;
+        let b = fetch(ix, iy + 1, c) * (1.0 - tx) + fetch(ix + 1, iy + 1, c) * tx;
+        (a * (1.0 - ty) + b * ty) / 255.0
+    })
+}
+
+fn bake_pixel(
+    c: &ChunkMesh,
+    textures: &BTreeMap<String, Texture>,
+    wx: f32,
+    wy: f32,
+) -> Result<[u8; 4]> {
+    let uv = chunk_uv(c, wx, wy).context("pixel off selected chunk")?;
+    let tiled = [uv[0] * TERRAIN_LAYER_TILES, uv[1] * TERRAIN_LAYER_TILES];
+    let layer = |i: usize| -> Result<[f32; 4]> {
+        let name = c
+            .layer_textures
+            .get(i)
+            .or_else(|| c.layer_textures.first())
+            .context("terrain chunk has no material layer")?;
+        let t = textures.get(name).context("unloaded terrain layer")?;
+        Ok(sample(&t.pixels, t.width, t.height, 4, tiled, true))
+    };
+    let mut color = layer(0)?;
+    let alpha = c
+        .alpha_map
+        .as_ref()
+        .map(|p| sample(p, 64, 64, 4, uv, false))
+        .unwrap_or([0.0; 4]);
+    for i in 1..c.layer_textures.len().min(4) {
+        let src = layer(i)?;
+        let a = alpha[i - 1];
+        for channel in 0..3 {
+            color[channel] = color[channel] * (1.0 - a) + src[channel] * a;
+        }
+    }
+    // MCSH carries a monochrome baked shadow mask; leave final direct/ambient
+    // lighting to Myth instead of baking community time-of-day lighting twice.
+    let shadow = c
+        .shadow
+        .as_ref()
+        .map(|p| sample(p, 64, 64, 1, uv, false)[0])
+        .unwrap_or(0.0);
+    Ok([
+        (color[0] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
+        (color[1] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
+        (color[2] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
+        255,
+    ])
+}
+
+fn terrain_model(
+    name: &str,
+    vertices: &[Vertex],
+    indices: &[u32],
+    rgba: Vec<u8>,
+    bake_size: u32,
+    half: f32,
+) -> Result<DecodedModel> {
+    DecodedModel::static_mesh(
+        name,
+        vertices.iter().map(|v| v.p.to_array()).collect(),
+        vertices.iter().map(|v| v.n.to_array()).collect(),
+        vertices
+            .iter()
+            .map(|v| [(v.p.x + half) / (2. * half), (v.p.z + half) / (2. * half)])
+            .collect(),
+        indices.to_vec(),
+        rgba,
+        [bake_size, bake_size],
+    )
+}

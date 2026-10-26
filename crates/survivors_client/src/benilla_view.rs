@@ -41,10 +41,6 @@ impl BenillaView {
             center[0].as_f64().unwrap_or(0.) as f32,
             center[1].as_f64().unwrap_or(0.) as f32,
         );
-        let portrait = package.root.join("ui/portrait.png");
-        if portrait.is_file() {
-            ui.set_portrait(&portrait)?;
-        }
         Ok(Self {
             effects,
             pass,
