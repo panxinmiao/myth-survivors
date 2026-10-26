@@ -120,26 +120,32 @@ impl Footsteps {
         let center = serde_json::from_value(manifest["region"]["center_wow"].clone())?;
         let mut chunks = Vec::new();
         let mut missing_tiles = Vec::new();
-        for path in manifest["region"]["adts"]
-            .as_array()
-            .context("region ADTs missing")?
-        {
-            let path = path.as_str().context("ADT path missing")?;
-            match chain.read(path).and_then(|b| bf::adt_to_tile_mesh(&b)) {
-                Ok(tile) => {
-                    for mut chunk in tile.chunks {
-                        // Keep only query data, not another set of render textures/meshes.
-                        chunk.normals.clear();
-                        chunk.uvs.clear();
-                        chunk.indices.clear();
-                        chunk.alpha_map = None;
-                        chunk.shadow = None;
-                        chunk.base_texture = None;
-                        chunk.layer_textures.clear();
-                        chunks.push(chunk);
+        // Menu metadata retains the source ADT list for provenance, but the
+        // map has not been requested yet. The loading worker prepares these
+        // queries later; legacy validation manifests without `loaded` still
+        // describe a full region and retain their existing behavior.
+        if manifest["region"]["loaded"].as_bool() != Some(false) {
+            for path in manifest["region"]["adts"]
+                .as_array()
+                .context("region ADTs missing")?
+            {
+                let path = path.as_str().context("ADT path missing")?;
+                match chain.read(path).and_then(|b| bf::adt_to_tile_mesh(&b)) {
+                    Ok(tile) => {
+                        for mut chunk in tile.chunks {
+                            // Keep only query data, not another set of render textures/meshes.
+                            chunk.normals.clear();
+                            chunk.uvs.clear();
+                            chunk.indices.clear();
+                            chunk.alpha_map = None;
+                            chunk.shadow = None;
+                            chunk.base_texture = None;
+                            chunk.layer_textures.clear();
+                            chunks.push(chunk);
+                        }
                     }
+                    Err(e) => missing_tiles.push(format!("{path}: {e:#}")),
                 }
-                Err(e) => missing_tiles.push(format!("{path}: {e:#}")),
             }
         }
         Ok(Self {

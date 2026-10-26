@@ -8,10 +8,15 @@ fn main() -> Result<()> {
     let mut out = PathBuf::from("artifacts/progression-restoration/wardrobe");
     let mut displays = [0; 9];
     let mut sheathed = true;
+    let mut show_helmet = true;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--drawn" {
             sheathed = false;
+            continue;
+        }
+        if arg == "--hide-helmet" {
+            show_helmet = false;
             continue;
         }
         let value = args
@@ -39,6 +44,7 @@ fn main() -> Result<()> {
         MageAppearanceRequest {
             display_ids: displays,
             weapon_sheathed: sheathed,
+            show_helmet,
         },
     )?;
     println!(

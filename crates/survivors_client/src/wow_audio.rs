@@ -113,7 +113,13 @@ struct ChoiceAck {
     equipment: bool,
 }
 
-/// Host-side adapter. Construct once after asset loading; call sync exactly once
+/// Map query data prepared by the loading worker. This contains no output
+/// device or music transport: installing a map must not restart the login song.
+pub(crate) struct PreparedRegionAudio {
+    footsteps: footsteps::Footsteps,
+}
+
+/// Host-side adapter. Construct once with the menu package; call sync exactly once
 /// with the drained event batch, and UI methods only after accepted interaction.
 pub(crate) struct WowAudio {
     engine: AudioEngine,
@@ -142,9 +148,33 @@ pub(crate) struct WowAudio {
     plays: BTreeMap<String, u64>,
     rejected: u64,
     stopped_on_reset: u64,
+    region_installs: u64,
 }
 
 impl WowAudio {
+    /// CPU/archive work only. The host runs this on its map-loading worker and
+    /// keeps the core in Menu until both the visual scene and this data are ready.
+    pub(crate) fn prepare_region(data: &Path, manifest: &Value) -> Result<PreparedRegionAudio> {
+        anyhow::ensure!(
+            manifest["region"]["loaded"].as_bool() != Some(false),
+            "cannot prepare map audio from an unloaded menu region"
+        );
+        Ok(PreparedRegionAudio {
+            footsteps: footsteps::Footsteps::new(data, manifest)?,
+        })
+    }
+
+    /// Preserve the existing device, bus settings, login stream and UI voices.
+    /// Region installation itself is silent; the committed Menu -> Playing
+    /// snapshot remains the sole trigger for the enter-world cue and music fade.
+    pub(crate) fn install_region(&mut self, prepared: PreparedRegionAudio) {
+        for kit in prepared.footsteps.kit_ids() {
+            self.preload_kit(kit);
+        }
+        self.footsteps = prepared.footsteps;
+        self.region_installs += 1;
+    }
+
     pub(crate) fn apply_settings(&mut self, settings: &crate::settings::AudioSettings) {
         crate::settings_runtime::apply_audio(&mut self.engine, settings);
     }
@@ -239,6 +269,7 @@ impl WowAudio {
             plays: BTreeMap::new(),
             rejected: 0,
             stopped_on_reset: 0,
+            region_installs: 0,
         };
         // Decode the finite gameplay vocabulary at startup, never on a spell hit.
         let mut ids = HashSet::new();
@@ -1005,7 +1036,7 @@ impl WowAudio {
             .collect();
         json!({"backend":format!("{:?}",self.engine.status()),"stats":format!("{:?}",self.engine.stats()),
             "loaded_clips":self.clips.len(),"failed_files":self.failures,"active_loops":self.loops.len(),
-            "music":self.music.evidence(),"footsteps":self.footsteps.evidence(),
+            "music":self.music.evidence(),"footsteps":self.footsteps.evidence(),"region_installs":self.region_installs,
             "active_visual_flights":self.visual_flights.len(),
             "spell_stage_kits":bindings,"decoded_resources":clips,"ambience_kit":self.ambience,
             "queued_by_kit":self.plays,"rejected_by_adapter":self.rejected,"stopped_loops_on_reset":self.stopped_on_reset,
@@ -1766,6 +1797,91 @@ fn write_wav(path: &Path, frames: &[[f32; 2]]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A menu package has unloaded ADTs. Preparing/installing its map
+    /// must not start gameplay audio, replace the mixer or restart login music.
+    #[test]
+    #[ignore = "requires original local MPQ assets; set MYTH_WOW_DATA"]
+    fn installed_deferred_region_keeps_menu_audio_until_committed_start() {
+        use std::time::{Duration, Instant};
+        use survivors_core::Simulation;
+
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+        let data = std::path::PathBuf::from(data);
+        let source = myth_wow_assets::WowSource::open(&data).unwrap();
+        let mage = source.actor("mage").unwrap();
+        let full = json!({
+            "models":{"mage":mage.metadata},
+            "region":myth_wow_assets::region::region_source_metadata(512.).unwrap(),
+        });
+        let mut menu = full.clone();
+        menu["region"]["loaded"] = json!(false);
+        let mut audio = WowAudio::new(&data, &menu, false).unwrap();
+        assert_eq!(audio.footsteps.evidence()["chunks"], 0);
+        assert!(audio.footsteps.kit_ids().is_empty());
+        let mut simulation = Simulation::new(6027);
+        let listener = [0.; 3];
+        let orientation = [0., 0., 0., 1.];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while audio.music.evidence()["played"]
+            .as_object()
+            .is_none_or(|p| p.is_empty())
+            && Instant::now() < deadline
+        {
+            audio.sync(&simulation.snapshot(), &[], 0.01, listener, orientation);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let music = audio.music.evidence();
+        assert!(!music["played"].as_object().unwrap().is_empty());
+        let run = audio.run;
+        let played = audio.engine.stats().played;
+        let hash = simulation.state_hash();
+        let worker = std::thread::spawn(move || WowAudio::prepare_region(&data, &full));
+        let prepared = worker.join().unwrap().unwrap();
+        audio.install_region(prepared);
+        assert!(audio.footsteps.evidence()["chunks"].as_u64().unwrap() > 0);
+        assert!(!audio.footsteps.kit_ids().is_empty());
+        assert_eq!(audio.region_installs, 1);
+        assert_eq!(
+            audio.music.evidence(),
+            music,
+            "map install changed music transport"
+        );
+        assert_eq!(
+            audio.engine.stats().played,
+            played,
+            "map install emitted a sound"
+        );
+        assert_eq!(audio.run, run);
+        assert_eq!(audio.phase, Phase::Menu);
+        assert_eq!(simulation.state_hash(), hash);
+        let cue = audio
+            .kits
+            .interface_sound("gsCharacterSelectionEnterWorld")
+            .unwrap()
+            .id
+            .to_string();
+        for _ in 0..3 {
+            audio.sync(&simulation.snapshot(), &[], 0., listener, orientation);
+        }
+        assert_eq!(audio.plays.get(&cue), None);
+        simulation.command(Command::Start).unwrap();
+        audio.sync(&simulation.snapshot(), &[], 0., listener, orientation);
+        assert_eq!(audio.plays.get(&cue), Some(&1));
+        audio.sync(&simulation.snapshot(), &[], 0., listener, orientation);
+        assert_eq!(audio.plays.get(&cue), Some(&1));
+        println!(
+            "deferred_audio_install={}",
+            json!({
+                "region_installs":audio.region_installs,
+                "footstep_chunks":audio.footsteps.evidence()["chunks"],
+                "menu_state_unchanged":true,
+                "login_transport_preserved":true,
+                "enter_world_cue_count":audio.plays.get(&cue),
+            })
+        );
+    }
+
     #[test]
     fn sound_file_identity_folds_case_and_slashes_without_changing_extensions() {
         assert_eq!(

@@ -469,19 +469,22 @@ impl WowWorld {
         }
         let motion_source = ActorPoseSource::load(data, &package.manifest)?;
         let region = &package.manifest["region"];
-        let terrain = region["asset_key"]
-            .as_str()
-            .ok_or_else(|| invalid("native terrain key missing"))?;
-        let mut statics = vec![StaticView {
-            prefab: load_prefab(engine, &package, terrain)?,
-            source: terrain.to_owned(),
-            position: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            scale: 1.,
-            node: None,
-            radius: f32::INFINITY,
-            visible: true,
-        }];
+        let mut statics = Vec::new();
+        if package.region_ready() {
+            let terrain = region["asset_key"]
+                .as_str()
+                .ok_or_else(|| invalid("native terrain key missing"))?;
+            statics.push(StaticView {
+                prefab: load_prefab(engine, &package, terrain)?,
+                source: terrain.to_owned(),
+                position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: 1.,
+                node: None,
+                radius: f32::INFINITY,
+                visible: true,
+            });
+        }
         if let Some(layers) = region["terrain_surroundings"].as_array() {
             for layer in layers {
                 let path = layer["asset_key"]
@@ -570,10 +573,15 @@ impl WowWorld {
         let mut camera_rig = CameraRig::default();
         let camera = scene.add_camera(Camera::new_perspective(55., aspect, 0.05));
         scene.active_camera = Some(camera);
-        let ground = package
-            .ground
-            .sample(snapshot.hero.position)
-            .expect("validated playable terrain at hero start");
+        // Menu staging has no terrain and is never allowed to start simulation.
+        let ground = if package.region_ready() {
+            package
+                .ground
+                .sample(snapshot.hero.position)
+                .expect("validated playable terrain at hero start")
+        } else {
+            0.
+        };
         let target = Vec3::new(
             snapshot.hero.position.x,
             ground + CAMERA_FOCUS_HEIGHT,
@@ -759,7 +767,7 @@ impl WowWorld {
             ("monster", self.monster_asset.prefab),
         ] {
             if let Some(error) = engine.assets.prefabs.get_error(handle) {
-                return Some(format!("{role} glTF: {error}"));
+                return Some(format!("{role} native prefab: {error}"));
             }
         }
         for prop in &self.statics {
@@ -769,7 +777,7 @@ impl WowWorld {
         }
         for (role, model) in &self.enemy_assets {
             if let Some(error) = engine.assets.prefabs.get_error(model.prefab) {
-                return Some(format!("{role} glTF: {error}"));
+                return Some(format!("{role} native prefab: {error}"));
             }
         }
         None
@@ -2084,6 +2092,9 @@ fn hero_position(hero: &HeroSnapshot, min_y: f32, scale: f32) -> Vec3 {
     )
 }
 fn grounded(package: &WowPackage, p: CoreVec2, min_y: f32, scale: f32) -> Vec3 {
+    if !package.region_ready() {
+        return Vec3::new(p.x, -min_y * scale, p.z);
+    }
     Vec3::new(
         p.x,
         package

@@ -177,7 +177,12 @@ impl SurvivorsUi {
             }
             self.input_frame = ctx.cumulative_frame_nr();
         }
-        backdrop(&ctx, screen, state.phase == Phase::LevelUp);
+        backdrop(
+            &ctx,
+            screen,
+            state.phase == Phase::LevelUp,
+            state.phase == Phase::Menu,
+        );
         intent.pointer_regions.push(screen);
         egui::Area::new(egui::Id::new("azeroth_modal_canvas"))
             .order(egui::Order::Foreground)
@@ -1716,7 +1721,7 @@ fn gradient(p: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
     mesh.add_triangle(0, 2, 3);
     p.add(egui::Shape::mesh(mesh));
 }
-fn backdrop(ctx: &egui::Context, screen: Rect, rays: bool) {
+fn backdrop(ctx: &egui::Context, screen: Rect, rays: bool, opaque: bool) {
     let p = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
         egui::Id::new("azeroth_backdrop"),
@@ -1726,7 +1731,15 @@ fn backdrop(ctx: &egui::Context, screen: Rect, rays: bool) {
         0.,
         // Egui is blended in linear space on the sRGB presentation target:
         // 252 leaves a faint world silhouette, matching the reference scrim.
-        Color32::from_black_alpha(if rays { 252 } else { 222 }),
+        // The menu has no loaded battlefield. Keep its backdrop opaque so the
+        // staging actors cannot show through before the player enters a map.
+        Color32::from_black_alpha(if opaque {
+            255
+        } else if rays {
+            252
+        } else {
+            222
+        }),
     );
     if !rays {
         return;

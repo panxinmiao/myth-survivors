@@ -79,12 +79,13 @@ pub(crate) fn export_mage_loadout(
     out: &Path,
     displays: [u32; 9],
     sheathed: bool,
+    show_helmet: bool,
 ) -> Result<Value> {
     let mut models = export_selected_models_inner(
         chain,
         out,
         Some(&["mage"]),
-        Some((displays, sheathed)),
+        Some((displays, sheathed, show_helmet)),
         None,
     )?;
     Ok(models["mage"].take())
@@ -94,7 +95,7 @@ fn export_selected_models_inner(
     chain: &mut Chain,
     out: &Path,
     only: Option<&[&str]>,
-    wardrobe: Option<([u32; 9], bool)>,
+    wardrobe: Option<([u32; 9], bool, bool)>,
     mut decoded: Option<&mut BTreeMap<String, DecodedModel>>,
 ) -> Result<Value> {
     if decoded.is_none() {
@@ -214,8 +215,15 @@ fn export_selected_models_inner(
         }
         let mut meshes = load_m2_mesh_skinned(chain, &source, &creature.textures)?;
         let dressed = if name == "mage" {
-            Some(if let Some((displays, sheathed)) = wardrobe {
-                character::dress_loadout(chain, &bytes, displays, sheathed, &mut meshes)?
+            Some(if let Some((displays, sheathed, show_helmet)) = wardrobe {
+                character::dress_loadout(
+                    chain,
+                    &bytes,
+                    displays,
+                    sheathed,
+                    show_helmet,
+                    &mut meshes,
+                )?
             } else {
                 character::dress(chain, &create, &mut meshes)?
             })
@@ -1246,7 +1254,11 @@ pub fn decode_mage_appearance(
         chain,
         Path::new("."),
         Some(&["mage"]),
-        Some((request.display_ids, request.weapon_sheathed)),
+        Some((
+            request.display_ids,
+            request.weapon_sheathed,
+            request.show_helmet,
+        )),
         Some(&mut result),
     )?;
     result.remove("mage").context("decoded mage missing")

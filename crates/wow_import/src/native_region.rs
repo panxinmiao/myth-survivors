@@ -8,7 +8,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{mpsc, Arc},
+    time::Instant,
 };
 
 use crate::DecodedModel;
@@ -43,6 +44,15 @@ struct Texture {
     pixels: Vec<u8>,
 }
 
+/// Completed source work units for the current loading stage. This intentionally
+/// carries no predicted time or invented overall percentage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionLoadProgress {
+    pub stage: &'static str,
+    pub completed: usize,
+    pub total: usize,
+}
+
 pub struct NativeRegion {
     pub metadata: Value,
     pub collision: Value,
@@ -75,6 +85,39 @@ pub fn region_source_metadata(render_half: f32) -> Result<Value> {
 /// written: meshes, RGBA terrain and collision are returned together so the
 /// visible ground and authoritative movement geometry share the same source.
 pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion> {
+    decode_region_with_progress(chain, render_half, &mut |_| {})
+}
+
+/// Same source decoder with observable stage completion for a responsive loader.
+pub fn decode_region_with_progress(
+    chain: &mut Chain,
+    render_half: f32,
+    progress: &mut impl FnMut(RegionLoadProgress),
+) -> Result<NativeRegion> {
+    let started = Instant::now();
+    let mut stage = "prepare";
+    let mut stage_started = started;
+    let mut timings = BTreeMap::new();
+    let mut report = |update: RegionLoadProgress| {
+        if update.stage != stage {
+            timings.insert(stage, stage_started.elapsed().as_secs_f64() * 1000.);
+            stage = update.stage;
+            stage_started = Instant::now();
+        }
+        progress(update);
+    };
+    let mut region = decode_region_impl(chain, render_half, &mut report)?;
+    timings.insert(stage, stage_started.elapsed().as_secs_f64() * 1000.);
+    timings.insert("total", started.elapsed().as_secs_f64() * 1000.);
+    region.metadata["decode_timings_ms"] = json!(timings);
+    Ok(region)
+}
+
+fn decode_region_impl(
+    chain: &mut Chain,
+    render_half: f32,
+    progress: &mut impl FnMut(RegionLoadProgress),
+) -> Result<NativeRegion> {
     let source_metadata = region_source_metadata(render_half)?;
     let bake_size = 4096;
     let grid_side = (PLAY_HALF * 2.) as usize + 1;
@@ -89,7 +132,12 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
         .map(|v| v.as_str().unwrap().to_owned())
         .collect();
     // ADT X follows world Y and ADT Y follows world X. Retain source placement IDs.
-    for path in &adts {
+    progress(RegionLoadProgress {
+        stage: "terrain_tiles",
+        completed: 0,
+        total: adts.len(),
+    });
+    for (i, path) in adts.iter().enumerate() {
         let tile = adt_to_tile_mesh(&chain.read(path)?)?;
         chunks.extend(tile.chunks);
         for w in tile.wmos {
@@ -98,6 +146,11 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
         for d in tile.doodads {
             doodads.entry(d.unique_id).or_insert(d);
         }
+        progress(RegionLoadProgress {
+            stage: "terrain_tiles",
+            completed: i + 1,
+            total: adts.len(),
+        });
     }
     // Height lookup uses the exact MCVT fan, with a small barycentric tolerance
     // solely for floating-point seams; holes remain holes.
@@ -113,7 +166,12 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
 
     let mut vertices = Vec::<Vertex>::new();
     let mut indices = Vec::<u32>::new();
-    for chunk in &selected {
+    progress(RegionLoadProgress {
+        stage: "terrain_mesh",
+        completed: 0,
+        total: selected.len(),
+    });
+    for (chunk_index, chunk) in selected.iter().enumerate() {
         for tri in chunk.indices.as_chunks::<3>().0 {
             let mut polygon: Vec<Vertex> = tri
                 .iter()
@@ -142,6 +200,11 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
                 indices.extend([first, first + 1, first + 2]);
             }
         }
+        progress(RegionLoadProgress {
+            stage: "terrain_mesh",
+            completed: chunk_index + 1,
+            total: selected.len(),
+        });
     }
     ensure!(!indices.is_empty(), "empty real terrain export");
     let texture_names: BTreeSet<String> = selected
@@ -150,7 +213,12 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
         .collect();
     let mut textures = BTreeMap::new();
     let mut texture_details = Vec::new();
-    for name in &texture_names {
+    progress(RegionLoadProgress {
+        stage: "terrain_textures",
+        completed: 0,
+        total: texture_names.len(),
+    });
+    for (texture_index, name) in texture_names.iter().enumerate() {
         // Pinned benilla-assets/src/adt.rs::read_layer prefers the _s variant.
         // The standalone original client omits many matte copies entirely.
         // RGB is the terrain albedo; alpha is a sheen mask, not transparency.
@@ -185,56 +253,20 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
                 pixels: mip.rgba.clone(),
             },
         );
+        progress(RegionLoadProgress {
+            stage: "terrain_textures",
+            completed: texture_index + 1,
+            total: texture_names.len(),
+        });
     }
-    let chunk_lookup: BTreeMap<_, _> = selected
-        .iter()
-        .map(|chunk| {
-            let p = chunk.positions[0];
-            (
-                chunk_key(p[0] - CHUNK_SIZE * 0.5, p[1] - CHUNK_SIZE * 0.5),
-                *chunk,
-            )
-        })
-        .collect();
-    let bake = |half: f32| -> Result<(Vec<u8>, usize)> {
-        let mut rgba = vec![0u8; bake_size as usize * bake_size as usize * 4];
-        let mut uncovered_pixels = 0usize;
-        for row in 0..bake_size {
-            for col in 0..bake_size {
-                let x = -half + (col as f32 + 0.5) * (2.0 * half / bake_size as f32);
-                let z = -half + (row as f32 + 0.5) * (2.0 * half / bake_size as f32);
-                let wx = CENTER_X - z;
-                let wy = CENTER_Y - x;
-                let chunk = chunk_lookup
-                    .get(&chunk_key(wx, wy))
-                    .copied()
-                    .filter(|c| chunk_uv(c, wx, wy).is_some())
-                    .or_else(|| {
-                        selected
-                            .iter()
-                            .copied()
-                            .find(|c| chunk_uv(c, wx, wy).is_some())
-                    });
-                let color = if let Some(c) = chunk {
-                    bake_pixel(c, &textures, wx, wy)?
-                } else {
-                    uncovered_pixels += 1;
-                    [0, 0, 0, 255]
-                };
-                let pixel = (row as usize * bake_size as usize + col as usize) * 4;
-                rgba[pixel..pixel + 4].copy_from_slice(&color);
-            }
-        }
-        ensure!(
-            uncovered_pixels == 0,
-            "terrain bake had {uncovered_pixels} uncovered pixels"
-        );
-        Ok((rgba, uncovered_pixels))
-    };
+    // Resolve names and source chunk descriptors once, outside 33.5 million pixels.
+    let prepared = PreparedTerrain::new(&selected, &textures)?;
+    let mut bake =
+        |half: f32, stage: &'static str| bake_atlas(&prepared, bake_size, half, stage, progress);
     // Keep the existing 4096px detail around the player. The outer landscape
     // has its own texture and non-overlapping ring mesh, so widening the view
     // does not blur the combat ground or create coplanar z-fighting.
-    let (rgba, uncovered_pixels) = bake(PLAY_HALF)?;
+    let (rgba, uncovered_pixels) = bake(PLAY_HALF, "terrain_near_atlas")?;
     let (inner_vertices, inner_indices) =
         terrain_section(&vertices, [-PLAY_HALF, -PLAY_HALF, PLAY_HALF, PLAY_HALF]);
     models.insert(
@@ -248,7 +280,7 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
             PLAY_HALF,
         )?),
     );
-    let (outer_rgba, outer_uncovered_pixels) = bake(render_half)?;
+    let (outer_rgba, outer_uncovered_pixels) = bake(render_half, "terrain_far_atlas")?;
     let mut outer_vertices = Vec::new();
     let mut outer_indices = Vec::new();
     for rect in [
@@ -278,6 +310,11 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
     let mut missing_playable_samples = 0;
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
+    progress(RegionLoadProgress {
+        stage: "terrain_ground",
+        completed: 0,
+        total: grid_side,
+    });
     for row in 0..grid_side {
         for col in 0..grid_side {
             let x = col as f32 - PLAY_HALF;
@@ -292,6 +329,13 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
             }
             heights.push(h);
         }
+        if (row + 1) % 16 == 0 || row + 1 == grid_side {
+            progress(RegionLoadProgress {
+                stage: "terrain_ground",
+                completed: row + 1,
+                total: grid_side,
+            });
+        }
     }
     ensure!(
         missing_playable_samples == 0,
@@ -304,7 +348,18 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
     let mut decoded_models = BTreeMap::<String, (String, Value)>::new();
     let mut omitted_noncollidable = 0;
     let mut static_triangles = 0usize;
-    for d in doodads.values() {
+    progress(RegionLoadProgress {
+        stage: "terrain_props",
+        completed: 0,
+        total: doodads.len(),
+    });
+    for (doodad_index, d) in doodads.values().enumerate() {
+        // All placements are examined, including deliberate subset exclusions.
+        progress(RegionLoadProgress {
+            stage: "terrain_props",
+            completed: doodad_index,
+            total: doodads.len(),
+        });
         let p = local(d.position, center);
         if p.x.abs() > render_half || p.z.abs() > render_half {
             continue;
@@ -362,13 +417,28 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
         instances.push(json!({"asset_key":file,"source":d.model,"unique_id":d.unique_id,"position":p.to_array(),
             "rotation":rotation.to_array(),"scale":d.scale,"source_euler_degrees":d.rotation,"validation":validation}));
     }
+    progress(RegionLoadProgress {
+        stage: "terrain_props",
+        completed: doodads.len(),
+        total: doodads.len(),
+    });
     // Buildings retain source camera collision and physical collision. Physical
     // hulls intersecting the ground walking band also block the outdoor rules;
     // this does not expose unimplemented interiors or allow walking through walls.
     let mut building_models = BTreeMap::<String, (String, Value)>::new();
     let mut building_instances = 0;
     let mut building_triangles = 0;
-    for w in wmos.values() {
+    progress(RegionLoadProgress {
+        stage: "terrain_buildings",
+        completed: 0,
+        total: wmos.len(),
+    });
+    for (wmo_index, w) in wmos.values().enumerate() {
+        progress(RegionLoadProgress {
+            stage: "terrain_buildings",
+            completed: wmo_index,
+            total: wmos.len(),
+        });
         let p = local(w.position, center);
         if p.x.abs() > render_half + 40. || p.z.abs() > render_half + 40. {
             continue;
@@ -424,6 +494,16 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
         instances.push(json!({"asset_key":file,"source":w.model,"unique_id":w.unique_id,"kind":"wmo","position":p.to_array(),"rotation":rotation.to_array(),"scale":1.,"source_euler_degrees":w.rotation,"doodad_set":w.doodad_set,"validation":validation}));
         building_instances += 1;
     }
+    progress(RegionLoadProgress {
+        stage: "terrain_buildings",
+        completed: wmos.len(),
+        total: wmos.len(),
+    });
+    progress(RegionLoadProgress {
+        stage: "terrain_metadata",
+        completed: 0,
+        total: 1,
+    });
     ensure!(
         !instances.is_empty() && !blockers.is_empty(),
         "real region needs at least one actual static prop and collision blocker"
@@ -484,6 +564,11 @@ pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion
             "ADT liquid layers and terrain detail-doodad scatter are not rendered.",
             "M2 props without collision hulls remain omitted, matching the established outdoor region subset.",
             "WMO root/group geometry and camera/physical hulls are decoded; interiors, portals and internal doodad sets are not assembled. Placement doodad_set is retained as source metadata."]});
+    progress(RegionLoadProgress {
+        stage: "terrain_metadata",
+        completed: 1,
+        total: 1,
+    });
     Ok(NativeRegion {
         metadata,
         collision,
@@ -684,7 +769,254 @@ fn clip_polygon(input: &[Vertex], distance: impl Fn(Vertex) -> f32) -> Vec<Verte
     result
 }
 
+struct PreparedChunk<'a> {
+    northwest: [f32; 2],
+    layers: Vec<&'a Texture>,
+    alpha: Option<&'a [u8]>,
+    shadow: Option<&'a [u8]>,
+}
+impl PreparedChunk<'_> {
+    fn uv(&self, wx: f32, wy: f32) -> Option<[f32; 2]> {
+        let u = (self.northwest[1] - wy) / CHUNK_SIZE;
+        let v = (self.northwest[0] - wx) / CHUNK_SIZE;
+        (u >= -1.0e-5 && v >= -1.0e-5 && u <= 1.0 + 1.0e-5 && v <= 1.0 + 1.0e-5)
+            .then_some([u.clamp(0., 1.), v.clamp(0., 1.)])
+    }
+    fn pixel(&self, uv: [f32; 2]) -> [u8; 4] {
+        let tiled = [uv[0] * TERRAIN_LAYER_TILES, uv[1] * TERRAIN_LAYER_TILES];
+        let layer = |texture: &Texture| {
+            sample(
+                &texture.pixels,
+                texture.width,
+                texture.height,
+                4,
+                tiled,
+                true,
+            )
+        };
+        let mut color = layer(self.layers[0]);
+        let alpha = self
+            .alpha
+            .map(|p| sample(p, 64, 64, 4, uv, false))
+            .unwrap_or([0.; 4]);
+        for (i, texture) in self.layers.iter().enumerate().skip(1) {
+            let src = layer(texture);
+            let a = alpha[i - 1];
+            for channel in 0..3 {
+                color[channel] = color[channel] * (1.0 - a) + src[channel] * a;
+            }
+        }
+        let shadow = self
+            .shadow
+            .map(|p| sample(p, 64, 64, 1, uv, false)[0])
+            .unwrap_or(0.);
+        [
+            (color[0] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
+            (color[1] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
+            (color[2] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
+            255,
+        ]
+    }
+}
+struct PreparedTerrain<'a> {
+    chunks: Vec<PreparedChunk<'a>>,
+    lookup: BTreeMap<(i32, i32), usize>,
+}
+impl<'a> PreparedTerrain<'a> {
+    fn new(selected: &[&'a ChunkMesh], textures: &'a BTreeMap<String, Texture>) -> Result<Self> {
+        let mut chunks = Vec::with_capacity(selected.len());
+        let mut lookup = BTreeMap::new();
+        for (index, chunk) in selected.iter().enumerate() {
+            let p = chunk.positions.first().context("empty terrain chunk")?;
+            ensure!(
+                !chunk.layer_textures.is_empty(),
+                "terrain chunk has no material layer"
+            );
+            let layers = chunk
+                .layer_textures
+                .iter()
+                .take(4)
+                .map(|name| textures.get(name).context("unloaded terrain layer"))
+                .collect::<Result<Vec<_>>>()?;
+            let alpha = chunk.alpha_map.as_deref();
+            let shadow = chunk.shadow.as_deref();
+            ensure!(
+                alpha.is_none_or(|p| p.len() == 64 * 64 * 4),
+                "invalid terrain alpha map"
+            );
+            ensure!(
+                shadow.is_none_or(|p| p.len() == 64 * 64),
+                "invalid terrain shadow map"
+            );
+            lookup.insert(
+                chunk_key(p[0] - CHUNK_SIZE * 0.5, p[1] - CHUNK_SIZE * 0.5),
+                index,
+            );
+            chunks.push(PreparedChunk {
+                northwest: [p[0], p[1]],
+                layers,
+                alpha,
+                shadow,
+            });
+        }
+        Ok(Self { chunks, lookup })
+    }
+    fn bake_rows(&self, output: &mut [u8], first_row: usize, size: usize, half: f32) -> usize {
+        let mut uncovered = 0;
+        let spacing = 2.0 * half / size as f32;
+        for (offset, row) in output.chunks_exact_mut(size * 4).enumerate() {
+            let z = -half + ((first_row + offset) as f32 + 0.5) * spacing;
+            let wx = CENTER_X - z;
+            let mut last_key = None;
+            let mut candidate = None;
+            for (col, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = -half + (col as f32 + 0.5) * spacing;
+                let wy = CENTER_Y - x;
+                let key = chunk_key(wx, wy);
+                if last_key != Some(key) {
+                    last_key = Some(key);
+                    candidate = self.lookup.get(&key).copied();
+                }
+                // Cache only the map lookup, not a fallback chunk: this preserves
+                // the legacy seam precedence where source lattice rounding overlaps.
+                let found = candidate
+                    .and_then(|index| {
+                        let chunk = &self.chunks[index];
+                        chunk.uv(wx, wy).map(|uv| (chunk, uv))
+                    })
+                    .or_else(|| {
+                        self.chunks
+                            .iter()
+                            .find_map(|chunk| chunk.uv(wx, wy).map(|uv| (chunk, uv)))
+                    });
+                let color = if let Some((chunk, uv)) = found {
+                    chunk.pixel(uv)
+                } else {
+                    uncovered += 1;
+                    [0, 0, 0, 255]
+                };
+                pixel.copy_from_slice(&color);
+            }
+        }
+        uncovered
+    }
+}
+
+fn bake_atlas(
+    prepared: &PreparedTerrain<'_>,
+    size: u32,
+    half: f32,
+    stage: &'static str,
+    progress: &mut impl FnMut(RegionLoadProgress),
+) -> Result<(Vec<u8>, usize)> {
+    let size = size as usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    progress(RegionLoadProgress {
+        stage,
+        completed: 0,
+        total: size,
+    });
+    let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
+    // Leave a logical CPU for the responsive loading window; bounded on large hosts.
+    let workers = parallelism.saturating_sub(1).clamp(1, 8).min(size);
+    let rows_per_worker = size.div_ceil(workers);
+    let row_bytes = size * 4;
+    let uncovered_pixels = std::thread::scope(|scope| -> Result<usize> {
+        let (send, receive) = mpsc::channel::<usize>();
+        let mut jobs = Vec::new();
+        for (worker, stripe) in rgba.chunks_mut(rows_per_worker * row_bytes).enumerate() {
+            let send = send.clone();
+            jobs.push(scope.spawn(move || {
+                let first_row = worker * rows_per_worker;
+                let mut uncovered = 0;
+                for (block, pixels) in stripe.chunks_mut(32 * row_bytes).enumerate() {
+                    let rows = pixels.len() / row_bytes;
+                    uncovered += prepared.bake_rows(pixels, first_row + block * 32, size, half);
+                    let _ = send.send(rows);
+                }
+                uncovered
+            }));
+        }
+        drop(send);
+        let mut completed = 0;
+        for rows in receive {
+            // Each notification represents disjoint, fully written rows, so this
+            // stays monotonic even when workers finish blocks out of order.
+            completed += rows;
+            progress(RegionLoadProgress {
+                stage,
+                completed,
+                total: size,
+            });
+        }
+        let mut uncovered = 0;
+        for job in jobs {
+            uncovered += job
+                .join()
+                .map_err(|_| anyhow::anyhow!("terrain atlas worker panicked"))?;
+        }
+        ensure!(
+            completed == size,
+            "terrain atlas worker did not finish every row"
+        );
+        Ok(uncovered)
+    })?;
+    ensure!(
+        uncovered_pixels == 0,
+        "terrain bake had {uncovered_pixels} uncovered pixels"
+    );
+    Ok((rgba, uncovered_pixels))
+}
+
 fn sample(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    uv: [f32; 2],
+    wrap: bool,
+) -> [f32; 4] {
+    let x = uv[0] * width as f32 - 0.5;
+    let y = uv[1] * height as f32 - 0.5;
+    let floor_x = x.floor();
+    let floor_y = y.floor();
+    let ix = floor_x as i32;
+    let iy = floor_y as i32;
+    let tx = x - floor_x;
+    let ty = y - floor_y;
+    let coordinate = |v: i32, size: usize| {
+        if wrap {
+            v.rem_euclid(size as i32) as usize
+        } else {
+            v.clamp(0, size as i32 - 1) as usize
+        }
+    };
+    let x0 = coordinate(ix, width);
+    let x1 = coordinate(ix + 1, width);
+    let y0 = coordinate(iy, height) * width;
+    let y1 = coordinate(iy + 1, height) * width;
+    let offsets = [
+        (y0 + x0) * channels,
+        (y0 + x1) * channels,
+        (y1 + x0) * channels,
+        (y1 + x1) * channels,
+    ];
+    std::array::from_fn(|c| {
+        let fetch = |i: usize| {
+            if c < channels {
+                pixels[offsets[i] + c] as f32
+            } else {
+                255.
+            }
+        };
+        let a = fetch(0) * (1.0 - tx) + fetch(1) * tx;
+        let b = fetch(2) * (1.0 - tx) + fetch(3) * tx;
+        (a * (1.0 - ty) + b * ty) / 255.0
+    })
+}
+
+#[cfg(test)]
+fn sample_reference(
     pixels: &[u8],
     width: usize,
     height: usize,
@@ -721,7 +1053,8 @@ fn sample(
     })
 }
 
-fn bake_pixel(
+#[cfg(test)]
+fn bake_pixel_reference(
     c: &ChunkMesh,
     textures: &BTreeMap<String, Texture>,
     wx: f32,
@@ -736,13 +1069,15 @@ fn bake_pixel(
             .or_else(|| c.layer_textures.first())
             .context("terrain chunk has no material layer")?;
         let t = textures.get(name).context("unloaded terrain layer")?;
-        Ok(sample(&t.pixels, t.width, t.height, 4, tiled, true))
+        Ok(sample_reference(
+            &t.pixels, t.width, t.height, 4, tiled, true,
+        ))
     };
     let mut color = layer(0)?;
     let alpha = c
         .alpha_map
         .as_ref()
-        .map(|p| sample(p, 64, 64, 4, uv, false))
+        .map(|p| sample_reference(p, 64, 64, 4, uv, false))
         .unwrap_or([0.0; 4]);
     for i in 1..c.layer_textures.len().min(4) {
         let src = layer(i)?;
@@ -756,7 +1091,7 @@ fn bake_pixel(
     let shadow = c
         .shadow
         .as_ref()
-        .map(|p| sample(p, 64, 64, 1, uv, false)[0])
+        .map(|p| sample_reference(p, 64, 64, 1, uv, false)[0])
         .unwrap_or(0.0);
     Ok([
         (color[0] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
@@ -786,4 +1121,179 @@ fn terrain_model(
         rgba,
         [bake_size, bake_size],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn bilinear_address_reuse_preserves_source_arithmetic() {
+        for (width, height, channels) in [(4, 8, 4), (7, 5, 4), (64, 64, 1)] {
+            let pixels: Vec<_> = (0..width * height * channels)
+                .map(|i| ((i * 71 + i / 3) % 256) as u8)
+                .collect();
+            for wrap in [false, true] {
+                for n in 0..4096 {
+                    let uv = [
+                        (n as f32 * 0.00317) - 2.,
+                        ((n * 13 % 1021) as f32 * 0.00631) - 1.,
+                    ];
+                    let expected = sample_reference(&pixels, width, height, channels, uv, wrap);
+                    let actual = sample(&pixels, width, height, channels, uv, wrap);
+                    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    fn atlas_reference(
+        selected: &[&ChunkMesh],
+        textures: &BTreeMap<String, Texture>,
+        size: u32,
+        half: f32,
+    ) -> Vec<u8> {
+        let lookup: BTreeMap<_, _> = selected
+            .iter()
+            .map(|chunk| {
+                let p = chunk.positions[0];
+                (
+                    chunk_key(p[0] - CHUNK_SIZE * 0.5, p[1] - CHUNK_SIZE * 0.5),
+                    *chunk,
+                )
+            })
+            .collect();
+        let mut rgba = vec![0; size as usize * size as usize * 4];
+        for row in 0..size {
+            for col in 0..size {
+                let x = -half + (col as f32 + 0.5) * (2. * half / size as f32);
+                let z = -half + (row as f32 + 0.5) * (2. * half / size as f32);
+                let wx = CENTER_X - z;
+                let wy = CENTER_Y - x;
+                let chunk = lookup
+                    .get(&chunk_key(wx, wy))
+                    .copied()
+                    .filter(|c| chunk_uv(c, wx, wy).is_some())
+                    .or_else(|| {
+                        selected
+                            .iter()
+                            .copied()
+                            .find(|c| chunk_uv(c, wx, wy).is_some())
+                    })
+                    .expect("actual source terrain gap");
+                let color = bake_pixel_reference(chunk, textures, wx, wy).unwrap();
+                let p = (row as usize * size as usize + col as usize) * 4;
+                rgba[p..p + 4].copy_from_slice(&color);
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    #[ignore = "requires installed MPQs; full 4096px legacy/optimized byte comparison and phase timings"]
+    fn installed_atlas_cpu_optimization_exact() {
+        let data = std::env::var_os("MYTH_WOW_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"Data"));
+        let out = std::env::var_os("MYTH_ATLAS_EVIDENCE").map(PathBuf::from);
+        if let Some(out) = &out {
+            std::fs::create_dir_all(out).unwrap();
+        }
+        let mut chain = Chain::open(&data).unwrap();
+        let source = region_source_metadata(512.).unwrap();
+        let mut chunks = Vec::new();
+        for path in source["adts"].as_array().unwrap() {
+            chunks.extend(
+                adt_to_tile_mesh(&chain.read(path.as_str().unwrap()).unwrap())
+                    .unwrap()
+                    .chunks,
+            );
+        }
+        let selected: Vec<_> = chunks.iter().filter(|c| chunk_overlaps(c, 512.)).collect();
+        let names: BTreeSet<_> = selected
+            .iter()
+            .flat_map(|c| c.layer_textures.iter().cloned())
+            .collect();
+        let mut textures = BTreeMap::new();
+        for name in names {
+            let specular = format!(
+                "{}_s.blp",
+                name.trim_end_matches(".blp").trim_end_matches(".BLP")
+            );
+            let source = if chain.contains(&specular) {
+                &specular
+            } else {
+                &name
+            };
+            let decoded = benilla_blp::decode(&chain.read(source).unwrap()).unwrap();
+            let mip = &decoded.mips[0];
+            textures.insert(
+                name,
+                Texture {
+                    width: mip.width as usize,
+                    height: mip.height as usize,
+                    pixels: mip.rgba.clone(),
+                },
+            );
+        }
+        let prepared = PreparedTerrain::new(&selected, &textures).unwrap();
+        let mut results = Vec::new();
+        for (label, half) in [("near", 140.), ("far", 512.)] {
+            let begin = Instant::now();
+            let reference = atlas_reference(&selected, &textures, 4096, half);
+            let reference_seconds = begin.elapsed().as_secs_f64();
+            let begin = Instant::now();
+            let mut updates = Vec::new();
+            let (optimized, uncovered) =
+                bake_atlas(&prepared, 4096, half, "test_atlas", &mut |p| {
+                    updates.push(p)
+                })
+                .unwrap();
+            let optimized_seconds = begin.elapsed().as_secs_f64();
+            let differences = reference
+                .iter()
+                .zip(&optimized)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(differences, 0, "{label} atlas output changed");
+            assert_eq!(uncovered, 0);
+            assert_eq!(updates.first().unwrap().completed, 0);
+            assert_eq!(updates.last().unwrap().completed, 4096);
+            assert!(updates
+                .windows(2)
+                .all(|pair| pair[0].completed < pair[1].completed));
+            if let Some(out) = &out {
+                for (version, pixels) in [("reference", &reference), ("optimized", &optimized)] {
+                    image::save_buffer(
+                        out.join(format!("atlas-{label}-{version}.png")),
+                        pixels,
+                        4096,
+                        4096,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                }
+            }
+            let result = json!({"name":label,"resolution":[4096,4096],"reference_seconds":reference_seconds,
+                "optimized_seconds":optimized_seconds,"speedup":reference_seconds/optimized_seconds,
+                "compared_bytes":reference.len(),"different_bytes":differences,"progress_updates":updates.len(),
+                "source":"same MPQ ADT/MCLY/MCAL/MCSH and BLP inputs; legacy f32 sampling/mixing preserved"});
+            println!("atlas_optimization={result}");
+            results.push(result);
+        }
+        let region_begin = Instant::now();
+        let region = decode_region_with_progress(&mut chain, 512., &mut |_| {}).unwrap();
+        let result = json!({"atlases":results,"region_seconds":region_begin.elapsed().as_secs_f64(),
+            "phase_ms":region.metadata["decode_timings_ms"],"source":data,"logical_cpus":std::thread::available_parallelism().unwrap().get(),
+            "validation":region.metadata["validation"],"qualification":"CPU release benchmark; no GPU upload or first-window time"});
+        println!("region_optimization={result}");
+        if let Some(out) = out {
+            std::fs::write(
+                out.join("terrain-optimization.json"),
+                serde_json::to_vec_pretty(&result).unwrap(),
+            )
+            .unwrap();
+        }
+    }
 }

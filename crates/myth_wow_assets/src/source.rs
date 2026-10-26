@@ -18,6 +18,7 @@ pub struct NativeAppearance {
     pub model: Value,
     pub decoded: Arc<DecodedModel>,
 }
+
 struct SourceState {
     chain: Chain,
     actors: BTreeMap<String, Arc<DecodedModel>>,
@@ -66,6 +67,8 @@ impl WowSource {
             r"DBFilesClient\CreatureModelData.dbc",
             r"DBFilesClient\ItemDisplayInfo.dbc",
             r"DBFilesClient\ChrRaces.dbc",
+            r"DBFilesClient\CharHairGeosets.dbc",
+            r"DBFilesClient\HelmetGeosetVisData.dbc",
         ] {
             digest.update(name.as_bytes());
             digest.update(chain.read(name)?);
@@ -183,11 +186,13 @@ impl WowSource {
     /// lock serializes MPQ decoding; at most eight completed looks stay resident.
     pub fn mage_appearance(&self, request: MageAppearanceRequest) -> Result<NativeAppearance> {
         let mut digest = Sha256::new();
+        digest.update(b"myth-mage-appearance-v2-hood8415");
         digest.update(self.fingerprint.as_bytes());
         for id in request.display_ids {
             digest.update(id.to_le_bytes());
         }
         digest.update([u8::from(request.weapon_sheathed)]);
+        digest.update([u8::from(request.show_helmet)]);
         let key = format!("mage-{:x}", digest.finalize());
         let mut state = self
             .state
@@ -212,5 +217,37 @@ impl WowSource {
             state.appearances.pop_front();
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires installed MPQ files (MYTH_WOW_DATA)"]
+    fn helmet_visibility_is_part_of_shared_native_appearance_identity() {
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+        let source = WowSource::open(Path::new(&data)).unwrap();
+        let mut request = MageAppearanceRequest {
+            display_ids: [36440, 0, 0, 0, 0, 0, 0, 0, 0],
+            weapon_sheathed: true,
+            show_helmet: true,
+        };
+        let visible = source.mage_appearance(request).unwrap();
+        request.show_helmet = false;
+        let hidden = source.mage_appearance(request).unwrap();
+        assert_ne!(visible.key, hidden.key);
+        assert_eq!(visible.model["appearance"]["hair_visible"], json!(false));
+        assert_eq!(hidden.model["appearance"]["hair_visible"], json!(true));
+        assert_eq!(hidden.model["appearance"]["attachments"], json!([]));
+        assert_eq!(
+            hidden.model["appearance"]["display_ids"],
+            json!(request.display_ids)
+        );
+        request.show_helmet = true;
+        let restored = source.mage_appearance(request).unwrap();
+        assert!(Arc::ptr_eq(&visible.decoded, &restored.decoded));
+        assert_eq!(visible.key, restored.key);
     }
 }

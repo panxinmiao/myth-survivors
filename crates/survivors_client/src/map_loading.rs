@@ -1,0 +1,471 @@
+//! Presentation-only load gate. Core remains in Menu until a real scene is ready.
+use crate::{
+    wow_assets::{RegionLoadProgress, WowPackage},
+    wow_audio::{PreparedRegionAudio, WowAudio},
+};
+use myth::egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    time::Instant,
+};
+
+pub struct PreparedMap {
+    pub package: Arc<WowPackage>,
+    pub audio: Option<PreparedRegionAudio>,
+}
+enum Message {
+    Progress(RegionLoadProgress),
+    Ready(Box<Result<PreparedMap, String>>),
+}
+
+#[derive(Default)]
+pub struct MapLoading {
+    job: Option<Receiver<Message>>,
+    prepared: Option<PreparedMap>,
+    pub active: bool,
+    pub installing: bool,
+    pub error: Option<String>,
+    pub progress: Option<RegionLoadProgress>,
+    started: Option<Instant>,
+    pub jobs_started: u64,
+}
+impl MapLoading {
+    pub fn begin(&mut self, package: Arc<WowPackage>, data: PathBuf, audio: bool) {
+        self.active = true;
+        self.error = None;
+        if self.job.is_some() || self.prepared.is_some() || self.installing {
+            return;
+        }
+        self.started = Some(Instant::now());
+        self.progress = None;
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("myth-map-loader".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let package = package.load_region(|p| {
+                        let _ = send.send(Message::Progress(p));
+                    })?;
+                    let _ = send.send(Message::Progress(RegionLoadProgress {
+                        stage: "region_audio",
+                        completed: 0,
+                        total: 1,
+                    }));
+                    let audio = if audio {
+                        match WowAudio::prepare_region(&data, &package.manifest) {
+                            Ok(prepared) => Some(prepared),
+                            Err(error) => {
+                                eprintln!("region_audio_unavailable={error:#}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let _ = send.send(Message::Progress(RegionLoadProgress {
+                        stage: "region_audio",
+                        completed: 1,
+                        total: 1,
+                    }));
+                    Ok::<_, anyhow::Error>(PreparedMap {
+                        package: Arc::new(package),
+                        audio,
+                    })
+                }));
+                let result = match result {
+                    Ok(result) => result.map_err(|e| format!("{e:#}")),
+                    Err(_) => Err("地图加载线程意外结束，请重试。".into()),
+                };
+                let _ = send.send(Message::Ready(Box::new(result)));
+            });
+        match worker {
+            Ok(_) => {
+                self.job = Some(receive);
+                self.jobs_started += 1;
+            }
+            Err(error) => self.error = Some(format!("无法启动地图加载：{error}")),
+        }
+    }
+    pub fn poll(&mut self) {
+        while let Some(job) = &self.job {
+            match job.try_recv() {
+                Ok(Message::Progress(p)) => self.progress = Some(p),
+                Ok(Message::Ready(result)) => {
+                    self.job = None;
+                    match *result {
+                        Ok(p) => self.prepared = Some(p),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.job = None;
+                    self.error = Some("地图加载线程已停止，请重试。".into());
+                }
+            }
+        }
+    }
+    pub fn take_prepared(&mut self) -> Option<PreparedMap> {
+        // A GPU/install failure may retain decoded CPU data for Retry. Keeping
+        // the loading screen open must not turn that cache into an automatic
+        // retry loop; only begin() clears the error after an explicit request.
+        (self.active && self.error.is_none())
+            .then(|| self.prepared.take())
+            .flatten()
+    }
+    pub fn cancel(&mut self) {
+        self.active = false;
+    }
+    pub fn retain_decoded(&mut self, package: Arc<WowPackage>) {
+        self.retain_prepared(PreparedMap {
+            package,
+            audio: None,
+        });
+    }
+    pub fn retain_prepared(&mut self, prepared: PreparedMap) {
+        self.prepared = Some(prepared);
+        self.installing = false;
+    }
+    pub fn finished(&mut self) {
+        println!(
+            "map_ready={}",
+            serde_json::json!({"seconds":self.started.map(|s|s.elapsed().as_secs_f64()),"jobs_started":self.jobs_started})
+        );
+        self.active = false;
+        self.installing = false;
+    }
+    pub fn fail(&mut self, message: String) {
+        self.installing = false;
+        self.error = Some(message);
+    }
+}
+
+const STAGES: &[(&str, &str)] = &[
+    ("terrain_tiles", "读取地图区块"),
+    ("terrain_mesh", "构建地形"),
+    ("terrain_textures", "读取地表纹理"),
+    ("terrain_near_atlas", "合成近处地表"),
+    ("terrain_far_atlas", "合成远处地表"),
+    ("terrain_ground", "构建地面碰撞"),
+    ("terrain_props", "读取场景物件"),
+    ("terrain_buildings", "读取建筑"),
+    ("terrain_metadata", "整理地图数据"),
+    ("region_validation", "检查场景完整性"),
+    ("region_audio", "准备区域声音"),
+];
+fn stage_fraction(progress: Option<&RegionLoadProgress>, installing: bool) -> (f32, String) {
+    if installing {
+        return (0.96, "准备场景显示…".into());
+    }
+    let Some(p) = progress else {
+        return (0., "正在准备艾尔文森林…".into());
+    };
+    let (index, (_, label)) = STAGES
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.0 == p.stage)
+        .unwrap_or((0, &STAGES[0]));
+    let fraction = if p.total == 0 {
+        0.
+    } else {
+        (p.completed as f32 / p.total as f32).clamp(0., 1.)
+    };
+    // Completed work stages, not a wall-clock timer or remaining-time promise.
+    (
+        ((index as f32 + fraction) / STAGES.len() as f32) * 0.94,
+        format!("{label}  {}/{}", p.completed, p.total),
+    )
+}
+
+pub struct LoadingUi {
+    art: Option<egui::TextureHandle>,
+    border: Option<egui::TextureHandle>,
+    fill: Option<egui::TextureHandle>,
+}
+#[derive(Default)]
+pub struct LoadIntent {
+    pub cancel: bool,
+    pub retry: bool,
+}
+impl LoadingUi {
+    pub fn new(ctx: &egui::Context, data: &Path) -> Self {
+        let mut out = Self {
+            art: None,
+            border: None,
+            fill: None,
+        };
+        let result = (|| -> anyhow::Result<()> {
+            let mut chain = benilla_formats::Chain::open(data)?;
+            let maps = benilla_formats::load_map_catalog(&mut chain)?;
+            let screens = benilla_formats::load_loading_screens(&mut chain)?;
+            let art = maps
+                .loading_screen_id(0)
+                .and_then(|id| screens.path(id))
+                .ok_or_else(|| anyhow::anyhow!("Eastern Kingdom loading screen missing"))?;
+            let load = |path: &str| -> anyhow::Result<egui::TextureHandle> {
+                let decoded = benilla_blp::decode(&chain.read(path)?)?;
+                let mip = decoded
+                    .mips
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("empty loading image"))?;
+                Ok(ctx.load_texture(
+                    path,
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [mip.width as usize, mip.height as usize],
+                        &mip.rgba,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                ))
+            };
+            out.art = Some(load(art)?);
+            out.border = Some(load("Interface\\Glues\\LoadingBar\\Loading-BarBorder.blp")?);
+            out.fill = Some(load("Interface\\Glues\\LoadingBar\\Loading-BarFill.blp")?);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("loading_screen_art_unavailable={error:#}");
+        }
+        out
+    }
+    pub fn draw(&self, ctx: &egui::Context, state: &MapLoading) -> LoadIntent {
+        let screen = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("map-loading"),
+        ));
+        painter.rect_filled(screen, 0., Color32::BLACK);
+        // Original 4:3 fitted viewport, original border/fill descriptor fractions.
+        let fit = Vec2::new(
+            (screen.height() * 4. / 3.).min(screen.width()),
+            (screen.width() * 3. / 4.).min(screen.height()),
+        );
+        let rect = Rect::from_center_size(screen.center(), fit);
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
+        if let Some(art) = &self.art {
+            painter.image(art.id(), rect, uv, Color32::WHITE);
+        }
+        let (fraction, label) = stage_fraction(state.progress.as_ref(), state.installing);
+        let local = |x: f32, y: f32, w: f32, h: f32| {
+            Rect::from_min_size(rect.min + fit * Vec2::new(x, y), fit * Vec2::new(w, h))
+        };
+        if let Some(fill) = &self.fill {
+            painter.image(
+                fill.id(),
+                local(0.2375, 0.9125, 0.525 * fraction, 0.025),
+                uv,
+                Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(
+                local(0.2375, 0.9125, 0.525 * fraction, 0.025),
+                2.,
+                Color32::from_rgb(212, 166, 64),
+            );
+        }
+        if let Some(border) = &self.border {
+            painter.image(border.id(), local(0.2, 0.9, 0.6, 0.05), uv, Color32::WHITE);
+        }
+        let scale = (screen.height() / 800.).clamp(0.8, 1.6);
+        let text = state.error.as_deref().unwrap_or(&label);
+        let caption = Rect::from_center_size(
+            Pos2::new(screen.center().x, rect.bottom() - fit.y * 0.15),
+            Vec2::new(fit.x * 0.8, 54. * scale),
+        );
+        painter.rect_filled(caption, 5., Color32::from_black_alpha(205));
+        let galley = painter.layout(
+            text.into(),
+            FontId::proportional(17. * scale),
+            Color32::from_rgb(242, 215, 152),
+            caption.width() - 24.,
+        );
+        painter.galley(
+            caption.center() - galley.size() * 0.5,
+            galley,
+            Color32::WHITE,
+        );
+        let mut intent = LoadIntent::default();
+        egui::Area::new(egui::Id::new("load-controls"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0., -12. * scale))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if state.error.is_some() {
+                        intent.retry = ui.button("重试").clicked();
+                    }
+                    intent.cancel = ui.button("返回角色选择").clicked();
+                });
+            });
+        intent.cancel |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        intent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn progress_comes_from_real_work_and_never_claims_scene_ready() {
+        let mut previous = 0.;
+        for &(stage, _) in STAGES {
+            for completed in [0, 1, 10] {
+                let (value, _) = stage_fraction(
+                    Some(&RegionLoadProgress {
+                        stage,
+                        completed,
+                        total: 10,
+                    }),
+                    false,
+                );
+                assert!(value >= previous);
+                assert!(value < 1.);
+                previous = value;
+            }
+        }
+        assert!(stage_fraction(None, true).0 > previous);
+    }
+    #[test]
+    fn cancellation_does_not_restart_or_discard_inflight_job() {
+        let (_tx, rx) = mpsc::channel();
+        let mut gate = MapLoading {
+            job: Some(rx),
+            active: true,
+            jobs_started: 1,
+            ..Default::default()
+        };
+        gate.cancel();
+        gate.poll();
+        assert!(!gate.active);
+        assert!(gate.job.is_some());
+        assert_eq!(gate.jobs_started, 1);
+        assert!(gate.take_prepared().is_none());
+    }
+
+    #[test]
+    fn disconnected_worker_leaves_a_retryable_error_without_starting() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = MapLoading {
+            job: Some(rx),
+            active: true,
+            jobs_started: 1,
+            ..Default::default()
+        };
+        drop(tx);
+        gate.poll();
+        assert!(gate.job.is_none());
+        assert!(gate.active, "the error screen remains available");
+        assert!(gate
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("地图加载线程已停止"));
+        assert!(!gate.installing);
+        assert!(gate.take_prepared().is_none());
+        let error = gate.error.clone();
+        gate.poll();
+        assert_eq!(gate.error, error);
+        assert_eq!(gate.jobs_started, 1);
+    }
+
+    #[test]
+    fn worker_failure_is_not_overwritten_by_channel_disconnect() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = MapLoading {
+            job: Some(rx),
+            active: true,
+            ..Default::default()
+        };
+        tx.send(Message::Ready(Box::new(Err("missing ADT tile".into()))))
+            .unwrap();
+        drop(tx);
+        gate.poll();
+        assert_eq!(gate.error.as_deref(), Some("missing ADT tile"));
+        assert!(gate.job.is_none());
+        assert!(!gate.installing);
+        assert!(gate.take_prepared().is_none());
+    }
+
+    #[test]
+    fn late_progress_and_failure_cannot_reopen_a_cancelled_load() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = MapLoading {
+            job: Some(rx),
+            active: true,
+            jobs_started: 1,
+            ..Default::default()
+        };
+        gate.cancel();
+        tx.send(Message::Progress(RegionLoadProgress {
+            stage: "terrain_tiles",
+            completed: 2,
+            total: 4,
+        }))
+        .unwrap();
+        tx.send(Message::Ready(Box::new(Err(
+            "cancelled worker failed".into()
+        ))))
+        .unwrap();
+        gate.poll();
+        assert!(!gate.active);
+        assert!(gate.job.is_none());
+        assert_eq!(gate.progress.as_ref().unwrap().completed, 2);
+        assert_eq!(gate.error.as_deref(), Some("cancelled worker failed"));
+        assert!(gate.take_prepared().is_none());
+        assert_eq!(gate.jobs_started, 1);
+    }
+
+    #[test]
+    #[ignore = "requires local user-provided WoW MPQs for the opaque package payload"]
+    fn cached_success_requires_entry_and_failed_install_requires_explicit_retry() {
+        let data = std::env::var_os("MYTH_WOW_DATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"Data"));
+        // The gate treats packages as opaque. A menu package keeps this test
+        // small while exercising real Arc ownership without decoding terrain.
+        let package = Arc::new(WowPackage::load_menu(&data).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let mut gate = MapLoading {
+            job: Some(rx),
+            active: true,
+            jobs_started: 1,
+            ..Default::default()
+        };
+        gate.cancel();
+        tx.send(Message::Ready(Box::new(Ok(PreparedMap {
+            package: package.clone(),
+            audio: None,
+        }))))
+        .unwrap();
+        gate.poll();
+        assert!(!gate.active);
+        assert!(gate.job.is_none());
+        assert!(gate.take_prepared().is_none());
+        assert!(gate.prepared.is_some());
+
+        gate.begin(package.clone(), data.clone(), false);
+        let prepared = gate.take_prepared().expect("explicit entry consumes cache");
+        assert!(Arc::ptr_eq(&prepared.package, &package));
+        assert!(gate.job.is_none());
+        assert_eq!(gate.jobs_started, 1, "entry must reuse decoded data");
+
+        gate.installing = true;
+        gate.retain_decoded(prepared.package);
+        gate.fail("GPU scene unavailable".into());
+        for _ in 0..3 {
+            gate.poll();
+            assert!(gate.take_prepared().is_none(), "error must not auto-retry");
+        }
+        assert!(gate.prepared.is_some());
+        assert!(gate.active);
+        assert!(!gate.installing);
+        gate.begin(package.clone(), data, false);
+        assert!(gate.error.is_none());
+        assert!(Arc::ptr_eq(
+            &gate.take_prepared().unwrap().package,
+            &package
+        ));
+        assert_eq!(gate.jobs_started, 1, "retry must not decode the map again");
+    }
+}

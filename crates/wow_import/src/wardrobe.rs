@@ -16,6 +16,9 @@ pub struct MageAppearanceRequest {
     /// A mage casts with the staff stowed at source attachment30. A character
     /// preview may explicitly request the drawn staff at attachment1.
     pub weapon_sheathed: bool,
+    /// Cosmetic visibility only. Hidden head gear neither attaches its model nor
+    /// applies HelmetGeosetVisData masks; the equipped display remains recorded.
+    pub show_helmet: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -40,12 +43,13 @@ pub fn export_mage_appearance(
     );
     let identity = source_identity(data)?;
     let mut hash = 0xcbf29ce484222325u64;
-    for byte in b"myth-mage-wardrobe-v2"
+    for byte in b"myth-mage-wardrobe-v4-hood8415"
         .iter()
         .copied()
         .chain(identity.bytes())
         .chain(request.display_ids.into_iter().flat_map(u32::to_le_bytes))
         .chain([u8::from(request.weapon_sheathed)])
+        .chain([u8::from(request.show_helmet)])
     {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
@@ -70,6 +74,7 @@ pub fn export_mage_appearance(
         &directory,
         request.display_ids,
         request.weapon_sheathed,
+        request.show_helmet,
     )?;
     model["wardrobe_cache_key"] = json!(key);
     model["wardrobe_source_identity"] = json!(identity);

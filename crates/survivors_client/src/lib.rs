@@ -13,6 +13,7 @@ mod equipment_profile;
 mod equipment_ui;
 mod locomotion_controls;
 mod locomotion_verify;
+mod map_loading;
 mod motion_verify;
 mod pointer_routing;
 mod settings;
@@ -53,6 +54,7 @@ use survivors_core::{Command, Phase, Simulation, Vec2 as RuleVec2};
 
 #[derive(Clone, Default)]
 struct Options {
+    launch_started: Option<Instant>,
     seed: u64,
     smoke: Option<PathBuf>,
     smoke_speed: f32,
@@ -81,6 +83,11 @@ struct Options {
     capture_ui_time: f32,
     fall_lab: bool,
     profile_directory: Option<PathBuf>,
+}
+impl Options {
+    fn launch_elapsed_ms(&self) -> u128 {
+        self.launch_started.map_or(0, |t| t.elapsed().as_millis())
+    }
 }
 
 static OPTIONS: OnceLock<Options> = OnceLock::new();
@@ -194,10 +201,43 @@ struct Game {
     motion_trace: motion_verify::MotionTrace,
     smoke_accumulator: f32,
     encounter_trace: Vec<serde_json::Value>,
+    map_loading: map_loading::MapLoading,
+    loading_ui: map_loading::LoadingUi,
+    map_ready_frames: u8,
+    world_appearance: Option<myth_wow_assets::NativeAppearance>,
+    first_frame_logged: bool,
+    menu_drawn: bool,
+    menu_frame_logged: bool,
+    map_fallback: Option<MapFallback>,
+}
+
+struct MapFallback {
+    world: SceneView,
+    scene: myth::assets::SceneHandle,
+    simulation: Simulation,
+    package: Arc<wow_assets::WowPackage>,
 }
 
 impl Game {
     fn submit(&mut self, command: Command) {
+        if matches!(command, Command::Start)
+            && !self.options.package.as_ref().unwrap().region_ready()
+        {
+            self.map_loading.begin(
+                self.options.package.as_ref().unwrap().clone(),
+                self.options.data.clone(),
+                self.audio.is_some(),
+            );
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            self.pointer_routing.cancel();
+            self.benilla.ui.select_target(None);
+            println!(
+                "map_load_requested={}",
+                serde_json::json!({"core_phase":format!("{:?}",self.simulation.snapshot().phase),"elapsed":self.simulation.snapshot().elapsed,"jobs":self.map_loading.jobs_started})
+            );
+            return;
+        }
         match self.simulation.command(command.clone()) {
             Ok(()) => {
                 if let Some(audio) = &mut self.audio {
@@ -211,6 +251,166 @@ impl Game {
                 eprintln!("command rejected: {error}");
             }
         }
+    }
+
+    fn install_map(
+        &mut self,
+        engine: &mut Engine,
+        prepared: &mut map_loading::PreparedMap,
+    ) -> Result<(), String> {
+        let current = self.simulation.snapshot();
+        let mut simulation =
+            Simulation::with_config(self.options.seed, prepared.package.config.clone());
+        simulation
+            .restore_gear(current.gear)
+            .map_err(|e| format!("{e:?}"))?;
+        simulation
+            .restore_talents(current.talents.profile)
+            .map_err(|e| format!("{e:?}"))?;
+        let mut options = self.options.clone();
+        options.package = Some(prepared.package.clone());
+        let previous_scene = engine.scene_manager.active_handle();
+        let result = SceneView::new(engine, &simulation.snapshot(), &options);
+        let mut world = match result {
+            Ok(world) => world,
+            Err(error) => {
+                if let Some(new) = engine
+                    .scene_manager
+                    .active_handle()
+                    .filter(|h| Some(*h) != previous_scene)
+                {
+                    engine.scene_manager.remove_scene(new);
+                }
+                if let Some(old) = previous_scene {
+                    engine.scene_manager.set_active(old);
+                }
+                return Err(error.to_string());
+            }
+        };
+        let (width, height) = engine.size();
+        world.resize(engine, width as f32 / height.max(1) as f32);
+        if let Some(appearance) = &self.world_appearance {
+            if let Err(error) = world.queue_mage_appearance(engine, appearance) {
+                if let Some(new) = engine
+                    .scene_manager
+                    .active_handle()
+                    .filter(|h| Some(*h) != previous_scene)
+                {
+                    engine.scene_manager.remove_scene(new);
+                }
+                if let Some(old) = previous_scene {
+                    engine.scene_manager.set_active(old);
+                }
+                return Err(error.to_string());
+            }
+        }
+        // Keep the actual menu scene until the new world has rendered ready.
+        // Cancellation and failed GPU preparation can therefore return safely.
+        self.map_fallback = Some(MapFallback {
+            world: std::mem::replace(&mut self.world, world),
+            scene: previous_scene.expect("active menu scene"),
+            simulation: std::mem::replace(&mut self.simulation, simulation),
+            package: self.options.package.as_ref().unwrap().clone(),
+        });
+        self.options = options;
+        if let (Some(audio), Some(region)) = (&mut self.audio, prepared.audio.take()) {
+            audio.install_region(region);
+        }
+        self.map_loading.installing = true;
+        self.map_ready_frames = 0;
+        println!(
+            "map_scene_installed={}",
+            self.options.package.as_ref().unwrap().manifest["native_loading"]
+        );
+        Ok(())
+    }
+
+    fn restore_menu_scene(&mut self, engine: &mut Engine) {
+        if let Some(fallback) = self.map_fallback.take() {
+            let failed_scene = engine.scene_manager.active_handle();
+            engine.scene_manager.set_active(fallback.scene);
+            if let Some(scene) = failed_scene {
+                engine.scene_manager.remove_scene(scene);
+            }
+            self.world = fallback.world;
+            let (width, height) = engine.size();
+            self.world
+                .resize(engine, width as f32 / height.max(1) as f32);
+            self.simulation = fallback.simulation;
+            let decoded = self.options.package.replace(fallback.package).unwrap();
+            self.map_loading.retain_decoded(decoded);
+            self.map_ready_frames = 0;
+        }
+    }
+
+    fn update_map_loading(&mut self, engine: &mut Engine, window: &dyn Window, dt: f32) -> bool {
+        self.map_loading.poll();
+        if !self.map_loading.active {
+            return false;
+        }
+        if let Some(mut prepared) = self.map_loading.take_prepared() {
+            if let Err(error) = self.install_map(engine, &mut prepared) {
+                self.map_loading.retain_prepared(prepared);
+                self.map_loading.fail(error);
+            }
+        } else if self.map_loading.installing {
+            let snapshot = self.simulation.snapshot();
+            self.world.sync(engine, &snapshot, &[], 0.);
+            if let Some(error) = self.world.error(engine) {
+                self.restore_menu_scene(engine);
+                self.map_loading.fail(error);
+            } else if self.world.ready(engine) {
+                self.map_ready_frames += 1;
+            }
+        }
+        // Loading is a presentation state. The core and login transport remain in Menu.
+        let snapshot = self.simulation.snapshot();
+        if let Some(audio) = &mut self.audio {
+            audio.sync(&snapshot, &[], dt, [0., 0., 0.], Quat::IDENTITY.to_array());
+        }
+        self.benilla.queue(&snapshot, &[], dt, engine.size());
+        let input = self.ui.begin_frame(native(window));
+        let (intent, output) = input.run(|root| {
+            let intent = self.loading_ui.draw(root.ctx(), &self.map_loading);
+            self.wow_cursor.draw(
+                root.ctx(),
+                &snapshot,
+                &self.world,
+                engine,
+                &[root.ctx().content_rect()],
+                false,
+            );
+            intent
+        });
+        self.ui.end_frame(native(window), output);
+        self.wow_cursor.finish_frame(window);
+        if intent.cancel {
+            self.restore_menu_scene(engine);
+            self.map_loading.cancel();
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            self.pointer_routing.cancel();
+            println!(
+                "map_load_cancelled=core remains Menu; in-flight result retained for next entry"
+            );
+        } else if intent.retry {
+            self.map_loading.begin(
+                self.options.package.as_ref().unwrap().clone(),
+                self.options.data.clone(),
+                self.audio.is_some(),
+            );
+        } else if self.map_loading.installing && self.map_ready_frames >= 2 {
+            if let Some(fallback) = self.map_fallback.take() {
+                engine.scene_manager.remove_scene(fallback.scene);
+                // The scene nodes are gone before the last appearance lease drops.
+                drop(fallback);
+            }
+            self.map_loading.finished();
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            self.submit(Command::Start);
+        }
+        true
     }
 
     fn capture_scene(&mut self, engine: &mut Engine, label: &str) {
@@ -422,10 +622,9 @@ impl AppHandler for Game {
         );
         survivors_ui.set_preview(preview_id);
         survivors_ui.set_discoveries(&discovered_jewelry);
-        let mut appearance = appearance_runtime::AppearanceRuntime::new(Arc::clone(
+        let appearance = appearance_runtime::AppearanceRuntime::new(Arc::clone(
             &options.package.as_ref().unwrap().source,
         ));
-        appearance.request(&saved_gear.equipped);
         if let Some(directory) = &options.smoke {
             std::fs::create_dir_all(directory).expect("smoke directory");
         }
@@ -470,6 +669,11 @@ impl AppHandler for Game {
             audio.apply_settings(&client_settings.audio);
         }
         let wow_cursor = wow_cursor::WowCursor::new(ui.context(), &options.data, window);
+        let loading_ui = map_loading::LoadingUi::new(ui.context(), &options.data);
+        println!(
+            "menu_initialized_ms={}",
+            OPTIONS.get().unwrap().launch_elapsed_ms()
+        );
         Self {
             simulation,
             profile_store,
@@ -506,6 +710,14 @@ impl AppHandler for Game {
             motion_trace: motion_verify::MotionTrace::default(),
             smoke_accumulator: 0.,
             encounter_trace: Vec::new(),
+            map_loading: Default::default(),
+            loading_ui,
+            map_ready_frames: 0,
+            world_appearance: None,
+            first_frame_logged: false,
+            menu_drawn: false,
+            menu_frame_logged: false,
+            map_fallback: None,
         }
     }
 
@@ -516,6 +728,21 @@ impl AppHandler for Game {
         self.wow_cursor.event(window, event);
         self.pointer_routing
             .observe_position(event, window.scale_factor());
+        if self.map_loading.active {
+            self.ui.handle_input(native(window), event);
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            if matches!(
+                event,
+                winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                resize_ui(&mut self.ui, engine, window);
+                let (w, h) = engine.size();
+                self.world.resize(engine, w as f32 / h.max(1) as f32);
+            }
+            return !matches!(event, winit::event::WindowEvent::CloseRequested);
+        }
         if self.settings_ui.is_open() {
             if self.pointer_routing.cancel() {
                 self.benilla.ui.on_event(
@@ -715,6 +942,9 @@ impl AppHandler for Game {
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
         self.finish_capture(engine);
+        if self.update_map_loading(engine, window, frame.dt) {
+            return;
+        }
         if let Some(error) = self.world.error(engine) {
             eprintln!("WoW asset loading failed: {error}");
             SMOKE_STATUS.store(2, Ordering::Relaxed);
@@ -727,7 +957,7 @@ impl AppHandler for Game {
             let input = self.ui.begin_frame(native(window));
             let (_, output) = input.run(|root| {
                 root.centered_and_justified(|ui| {
-                    ui.heading("正在加载艾尔文森林…");
+                    ui.heading("正在准备角色与界面…");
                 });
             });
             self.ui.end_frame(native(window), output);
@@ -747,8 +977,10 @@ impl AppHandler for Game {
             }
         }
         let before = self.simulation.snapshot();
-        self.appearance.request(&before.gear.equipped);
+        self.appearance
+            .request(&before.gear.equipped, self.client_settings.show_helmet);
         if let Some(ready) = self.appearance.poll() {
+            self.world_appearance = Some(ready.world.clone());
             let result = self
                 .world
                 .queue_mage_appearance(engine, &ready.world)
@@ -765,7 +997,7 @@ impl AppHandler for Game {
             }
             println!(
                 "character_appearance={}",
-                serde_json::json!({"displays":ready.display_ids,"worker":self.appearance.stats()})
+                serde_json::json!({"displays":ready.display_ids,"show_helmet":ready.show_helmet,"worker":self.appearance.stats()})
             );
         }
         self.locomotion_controls.sync_run(before.run_id);
@@ -1032,6 +1264,7 @@ impl AppHandler for Game {
                 (intent, settings_intent)
             });
         self.ui.end_frame(native(window), output);
+        self.menu_drawn = snapshot.phase == Phase::Menu;
         self.wow_cursor.finish_frame(window);
         self.world.update_interaction_feedback(
             engine,
@@ -1230,6 +1463,17 @@ impl AppHandler for Game {
                 }
             })
             .render();
+        if !self.first_frame_logged {
+            println!(
+                "first_surface_frame_ms={}",
+                self.options.launch_elapsed_ms()
+            );
+            self.first_frame_logged = true;
+        }
+        if self.menu_drawn && !self.menu_frame_logged {
+            println!("menu_first_frame_ms={}", self.options.launch_elapsed_ms());
+            self.menu_frame_logged = true;
+        }
     }
 
     fn should_exit(&self) -> bool {
@@ -1238,6 +1482,13 @@ impl AppHandler for Game {
 }
 
 fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
+    let capture_show_helmet = options
+        .profile_directory
+        .as_ref()
+        .map(|path| settings::SettingsStore::new(path).load())
+        .transpose()?
+        .unwrap_or_default()
+        .show_helmet;
     let path = options.capture.as_ref().unwrap();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1270,6 +1521,22 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let loading_preview = capture_ui
+        .as_ref()
+        .filter(|_| options.capture_ui.as_deref() == Some("loading"))
+        .map(|ui| {
+            let mut progress = map_loading::MapLoading::default();
+            progress.active = true;
+            progress.progress = Some(wow_assets::RegionLoadProgress {
+                stage: "terrain_near_atlas",
+                completed: 2048,
+                total: 4096,
+            });
+            (
+                map_loading::LoadingUi::new(&ui.context, &options.data),
+                progress,
+            )
+        });
     let mut target_portrait = if let Some(view) = &mut benilla {
         let portrait =
             unit_portrait::UnitPortrait::new(&engine, options.package.as_ref().unwrap())?;
@@ -1313,7 +1580,15 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut preview_state = None;
     let mut character_preview = if matches!(
         options.capture_ui.as_deref(),
-        Some("armory" | "talents" | "character" | "collection" | "drops" | "codex")
+        Some(
+            "armory"
+                | "armory-profile"
+                | "talents"
+                | "character"
+                | "collection"
+                | "drops"
+                | "codex"
+        )
     ) {
         let preview =
             character_preview::CharacterPreview::new(&engine, options.package.as_ref().unwrap())?;
@@ -1333,7 +1608,16 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     };
     if matches!(
         options.capture_ui.as_deref(),
-        Some("armory" | "talents" | "character" | "victory" | "collection" | "drops" | "codex")
+        Some(
+            "armory"
+                | "armory-profile"
+                | "talents"
+                | "character"
+                | "victory"
+                | "collection"
+                | "drops"
+                | "codex"
+        )
     ) {
         // Explicit presentation fixtures, never restored into the user's profile.
         let owned = (0..9)
@@ -1367,6 +1651,15 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         simulation.restore_talents(profile.snapshot())?;
+        if options.capture_ui.as_deref() == Some("armory-profile") {
+            let directory = options
+                .profile_directory
+                .as_ref()
+                .ok_or("armory-profile capture requires an explicit --profile-dir")?;
+            let saved = equipment_profile::ProfileStore::in_directory(directory).load()?;
+            simulation.restore_gear(saved.profile)?;
+            simulation.restore_talents(saved.talents)?;
+        }
         if let Some(preview) = &mut character_preview {
             let display_ids = simulation
                 .snapshot()
@@ -1376,6 +1669,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             let request = myth_wow_assets::MageAppearanceRequest {
                 display_ids,
                 weapon_sheathed: false,
+                show_helmet: capture_show_helmet,
             };
             let appearance = options
                 .package
@@ -1388,6 +1682,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 myth_wow_assets::MageAppearanceRequest {
                     display_ids,
                     weapon_sheathed: true,
+                    show_helmet: capture_show_helmet,
                 },
             )?;
             world.queue_mage_appearance(&engine, &world_appearance)?;
@@ -1471,7 +1766,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         }
         if matches!(
             options.capture_ui.as_deref(),
-            Some("armory" | "talents" | "collection" | "drops" | "codex")
+            Some("armory" | "armory-profile" | "talents" | "collection" | "drops" | "codex")
         ) {
             survivors_ui
                 .as_mut()
@@ -1674,7 +1969,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             benilla.after_animation(&engine, &world);
         }
         preview_state = Some(state);
-    } else if options.capture_ui.as_deref() != Some("menu") {
+    } else if !matches!(options.capture_ui.as_deref(), Some("menu" | "loading")) {
         simulation.command(Command::Start)?;
         let mut sequence_records = Vec::new();
         for frame in 0..(options.capture_seconds * 60.0 + 2000.0) as usize {
@@ -1943,6 +2238,10 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 events.push(myth::egui::egui::Event::PointerMoved(position));
             }
             let intent = ui.frame(ui_start + frame as f64 / 60., events, |root| {
+                if let Some((loading_ui, progress)) = &loading_preview {
+                    loading_ui.draw(root.ctx(), progress);
+                    return Default::default();
+                }
                 if let Some(view) = &mut benilla {
                     view.draw_combat_text(root.ctx(), &engine, &world);
                 }
@@ -2019,6 +2318,8 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             "player_portrait":player_portrait.as_ref().map(|p|p.stats()),
             "native_assets":options.package.as_ref().map(|p|p.manifest["source"].clone()),
             "native_loading":options.package.as_ref().map(|p|p.manifest["native_loading"].clone()),
+            "loading_ui_fixture":loading_preview.as_ref().map(|_| "Actual loading UI renderer, original BLPs; synthetic 2048/4096 near-atlas progress for visual inspection only"),
+            "appearance_fixture":serde_json::json!({"show_helmet":capture_show_helmet,"equipped_display_ids":state.gear.equipped.map(|id| id.map_or(0, |v| v.definition().display_id)),"read_only_profile":options.capture_ui.as_deref()==Some("armory-profile")}),
             "fixture":if matches!(options.capture_ui.as_deref(),Some("guardian"|"bosscast"|"castfx")) {Some("presentation-only guardian HP, position and awake fixture; optional cloned cast/hazard timer and source event; no gameplay damage; actual source target portrait and FrameXML".to_owned())} else if options.capture_ui.as_deref()==Some("buffs") {Some("presentation-only shield156 and Perception6/10sec snapshot; original BuffFrame reads same native feed".to_owned())} else if options.capture_ui.as_deref()==Some("equipment") {Some("presentation-only frozen original equipment offer; real core UI command transactions tested separately".to_owned())} else if matches!(options.capture_ui.as_deref(), Some("markers"|"decals")) {Some("presentation-only synthetic four hazard shapes and three pickup kinds; no rule mutation or native interaction acceptance".to_owned())} else if options.fall_lab {Some("explicit 20-yard triangle platform above imported ground; real core contacts, no snapshot edits".to_owned())} else {options.effect.map(|s|format!("presentation-only synthetic {s:?}; no rule mutation"))},
             "world_feedback_fixture":match options.capture_ui.as_deref() {
                 Some("feedback")=>Some("presentation-only three original rune models, two timed buffs, one new and one duplicate GearLooted notification; no rule or profile mutation"),
@@ -2088,6 +2389,7 @@ fn renderer_settings() -> RendererSettings {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let mut options = Options {
+        launch_started: Some(Instant::now()),
         seed: 42,
         assets: PathBuf::from("cache/native-wow"),
         data: std::env::var_os("WOW_DATA")
@@ -2226,6 +2528,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 options.capture_ui.as_deref(),
                 Some(
                     "menu"
+                        | "loading"
+                        | "armory-profile"
                         | "ready"
                         | "upgrade"
                         | "reroll"
@@ -2252,7 +2556,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ))
     {
         return Err(
-            "--capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause requires --capture".into(),
+            "--capture-ui menu|loading|ready|upgrade|reroll|equipment|markers|decals|armory|armory-profile|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause requires --capture".into(),
         );
     }
     if !options.capture_ui_time.is_finite() || !(0.0..=10.0).contains(&options.capture_ui_time) {
@@ -2288,7 +2592,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "Loading native WoW resources from {}",
         options.data.display()
     );
-    let mut package = wow_assets::WowPackage::load(&options.data, &options.assets)?;
+    // Explicit capture/rules fixtures load synchronously. Ordinary interactive
+    // startup reads menu actors only; Start is gated on the background map job.
+    let eager = (options.capture.is_some()
+        && !matches!(
+            options.capture_ui.as_deref(),
+            Some("menu" | "loading" | "armory-profile")
+        ))
+        || options.verify_level.is_some()
+        || options.verify_audio.is_some()
+        || options.smoke.is_some()
+        || options.input_lab
+        || options.fall_lab;
+    let mut package = if eager {
+        wow_assets::WowPackage::load(&options.data, &options.assets)?
+    } else {
+        wow_assets::WowPackage::load_menu(&options.data)?
+    };
     package.manifest["source"]["decode_seconds"] =
         serde_json::json!(source_started.elapsed().as_secs_f64());
     package.manifest["source"]["native_models"] = serde_json::json!(package.models.len());

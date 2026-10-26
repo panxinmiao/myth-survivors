@@ -7,7 +7,7 @@ use benilla_formats::{
     forearm_dressed, load_item_display_catalog, load_m2_mesh_skinned, parse_m2_animations,
     parse_m2_attachments, parse_m2_global_sequence_bones, parse_m2_skeleton,
     read_texture_mip_chain, Chain, CharSections, CharSkinSlot, CharacterGeosets, EquipGeosets,
-    ItemDisplayCatalog, RenderSubmesh,
+    ItemDisplay, ItemDisplayCatalog, RenderSubmesh,
 };
 use glam::{Mat4, Vec3};
 use serde_json::{json, Value};
@@ -18,6 +18,7 @@ pub(in crate::model) fn dress_loadout(
     body_bytes: &[u8],
     display_ids: [u32; 9],
     sheathed: bool,
+    show_helmet: bool,
     meshes: &mut Vec<RenderSubmesh>,
 ) -> Result<Dressed> {
     let sections = CharSections::load(chain)?;
@@ -31,7 +32,9 @@ pub(in crate::model) fn dress_loadout(
             })?);
         }
     }
-    let helm = if display_ids[0] == 0 {
+    // Source HIDE_HELM gates both the attachment and its hair/ear hide masks.
+    // The authoritative equipped item and its bonuses remain untouched.
+    let helm = if display_ids[0] == 0 || !show_helmet {
         None
     } else {
         Some(
@@ -40,6 +43,10 @@ pub(in crate::model) fn dress_loadout(
                 .context("Equipped head display is missing")?,
         )
     };
+    let source_helmet_vis = helm.and_then(ItemDisplay::worn_helm_vis);
+    let (helmet_vis, helmet_visibility_repair) = helm
+        .map(|item| resolved_helmet_vis(display_ids[0], item, displays.get(25996)))
+        .unwrap_or((None, None));
     let body = "composite://mage-loadout/body";
     let plan = sections
         .composite_plan(RACE, SEX, 0, 0, 0, 0, 0, worn, None, false)
@@ -57,13 +64,16 @@ pub(in crate::model) fn dress_loadout(
         &EquipGeosets {
             bodyslots: worn.map(|d| d.map(|d| d.geoset_groups)),
             forearm_dressed: forearm_dressed(&worn),
-            helm_vis: helm.and_then(|d| d.worn_helm_vis()),
+            helm_vis: helmet_vis,
             ..Default::default()
         },
     );
     meshes.retain(|mesh| {
         visible.contains(&mesh.geoset_id) && mesh.char_slot != Some(CharSkinSlot::Object)
     });
+    let hair_visible = meshes
+        .iter()
+        .any(|m| m.char_slot == Some(CharSkinSlot::Hair));
     for mesh in meshes.iter_mut() {
         mesh.texture = match mesh.char_slot {
             Some(CharSkinSlot::Body) => Some(body.into()),
@@ -104,7 +114,7 @@ pub(in crate::model) fn dress_loadout(
         (8, 0, "Weapon", if sheathed { 30 } else { 1 }, false),
     ] {
         let display = display_ids[slot];
-        if display == 0 {
+        if display == 0 || (helmet && !show_helmet) {
             continue;
         }
         let record = append_item(
@@ -129,12 +139,42 @@ pub(in crate::model) fn dress_loadout(
             "source":"Equipped core display IDs -> ItemDisplayInfo + CharSections + helmet masks + source M2 attachment lookup",
             "race":RACE,"sex":SEX,"class":CLASS,"skin":0,"face":0,"hair_style":0,"hair_color":0,"facial_hair":0,
             "display_ids":display_ids,"weapon_sheathed":sheathed,"body_texture_sources":sources,
+            "show_helmet":show_helmet,"source_helmet_vis":source_helmet_vis,"helmet_vis":helmet_vis,
+            "helmet_visibility_repair":helmet_visibility_repair,"hair_visible":hair_visible,
         "visible_geosets":body_geosets,"body_bind_min_y":body_bind_min_y,"attachments":attached,
             "limits":["Human female customization remains fixed at source option zero.",
                 "Attached item internal animation is baked at idle time zero; body bone animation remains live.",
                 "Weapon intrinsic ItemVisuals glow and attachment particles are not yet exported."]
         }),
     })
+}
+
+/// Display 8415 is an old brown cloth hood row whose authored visibility rows
+/// are both zero. Display 25996 has the exact same model and texture, with the
+/// hood's authored hair/ear masks. Use those masks only for this verified pair;
+/// crowns and all other helmets continue to follow their own source data.
+/// This is a Myth compatibility repair, not an alteration of the equipped item.
+fn resolved_helmet_vis(
+    display_id: u32,
+    item: &ItemDisplay,
+    same_art_hood: Option<&ItemDisplay>,
+) -> (Option<[u32; 2]>, Option<u32>) {
+    let authored = item.worn_helm_vis();
+    if display_id == 8415
+        && authored == Some([0, 0])
+        && item.model[0].as_deref() == Some("helm_cloth_a_01.m2")
+        && item.model_texture[0].as_deref() == Some("Helm_Cloth_A_01Brown")
+    {
+        if let Some(donor) = same_art_hood {
+            if donor.model == item.model
+                && donor.model_texture == item.model_texture
+                && donor.worn_helm_vis() == Some([246, 307])
+            {
+                return (donor.worn_helm_vis(), Some(25996));
+            }
+        }
+    }
+    (authored, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,4 +288,277 @@ fn append_item(
         "object_texture":object_texture,"attachment":attach,"bone":point.bone,
         "source_offset":point.position,"vertices":vertex_count,"item_animation":"idle at0; live body bone"}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hood_visibility_repair_requires_verified_missing_mask_and_identical_art() {
+        let hood = ItemDisplay {
+            model: [Some("helm_cloth_a_01.m2".into()), None],
+            model_texture: [Some("Helm_Cloth_A_01Brown".into()), None],
+            ..Default::default()
+        };
+        let donor = ItemDisplay {
+            helmet_vis: [246, 307],
+            ..hood.clone()
+        };
+        assert_eq!(
+            resolved_helmet_vis(8415, &hood, Some(&donor)),
+            (Some([246, 307]), Some(25996))
+        );
+        assert_eq!(resolved_helmet_vis(8415, &hood, None), (Some([0, 0]), None));
+        assert_eq!(
+            resolved_helmet_vis(13230, &hood, Some(&donor)),
+            (Some([0, 0]), None),
+            "do not infer a blanket model-family replacement"
+        );
+        let crown = ItemDisplay {
+            helmet_vis: [245, 245],
+            ..hood.clone()
+        };
+        assert_eq!(
+            resolved_helmet_vis(31087, &crown, Some(&donor)),
+            (Some([245, 245]), None)
+        );
+        assert_eq!(
+            resolved_helmet_vis(8415, &crown, Some(&donor)),
+            (Some([245, 245]), None),
+            "a future authored mask wins"
+        );
+        let other_skin = ItemDisplay {
+            model_texture: [Some("Helm_Cloth_A_01Black".into()), None],
+            ..donor.clone()
+        };
+        assert_eq!(
+            resolved_helmet_vis(8415, &hood, Some(&other_skin)),
+            (Some([0, 0]), None)
+        );
+        let other_model = ItemDisplay {
+            model: [Some("other.m2".into()), None],
+            ..donor.clone()
+        };
+        assert_eq!(
+            resolved_helmet_vis(8415, &hood, Some(&other_model)),
+            (Some([0, 0]), None)
+        );
+        let modified_hood = ItemDisplay {
+            model_texture: other_skin.model_texture.clone(),
+            ..hood.clone()
+        };
+        assert_eq!(
+            resolved_helmet_vis(8415, &modified_hood, Some(&other_skin)),
+            (Some([0, 0]), None),
+            "even a matching pair must retain the verified source art identity"
+        );
+        let different_mask = ItemDisplay {
+            helmet_vis: [245, 245],
+            ..donor
+        };
+        assert_eq!(
+            resolved_helmet_vis(8415, &hood, Some(&different_mask)),
+            (Some([0, 0]), None)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed MPQ files (MYTH_WOW_DATA)"]
+    fn installed_mage_helm_source_visibility() {
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+        let mut chain = Chain::open(std::path::Path::new(&data)).unwrap();
+        let items = load_item_display_catalog(&mut chain).unwrap();
+        let geosets = CharacterGeosets::load(&mut chain).unwrap();
+        let body = benilla_formats::load_m2_mesh_skinned(
+            &mut chain,
+            r"Character\Human\Female\HumanFemale.m2",
+            &[None, None, None],
+        )
+        .unwrap();
+        let hair_texture = CharSections::load(&mut chain)
+            .unwrap()
+            .hair_mesh_texture(RACE, SEX, 0, 0)
+            .unwrap()
+            .to_owned();
+        let naked = crate::decode_mage_appearance(
+            &mut chain,
+            crate::MageAppearanceRequest {
+                display_ids: [0; 9],
+                weapon_sheathed: true,
+                show_helmet: true,
+            },
+        )
+        .unwrap();
+        assert!(naked
+            .meshes
+            .iter()
+            .any(|m| m.texture.as_deref() == Some(&hair_texture)));
+        let source_bytes = chain
+            .read(r"Character\Human\Female\HumanFemale.m2")
+            .unwrap();
+        let attachment = parse_m2_attachments(&source_bytes)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == 11)
+            .unwrap();
+        for head in [8415, 31087, 31517, 34218, 36440, 32978] {
+            let item = items.get(head).unwrap();
+            let source_masks = item.worn_helm_vis();
+            let masks = if head == 8415 {
+                // Independent source identity checks, rather than calling the
+                // production compatibility resolver to generate expectations.
+                let donor = items.get(25996).unwrap();
+                assert_eq!(source_masks, Some([0, 0]));
+                assert_eq!(item.model, donor.model);
+                assert_eq!(item.model_texture, donor.model_texture);
+                assert_eq!(donor.worn_helm_vis(), Some([246, 307]));
+                donor.worn_helm_vis()
+            } else {
+                source_masks
+            };
+            let set = geosets.visible_geosets(
+                RACE,
+                SEX,
+                0,
+                0,
+                &EquipGeosets {
+                    helm_vis: masks,
+                    ..Default::default()
+                },
+            );
+            let expected_hair = body
+                .iter()
+                .any(|m| set.contains(&m.geoset_id) && m.char_slot == Some(CharSkinSlot::Hair));
+            let expected_body: BTreeSet<_> = body
+                .iter()
+                .filter(|m| set.contains(&m.geoset_id) && m.char_slot != Some(CharSkinSlot::Object))
+                .map(|m| m.geoset_id)
+                .collect();
+            let mut display_ids = [0; 9];
+            display_ids[0] = head;
+            let shown = crate::decode_mage_appearance(
+                &mut chain,
+                crate::MageAppearanceRequest {
+                    display_ids,
+                    weapon_sheathed: true,
+                    show_helmet: true,
+                },
+            )
+            .unwrap();
+            let hidden = crate::decode_mage_appearance(
+                &mut chain,
+                crate::MageAppearanceRequest {
+                    display_ids,
+                    weapon_sheathed: true,
+                    show_helmet: false,
+                },
+            )
+            .unwrap();
+            let shown_hair = shown
+                .meshes
+                .iter()
+                .any(|m| m.texture.as_deref() == Some(&hair_texture));
+            assert_eq!(
+                shown_hair, expected_hair,
+                "source hair filtering for {head}"
+            );
+            // Body geosets and actual meshes must agree, including scalp/ears.
+            let actual_body: BTreeSet<_> = shown
+                .meshes
+                .iter()
+                .filter(|m| {
+                    m.texture.as_deref() == Some("composite://mage-loadout/body")
+                        || m.texture.as_deref() == Some(&hair_texture)
+                })
+                .map(|m| m.geoset_id)
+                .collect();
+            assert_eq!(
+                actual_body, expected_body,
+                "actual source body filtering for {head}"
+            );
+            assert_eq!(
+                shown.metadata["appearance"]["hair_visible"],
+                json!(expected_hair)
+            );
+            let a = shown.metadata["appearance"]["attachments"]
+                .as_array()
+                .unwrap();
+            assert_eq!(a.len(), 1);
+            assert_eq!(a[0]["attachment"], json!(11));
+            assert_eq!(a[0]["bone"], json!(attachment.bone));
+            assert_eq!(a[0]["source_offset"], json!(attachment.position));
+            assert!(a[0]["source_m2"].as_str().unwrap().ends_with("_HuF.m2"));
+            let original_head = load_m2_mesh_skinned(
+                &mut chain,
+                a[0]["source_m2"].as_str().unwrap(),
+                &[None, None, None],
+            )
+            .unwrap();
+            let mut max_head_error = 0.0f32;
+            for (actual, original) in shown.meshes.iter().rev().zip(original_head.iter().rev()) {
+                assert_eq!(actual.positions.len(), original.positions.len());
+                assert!(actual.joints.iter().all(|j| j[0] == attachment.bone));
+                assert!(actual.weights.iter().all(|w| *w == [1., 0., 0., 0.]));
+                for (actual, original) in actual.positions.iter().zip(&original.positions) {
+                    let expected = super::super::super::axes(
+                        (Vec3::from(*original) + Vec3::from(attachment.position)).to_array(),
+                    );
+                    max_head_error =
+                        max_head_error.max(Vec3::from(*actual).distance(Vec3::from(expected)));
+                }
+            }
+            assert!(max_head_error<1e-6,"head {head} must use original bind geometry on head attachment, not weapon placement");
+            println!("head={head} source bind attachment max error={max_head_error}");
+            assert_eq!(
+                hidden.metadata["appearance"]["display_ids"],
+                json!(display_ids),
+                "hide is cosmetic, not unequip"
+            );
+            assert_eq!(hidden.metadata["appearance"]["attachments"], json!([]));
+            assert_eq!(hidden.meshes.len(), naked.meshes.len());
+            for (h, n) in hidden.meshes.iter().zip(&naked.meshes) {
+                assert_eq!(h.geoset_id, n.geoset_id);
+                assert_eq!(h.texture, n.texture);
+                assert_eq!(h.positions, n.positions);
+                assert_eq!(h.indices, n.indices);
+                assert_eq!(h.joints, n.joints);
+                assert_eq!(h.weights, n.weights);
+            }
+            if head == 8415 {
+                assert!(!shown_hair, "the brown hood must hide protruding hair");
+                assert_eq!(
+                    shown.metadata["appearance"]["source_helmet_vis"],
+                    json!([0, 0])
+                );
+                assert_eq!(
+                    shown.metadata["appearance"]["helmet_vis"],
+                    json!([246, 307])
+                );
+                assert_eq!(
+                    shown.metadata["appearance"]["helmet_visibility_repair"],
+                    json!(25996)
+                );
+                assert_eq!(
+                    hidden.metadata["appearance"]["helmet_visibility_repair"],
+                    Value::Null
+                );
+                assert_eq!(a[0]["display_id"], json!(8415));
+            }
+            if head == 31087 {
+                assert!(shown_hair, "the source crown must preserve hair");
+                assert_eq!(
+                    shown.metadata["appearance"]["helmet_visibility_repair"],
+                    Value::Null
+                );
+            }
+            if head == 8415 || head == 36440 {
+                assert!(!shown_hair);
+                assert!(actual_body.contains(&1));
+                assert!(actual_body.contains(&701));
+                assert!(!actual_body.contains(&702));
+            }
+            println!("head={head} model={:?} source_masks={source_masks:?} effective_masks={masks:?} hair={shown_hair} body_geosets={actual_body:?}; hidden restores exact naked geometry",item.model);
+        }
+    }
 }

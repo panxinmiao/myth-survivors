@@ -189,6 +189,7 @@ impl SettingsUi {
                                         ui.label(RichText::new("显示").color(GOLD).size(20.));
                                         ui.checkbox(&mut self.draft.video.fullscreen,"无边框全屏");
                                         ui.checkbox(&mut self.draft.video.vsync,"垂直同步");
+                                        ui.checkbox(&mut self.draft.show_helmet,"显示头盔");
                                         ui.add_space(8.);
                                         ui.label(RichText::new("画面效果").color(GOLD).size(20.));
                                         ui.checkbox(&mut self.draft.video.fxaa,"抗锯齿（FXAA）");

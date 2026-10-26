@@ -7,6 +7,7 @@ use myth::{
     assets::{AssetStorage, SharedPrefab},
     prelude::{AssetServer, PrefabHandle},
 };
+pub use myth_wow_assets::region::RegionLoadProgress;
 use myth_wow_assets::{publish_model, DecodedModel, WowSource};
 use serde_json::{json, Value};
 use std::{
@@ -27,7 +28,8 @@ pub struct WowPackage {
     pub config: Config,
     // A package can be reused with a different AssetServer in verification.
     // Handles are scoped to the server's prefab storage, not just the source key.
-    prefabs: Mutex<Vec<NativePrefabCache>>,
+    prefabs: Arc<Mutex<Vec<NativePrefabCache>>>,
+    region_ready: bool,
 }
 
 struct NativePrefabCache {
@@ -36,17 +38,20 @@ struct NativePrefabCache {
 }
 
 impl WowPackage {
+    /// Synchronous verification entry: uses the exact menu + deferred-region path.
     pub fn load(data: &Path, _cache: &Path) -> Result<Self> {
+        Self::load_menu(data)?.load_region(|_| {})
+    }
+
+    /// Small startup package: identities, character models and shared source only.
+    /// No ADT is read, no terrain texture is baked and no combat ground is invented.
+    pub fn load_menu(data: &Path) -> Result<Self> {
         let started = Instant::now();
         let source = Arc::new(WowSource::open(data)?);
         let mounted_at = started.elapsed();
         let actors = source.actors()?;
         let pickups = source.pickups()?;
-        let actors_at = started.elapsed();
-        let native_region =
-            source.with_chain(|chain| myth_wow_assets::region::decode_region(chain, 512.))?;
-        let region_at = started.elapsed();
-        let mut models = native_region.models;
+        let mut models = BTreeMap::new();
         let mut actor_metadata = serde_json::Map::new();
         let mut pickup_metadata = serde_json::Map::new();
         for (role, model) in actors {
@@ -63,7 +68,17 @@ impl WowPackage {
             pickup_metadata.insert(role, metadata);
             models.insert(key, model);
         }
-        let mut manifest = json!({
+        let mut region = myth_wow_assets::region::region_source_metadata(512.)?;
+        region["loaded"] = json!(false);
+        region["name"] = json!("Elwynn Forest — The Defias Uprising");
+        region["start_local"] = json!([0., 0.]);
+        region["instances"] = json!([]);
+        region["terrain_surroundings"] = json!([]);
+        region["obstacles"] = json!([]);
+        region["chunks"] = json!([]);
+        region["gameplay_bounds"] = json!({"shape":"circle","origin":[0.,0.],"radius":120.,"boundary_buffer":10.,"reentry_buffer":6.});
+        let finished_at = started.elapsed();
+        let manifest = json!({
             "schema_version": 2,
             "source": {
                 "data": data,
@@ -75,8 +90,56 @@ impl WowPackage {
             },
             "models": actor_metadata,
             "pickups": pickup_metadata,
-            "region": native_region.metadata,
+            "region": region,
+            "native_loading": {
+                "mode":"menu", "source_mount_ms":mounted_at.as_millis(),
+                "actors_and_pickups_ms":(finished_at-mounted_at).as_millis(),
+                "region_decode_ms":0,"validation_ms":0,"total_ms":finished_at.as_millis(),
+                "cpu_models":models.len(),"offline_cache_reads":0,"generated_glb_files":0,
+            },
         });
+        Ok(Self {
+            manifest,
+            collision: json!({"schema":1,"ground":{"positions":[],"indices":[]},"static_meshes":[],"projected_blockers":[]}),
+            source,
+            models,
+            ground: Ground::empty(),
+            config: Config {
+                arena_half_size: 140.,
+                battlefield_radius: Some(120.),
+                start_position: CoreVec2::ZERO,
+                obstacles: Vec::new(),
+                ground_triangles: Vec::new(),
+                ..Config::default()
+            },
+            prefabs: Arc::new(Mutex::new(Vec::new())),
+            region_ready: false,
+        })
+    }
+
+    pub fn region_ready(&self) -> bool {
+        self.region_ready
+    }
+
+    /// CPU-only work for a loading worker. Caller retains the completed Arc for
+    /// retries/new runs; shared actor Arcs and published prefabs are reused.
+    pub fn load_region(&self, mut progress: impl FnMut(RegionLoadProgress)) -> Result<Self> {
+        let started = Instant::now();
+        let source = self.source.clone();
+        let native_region = source.with_chain(|chain| {
+            myth_wow_assets::region::decode_region_with_progress(chain, 512., &mut progress)
+        })?;
+        let region_at = started.elapsed();
+        progress(RegionLoadProgress {
+            stage: "region_validation",
+            completed: 0,
+            total: 1,
+        });
+        let mut models = self.models.clone();
+        models.extend(native_region.models);
+        let mut manifest = self.manifest.clone();
+        manifest["region"] = native_region.metadata;
+        manifest["region"]["loaded"] = json!(true);
         let collision = native_region.collision;
         let region = &manifest["region"];
         require(
@@ -286,14 +349,21 @@ impl WowPackage {
         require(y_max - y_min > 0.25, "expected real non-flat ADT ground")?;
         let finished_at = started.elapsed();
         manifest["native_loading"] = json!({
-            "source_mount_ms": mounted_at.as_millis(),
-            "actors_and_pickups_ms": (actors_at - mounted_at).as_millis(),
-            "region_decode_ms": (region_at - actors_at).as_millis(),
+            "mode":"region",
+            "menu_loading":self.manifest["native_loading"],
+            "source_mount_ms": 0,
+            "actors_and_pickups_ms": 0,
+            "region_decode_ms": region_at.as_millis(),
             "validation_ms": (finished_at - region_at).as_millis(),
             "total_ms": finished_at.as_millis(),
             "cpu_models": models.len(),
             "offline_cache_reads": 0,
             "generated_glb_files": 0,
+        });
+        progress(RegionLoadProgress {
+            stage: "region_validation",
+            completed: 1,
+            total: 1,
         });
         Ok(Self {
             manifest,
@@ -302,7 +372,8 @@ impl WowPackage {
             models,
             ground,
             config,
-            prefabs: Mutex::new(Vec::new()),
+            prefabs: self.prefabs.clone(),
+            region_ready: true,
         })
     }
 
@@ -368,6 +439,19 @@ pub struct Ground {
 }
 
 impl Ground {
+    /// No terrain exists before a region is loaded. This is not a flat gameplay plane.
+    fn empty() -> Self {
+        Self {
+            triangles: Vec::new(),
+            bins: vec![Vec::new()],
+            min: CoreVec2::ZERO,
+            max: CoreVec2::ZERO,
+            columns: 1,
+            rows: 1,
+            cell: 4.,
+        }
+    }
+
     fn from_json(data: &Value) -> Result<Self> {
         let positions = array(&data["positions"], "ground positions")?;
         let indices = array(&data["indices"], "ground indices")?;
@@ -528,6 +612,10 @@ impl Ground {
     /// Clamp to the exported bounds; if that column is a real hole, use the closest
     /// surviving triangle edge. This never changes an actor's authoritative XZ.
     pub fn sample_visual(&self, point: CoreVec2) -> f32 {
+        // Menu presentation has no world terrain; no gameplay uses this fallback.
+        if self.triangles.is_empty() {
+            return 0.;
+        }
         let p = if point.x.is_finite() && point.z.is_finite() {
             CoreVec2::new(
                 point.x.clamp(self.min.x, self.max.x),
@@ -645,6 +733,22 @@ mod tests {
             .is_empty());
     }
 
+    #[test]
+    fn menu_ground_never_becomes_gameplay_support() {
+        let ground = Ground::empty();
+        for position in [
+            CoreVec2::ZERO,
+            CoreVec2::new(10., -15.),
+            CoreVec2::new(f32::NAN, 0.),
+        ] {
+            assert!(ground.sample(position).is_none());
+            assert_eq!(ground.sample_visual(position), 0.);
+        }
+        assert!(ground
+            .triangles_in_rect(CoreVec2::new(-140., -140.), CoreVec2::new(140., 140.))
+            .is_empty());
+    }
+
     fn real_package() -> WowPackage {
         let path = std::env::var_os("MYTH_WOW_DATA")
             .map(PathBuf::from)
@@ -656,12 +760,57 @@ mod tests {
             !cache.exists(),
             "cold-start test requires an absent cache directory"
         );
-        let package = WowPackage::load(&path, &cache).unwrap_or_else(|e| {
+        let menu = WowPackage::load_menu(&path).unwrap_or_else(|e| {
             panic!(
                 "native WoW acceptance requires user MPQs at {}: {e:#}",
                 path.display()
             )
         });
+        assert!(!menu.region_ready());
+        assert!(menu
+            .models
+            .keys()
+            .all(|key| key.starts_with("actors/") || key.starts_with("pickups/")));
+        assert!(menu.config.ground_triangles.is_empty());
+        assert!(menu.ground.sample(CoreVec2::ZERO).is_none());
+        assert_eq!(menu.manifest["native_loading"]["region_decode_ms"], 0);
+        assert!(menu.manifest["region"]["chunks"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        println!("Menu-only loading: {}", menu.manifest["native_loading"]);
+        let mut stages = Vec::<RegionLoadProgress>::new();
+        let package = menu
+            .load_region(|progress| {
+                assert!(progress.completed <= progress.total);
+                if let Some(previous) = stages
+                    .last()
+                    .filter(|previous| previous.stage == progress.stage)
+                {
+                    assert_eq!(progress.total, previous.total);
+                    assert!(progress.completed >= previous.completed);
+                } else if let Some(previous) = stages.last() {
+                    assert_eq!(
+                        previous.completed, previous.total,
+                        "stage changed before completing actual work"
+                    );
+                }
+                stages.push(progress);
+            })
+            .unwrap();
+        assert!(package.region_ready());
+        assert!(Arc::ptr_eq(&menu.source, &package.source));
+        assert!(Arc::ptr_eq(&menu.prefabs, &package.prefabs));
+        for (key, model) in &menu.models {
+            assert!(Arc::ptr_eq(model, &package.models[key]));
+        }
+        assert_eq!(stages.first().unwrap().stage, "terrain_tiles");
+        assert_eq!(stages.last().unwrap().stage, "region_validation");
+        assert_eq!(stages.last().unwrap().completed, 1);
+        for name in ["terrain_near_atlas", "terrain_far_atlas"] {
+            assert!(stages.iter().filter(|p| p.stage == name).count() >= 129);
+        }
+        println!("Deferred region progress callbacks: {}", stages.len());
         assert!(
             !cache.exists(),
             "native model loading must not write a GLB/cache package"

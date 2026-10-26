@@ -299,12 +299,24 @@ impl Default for CameraSettings {
         }
     }
 }
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClientSettings {
     pub audio: AudioSettings,
     pub video: VideoSettings,
     pub camera: CameraSettings,
     pub bindings: Bindings,
+    pub show_helmet: bool,
+}
+impl Default for ClientSettings {
+    fn default() -> Self {
+        Self {
+            audio: AudioSettings::default(),
+            video: VideoSettings::default(),
+            camera: CameraSettings::default(),
+            bindings: Bindings::default(),
+            show_helmet: true,
+        }
+    }
 }
 impl ClientSettings {
     fn validate(&self) -> Result<(), String> {
@@ -352,7 +364,7 @@ impl ClientSettings {
             "audio":{"master":self.audio.master,"music":self.audio.music,"sfx":self.audio.sfx,"ambience":self.audio.ambience,"ui":self.audio.ui},
             "video":{"vsync":self.video.vsync,"fullscreen":self.video.fullscreen,"bloom":self.video.bloom,"fxaa":self.video.fxaa},
             "camera":{"mouse_sensitivity":self.camera.mouse_sensitivity,"invert_y":self.camera.invert_y,"auto_follow":self.camera.auto_follow},
-            "bindings":bindings})
+            "bindings":bindings,"show_helmet":self.show_helmet})
     }
     fn from_json(v: &Value) -> Result<Self, String> {
         if v["format"] != "myth-survivors-client-settings" || v["version"] != 1 {
@@ -389,6 +401,11 @@ impl ClientSettings {
                 auto_follow: b("camera", "auto_follow")?,
             },
             bindings: Bindings::default(),
+            show_helmet: match v.get("show_helmet") {
+                None => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return Err("设置中的显示头盔字段无效。".into()),
+            },
         };
         for action in Action::ALL {
             // Decode the complete table before validation; never use rebind()
@@ -510,6 +527,7 @@ mod tests {
         let mut s = ClientSettings::default();
         s.audio.music = 0.24;
         s.video.fullscreen = true;
+        s.show_helmet = false;
         s.bindings
             .rebind(Action::MoveForward, KeyCode::KeyI)
             .unwrap();
@@ -547,6 +565,23 @@ mod tests {
         assert_eq!(ClientSettings::from_json(&transferred).unwrap(), s);
         s.camera.mouse_sensitivity = f32::NAN;
         assert!(s.validate().is_err());
+    }
+    #[test]
+    fn helmet_visibility_keeps_legacy_settings_and_validates_new_field() {
+        let mut legacy = ClientSettings::default().to_json();
+        legacy.as_object_mut().unwrap().remove("show_helmet");
+        assert!(ClientSettings::from_json(&legacy).unwrap().show_helmet);
+        legacy["show_helmet"] = json!(false);
+        let hidden = ClientSettings::from_json(&legacy).unwrap();
+        assert!(!hidden.show_helmet);
+        assert_eq!(
+            ClientSettings::from_json(&hidden.to_json()).unwrap(),
+            hidden
+        );
+        legacy["show_helmet"] = json!("false");
+        assert!(ClientSettings::from_json(&legacy).is_err());
+        legacy["show_helmet"] = Value::Null;
+        assert!(ClientSettings::from_json(&legacy).is_err());
     }
     #[test]
     fn saves_are_isolated_backed_up_and_refuse_future_or_corrupt_files() {
