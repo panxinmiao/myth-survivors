@@ -40,12 +40,6 @@ pub fn region_name(id: RegionId) -> &'static str {
         RegionId::Duskwood => "暮色森林",
     }
 }
-pub fn region_key(id: RegionId) -> &'static str {
-    match id {
-        RegionId::Elwynn => "elwynn",
-        RegionId::Duskwood => "duskwood",
-    }
-}
 pub fn native_region(id: RegionId) -> myth_wow_assets::region::RegionIdentity {
     match id {
         RegionId::Elwynn => myth_wow_assets::region::RegionIdentity::Elwynn,

@@ -11,6 +11,8 @@ use survivors_core::{
 
 mod battlefield_hud;
 pub(crate) mod choice_motion;
+mod menu;
+mod menu_catalog;
 pub(crate) mod native_cards;
 pub(crate) mod texts;
 use choice_motion::{Action as ChoiceAction, ChoiceMotion};
@@ -22,6 +24,8 @@ const MUTED: Color32 = Color32::from_rgb(166, 151, 108);
 const PAPER: Color32 = Color32::from_rgb(224, 218, 192);
 
 pub struct SurvivorsUi {
+    menu_art: menu_catalog::MenuArt,
+    menu_visible: bool,
     battlefield_hud: battlefield_hud::BattlefieldHud,
     equipment: crate::equipment_ui::EquipmentUi,
     icons: BTreeMap<&'static str, egui::TextureHandle>,
@@ -67,7 +71,7 @@ impl SurvivorsUi {
         self.character_rect = rect;
     }
     pub fn preview_visible(&self) -> bool {
-        self.character_rect.is_some() || self.equipment.armory_open()
+        self.menu_visible || self.character_rect.is_some() || self.equipment.armory_open()
     }
     pub fn preview_rotation(&self) -> f32 {
         self.equipment.armory.rotation
@@ -107,6 +111,8 @@ impl SurvivorsUi {
             );
         }
         Ok(Self {
+            menu_art: menu_catalog::MenuArt::new(ctx, data)?,
+            menu_visible: true,
             battlefield_hud: battlefield_hud::BattlefieldHud::default(),
             equipment: crate::equipment_ui::EquipmentUi::new(ctx, data)?,
             icons,
@@ -136,6 +142,7 @@ impl SurvivorsUi {
     /// Repeated egui layout is harmless: the returned intent is committed once by
     /// the caller. No simulation, offer or RNG is mutated here.
     pub fn draw(&mut self, root: &mut egui::Ui, state: &Snapshot) -> UiIntents {
+        self.menu_visible = state.phase == Phase::Menu;
         if !self.equipment.armory_open() {
             self.battlefield_hud
                 .draw_toasts(root.ctx(), state, &self.equipment.armory);
@@ -205,7 +212,7 @@ impl SurvivorsUi {
                     self.modal(ui, state, screen, scale, &mut intent);
                 }
             });
-        if state.phase == Phase::Menu {
+        if state.phase == Phase::Menu && self.equipment.armory_open() {
             let equipment = self.equipment.draw(root, state);
             if equipment.command.is_some() {
                 intent.command = equipment.command;
@@ -213,315 +220,6 @@ impl SurvivorsUi {
             intent.pointer_regions.extend(equipment.pointer_regions);
         }
         intent
-    }
-
-    fn menu(
-        &mut self,
-        ui: &mut egui::Ui,
-        state: &Snapshot,
-        screen: Rect,
-        s: f32,
-        intent: &mut UiIntents,
-    ) {
-        let p = ui.painter().clone();
-        let layout = MenuLayout::new(screen, s);
-        let c = screen.center().x;
-        title(
-            &p,
-            Pos2::new(c, layout.top + 89. * s),
-            slice("game.title"),
-            48. * s,
-        );
-        text(
-            &p,
-            Pos2::new(c, layout.top + 140. * s),
-            tr("menu.character_select"),
-            17. * s,
-            MUTED,
-        );
-        for (panel, label) in [
-            (layout.class, tr("picker.class")),
-            (layout.hero, slice("menu.hero_heading")),
-            (layout.zone, tr("picker.zone")),
-        ] {
-            menu_panel(&p, panel, s);
-            text(
-                &p,
-                panel.center_top() + Vec2::new(0., 29.) * s,
-                label,
-                16. * s,
-                MUTED,
-            );
-        }
-        let class = layout.class;
-        for (index, id) in [
-            survivors_core::ClassId::Mage,
-            survivors_core::ClassId::Warrior,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = state.class_id == id;
-            let row = Rect::from_min_size(
-                class.min + Vec2::new(22., 68. + index as f32 * 80.) * s,
-                Vec2::new(236., 66.) * s,
-            );
-            let response = gold_button(
-                ui,
-                row,
-                crate::content_selection::class_name(id),
-                s,
-                true,
-                if index == 0 {
-                    "class-mage"
-                } else {
-                    "class-warrior"
-                },
-            );
-            if selected {
-                p.rect_stroke(
-                    row,
-                    5. * s,
-                    Stroke::new(2. * s, GOLD),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if response.clicked() && !selected {
-                intent.select_class = Some(id);
-            }
-        }
-        paragraph(
-            &p,
-            Rect::from_min_size(
-                class.min + Vec2::new(24., 245.) * s,
-                Vec2::new(232., 90.) * s,
-            ),
-            if state.class_id == survivors_core::ClassId::Mage {
-                "驾驭火焰、冰霜与奥术。保持距离，用法术控制敌群。"
-            } else {
-                "挥舞近战武器，以顺劈斩起手。冲入敌阵，用旋风与雷霆击溃敌群。"
-            },
-            17. * s,
-            PAPER,
-        );
-        menu_separator(&p, class, 344., s);
-        text(
-            &p,
-            class.center_top() + Vec2::new(0., 379.) * s,
-            &format!("{}  {:.0}", tr("picker.health"), state.hero.max_hp),
-            21. * s,
-            Color32::from_rgb(125, 201, 100),
-        );
-        let initial = state.class_id.initial_skill();
-        self.icon(
-            &p,
-            UpgradeKind::Skill(initial),
-            Rect::from_center_size(
-                class.center_top() + Vec2::new(0., 437.) * s,
-                Vec2::splat(48. * s),
-            ),
-            s,
-        );
-        text(
-            &p,
-            class.center_top() + Vec2::new(0., 482.) * s,
-            skill_name(initial),
-            16. * s,
-            PAPER,
-        );
-
-        let hero = layout.hero;
-        let portrait = Rect::from_center_size(
-            hero.center_top() + Vec2::new(0., 151.) * s,
-            Vec2::splat(174. * s),
-        );
-        p.rect_filled(portrait.expand(6. * s), 7. * s, Color32::from_rgb(3, 5, 7));
-        p.rect_stroke(
-            portrait.expand(5. * s),
-            7. * s,
-            Stroke::new(2. * s, GOLD.gamma_multiply(0.62)),
-            egui::StrokeKind::Inside,
-        );
-        if let Some(texture) = &self.portrait {
-            p.image(*texture, portrait, full_uv(), Color32::WHITE);
-        } else {
-            self.named_icon(&p, "Spell_Fire_FlameBolt", portrait.shrink(40. * s), s);
-        }
-        text(
-            &p,
-            hero.center_top() + Vec2::new(0., 276.) * s,
-            "Myth",
-            28. * s,
-            GOLD,
-        );
-        text(
-            &p,
-            hero.center_top() + Vec2::new(0., 312.) * s,
-            &format!(
-                "{} · {} · {}",
-                tr("race.human.name"),
-                tr("common.female"),
-                crate::content_selection::class_name(state.class_id)
-            ),
-            17. * s,
-            PAPER,
-        );
-        menu_separator(&p, hero, 344., s);
-        text(
-            &p,
-            hero.center_top() + Vec2::new(0., 377.) * s,
-            tr("picker.starts_with"),
-            15. * s,
-            MUTED,
-        );
-        for (i, skill) in state
-            .skills
-            .iter()
-            .filter(|skill| skill.level > 0)
-            .enumerate()
-        {
-            let x =
-                hero.center().x + (i as f32 - (state.skills.len() as f32 - 1.) * 0.5) * 111. * s;
-            let icon =
-                Rect::from_center_size(Pos2::new(x, hero.top() + 426. * s), Vec2::splat(48. * s));
-            self.icon(&p, UpgradeKind::Skill(skill.id), icon, s);
-            text(
-                &p,
-                Pos2::new(x, hero.top() + 473. * s),
-                skill_name(skill.id),
-                16. * s,
-                PAPER,
-            );
-        }
-
-        let zone = layout.zone;
-        for (index, id) in [
-            survivors_core::RegionId::Elwynn,
-            survivors_core::RegionId::Duskwood,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let row = Rect::from_min_size(
-                zone.min + Vec2::new(24., 68. + index as f32 * 77.) * s,
-                Vec2::new(392., 62.) * s,
-            );
-            let selected = id == state.region_id;
-            let response = gold_button(
-                ui,
-                row,
-                crate::content_selection::region_name(id),
-                s,
-                true,
-                if index == 0 {
-                    "region-elwynn"
-                } else {
-                    "region-duskwood"
-                },
-            );
-            if selected {
-                p.rect_stroke(
-                    row,
-                    5. * s,
-                    Stroke::new(2. * s, GOLD),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if response.clicked() && !selected {
-                intent.select_region = Some(id);
-            }
-        }
-        let zone_key = crate::content_selection::region_key(state.region_id);
-        paragraph(
-            &p,
-            Rect::from_min_size(
-                zone.min + Vec2::new(33., 241.) * s,
-                Vec2::new(374., 78.) * s,
-            ),
-            texts::detail(&format!("zone.{zone_key}.blurb")),
-            18. * s,
-            PAPER,
-        );
-        menu_separator(&p, zone, 344., s);
-        text(
-            &p,
-            zone.center_top() + Vec2::new(0., 379.) * s,
-            &format!(
-                "{}  {}",
-                tr("picker.the_final_boss"),
-                clock(state.victory_seconds.ceil() as u32)
-            ),
-            23. * s,
-            GOLD,
-        );
-        for (index, boss) in state.bosses.iter().enumerate() {
-            text(
-                &p,
-                zone.center_top() + Vec2::new(0., 410. + index as f32 * 21.) * s,
-                &format!(
-                    "{}   {}",
-                    clock(boss.spawn_seconds as u32),
-                    boss.id.name_zh()
-                ),
-                15. * s,
-                if index + 1 == state.bosses.len() {
-                    GOLD
-                } else {
-                    MUTED
-                },
-            );
-        }
-        let start = substitute(
-            tr("picker.enter"),
-            &[(
-                "zone",
-                crate::content_selection::region_name(state.region_id).into(),
-            )],
-        );
-        if gold_button(ui, layout.start, &start, s, true, "azeroth_main").clicked()
-            || pressed(ui.ctx(), egui::Key::Enter)
-        {
-            intent.command = Some(Command::Start);
-        }
-        if gold_button(
-            ui,
-            layout.quit,
-            tr("menu.quit"),
-            s * 0.8,
-            true,
-            "azeroth_quit",
-        )
-        .clicked()
-        {
-            intent.quit = true;
-        }
-        if gold_button(
-            ui,
-            layout.quit.translate(Vec2::new(-138. * s, 0.)),
-            "选项",
-            s * 0.8,
-            true,
-            "azeroth_options",
-        )
-        .clicked()
-        {
-            intent.open_settings = true;
-        }
-        text(
-            &p,
-            Pos2::new(c, layout.top + 853. * s),
-            &self.control_hint,
-            14. * s,
-            MUTED,
-        );
-        self.evidence = serde_json::json!({
-            "phase":"Menu", "structure":"class / hero / zone", "screen":[screen.width(),screen.height()],
-            "panels":([layout.class,layout.hero,layout.zone].map(|r|[r.min.x,r.min.y,r.max.x,r.max.y])),
-            "start":[layout.start.min.x,layout.start.min.y,layout.start.max.x,layout.start.max.y],
-            "hero":format!("Human Female {}",crate::content_selection::class_name(state.class_id)),"class_id":state.class_id.raw(), "portrait_loaded":self.portrait.is_some(),
-            "zone":crate::content_selection::region_name(state.region_id), "victory_seconds":state.victory_seconds,
-            "skills":state.skills.iter().filter(|skill|skill.level>0).map(|skill|skill_name(skill.id)).collect::<Vec<_>>()
-        });
     }
 
     fn upgrade(
@@ -1381,42 +1079,6 @@ fn full_uv() -> Rect {
     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.))
 }
 
-struct MenuLayout {
-    top: f32,
-    class: Rect,
-    hero: Rect,
-    zone: Rect,
-    start: Rect,
-    quit: Rect,
-}
-
-impl MenuLayout {
-    fn new(screen: Rect, s: f32) -> Self {
-        let top = screen.center().y - 450. * s;
-        let left = screen.center().x - 596. * s;
-        let panel = |x, width| {
-            Rect::from_min_size(
-                Pos2::new(left + x * s, top + 198. * s),
-                Vec2::new(width, 518.) * s,
-            )
-        };
-        Self {
-            top,
-            class: panel(0., 280.),
-            hero: panel(306., 420.),
-            zone: panel(752., 440.),
-            start: Rect::from_center_size(
-                Pos2::new(screen.center().x, top + 782. * s),
-                Vec2::new(420., 60.) * s,
-            ),
-            quit: Rect::from_min_size(
-                Pos2::new(screen.right() - 158. * s, screen.top() + 28. * s),
-                Vec2::new(126., 36.) * s,
-            ),
-        }
-    }
-}
-
 fn menu_panel(p: &egui::Painter, rect: Rect, s: f32) {
     p.rect_filled(rect, 7. * s, Color32::from_rgb(10, 9, 7));
     gradient(
@@ -1943,7 +1605,7 @@ mod tests {
         }
         panic!("real command driver did not reach a natural upgrade offer");
     }
-    fn test_ui(ctx: &egui::Context) -> SurvivorsUi {
+    pub(super) fn test_ui(ctx: &egui::Context) -> SurvivorsUi {
         // Input/layout checks need texture handles, not an external game install.
         // The GPU acceptance path separately loads and checks every original BLP.
         let mut icons = BTreeMap::new();
@@ -1972,6 +1634,8 @@ mod tests {
             );
         }
         SurvivorsUi {
+            menu_art: menu_catalog::MenuArt::default(),
+            menu_visible: false,
             battlefield_hud: battlefield_hud::BattlefieldHud::default(),
             equipment: crate::equipment_ui::EquipmentUi::empty(),
             icons,

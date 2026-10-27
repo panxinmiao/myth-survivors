@@ -217,24 +217,6 @@ impl ArmoryUi {
         let ctx = root.ctx().clone();
         let screen = ctx.content_rect();
         if !self.open {
-            let entry_id = egui::Id::new("armory-entry");
-            // The menu canvas is also Foreground and egui preserves its raised
-            // order after clicks. Drawing this Area last alone does not put its
-            // buttons above that full-screen hit region on the next frame.
-            ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, entry_id));
-            egui::Area::new(entry_id)
-                .order(egui::Order::Foreground)
-                .fixed_pos(Pos2::new(screen.left() + 25., screen.bottom() - 65.))
-                .show(&ctx, |ui| {
-                    let r = ui.button(format!(
-                        "军械库    天赋 ({})",
-                        state.talents.available_points
-                    ));
-                    intent.pointer_regions.push(r.rect);
-                    if r.clicked() {
-                        self.open = true;
-                    }
-                });
             return intent;
         }
         intent.pointer_regions.push(screen);
@@ -1937,7 +1919,7 @@ fn collection_progress(p: &egui::Painter, r: Rect, value: usize, max: usize, s: 
         Align2::RIGHT_CENTER,
     );
 }
-fn gear_total_description(state: &Snapshot) -> String {
+pub(crate) fn gear_total_description(state: &Snapshot) -> String {
     let mut totals = [0f32; 13];
     for id in state.gear.equipped.iter().flatten() {
         for modifier in id.modifiers() {

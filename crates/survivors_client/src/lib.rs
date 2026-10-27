@@ -1483,6 +1483,11 @@ impl AppHandler for Game {
             self.settings_ui.dismiss();
             println!("client_settings_cancelled=true");
         }
+        if let Some(tab) = intent.open_armory {
+            self.survivors_ui.open_armory(tab);
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+        }
         if intent.open_settings {
             if self.simulation.snapshot().phase == Phase::Playing {
                 self.submit(Command::TogglePause);
@@ -1822,7 +1827,8 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut character_preview = if matches!(
         options.capture_ui.as_deref(),
         Some(
-            "armory"
+            "menu"
+                | "armory"
                 | "armory-profile"
                 | "talents"
                 | "character"
@@ -1850,7 +1856,8 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     if matches!(
         options.capture_ui.as_deref(),
         Some(
-            "armory"
+            "menu"
+                | "armory"
                 | "armory-profile"
                 | "talents"
                 | "character"
@@ -1860,56 +1867,62 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 | "codex"
         )
     ) {
-        // Explicit presentation fixtures, never restored into the user's profile.
-        let owned = (0..9)
-            .filter_map(|s| {
-                survivors_core::GearId::from_parts_for_class(
-                    options.selection.class_id,
-                    s,
-                    if s < 2 { 1 } else { 0 },
-                )
-            })
-            .collect::<Vec<_>>();
-        simulation.restore_gear(survivors_core::GearProfileSnapshot {
-            equipped: std::array::from_fn(|i| Some(owned[i])),
-            owned,
-        })?;
-        let mut profile =
-            survivors_core::TalentProfile::from_snapshot(survivors_core::TalentProfileSnapshot {
-                total_xp: (0..34).map(|i| 80 + 15 * i).sum::<u32>() + 339,
-                ..survivors_core::TalentProfileSnapshot::for_class(options.selection.class_id)
-            })
+        if options.capture_ui.as_deref() != Some("menu") {
+            // Explicit presentation fixtures, never restored into the user's profile.
+            let owned = (0..9)
+                .filter_map(|s| {
+                    survivors_core::GearId::from_parts_for_class(
+                        options.selection.class_id,
+                        s,
+                        if s < 2 { 1 } else { 0 },
+                    )
+                })
+                .collect::<Vec<_>>();
+            simulation.restore_gear(survivors_core::GearProfileSnapshot {
+                equipped: std::array::from_fn(|i| Some(owned[i])),
+                owned,
+            })?;
+            let mut profile = survivors_core::TalentProfile::from_snapshot(
+                survivors_core::TalentProfileSnapshot {
+                    total_xp: (0..34).map(|i| 80 + 15 * i).sum::<u32>() + 339,
+                    ..survivors_core::TalentProfileSnapshot::for_class(options.selection.class_id)
+                },
+            )
             .unwrap();
-        if options.selection.class_id == survivors_core::ClassId::Mage {
-            for (index, rank) in [
-                (1, 5),
-                (13, 5),
-                (14, 5),
-                (15, 2),
-                (17, 1),
-                (18, 2),
-                (19, 2),
-                (20, 3),
-                (21, 1),
-                (22, 5),
-                (24, 1),
-            ] {
-                for _ in 0..rank {
-                    profile.learn(index).unwrap();
+            if options.selection.class_id == survivors_core::ClassId::Mage {
+                for (index, rank) in [
+                    (1, 5),
+                    (13, 5),
+                    (14, 5),
+                    (15, 2),
+                    (17, 1),
+                    (18, 2),
+                    (19, 2),
+                    (20, 3),
+                    (21, 1),
+                    (22, 5),
+                    (24, 1),
+                ] {
+                    for _ in 0..rank {
+                        profile.learn(index).unwrap();
+                    }
                 }
-            }
-        } else {
-            // A legal first-row Warrior allocation, using the same commands as the UI.
-            for index in [0, 1, 13, 14, 26, 27] {
-                for _ in 0..5 {
-                    if profile.learn(index).is_err() {
-                        break;
+            } else {
+                // A legal first-row Warrior allocation, using the same commands as the UI.
+                for index in [0, 1, 13, 14, 26, 27] {
+                    for _ in 0..5 {
+                        if profile.learn(index).is_err() {
+                            break;
+                        }
                     }
                 }
             }
+            simulation.restore_talents(profile.snapshot())?;
         }
-        simulation.restore_talents(profile.snapshot())?;
-        if options.capture_ui.as_deref() == Some("armory-profile") {
+        if options.capture_ui.as_deref() == Some("armory-profile")
+            || (options.capture_ui.as_deref() == Some("menu")
+                && options.profile_directory.is_some())
+        {
             let directory = options
                 .profile_directory
                 .as_ref()
@@ -2436,6 +2449,9 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             );
             portrait.render(&engine);
             view.ui.set_target_portrait_ready(portrait.ready());
+        }
+        if let Some(preview) = &mut character_preview {
+            preview.render(&engine, 0.4, 1. / 60.);
         }
         if let (Some(portrait), Some(view)) = (&mut player_portrait, &mut benilla) {
             portrait.render(&engine);

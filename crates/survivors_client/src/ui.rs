@@ -15,6 +15,7 @@ pub struct Intent {
     pub choice_acknowledgement: Option<Command>,
     pub quit: bool,
     pub open_settings: bool,
+    pub open_armory: Option<usize>,
     /// Logical screen rectangles actually occupied by the current HUD. The
     /// native camera routes world drags around these, never around egui's
     /// full-window root Ui.
@@ -25,7 +26,10 @@ impl Intent {
     /// Opening a blocking client modal wins over the menu's global Enter/R
     /// shortcuts in the same frame; otherwise a paused run could resume behind it.
     pub fn resolve_modal_priority(&mut self) {
-        if self.open_settings {
+        if self.open_settings || self.open_armory.is_some() {
+            if self.open_settings {
+                self.open_armory = None;
+            }
             self.select_class = None;
             self.select_region = None;
             self.command = None;

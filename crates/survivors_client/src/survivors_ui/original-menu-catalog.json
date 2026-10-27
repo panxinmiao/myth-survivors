@@ -1,0 +1,203 @@
+{
+  "source": "AzerothSurvivors.exe",
+  "source_sha256": "0258b8a43d9ba3170b15e5fc07a646a606eb2972a5dd6aa0e6349a07ec390e2c",
+  "read_only": true,
+  "classes": [
+    {
+      "raw": 1,
+      "key": "warrior",
+      "name": "战士",
+      "icon": "INV_Sword_27",
+      "color": "#C79C6E",
+      "blurb": "在乱战中势不可挡。巨量生命值、横扫的挥砍，每一次击杀都在助长怒火。",
+      "file_offset": "0x6cc1c68"
+    },
+    {
+      "raw": 2,
+      "key": "paladin",
+      "name": "圣骑士",
+      "icon": "Spell_Holy_HolyBolt",
+      "color": "#F58CBA",
+      "blurb": "神圣之地与正义之锤。能自我治疗，偶尔还能躲过死亡。",
+      "file_offset": "0x6cc1cf8"
+    },
+    {
+      "raw": 3,
+      "key": "hunter",
+      "name": "猎人",
+      "icon": "INV_Weapon_Bow_07",
+      "color": "#ABD473",
+      "blurb": "远程的死亡。箭矢、陷阱与齐射，只要你保持距离。",
+      "file_offset": "0x6cc1d88"
+    },
+    {
+      "raw": 4,
+      "key": "rogue",
+      "name": "潜行者",
+      "icon": "INV_ThrowingKnife_04",
+      "color": "#FFF569",
+      "blurb": "迅捷、脆弱而致命。速度最快的英雄，暴击能秒杀精英。",
+      "file_offset": "0x6cc1e18"
+    },
+    {
+      "raw": 5,
+      "key": "priest",
+      "name": "牧师",
+      "icon": "INV_Staff_30",
+      "color": "#FFFFFF",
+      "blurb": "圣光与暗影。护盾和治疗让你活下去，痛苦在敌群中蔓延。",
+      "file_offset": "0x6cc1ea8"
+    },
+    {
+      "raw": 7,
+      "key": "shaman",
+      "name": "萨满祭司",
+      "icon": "Spell_Nature_BloodLust",
+      "color": "#0070DE",
+      "blurb": "在敌人间跳跃的风暴，以及与你并肩作战的图腾。",
+      "file_offset": "0x6cc1f38"
+    },
+    {
+      "raw": 8,
+      "key": "mage",
+      "name": "法师",
+      "icon": "INV_Staff_13",
+      "color": "#69CCF0",
+      "blurb": "玻璃大炮。艾泽拉斯最强的范围伤害，却无处藏身。",
+      "file_offset": "0x6cc1fc8"
+    },
+    {
+      "raw": 9,
+      "key": "warlock",
+      "name": "术士",
+      "icon": "Spell_Nature_FaerieFire",
+      "color": "#9482C9",
+      "blurb": "诅咒与火焰。持续伤害叠加在每一个追逐你的敌人身上。",
+      "file_offset": "0x6cc2058"
+    },
+    {
+      "raw": 11,
+      "key": "druid",
+      "name": "德鲁伊",
+      "icon": "Ability_Druid_Maul",
+      "color": "#FF7D0A",
+      "blurb": "月亮、风暴与生长。缠绕、飓风，以及最稳定的自我治疗。",
+      "file_offset": "0x6cc20e8"
+    }
+  ],
+  "regions": [
+    {
+      "raw": 0,
+      "key": "elwynn",
+      "name": "艾尔文森林",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreeneasternkingdom.blp",
+      "subtitle": "迪菲亚起义",
+      "blurb": "狗头人从玉石矿洞涌出，豺狼人渡过河流，迪菲亚兄弟会进军农场。他们的首领在最后等着你。",
+      "file_offset": "0x6cbf908"
+    },
+    {
+      "raw": 1,
+      "key": "duskwood",
+      "name": "暮色森林",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenshadowfangkeep.blp",
+      "subtitle": "夜行狼人之夜",
+      "blurb": "乌鸦岭的坟墓纷纷敞开。狼人在林间狩猎，莫本特·费尔召唤暮色森林的亡者投入战争。",
+      "file_offset": "0x6cbf9f8"
+    },
+    {
+      "raw": 2,
+      "key": "wsg",
+      "name": "战歌峡谷",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenwarsonggulch.blp",
+      "subtitle": "燃烧军团",
+      "blurb": "峡谷上空撕开了一道恶魔之门。小鬼、地狱犬和萨特蜂拥而出，卡扎克领主紧随其后。",
+      "file_offset": "0x6cbfae8"
+    },
+    {
+      "raw": 3,
+      "key": "ungoro",
+      "name": "安戈洛环形山",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenkalimdor.blp",
+      "subtitle": "原始狩猎",
+      "blurb": "环形山的丛林饥饿地苏醒。暴掠龙群在蕨丛间奔驰，翼手龙在头顶盘旋，暴龙之王摩什踏着震颤的大地走向猎物。",
+      "file_offset": "0x6cbfbd8"
+    },
+    {
+      "raw": 4,
+      "key": "ab",
+      "name": "阿拉希盆地",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenarathibasin.blp",
+      "subtitle": "高地崛起",
+      "blurb": "盆地的旗帜倒下之后，高地的势力前来争夺：石拳食人魔和枯木巨魔从山间涌出，辛迪加紧随其后，奉奥特兰克最后一位领主之命将它据为己有。",
+      "file_offset": "0x6cbfcc8"
+    },
+    {
+      "raw": 5,
+      "key": "feralas",
+      "name": "菲拉斯",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreendiremaul.blp",
+      "subtitle": "厄运之槌之门",
+      "blurb": "戈杜尼食人魔从厄运之槌冲出，木爪豺狼人和菲拉斯的野兽紧随其后。戈多克大王亲自前来夺取这片森林。",
+      "file_offset": "0x6cbfdb8"
+    },
+    {
+      "raw": 6,
+      "key": "arena",
+      "name": "古拉巴什竞技场",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenzulgurub.blp",
+      "subtitle": "血神苏醒",
+      "blurb": "哈卡莱把竞技场变成了祭坛。巨魔、迅猛龙和血神的毒蛇挤满了场地，夺灵者哈卡再次行走于世间。",
+      "file_offset": "0x6cbfea8"
+    },
+    {
+      "raw": 7,
+      "key": "sm",
+      "name": "血色修道院",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenmonastery.blp",
+      "subtitle": "十字军的最后防线",
+      "blurb": "血色十字军将大教堂对整个世界紧闭。武僧与狂热者挤满了花园和中殿，大检察官怀特迈恩在祭坛前等待复活倒下的人。",
+      "file_offset": "0x6cbff98"
+    },
+    {
+      "raw": 8,
+      "key": "av",
+      "name": "奥特兰克山谷",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenpvpbattleground.blp",
+      "subtitle": "冰封荒野",
+      "blurb": "山谷苏醒了。穴居人从矿洞里蜂拥而出，饿狼四处游荡，冰雪之王在积雪下蠢蠢欲动。",
+      "file_offset": "0x6cc0088"
+    },
+    {
+      "raw": 9,
+      "key": "brm",
+      "name": "黑石山",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenblackrockspire.blp",
+      "subtitle": "黑石之王",
+      "blurb": "黑铁矮人和黑石氏族一同走出大山，火元素和龙人伴随左右。黑石之王在他们头顶盘旋。",
+      "file_offset": "0x6cc0178"
+    },
+    {
+      "raw": 10,
+      "key": "aq",
+      "name": "安其拉之门",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreenahnqiraj40man.blp",
+      "subtitle": "上古之神苏醒",
+      "blurb": "甲虫之墙已经倒塌。异种虫群和其拉军团涌过沙地，在他们身后，克苏恩睁开了眼睛。",
+      "file_offset": "0x6cc0268"
+    },
+    {
+      "raw": 11,
+      "key": "naxx",
+      "name": "纳克萨玛斯",
+      "art": "Interface\\Glues\\LoadingScreens\\loadscreennaxxramas.blp",
+      "subtitle": "天灾入侵",
+      "blurb": "纳克萨玛斯悬浮在瘟疫之地上空，它的主人在冰冷的大厅中等待。他的副官们从憎恶伫立的壁龛中走出，当他们倒下时，克尔苏加德便从王座上站起。",
+      "file_offset": "0x6cc0358"
+    }
+  ],
+  "interpretation_limits": [
+    "Class icons/colors/text and region art keys are literal source records.",
+    "Availability is supplied by Myth core ClassId/RegionId, never by this catalog.",
+    "Reusing zone loading art as a menu backdrop is a Myth presentation choice; this does not reproduce the original forest backdrop."
+  ]
+}
