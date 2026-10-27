@@ -48,7 +48,7 @@ print(out)
 
 if args.write_rust:
     proc_names={4:'CriticalSplash',6:'Chain',9:'CriticalBurn',11:'DeathExplosion',19:'CheatDeath',37:'ExtraTarget'}
-    out_rows=['// Generated from the SHA-bound original client; see extract_original_amulets.py.','pub const AMULETS: [AmuletDefinition; 16] = [']
+    out_rows=['use crate::*;','// Generated from the SHA-bound original client; see extract_original_amulets.py.','pub const AMULETS: [AmuletDefinition; 16] = [']
     for row in rows:
         modifiers=[(e['words'][2],e['floats'][1]) for e in row['effects'] if e['tag']==36]
         special=[e for e in row['effects'] if e['tag']!=36]
@@ -56,9 +56,9 @@ if args.write_rust:
         proc=proc_names[special[0]['tag']] if special else 'None'
         mods=', '.join(f'({tag}, {rust_f32(value)})' for tag,value in modifiers)
         out_rows.append(f"    AmuletDefinition {{ quality: {row['quality']}, scaling_tier: {row['scaling_tier']}, modifiers: &[{mods}], proc: AmuletProc::{proc} }},")
-    out_rows+= ['];','pub(super) const AMULET_JEWELRY: [JewelryDefinition; 16] = [']
+    out_rows+= ['];','pub(crate) const AMULET_JEWELRY: [JewelryDefinition; 16] = [']
     for row in rows:
         fields=', '.join(f'{k}: {json.dumps(row[k],ensure_ascii=False)}' for k in ('key','name_en','name_zh','icon'))
         out_rows.append('    JewelryDefinition { '+fields+', kind: JewelryKind::Amulet, effect: JewelryEffect::Amulet, base_value: 1.0 },')
     out_rows.append('];')
-    (ROOT/'crates/survivors_core/src/amulets_data.rs').write_text('\n'.join(out_rows)+'\n',encoding='utf8')
+    (ROOT/'crates/survivors_core/src/content/generated/shared_amulets.rs').write_text('\n'.join(out_rows)+'\n',encoding='utf8')

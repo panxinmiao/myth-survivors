@@ -13,7 +13,7 @@ from extract_original_equipment import EXPECTED_SHA, PE
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEST = ROOT / "crates/survivors_client/src/survivors_ui/warrior-detail-zh-CN.json"
+DEST = ROOT / "artifacts/two-by-two/warrior-detail-zh-CN.json"
 KEYS = [
     "class.warrior.name", "class.warrior.blurb",
     "zone.duskwood.name", "zone.duskwood.subtitle", "zone.duskwood.blurb",

@@ -37,9 +37,9 @@ def main():
     pe = PE(args.exe)
     catalog = pe.catalogs()["zh-CN"]
     evidence = args.root / "artifacts/ui-combat-restoration"
-    runtime = args.root / "crates/survivors_client/src/survivors_ui"
+    runtime = args.root / "crates/survivors_client/src/ui/survivors_ui"
     selected = {key: value for key, value in catalog.items() if key.startswith(PREFIXES)}
-    target = runtime / "original-detail-zh-CN.json"
+    target = evidence / "original-detail-zh-CN.json"
     write_json(evidence / "original-zh-CN-catalog.json", catalog)
     write_json(target, selected)
     write_json(evidence / "ui-source-extraction.json", {

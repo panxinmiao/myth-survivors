@@ -57,7 +57,7 @@ def extract(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, default=Path(os.environ.get("MYTH_SURVIVORS_REFERENCE_EXE", "AzerothSurvivors.exe")))
-    parser.add_argument("--output", type=Path, default=Path("crates/survivors_client/src/survivors_ui/original-menu-catalog.json"))
+    parser.add_argument("--output", type=Path, default=Path("crates/survivors_client/src/ui/survivors_ui/original-menu-catalog.json"))
     args = parser.parse_args()
     data = extract(args.exe)
     args.output.parent.mkdir(parents=True, exist_ok=True)

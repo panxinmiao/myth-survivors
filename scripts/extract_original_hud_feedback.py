@@ -32,20 +32,11 @@ def main():
         "limits": "Original client custom HUD labels. Panel geometry, safe initial placement, normalized persistence and toast timing are Myth adaptations; not recovered source parameters.",
     }
     write(args.root / "artifacts/battlefield-feedback/original-hud-labels.json", evidence)
-    runtime = args.root / "crates/survivors_client/src/survivors_ui"
-    selected_path = runtime / "original-zh-CN.json"
-    selected = json.loads(selected_path.read_text(encoding="utf-8"))
-    for key in ["hud.gold", "hud.loot", "hud.new_in_collection", "hud.already_collected"]:
-        selected[key] = catalogs["zh-CN"][key]
-    write(selected_path, selected)
-    source_path = runtime / "source.json"
-    source = json.loads(source_path.read_text(encoding="utf-8"))
-    source["included_entries"] = len(selected)
-    source["original_keys"] = list(selected)
-    source["runtime_catalog_sha256"] = hashlib.sha256(selected_path.read_bytes()).hexdigest()
-    source["hud_feedback_extraction"] = "scripts/extract_original_hud_feedback.py"
-    write(source_path, source)
-    print(json.dumps({"sha256": pe.sha, "hud_labels": len(rows), "runtime_entries": len(selected)}))
+    # Source catalogs now have one owner: survivors_i18n. This diagnostic subset
+    # is evidence only and cannot recreate a second runtime translation table.
+    print(json.dumps({"sha256": pe.sha, "hud_labels": len(rows),
+                      "runtime_catalog": "crates/survivors_i18n/locales/source-{locale}.json"}))
+
 
 
 if __name__ == "__main__":

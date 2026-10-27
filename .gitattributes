@@ -1,0 +1,2 @@
+# Source catalog hashes and read-only extraction checks use canonical bytes.
+crates/survivors_i18n/locales/*.json text eol=lf

@@ -1,0 +1,244 @@
+//! Application composition and lifecycle; no gameplay authority.
+mod capture;
+mod launch;
+mod map_lifecycle;
+mod runtime;
+pub use launch::run;
+
+use crate::platform::native_window as native;
+use crate::ui::messages::{format as message, text};
+use crate::{
+    assets::appearance_runtime, assets::content_selection, assets::map_loading, assets::wow_assets,
+    input::camera_controls, input::locomotion_controls, input::pointer_routing, input::wow_cursor,
+    presentation::benilla_effects, presentation::benilla_view, presentation::camera,
+    presentation::character_preview, presentation::class_presentation, presentation::unit_portrait,
+    presentation::wow_attachments, presentation::wow_audio, presentation::wow_world,
+    profile as equipment_profile, settings, settings::runtime as settings_runtime, ui,
+    ui::armory_ui, ui::survivors_ui, validation::azeroth_verify, validation::capture_ui,
+    validation::locomotion_verify, validation::motion_verify, validation::verify,
+};
+use std::{
+    any::Any,
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, OnceLock,
+    },
+    time::Instant,
+};
+
+use myth::{
+    egui::{UiPass, UiPassNode},
+    prelude::*,
+    renderer::{
+        core::{FrameReadbackPixelFormat, FrameReadbackRequestId},
+        graph::core::{GraphBlackboard, HookStage},
+    },
+};
+use survivors_core::{Command, Phase, Simulation, Vec2 as RuleVec2};
+
+#[derive(Clone, Default)]
+struct Options {
+    locale: Option<survivors_i18n::Locale>,
+    launch_started: Option<Instant>,
+    seed: u64,
+    selection: content_selection::RunSelection,
+    smoke: Option<PathBuf>,
+    smoke_speed: f32,
+    verify: Option<PathBuf>,
+    verify_content: Option<PathBuf>,
+    verify_level: Option<PathBuf>,
+    verify_audio: Option<PathBuf>,
+    audio_enabled: bool,
+    capture: Option<PathBuf>,
+    capture_seconds: f32,
+    size: (u32, u32),
+    assets: PathBuf,
+    package: Option<Arc<wow_assets::WowPackage>>,
+    inspect: Option<String>,
+    pose: String,
+    pose_time: f32,
+    camera_yaw: f32,
+    camera_pitch: f32,
+    camera_distance: f32,
+    data: PathBuf,
+    effect: Option<survivors_core::SkillId>,
+    motion_scenario: Option<String>,
+    capture_frames: Option<PathBuf>,
+    input_lab: bool,
+    capture_ui: Option<String>,
+    capture_ui_motion: Option<String>,
+    capture_ui_time: f32,
+    fall_lab: bool,
+    profile_directory: Option<PathBuf>,
+}
+impl Options {
+    fn window_title(&self) -> &'static str {
+        text(if self.fall_lab {
+            "client.window.fall"
+        } else if self.input_lab {
+            "client.window.input"
+        } else {
+            "client.window.game"
+        })
+    }
+
+    fn settings_directory(&self) -> PathBuf {
+        self.profile_directory
+            .clone()
+            .or_else(|| self.smoke.as_ref().map(|p| p.join("settings")))
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/profile")
+            })
+    }
+
+    fn launch_elapsed_ms(&self) -> u128 {
+        self.launch_started.map_or(0, |t| t.elapsed().as_millis())
+    }
+}
+
+static OPTIONS: OnceLock<Options> = OnceLock::new();
+static SMOKE_STATUS: AtomicU8 = AtomicU8::new(0);
+
+fn resize_ui(ui: &mut UiPass, engine: &Engine, window: &dyn Window) {
+    let (width, height) = engine.size();
+    let logical_width = window.inner_size().x / window.scale_factor().max(0.01);
+    ui.resize(width, height, width as f32 / logical_width.max(1.0));
+}
+
+/// A single asset-backed presentation. Validation fixtures share this same path.
+struct SceneView(wow_world::WowWorld);
+
+impl SceneView {
+    fn new(
+        engine: &mut Engine,
+        state: &survivors_core::Snapshot,
+        options: &Options,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let package = options
+            .package
+            .as_ref()
+            .ok_or("asset package was not loaded")?;
+        let mut world = wow_world::WowWorld::new(engine, state, package.clone(), &options.data)?;
+        world.set_camera_orbit(
+            options.camera_yaw,
+            options.camera_pitch,
+            options.camera_distance,
+        );
+        if options.fall_lab {
+            let p = package.config.start_position;
+            let y = package
+                .config
+                .ground_triangles
+                .last()
+                .expect("fixture platform")[0][1];
+            let geometry = engine
+                .assets
+                .geometries
+                .add(Geometry::new_box(6., 0.35, 6.));
+            let material = engine
+                .assets
+                .materials
+                .add(PhysicalMaterial::new(Vec4::new(0.18, 0.30, 0.36, 1.)).with_roughness(0.9));
+            if let Some(scene) = engine.scene_manager.active_scene_mut() {
+                let node = scene.add_mesh(Mesh::new(geometry, material));
+                scene.edit_node(node).set_position(p.x, y - 0.175, p.z);
+            }
+        }
+        Ok(Self(world))
+    }
+}
+impl std::ops::Deref for SceneView {
+    type Target = wow_world::WowWorld;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for SceneView {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+fn simulation(options: &Options) -> Simulation {
+    let package = options
+        .package
+        .as_ref()
+        .expect("asset package was not loaded");
+    let mut selection = options.selection;
+    selection.seed = options.seed;
+    let mut config = selection.config(&package.config);
+    if options.input_lab {
+        config.max_enemies = 0;
+        config.bosses.clear();
+        config.victory_seconds = 3600.;
+    }
+    Simulation::with_config(options.seed, config)
+}
+
+struct Game {
+    simulation: Simulation,
+    profile_store: Option<equipment_profile::ProfileStore>,
+    saved_gear: survivors_core::GearProfileSnapshot,
+    saved_talents: survivors_core::TalentProfileSnapshot,
+    progress: survivors_core::ClassProgress,
+    saved_progress: survivors_core::ClassProgressSnapshot,
+    saved_appearance: equipment_profile::AppearanceProfile,
+    discovered_jewelry: Vec<survivors_core::JewelryId>,
+    saved_discoveries: Vec<survivors_core::JewelryId>,
+    profile_warning: Option<String>,
+    world: SceneView,
+    ui: UiPass,
+    survivors_ui: survivors_ui::SurvivorsUi,
+    benilla: benilla_view::BenillaView,
+    audio: Option<wow_audio::WowAudio>,
+    wow_cursor: wow_cursor::WowCursor,
+    client_settings: settings::ClientSettings,
+    settings_ui: settings::SettingsUi,
+    settings_store: Option<settings::SettingsStore>,
+    character_preview: character_preview::CharacterPreview,
+    target_portrait: unit_portrait::UnitPortrait,
+    player_portrait: unit_portrait::UnitPortrait,
+    appearance: appearance_runtime::AppearanceRuntime,
+    camera_controls: camera_controls::CameraControls,
+    pointer_routing: pointer_routing::PointerRouting,
+    locomotion_controls: locomotion_controls::LocomotionControls,
+    options: Options,
+    phase: Phase,
+    phase_age: f32,
+    started: Instant,
+    exit: bool,
+    capture_errors: usize,
+    captured: BTreeSet<String>,
+    pending: Option<(FrameReadbackRequestId, PathBuf)>,
+    last_log_second: u32,
+    motion_trace: motion_verify::MotionTrace,
+    smoke_accumulator: f32,
+    encounter_trace: Vec<serde_json::Value>,
+    map_loading: map_loading::MapLoading,
+    loading_ui: map_loading::LoadingUi,
+    map_ready_frames: u8,
+    world_appearance: Option<myth_wow_assets::NativeAppearance>,
+    first_frame_logged: bool,
+    menu_drawn: bool,
+    menu_frame_logged: bool,
+    map_fallback: Option<MapFallback>,
+}
+
+struct MapFallback {
+    target_portrait: unit_portrait::UnitPortrait,
+    audio: Option<wow_audio::PreparedRegionAudio>,
+    effects: benilla_effects::BenillaEffects,
+    world: SceneView,
+    scene: myth::assets::SceneHandle,
+    simulation: Simulation,
+    package: Arc<wow_assets::WowPackage>,
+}
+
+pub(crate) fn renderer_settings() -> RendererSettings {
+    RendererSettings {
+        path: RenderPath::HighFidelity,
+        ..Default::default()
+    }
+}

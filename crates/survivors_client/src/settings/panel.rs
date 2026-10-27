@@ -1,5 +1,6 @@
-use super::model::{key_label, Action, ClientSettings};
+use super::model::{format_text, key_label, Action, ClientSettings};
 use myth::egui::egui::{self, Color32, RichText, Stroke, Vec2};
+use survivors_i18n::{self as i18n, Locale};
 use winit::{
     event::{ElementState, WindowEvent},
     keyboard::{KeyCode, PhysicalKey},
@@ -90,11 +91,13 @@ impl SettingsUi {
                     self.capture = None;
                     self.message_error = false;
                     self.message = displaced.map(|previous| {
-                        format!(
-                            "{} 已绑定到“{}”；“{}”的原绑定已清除。",
-                            key_label(Some(code)),
-                            action.label(),
-                            previous.label()
+                        format_text(
+                            "settings.binding.reassigned",
+                            &[
+                                ("key", key_label(Some(code))),
+                                ("action", action.label().into()),
+                                ("previous", previous.label().into()),
+                            ],
                         )
                     });
                 }
@@ -121,94 +124,284 @@ impl SettingsUi {
         ));
         layer.rect_filled(screen, 0., Color32::from_black_alpha(155));
         egui::Area::new(egui::Id::new("client-options"))
-            .order(egui::Order::Foreground).fixed_pos(origin).show(ctx,|ui| {
-                egui::Frame::new().fill(Color32::from_rgba_unmultiplied(15,12,7,249))
-                    .stroke(Stroke::new(1.0_f32,Color32::from_rgb(123,94,37)))
-                    .corner_radius(10).inner_margin(24).show(ui,|ui| {
-                        ui.set_width(width-48.);
-                        ui.visuals_mut().override_text_color=Some(PAPER);
-                        ui.spacing_mut().item_spacing=Vec2::new(12.,8.);
+            .order(egui::Order::Foreground)
+            .fixed_pos(origin)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 12, 7, 249))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(123, 94, 37)))
+                    .corner_radius(10)
+                    .inner_margin(24)
+                    .show(ui, |ui| {
+                        ui.set_width(width - 48.);
+                        ui.visuals_mut().override_text_color = Some(PAPER);
+                        ui.spacing_mut().item_spacing = Vec2::new(12., 8.);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("选项").size(31.).color(GOLD));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                                if button(ui,"关闭",70.).clicked() {self.pending.close=true;}
-                            });
+                            ui.label(
+                                RichText::new(i18n::text("settings.title"))
+                                    .size(31.)
+                                    .color(GOLD),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if button(ui, i18n::text("settings.close"), 70.).clicked() {
+                                        self.pending.close = true;
+                                    }
+                                },
+                            );
                         });
-                        ui.label(RichText::new("调整你的冒险体验").color(MUTED).size(14.));
+                        ui.label(
+                            RichText::new(i18n::text("settings.intro"))
+                                .color(MUTED)
+                                .size(14.),
+                        );
                         ui.add_space(5.);
                         ui.horizontal_wrapped(|ui| {
-                            for (index,label) in ["控制","按键设置","声音","图像"].into_iter().enumerate() {
-                                let selected=self.tab==index;
-                                if ui.add(egui::Button::new(RichText::new(label).size(18.).color(if selected {GOLD} else {MUTED}))
-                                    .fill(if selected {Color32::from_rgb(59,24,14)} else {Color32::from_rgb(24,19,11)})
-                                    .stroke(Stroke::new(1.0_f32,if selected {GOLD} else {Color32::from_rgb(85,66,30)}))
-                                    .min_size(Vec2::new(116.,38.))).clicked() {
-                                    self.tab=index;self.capture=None;self.message=None;
+                            for (index, label) in [
+                                i18n::text("settings.tab.controls"),
+                                i18n::text("settings.tab.bindings"),
+                                i18n::text("settings.tab.audio"),
+                                i18n::text("settings.tab.video"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let selected = self.tab == index;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label).size(18.).color(if selected {
+                                                GOLD
+                                            } else {
+                                                MUTED
+                                            }),
+                                        )
+                                        .fill(if selected {
+                                            Color32::from_rgb(59, 24, 14)
+                                        } else {
+                                            Color32::from_rgb(24, 19, 11)
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if selected {
+                                                GOLD
+                                            } else {
+                                                Color32::from_rgb(85, 66, 30)
+                                            },
+                                        ))
+                                        .min_size(Vec2::new(116., 38.)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.tab = index;
+                                    self.capture = None;
+                                    self.message = None;
                                 }
                             }
                         });
                         ui.separator();
-                        egui::ScrollArea::vertical().id_salt("client-options-scroll")
+                        egui::ScrollArea::vertical()
+                            .id_salt("client-options-scroll")
                             .auto_shrink([false, false])
-                            .max_height((height-294.).max(100.)).min_scrolled_height((height-294.).max(100.)).show(ui,|ui| {
-                                match self.tab {
-                                    0 => {
-                                        ui.label(RichText::new("镜头").color(GOLD).size(20.));
-                                        row(ui,"鼠标视角灵敏度",|ui| {ui.add(egui::Slider::new(&mut self.draft.camera.mouse_sensitivity,0.2..=3.).fixed_decimals(1).suffix(" ×"));});
-                                        ui.checkbox(&mut self.draft.camera.invert_y,"反转鼠标视角的垂直方向");
-                                        ui.checkbox(&mut self.draft.camera.auto_follow,"移动时自动回正镜头");
-                                        ui.add_space(10.);
-                                        ui.label(RichText::new("左键拖动观察，右键拖动转向，同时按住双键前进。滚轮缩放。")
-                                            .color(MUTED).size(14.));
-                                    }
-                                    1 => {
-                                        ui.label(RichText::new("点击按键后按下新键；已占用的按键会转移到当前操作，原操作变为未绑定。Esc 取消。")
-                                            .color(MUTED).size(14.));
-                                        ui.add_space(6.);
-                                        egui::Grid::new("client-options-bindings").num_columns(2).spacing(Vec2::new(28.,8.)).show(ui,|ui| {
+                            .max_height((height - 294.).max(100.))
+                            .min_scrolled_height((height - 294.).max(100.))
+                            .show(ui, |ui| match self.tab {
+                                0 => {
+                                    row(ui, i18n::text("settings.language"), |ui| {
+                                        egui::ComboBox::from_id_salt("client-options-language")
+                                            .selected_text(self.draft.locale.label())
+                                            .width(155.)
+                                            .show_ui(ui, |ui| {
+                                                for locale in [Locale::ZhCn, Locale::EnUs] {
+                                                    ui.selectable_value(
+                                                        &mut self.draft.locale,
+                                                        locale,
+                                                        locale.label(),
+                                                    );
+                                                }
+                                            });
+                                    });
+                                    ui.label(
+                                        RichText::new(i18n::text("settings.camera"))
+                                            .color(GOLD)
+                                            .size(20.),
+                                    );
+                                    row(ui, i18n::text("settings.sensitivity"), |ui| {
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.draft.camera.mouse_sensitivity,
+                                                0.2..=3.,
+                                            )
+                                            .fixed_decimals(1)
+                                            .suffix(i18n::text("settings.unit.multiplier")),
+                                        );
+                                    });
+                                    ui.checkbox(
+                                        &mut self.draft.camera.invert_y,
+                                        i18n::text("settings.invert_y"),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.draft.camera.auto_follow,
+                                        i18n::text("settings.auto_follow"),
+                                    );
+                                    ui.add_space(10.);
+                                    ui.label(
+                                        RichText::new(i18n::text("settings.camera_hint"))
+                                            .color(MUTED)
+                                            .size(14.),
+                                    );
+                                }
+                                1 => {
+                                    ui.label(
+                                        RichText::new(i18n::text("settings.binding_hint"))
+                                            .color(MUTED)
+                                            .size(14.),
+                                    );
+                                    ui.add_space(6.);
+                                    egui::Grid::new("client-options-bindings")
+                                        .num_columns(2)
+                                        .spacing(Vec2::new(28., 8.))
+                                        .show(ui, |ui| {
                                             for action in Action::ALL {
                                                 ui.label(RichText::new(action.label()).size(17.));
-                                                let label=if self.capture==Some(action) {"请按一个键…".into()} else {key_label(self.draft.bindings.key(action))};
-                                                if button(ui,&label,150.).clicked() { self.capture=Some(action);self.message=None; }
+                                                let label = if self.capture == Some(action) {
+                                                    i18n::text("settings.press_key").into()
+                                                } else {
+                                                    key_label(self.draft.bindings.key(action))
+                                                };
+                                                if button(ui, &label, 150.).clicked() {
+                                                    self.capture = Some(action);
+                                                    self.message = None;
+                                                }
                                                 ui.end_row();
                                             }
                                         });
-                                        ui.add_space(8.);
-                                        ui.label(RichText::new("Esc、回车、R、1 / 2 / 3 保留给菜单和选卡。方向键保留为移动及菜单导航。")
-                                            .color(MUTED).size(13.));
-                                    }
-                                    2 => {
-                                        ui.label(RichText::new("音量").color(GOLD).size(20.));
-                                        volume(ui,"主音量",&mut self.draft.audio.master);
-                                        volume(ui,"音乐",&mut self.draft.audio.music);
-                                        volume(ui,"音效",&mut self.draft.audio.sfx);
-                                        volume(ui,"环境声音",&mut self.draft.audio.ambience);
-                                        volume(ui,"界面声音",&mut self.draft.audio.ui);
-                                    }
-                                    _ => {
-                                        ui.label(RichText::new("显示").color(GOLD).size(20.));
-                                        ui.checkbox(&mut self.draft.video.fullscreen,"无边框全屏");
-                                        ui.checkbox(&mut self.draft.video.vsync,"垂直同步");
-                                        ui.checkbox(&mut self.draft.show_helmet,"显示头盔");
-                                        ui.add_space(8.);
-                                        ui.label(RichText::new("画面效果").color(GOLD).size(20.));
-                                        ui.checkbox(&mut self.draft.video.fxaa,"抗锯齿（FXAA）");
-                                        ui.checkbox(&mut self.draft.video.bloom,"泛光效果");
-                                    }
+                                    ui.add_space(8.);
+                                    ui.label(
+                                        RichText::new(i18n::text("settings.reserved_keys_hint"))
+                                            .color(MUTED)
+                                            .size(13.),
+                                    );
+                                }
+                                2 => {
+                                    ui.label(
+                                        RichText::new(i18n::text("settings.volume"))
+                                            .color(GOLD)
+                                            .size(20.),
+                                    );
+                                    volume(
+                                        ui,
+                                        i18n::text("settings.volume.master"),
+                                        &mut self.draft.audio.master,
+                                    );
+                                    volume(
+                                        ui,
+                                        i18n::text("settings.volume.music"),
+                                        &mut self.draft.audio.music,
+                                    );
+                                    volume(
+                                        ui,
+                                        i18n::text("settings.volume.sfx"),
+                                        &mut self.draft.audio.sfx,
+                                    );
+                                    volume(
+                                        ui,
+                                        i18n::text("settings.volume.ambience"),
+                                        &mut self.draft.audio.ambience,
+                                    );
+                                    volume(
+                                        ui,
+                                        i18n::text("settings.volume.ui"),
+                                        &mut self.draft.audio.ui,
+                                    );
+                                }
+                                _ => {
+                                    ui.label(
+                                        RichText::new(i18n::text("settings.display"))
+                                            .color(GOLD)
+                                            .size(20.),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.draft.video.fullscreen,
+                                        i18n::text("settings.fullscreen"),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.draft.video.vsync,
+                                        i18n::text("settings.vsync"),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.draft.show_helmet,
+                                        i18n::text("settings.show_helmet"),
+                                    );
+                                    ui.add_space(8.);
+                                    ui.label(
+                                        RichText::new(i18n::text("settings.effects"))
+                                            .color(GOLD)
+                                            .size(20.),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.draft.video.fxaa,
+                                        i18n::text("settings.fxaa"),
+                                    );
+                                    ui.checkbox(
+                                        &mut self.draft.video.bloom,
+                                        i18n::text("settings.bloom"),
+                                    );
                                 }
                             });
                         ui.separator();
-                        if let Some(message)=&self.message {ui.label(RichText::new(message).color(if self.message_error {Color32::from_rgb(255,115,84)} else {GOLD}).size(14.));}
-                        else {ui.label(RichText::new(if self.capture.is_some() {"正在等待按键；Esc 取消。"} else {"应用后生效并保存；取消会放弃本次更改。"}).color(MUTED).size(14.));}
+                        if let Some(message) = &self.message {
+                            ui.label(
+                                RichText::new(message)
+                                    .color(if self.message_error {
+                                        Color32::from_rgb(255, 115, 84)
+                                    } else {
+                                        GOLD
+                                    })
+                                    .size(14.),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(if self.capture.is_some() {
+                                    i18n::text("settings.waiting_key")
+                                } else {
+                                    i18n::text("settings.apply_hint")
+                                })
+                                .color(MUTED)
+                                .size(14.),
+                            );
+                        }
                         ui.horizontal(|ui| {
-                            if button(ui,"恢复默认",116.).clicked() {self.draft=ClientSettings::default();self.capture=None;self.message=None;}
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                                if button(ui,"取消",100.).clicked() {self.pending.close=true;}
-                                if ui.add_enabled(self.capture.is_none(),egui::Button::new(RichText::new("应用").color(GOLD).size(18.))
-                                    .fill(Color32::from_rgb(56,17,12)).stroke(Stroke::new(1.0_f32,GOLD)).min_size(Vec2::new(100.,36.))).clicked() {
-                                    self.pending.apply=Some(self.draft.clone());
-                                }
-                            });
+                            if button(ui, i18n::text("settings.defaults"), 116.).clicked() {
+                                self.draft = ClientSettings::default();
+                                self.capture = None;
+                                self.message = None;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if button(ui, i18n::text("settings.cancel"), 100.).clicked() {
+                                        self.pending.close = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            self.capture.is_none(),
+                                            egui::Button::new(
+                                                RichText::new(i18n::text("settings.apply"))
+                                                    .color(GOLD)
+                                                    .size(18.),
+                                            )
+                                            .fill(Color32::from_rgb(56, 17, 12))
+                                            .stroke(Stroke::new(1.0_f32, GOLD))
+                                            .min_size(Vec2::new(100., 36.)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.pending.apply = Some(self.draft.clone());
+                                    }
+                                },
+                            );
                         });
                     });
             });
@@ -239,7 +432,7 @@ fn volume(ui: &mut egui::Ui, label: &str, value: &mut f32) {
             .add(
                 egui::Slider::new(&mut percent, 0.0..=100.)
                     .fixed_decimals(0)
-                    .suffix(" %"),
+                    .suffix(i18n::text("settings.unit.percent")),
             )
             .changed()
         {
@@ -355,5 +548,29 @@ mod tests {
         assert!(ui.message.is_some());
         ui.apply_result(Ok(()));
         assert!(!ui.is_open());
+    }
+    #[test]
+    fn language_draft_does_not_change_the_live_locale_during_layout_or_cancel() {
+        let live_locale = i18n::current_locale();
+        let live = ClientSettings::default();
+        let mut options = SettingsUi::default();
+        options.open(&live);
+        options.draft.locale = match live_locale {
+            Locale::ZhCn => Locale::EnUs,
+            Locale::EnUs => Locale::ZhCn,
+        };
+        let requested = options.draft.locale;
+        options.pending.apply = Some(options.draft.clone());
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |root| {
+                assert_eq!(options.draw(root.ctx()).apply.unwrap().locale, requested);
+            });
+            assert_eq!(i18n::current_locale(), live_locale);
+        }
+        options.dismiss();
+        options.open(&live);
+        assert_eq!(options.draft.locale, live.locale);
+        assert_eq!(i18n::current_locale(), live_locale);
     }
 }

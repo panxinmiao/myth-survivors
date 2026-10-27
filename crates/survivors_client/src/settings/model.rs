@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+use survivors_i18n::{self as i18n, Locale};
 use winit::keyboard::KeyCode;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,21 +39,23 @@ impl Action {
         Self::Talents,
         Self::ResetCamera,
     ];
-    pub const fn label(self) -> &'static str {
-        [
-            "前进",
-            "后退",
-            "向左转",
-            "向右转",
-            "向左平移",
-            "向右平移",
-            "跳跃",
-            "切换走 / 跑",
-            "选择下一个敌人",
-            "角色面板",
-            "天赋面板",
-            "重置镜头",
-        ][self as usize]
+    pub fn label(self) -> &'static str {
+        i18n::text(
+            [
+                "settings.action.move_forward",
+                "settings.action.move_backward",
+                "settings.action.turn_left",
+                "settings.action.turn_right",
+                "settings.action.strafe_left",
+                "settings.action.strafe_right",
+                "settings.action.jump",
+                "settings.action.toggle_walk",
+                "settings.action.next_target",
+                "settings.action.character",
+                "settings.action.talents",
+                "settings.action.reset_camera",
+            ][self as usize],
+        )
     }
     fn id(self) -> &'static str {
         [
@@ -104,15 +107,17 @@ impl Bindings {
     }
     pub fn movement_hint(&self) -> String {
         let label = |action| key_label(self.key(action));
-        format!(
-            "{}/{} 前进后退 · {}/{} 转向 · {}/{} 侧移 · {} 跳跃 · 鼠标自由视角",
-            label(Action::MoveForward),
-            label(Action::MoveBackward),
-            label(Action::TurnLeft),
-            label(Action::TurnRight),
-            label(Action::StrafeLeft),
-            label(Action::StrafeRight),
-            label(Action::Jump)
+        format_text(
+            "settings.movement_hint",
+            &[
+                ("forward", label(Action::MoveForward)),
+                ("backward", label(Action::MoveBackward)),
+                ("turn_left", label(Action::TurnLeft)),
+                ("turn_right", label(Action::TurnRight)),
+                ("strafe_left", label(Action::StrafeLeft)),
+                ("strafe_right", label(Action::StrafeRight)),
+                ("jump", label(Action::Jump)),
+            ],
         )
     }
     /// Arrow movement aliases remain fixed and cannot collide with rebindings.
@@ -130,7 +135,7 @@ impl Bindings {
     /// and fixed arrow aliases remain outside the configurable binding table.
     pub fn rebind(&mut self, action: Action, key: KeyCode) -> Result<Option<Action>, String> {
         if !allowed_keys().contains(&key) {
-            return Err("该按键保留给菜单、选卡或方向键导航，请选择其它按键。".into());
+            return Err(i18n::text("settings.binding.reserved").into());
         }
         let displaced = Action::ALL
             .into_iter()
@@ -229,9 +234,9 @@ fn allowed_keys() -> &'static [KeyCode] {
 }
 pub(super) fn key_label(key: Option<KeyCode>) -> String {
     match key {
-        None => "未绑定".into(),
-        Some(KeyCode::Space) => "空格".into(),
-        Some(KeyCode::NumpadDivide) => "小键盘 /".into(),
+        None => i18n::text("settings.key.unbound").into(),
+        Some(KeyCode::Space) => i18n::text("settings.key.space").into(),
+        Some(KeyCode::NumpadDivide) => i18n::text("settings.key.numpad_divide").into(),
         Some(key) => {
             let s = format!("{key:?}");
             s.strip_prefix("Key")
@@ -301,6 +306,7 @@ impl Default for CameraSettings {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClientSettings {
+    pub locale: Locale,
     pub audio: AudioSettings,
     pub video: VideoSettings,
     pub camera: CameraSettings,
@@ -310,6 +316,7 @@ pub struct ClientSettings {
 impl Default for ClientSettings {
     fn default() -> Self {
         Self {
+            locale: Locale::ZhCn,
             audio: AudioSettings::default(),
             video: VideoSettings::default(),
             camera: CameraSettings::default(),
@@ -328,13 +335,13 @@ impl ClientSettings {
             self.audio.ui,
         ] {
             if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                return Err("音量必须介于 0% 和 100%。".into());
+                return Err(i18n::text("settings.error.volume").into());
             }
         }
         if !self.camera.mouse_sensitivity.is_finite()
             || !(0.2..=3.).contains(&self.camera.mouse_sensitivity)
         {
-            return Err("鼠标灵敏度必须介于 0.2 和 3.0。".into());
+            return Err(i18n::text("settings.error.sensitivity").into());
         }
         for action in Action::ALL {
             let Some(key) = self.bindings.key(action) else {
@@ -345,7 +352,7 @@ impl ClientSettings {
                     .into_iter()
                     .any(|a| a != action && self.bindings.key(a) == Some(key))
             {
-                return Err("按键设置包含保留键或重复绑定。".into());
+                return Err(i18n::text("settings.error.bindings").into());
             }
         }
         Ok(())
@@ -360,7 +367,7 @@ impl ClientSettings {
                 )
             })
             .collect();
-        json!({"format":"myth-survivors-client-settings", "version":1,
+        json!({"format":"myth-survivors-client-settings", "version":1,"locale":self.locale.code(),
             "audio":{"master":self.audio.master,"music":self.audio.music,"sfx":self.audio.sfx,"ambience":self.audio.ambience,"ui":self.audio.ui},
             "video":{"vsync":self.video.vsync,"fullscreen":self.video.fullscreen,"bloom":self.video.bloom,"fxaa":self.video.fxaa},
             "camera":{"mouse_sensitivity":self.camera.mouse_sensitivity,"invert_y":self.camera.invert_y,"auto_follow":self.camera.auto_follow},
@@ -368,20 +375,34 @@ impl ClientSettings {
     }
     fn from_json(v: &Value) -> Result<Self, String> {
         if v["format"] != "myth-survivors-client-settings" || v["version"] != 1 {
-            return Err("设置文件格式或版本不受支持；原文件已保留。".into());
+            return Err(i18n::text("settings.error.format").into());
         }
         let f = |group: &str, field: &str| {
-            v[group][field]
-                .as_f64()
-                .map(|x| x as f32)
-                .ok_or_else(|| format!("设置缺少有效字段 {group}.{field}"))
+            v[group][field].as_f64().map(|x| x as f32).ok_or_else(|| {
+                format_text(
+                    "settings.error.field",
+                    &[("group", group.into()), ("field", field.into())],
+                )
+            })
         };
         let b = |group: &str, field: &str| {
-            v[group][field]
-                .as_bool()
-                .ok_or_else(|| format!("设置缺少有效字段 {group}.{field}"))
+            v[group][field].as_bool().ok_or_else(|| {
+                format_text(
+                    "settings.error.field",
+                    &[("group", group.into()), ("field", field.into())],
+                )
+            })
         };
         let mut result = Self {
+            // Version 1 predates this optional field. Reading an old file never
+            // rewrites it; malformed or unsupported language values still fail.
+            locale: match v.get("locale") {
+                None => Locale::ZhCn,
+                Some(Value::String(code)) => code
+                    .parse()
+                    .map_err(|_| i18n::text("settings.error.locale").to_owned())?,
+                Some(_) => return Err(i18n::text("settings.error.locale").to_owned()),
+            },
             audio: AudioSettings {
                 master: f("audio", "master")?,
                 music: f("audio", "music")?,
@@ -404,7 +425,7 @@ impl ClientSettings {
             show_helmet: match v.get("show_helmet") {
                 None => true,
                 Some(Value::Bool(value)) => *value,
-                Some(_) => return Err("设置中的显示头盔字段无效。".into()),
+                Some(_) => return Err(i18n::text("settings.error.show_helmet").into()),
             },
         };
         for action in Action::ALL {
@@ -412,16 +433,27 @@ impl ClientSettings {
             // here, as doing so would silently repair duplicate/corrupt files.
             result.bindings.keys[action as usize] = match v["bindings"].get(action.id()) {
                 Some(Value::Null) => None,
-                Some(Value::String(key)) => Some(
-                    parse_key(key)
-                        .ok_or_else(|| format!("设置中的 {} 按键无效。", action.label()))?,
-                ),
-                _ => return Err(format!("设置缺少有效的 {} 按键字段。", action.label())),
+                Some(Value::String(key)) => Some(parse_key(key).ok_or_else(|| {
+                    format_text(
+                        "settings.error.invalid_binding",
+                        &[("action", action.label().into())],
+                    )
+                })?),
+                _ => {
+                    return Err(format_text(
+                        "settings.error.missing_binding",
+                        &[("action", action.label().into())],
+                    ))
+                }
             };
         }
         result.validate()?;
         Ok(result)
     }
+}
+
+pub(super) fn format_text(key: &str, values: &[(&str, String)]) -> String {
+    i18n::format(key, values).unwrap_or_else(|_| i18n::text("settings.text_unavailable").to_owned())
 }
 
 pub struct SettingsStore {
@@ -458,15 +490,17 @@ fn read(path: &Path) -> Result<Option<ClientSettings>, String> {
     match fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
-        Ok(meta) if meta.len() > 65536 => return Err("设置文件过大；原文件已保留。".into()),
+        Ok(meta) if meta.len() > 65536 => return Err(i18n::text("settings.error.too_large").into()),
         _ => {}
     }
     let value = serde_json::from_slice::<Value>(&fs::read(path).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("无法读取设置，原文件已保留：{e}"))?;
+        .map_err(|e| format_text("settings.error.read", &[("error", e.to_string())]))?;
     ClientSettings::from_json(&value).map(Some)
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().ok_or_else(|| "无效设置目录".to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| i18n::text("settings.error.directory").to_string())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let tmp = parent.join(format!(
         ".settings-{}-{}.tmp",
@@ -483,7 +517,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result.map_err(|e| format!("无法保存设置：{e}"))
+    result.map_err(|e| format_text("settings.error.save", &[("error", e.to_string())]))
 }
 
 #[cfg(test)]
@@ -584,6 +618,29 @@ mod tests {
         assert!(ClientSettings::from_json(&legacy).is_err());
     }
     #[test]
+    fn language_is_optional_for_legacy_files_and_strict_when_present() {
+        let mut legacy = ClientSettings::default().to_json();
+        legacy.as_object_mut().unwrap().remove("locale");
+        assert_eq!(
+            ClientSettings::from_json(&legacy).unwrap().locale,
+            Locale::ZhCn
+        );
+
+        legacy["locale"] = json!("en-US");
+        let english = ClientSettings::from_json(&legacy).unwrap();
+        assert_eq!(english.locale, Locale::EnUs);
+        assert_eq!(english.to_json()["locale"], json!("en-US"));
+        assert_eq!(
+            ClientSettings::from_json(&english.to_json()).unwrap(),
+            english
+        );
+
+        for invalid in [json!("unknown-locale"), json!(false), Value::Null] {
+            legacy["locale"] = invalid;
+            assert!(ClientSettings::from_json(&legacy).is_err());
+        }
+    }
+    #[test]
     fn saves_are_isolated_backed_up_and_refuse_future_or_corrupt_files() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../artifacts/settings-tests")
@@ -615,10 +672,13 @@ mod tests {
             fs::read(dir.join("equipment-v1.json")).unwrap(),
             b"preserve equipment"
         );
+        let mut unsupported_language = first.to_json();
+        unsupported_language["locale"] = json!("unknown-locale");
         for bytes in [
             b"{broken".to_vec(),
             serde_json::to_vec(&json!({"format":"myth-survivors-client-settings","version":99}))
                 .unwrap(),
+            serde_json::to_vec(&unsupported_language).unwrap(),
         ] {
             fs::write(&store.path, &bytes).unwrap();
             assert!(store.load().is_err());

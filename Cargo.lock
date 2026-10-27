@@ -3484,6 +3484,7 @@ dependencies = [
  "pollster",
  "serde_json",
  "survivors_core",
+ "survivors_i18n",
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
@@ -3492,6 +3493,13 @@ dependencies = [
 [[package]]
 name = "survivors_core"
 version = "0.1.0"
+
+[[package]]
+name = "survivors_i18n"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "symphonia"

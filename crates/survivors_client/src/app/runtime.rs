@@ -1,0 +1,1021 @@
+use super::*;
+
+// Keep the content-rich client on the heap across the platform event loop and
+// handler initialization; Windows' main thread has only a 1 MiB default stack.
+impl AppHandler for Box<Game> {
+    fn init(engine: &mut Engine, window: &dyn Window) -> Self {
+        native(window).set_min_inner_size(Some(winit::dpi::LogicalSize::new(960.0, 640.0)));
+        let options = OPTIONS.get().expect("startup options").clone();
+        if options.input_lab {
+            println!("input_lab=true: native OS-input fixture; no spawns, no combat acceptance");
+        }
+        let mut simulation = simulation(&options);
+        let mut profile_store =
+            if options.smoke.is_none() && !options.input_lab && !options.fall_lab {
+                Some(
+                    options
+                        .profile_directory
+                        .as_ref()
+                        .map_or_else(equipment_profile::ProfileStore::project_default, |path| {
+                            equipment_profile::ProfileStore::in_directory(path)
+                        }),
+                )
+            } else {
+                None
+            };
+        let mut profile_warning = None;
+        let mut discovered_jewelry = Vec::new();
+        let mut class_progress = survivors_core::ClassProgress::new(options.selection.class_id);
+        let mut saved_appearance = equipment_profile::AppearanceProfile::default();
+        if let Some(store) = &profile_store {
+            match store.load_for_class(options.selection.class_id) {
+                Ok(loaded) => {
+                    class_progress = survivors_core::ClassProgress::from_snapshot(loaded.progress)
+                        .expect("validated progress");
+                    println!(
+                        "profile_identity={}",
+                        serde_json::json!({"class":loaded.class_id.raw(),"legacy_migration_pending":loaded.migrated_from_legacy})
+                    );
+                    discovered_jewelry = loaded.discovered_jewelry;
+                    saved_appearance = loaded.appearance;
+                    simulation
+                        .restore_gear(loaded.profile)
+                        .expect("validated equipment profile");
+                    simulation
+                        .restore_talents(loaded.talents)
+                        .expect("validated talent profile");
+                    println!("equipment_profile_loaded={}", store.path().display());
+                    if loaded.recovered_from_backup {
+                        profile_warning = Some(text("client.profile.backup").into());
+                        profile_store = None;
+                    }
+                }
+                Err(error) => {
+                    profile_warning = Some(message(
+                        "client.profile.read",
+                        &[("error", error.to_string())],
+                    ));
+                    profile_store = None;
+                }
+            }
+        }
+        let saved_progress = class_progress.snapshot();
+        let saved_gear = simulation.snapshot().gear;
+        let saved_talents = simulation.snapshot().talents.profile;
+        let snapshot = simulation.snapshot();
+        let mut world =
+            SceneView::new(engine, &snapshot, &options).expect("Creating asset-backed scene");
+        let (width, height) = engine.size();
+        world.resize(engine, width as f32 / height.max(1) as f32);
+        let gpu = engine.renderer.wgpu_ctx().expect("Myth GPU");
+        let mut ui = UiPass::new(&gpu.device, gpu.surface_view_format, native(window));
+        resize_ui(&mut ui, engine, window);
+        ui::configure(ui.context());
+        let mut survivors_ui = survivors_ui::SurvivorsUi::new(ui.context(), &options.data)
+            .expect("survivors UI assets");
+        let mut benilla = benilla_view::BenillaView::new(
+            &options.data,
+            options.package.as_ref().unwrap(),
+            engine.size(),
+        )
+        .expect("Loading pinned benilla UI and effects");
+        benilla
+            .combat_text
+            .install_font(ui.context(), &options.data)
+            .expect("original damage font");
+        let target_portrait =
+            unit_portrait::UnitPortrait::new(engine, options.package.as_ref().unwrap())
+                .expect("target portrait");
+        benilla
+            .ui
+            .set_target_portrait(target_portrait.texture_view());
+        let mut player_portrait =
+            unit_portrait::UnitPortrait::new(engine, options.package.as_ref().unwrap())
+                .expect("source player portrait");
+        player_portrait.request(Some("mage".into()));
+        benilla
+            .ui
+            .set_player_portrait(player_portrait.texture_view());
+        let player_portrait_id = ui.register_native_texture(
+            &gpu.device,
+            &player_portrait.texture_view(),
+            wgpu::FilterMode::Linear,
+        );
+        survivors_ui.set_portrait(player_portrait_id);
+        println!("benilla_boot={}", benilla.stats());
+        let character_preview =
+            character_preview::CharacterPreview::new(engine, options.package.as_ref().unwrap())
+                .expect("live character preview");
+        benilla
+            .ui
+            .set_character_preview(character_preview.texture_view());
+        let preview_id = ui.register_native_texture(
+            &gpu.device,
+            &character_preview.texture_view(),
+            wgpu::FilterMode::Linear,
+        );
+        survivors_ui.set_preview(preview_id);
+        survivors_ui.set_class_progress(class_progress.snapshot());
+        survivors_ui.set_discoveries(&discovered_jewelry);
+        let appearance = appearance_runtime::AppearanceRuntime::new(Arc::clone(
+            &options.package.as_ref().unwrap().source,
+        ));
+        if let Some(directory) = &options.smoke {
+            std::fs::create_dir_all(directory).expect("smoke directory");
+        }
+        let mut audio = match wow_audio::WowAudio::new_with_source(
+            Arc::clone(&options.package.as_ref().unwrap().source),
+            &options.package.as_ref().unwrap().manifest,
+            options.audio_enabled,
+        ) {
+            Ok(audio) => {
+                println!("audio_boot={}", audio.evidence());
+                Some(audio)
+            }
+            Err(error) => {
+                eprintln!("Audio unavailable; continuing without sound: {error:#}");
+                None
+            }
+        };
+        let directory = options.settings_directory();
+        if let Err(error) = survivors_ui.configure_hud_profile(&directory) {
+            profile_warning.get_or_insert(error);
+        }
+        let mut settings_store = Some(settings::SettingsStore::new(&directory));
+        let mut client_settings = match settings_store.as_ref().unwrap().load() {
+            Ok(settings) => settings,
+            Err(error) => {
+                profile_warning = Some(message(
+                    "client.settings.read",
+                    &[("error", error.to_string())],
+                ));
+                settings_store = None;
+                settings::ClientSettings::default()
+            }
+        };
+        client_settings.locale =
+            settings_runtime::resolve_locale(options.locale, client_settings.locale);
+        survivors_i18n::set_locale(client_settings.locale);
+        settings_runtime::apply_video(engine, window, &client_settings.video);
+        survivors_ui.set_control_hint(client_settings.bindings.movement_hint());
+        if let Some(audio) = &mut audio {
+            audio.apply_settings(&client_settings.audio);
+        }
+        let wow_cursor = wow_cursor::WowCursor::new(ui.context(), &options.data, window);
+        let loading_ui = map_loading::LoadingUi::new(ui.context(), &options.data);
+        println!(
+            "menu_initialized_ms={}",
+            OPTIONS.get().unwrap().launch_elapsed_ms()
+        );
+        Box::new(Game {
+            simulation,
+            profile_store,
+            saved_gear,
+            saved_talents,
+            progress: class_progress,
+            saved_progress,
+            saved_appearance,
+            saved_discoveries: discovered_jewelry.clone(),
+            discovered_jewelry,
+            profile_warning,
+            world,
+            ui,
+            survivors_ui,
+            benilla,
+            audio,
+            wow_cursor,
+            client_settings,
+            settings_ui: settings::SettingsUi::default(),
+            settings_store,
+            character_preview,
+            target_portrait,
+            player_portrait,
+            appearance,
+            camera_controls: camera_controls::CameraControls::default(),
+            pointer_routing: pointer_routing::PointerRouting::default(),
+            locomotion_controls: locomotion_controls::LocomotionControls::default(),
+            options,
+            phase: Phase::Menu,
+            phase_age: 0.0,
+            started: Instant::now(),
+            exit: false,
+            capture_errors: 0,
+            captured: BTreeSet::new(),
+            pending: None,
+            last_log_second: u32::MAX,
+            motion_trace: motion_verify::MotionTrace::default(),
+            smoke_accumulator: 0.,
+            encounter_trace: Vec::new(),
+            map_loading: Default::default(),
+            loading_ui,
+            map_ready_frames: 0,
+            world_appearance: None,
+            first_frame_logged: false,
+            menu_drawn: false,
+            menu_frame_logged: false,
+            map_fallback: None,
+        })
+    }
+
+    fn on_event(&mut self, engine: &mut Engine, window: &dyn Window, event: &dyn Any) -> bool {
+        let Some(event) = event.downcast_ref::<winit::event::WindowEvent>() else {
+            return false;
+        };
+        self.wow_cursor.event(window, event);
+        self.pointer_routing
+            .observe_position(event, window.scale_factor());
+        if self.map_loading.active {
+            self.ui.handle_input(native(window), event);
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            if matches!(
+                event,
+                winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                resize_ui(&mut self.ui, engine, window);
+                let (w, h) = engine.size();
+                self.world.resize(engine, w as f32 / h.max(1) as f32);
+            }
+            return !matches!(event, winit::event::WindowEvent::CloseRequested);
+        }
+        if self.settings_ui.is_open() {
+            if self.pointer_routing.cancel() {
+                self.benilla.ui.on_event(
+                    &winit::event::WindowEvent::Focused(false),
+                    window.scale_factor() as f64,
+                );
+            }
+            let capturing = self.settings_ui.is_capturing();
+            if !(capturing && matches!(event, winit::event::WindowEvent::KeyboardInput { .. })) {
+                self.ui.handle_input(native(window), event);
+            }
+            self.settings_ui.event(event);
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            if matches!(
+                event,
+                winit::event::WindowEvent::Resized(_)
+                    | winit::event::WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                resize_ui(&mut self.ui, engine, window);
+                let (w, h) = engine.size();
+                self.world.resize(engine, w as f32 / h.max(1) as f32);
+            }
+            return !matches!(event, winit::event::WindowEvent::CloseRequested);
+        }
+        // egui-winit consumes Tab for focus navigation. Gameplay bindings,
+        // including a remapped Tab, win when no widget already owns keyboard focus.
+        let gameplay_key = matches!(event,
+            winit::event::WindowEvent::KeyboardInput { event, .. }
+            if matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(code) if self.client_settings.bindings.action(code).is_some())
+                && self.simulation.snapshot().phase == Phase::Playing
+                && !self.ui.context().egui_wants_keyboard_input());
+        let camera_enabled = matches!(
+            self.simulation.snapshot().phase,
+            Phase::Menu | Phase::Playing
+        );
+        // The first press owns the whole gesture. A draggable egui HUD can
+        // overlap FrameXML, and moving out of its rectangle must not hand the
+        // release to a stock button or turn it into a world/camera gesture.
+        let route = self.pointer_routing.route(
+            event,
+            window.scale_factor(),
+            &self.benilla.ui.pointer_regions(),
+            camera_enabled,
+            self.simulation.snapshot().phase == Phase::Playing,
+        );
+        if route.clear_stock {
+            self.benilla.ui.on_event(
+                &winit::event::WindowEvent::Focused(false),
+                window.scale_factor() as f64,
+            );
+        }
+        let consumed = !gameplay_key && route.egui && self.ui.handle_input(native(window), event);
+        if route.stock {
+            if let Some(motion) = self
+                .pointer_routing
+                .stock_pointer_event(event, window.scale_factor())
+            {
+                self.benilla
+                    .ui
+                    .on_event(&motion, window.scale_factor() as f64);
+            }
+        }
+        let stock_consumed = route.stock
+            && self
+                .benilla
+                .ui
+                .on_event(event, window.scale_factor() as f64);
+        let camera_consumed = (route.camera || !camera_enabled)
+            && self
+                .camera_controls
+                .event(event, camera_enabled, window.scale_factor() as f64);
+        if let Some(point) = self.camera_controls.take_click() {
+            if self.simulation.snapshot().phase == Phase::Playing && !stock_consumed && !consumed {
+                let scale = window.scale_factor();
+                let target = self.world.pick_enemy(
+                    engine,
+                    [point.x * scale, point.y * scale],
+                    engine.size(),
+                );
+                self.benilla.ui.select_target(target);
+                println!("selected_target={target:?}");
+            }
+        }
+        match event {
+            winit::event::WindowEvent::Resized(_)
+            | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                resize_ui(&mut self.ui, engine, window);
+                let (width, height) = engine.size();
+                self.world
+                    .resize(engine, width as f32 / height.max(1) as f32);
+            }
+            winit::event::WindowEvent::Focused(false) if self.options.smoke.is_none() => {
+                if self.simulation.snapshot().phase == Phase::Playing {
+                    self.submit(Command::TogglePause);
+                }
+                self.submit(Command::Move(RuleVec2::ZERO));
+                self.camera_controls.cancel();
+                self.locomotion_controls.cancel();
+            }
+            // Egui sees every key, while Myth receives held movement and invalidates it on focus loss.
+            winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                let s = self.simulation.snapshot();
+                self.locomotion_controls.sync_run(s.run_id);
+                if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
+                    let action = self.client_settings.bindings.action(code);
+                    if action == Some(settings::Action::NextTarget)
+                        && event.state == winit::event::ElementState::Pressed
+                        && !event.repeat
+                        && s.phase == Phase::Playing
+                        && !consumed
+                        && !stock_consumed
+                        && !self.ui.context().egui_wants_keyboard_input()
+                    {
+                        let mut enemies =
+                            s.enemies.iter().filter(|e| e.hp > 0.).collect::<Vec<_>>();
+                        enemies.sort_by(|a, b| {
+                            (a.position - s.hero.position)
+                                .length_squared()
+                                .total_cmp(&(b.position - s.hero.position).length_squared())
+                        });
+                        let current = self.benilla.ui.selected_target();
+                        let next = enemies
+                            .iter()
+                            .position(|e| Some(e.id) == current)
+                            .map_or(0, |i| i + 1);
+                        let selected = if enemies.is_empty() {
+                            None
+                        } else {
+                            Some(enemies[next % enemies.len()].id)
+                        };
+                        self.benilla.ui.select_target(selected);
+                        println!("selected_target={selected:?}");
+                        return true;
+                    }
+                    if self.locomotion_controls.key_bound(
+                        code,
+                        event.state,
+                        event.repeat,
+                        s.phase == Phase::Playing && !consumed && !stock_consumed,
+                        &self.client_settings.bindings,
+                    ) {
+                        // The encounter gate consumes a valid movement press edge.
+                        // A press and release may both precede the next rendered
+                        // frame; sampling only held keys would lose that intent.
+                        if s.phase == Phase::Playing
+                            && s.waiting_for_movement
+                            && event.state == winit::event::ElementState::Pressed
+                            && !event.repeat
+                            && !consumed
+                            && !stock_consumed
+                        {
+                            let input = self.locomotion_controls.movement(
+                                self.camera_controls.mouse_look(),
+                                self.camera_controls.dual_button_forward(),
+                                self.world.camera_facing_yaw(),
+                            );
+                            if input.forward != 0. || input.strafe != 0. {
+                                self.submit(Command::Locomotion(input));
+                            }
+                        }
+                        return true;
+                    }
+                    if event.state == winit::event::ElementState::Pressed
+                        && !event.repeat
+                        && !consumed
+                        && !stock_consumed
+                    {
+                        match action {
+                            Some(settings::Action::Character) if s.phase == Phase::Playing => {
+                                self.benilla.ui.toggle_character()
+                            }
+                            Some(settings::Action::Character) if s.phase == Phase::Menu => {
+                                self.survivors_ui.open_armory(0)
+                            }
+                            Some(settings::Action::Talents) if s.phase == Phase::Playing => {
+                                self.submit(Command::TogglePause);
+                                self.survivors_ui.open_run_talents();
+                            }
+                            Some(settings::Action::Talents) if s.phase == Phase::Menu => {
+                                self.survivors_ui.open_armory(4)
+                            }
+                            Some(settings::Action::ResetCamera) if camera_enabled => {
+                                self.camera_controls.reset()
+                            }
+                            _ => return false,
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+            _ => {}
+        }
+        consumed || stock_consumed || camera_consumed || route.ui_owned
+    }
+
+    fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        self.sync_appearance(engine);
+        self.finish_capture(engine);
+        if self.update_map_loading(engine, window, frame.dt) {
+            return;
+        }
+        if let Some(error) = self.world.error(engine) {
+            eprintln!("WoW asset loading failed: {error}");
+            SMOKE_STATUS.store(2, Ordering::Relaxed);
+            self.exit = true;
+            return;
+        }
+        if !self.world.ready(engine) {
+            let snapshot = self.simulation.snapshot();
+            self.world.sync(engine, &snapshot, &[], 0.0);
+            let input = self.ui.begin_frame(native(window));
+            let (_, output) = input.run(|root| {
+                root.centered_and_justified(|ui| {
+                    ui.heading(text("client.ui.preparing"));
+                });
+            });
+            self.ui.end_frame(native(window), output);
+            if self.started.elapsed().as_secs_f32() > 90.0 {
+                eprintln!("Asset loading timed out");
+                SMOKE_STATUS.store(2, Ordering::Relaxed);
+                self.exit = true;
+            }
+            return;
+        }
+        if self.benilla.ui.take_panel_request().as_deref() == Some("talents") {
+            if self.simulation.snapshot().phase == Phase::Playing {
+                self.submit(Command::TogglePause);
+                self.survivors_ui.open_run_talents();
+            } else if self.simulation.snapshot().phase == Phase::Menu {
+                self.survivors_ui.open_armory(4);
+            }
+        }
+        let before = self.simulation.snapshot();
+        self.locomotion_controls.sync_run(before.run_id);
+        if before.phase != Phase::Playing {
+            self.locomotion_controls.cancel();
+        }
+        if before.phase != self.phase {
+            self.phase = before.phase;
+            self.phase_age = 0.0;
+        }
+        self.phase_age += frame.dt;
+        let camera_action = if matches!(before.phase, Phase::Menu | Phase::Playing)
+            && !self.settings_ui.is_open()
+        {
+            let action = settings_runtime::camera_input(
+                self.camera_controls.take(),
+                &self.client_settings.camera,
+            );
+            self.world.camera_input(action);
+            (action != camera::CameraInput::default()).then_some(action)
+        } else {
+            self.camera_controls.cancel();
+            None
+        };
+        let smoke = self.options.smoke.is_some();
+        let mut locomotion_input_changed = false;
+        if smoke {
+            let label = match before.phase {
+                Phase::Menu => "menu",
+                Phase::LevelUp => "upgrade",
+                Phase::Won => "victory",
+                Phase::Lost => "defeat",
+                _ => "",
+            };
+            if self.phase_age > 0.16 && !label.is_empty() {
+                self.capture_scene(engine, label);
+            }
+            if before.phase == Phase::Playing && before.elapsed > 15.0 {
+                self.capture_scene(engine, "combat");
+            }
+            if before.enemies.iter().any(|enemy| enemy.boss) {
+                self.capture_scene(engine, "boss");
+                for boss in &before.bosses {
+                    if boss.spawned && !boss.defeated {
+                        self.capture_scene(engine, &format!("boss-{}", boss.id.key()));
+                    }
+                }
+            }
+            match before.phase {
+                Phase::Menu if self.phase_age > 1.0 => verify::autopilot(&mut self.simulation),
+                Phase::Playing => verify::autopilot(&mut self.simulation),
+                Phase::LevelUp | Phase::EquipmentChoice if self.phase_age > 0.35 => {
+                    verify::autopilot(&mut self.simulation)
+                }
+                Phase::Won | Phase::Lost if self.phase_age > 0.8 && self.pending.is_none() => {
+                    self.finish_smoke(before.phase == Phase::Won)
+                }
+                _ => {}
+            }
+            if (before.elapsed >= 1800.
+                || self.started.elapsed().as_secs_f32()
+                    > (before.victory_seconds + 900.) / self.options.smoke_speed + 240.)
+                && !self.exit
+            {
+                self.finish_smoke(false);
+            }
+        } else if before.phase == Phase::Playing {
+            let input = self.locomotion_controls.movement(
+                self.camera_controls.mouse_look(),
+                self.camera_controls.dual_button_forward(),
+                self.world.camera_facing_yaw(),
+            );
+            self.submit(Command::Locomotion(input));
+            if self.locomotion_controls.take_jump() && !before.hero.jump.airborne {
+                self.submit(Command::Jump);
+            }
+            let old = before.hero.locomotion;
+            if (
+                input.forward,
+                input.strafe,
+                input.turn,
+                input.walking,
+                input.facing.is_some(),
+            ) != (
+                old.forward,
+                old.strafe,
+                old.turn,
+                old.walking,
+                old.turning && old.turn == 0.,
+            ) {
+                locomotion_input_changed = true;
+                println!("locomotion_input={}", locomotion_verify::input_json(input));
+            }
+        }
+        if smoke && self.simulation.snapshot().phase == Phase::Playing {
+            // Accelerated validation still submits ordinary input before every
+            // fixed step; no encounter timestamps or damage are skipped/patched.
+            self.smoke_accumulator += (frame.dt * self.options.smoke_speed).min(0.25);
+            while self.smoke_accumulator >= survivors_core::FIXED_DT {
+                locomotion_verify::autopilot(&mut self.simulation);
+                self.simulation.step(survivors_core::FIXED_DT);
+                self.smoke_accumulator -= survivors_core::FIXED_DT;
+                if self.simulation.snapshot().phase != Phase::Playing {
+                    self.smoke_accumulator = 0.;
+                    break;
+                }
+            }
+        } else {
+            self.smoke_accumulator = 0.;
+            self.simulation.step(frame.dt);
+        }
+        let snapshot = self.simulation.snapshot();
+        let events = self.simulation.drain_events();
+        for event in &events {
+            match event {
+                survivors_core::Event::BossSpawned { boss_id, .. } => {
+                    self.encounter_trace.push(serde_json::json!({"event":"spawn","id":boss_id.original_id(),"name":boss_id.name(),"observed_seconds":snapshot.elapsed}));
+                }
+                survivors_core::Event::EnemyDied {
+                    boss_id: Some(boss),
+                    ..
+                } => {
+                    self.encounter_trace.push(serde_json::json!({"event":"defeated","id":boss.original_id(),"name":boss.name(),"observed_seconds":snapshot.elapsed}));
+                }
+                _ => {}
+            }
+        }
+        let presentation_dt = if smoke {
+            (snapshot.elapsed - before.elapsed).max(0.)
+        } else {
+            frame.dt
+        };
+        self.survivors_ui
+            .observe_events(&snapshot, &events, presentation_dt);
+        if before.phase == Phase::Playing
+            && snapshot.run_id == before.run_id
+            && !self.camera_controls.dragging()
+            && snapshot.hero.locomotion.turn != 0.
+        {
+            let delta = locomotion_verify::wrap(
+                snapshot.hero.locomotion.facing - before.hero.locomotion.facing,
+            );
+            self.world.turn_camera(delta);
+        }
+        self.motion_trace.record(&snapshot, &events);
+        self.world.camera_follow(camera::CameraFollowInput {
+            facing: snapshot.hero.locomotion.facing,
+            command: self.locomotion_controls.camera_command()
+                | self.camera_controls.follow_command(),
+            look_held: self.camera_controls.dragging(),
+            enabled: snapshot.phase == Phase::Playing && self.client_settings.camera.auto_follow,
+        });
+        self.world.sync(engine, &snapshot, &events, presentation_dt);
+        if let Some(audio) = &mut self.audio {
+            let (eye, target, _) = self.world.view_frame(engine);
+            let orientation = Quat::from_mat4(&Mat4::look_at_rh(eye, target, Vec3::Y).inverse());
+            // Hero-centered listener, oriented with the freely orbiting camera.
+            audio.sync(
+                &snapshot,
+                &events,
+                presentation_dt,
+                [
+                    snapshot.hero.position.x,
+                    snapshot.hero.ground_y + 1.6,
+                    snapshot.hero.position.z,
+                ],
+                orientation.to_array(),
+            );
+        }
+        if locomotion_input_changed {
+            println!(
+                "locomotion_state={}",
+                serde_json::json!({
+                "time":snapshot.elapsed,"position":[snapshot.hero.position.x,snapshot.hero.position.z],
+                "rules":locomotion_verify::snapshot(&snapshot),"camera":self.world.stats()["camera"]})
+            );
+        }
+        self.benilla
+            .queue(&snapshot, &events, presentation_dt, engine.size());
+        // Drain even if audio initialization failed: FrameXML queues belong to
+        // this frame and must never accumulate or replay after a later action.
+        let sounds = self.benilla.ui.take_sounds();
+        let music = self.benilla.ui.take_music();
+        if let Some(audio) = &mut self.audio {
+            audio.ui_requests(sounds);
+            audio.music_requests(music);
+        }
+        if let Some(action) = camera_action {
+            println!(
+                "camera_input={} camera={} phase={:?} hero=({:.3},{:.3})",
+                serde_json::json!({"drag_pixels":action.drag_pixels,"zoom_steps":action.zoom_steps,"reset":action.reset}),
+                self.world.stats()["camera"],
+                snapshot.phase,
+                snapshot.hero.position.x,
+                snapshot.hero.position.z
+            );
+        }
+        self.survivors_ui
+            .set_character_rect(self.benilla.ui.character_rect().map(|r| {
+                myth::egui::egui::Rect::from_min_max(
+                    r.min / window.scale_factor(),
+                    r.max / window.scale_factor(),
+                )
+            }));
+        let input = self.ui.begin_frame(native(window));
+        let ((mut intent, settings_intent), output) =
+            input.run(|root| {
+                self.benilla
+                    .draw_combat_text(root.ctx(), engine, &self.world);
+                let (mut intent, settings_intent) = if self.settings_ui.is_open() {
+                    (
+                        ui::Intent {
+                            pointer_regions: vec![root.ctx().content_rect()],
+                            ..Default::default()
+                        },
+                        self.settings_ui.draw(root.ctx()),
+                    )
+                } else {
+                    (
+                        self.survivors_ui.draw(root, &snapshot),
+                        settings::SettingsIntent::default(),
+                    )
+                };
+                if let Some(error) = self
+                    .appearance
+                    .error()
+                    .or(self.world.mage_appearance_error())
+                {
+                    if let Some(response) = myth::egui::egui::Window::new(text(
+                        "client.ui.appearance_warning",
+                    ))
+                    .show(root.ctx(), |ui| {
+                        ui.label(error);
+                    }) {
+                        intent.pointer_regions.push(response.response.rect);
+                    }
+                }
+                if let Some(warning) = &self.profile_warning {
+                    if let Some(window) = myth::egui::egui::Window::new(text(
+                        "client.ui.profile_warning",
+                    ))
+                    .show(root.ctx(), |ui| {
+                        ui.label(warning);
+                    }) {
+                        intent.pointer_regions.push(window.response.rect);
+                    }
+                }
+                let scale = window.scale_factor().max(0.01);
+                let mut regions = intent.pointer_regions.clone();
+                if self.pointer_routing.ui_captured() {
+                    regions.push(root.ctx().content_rect());
+                }
+                regions.extend(
+                    self.benilla.ui.pointer_regions().into_iter().map(|r| {
+                        myth::egui::egui::Rect::from_min_max(r.min / scale, r.max / scale)
+                    }),
+                );
+                self.wow_cursor.draw(
+                    root.ctx(),
+                    &snapshot,
+                    &self.world,
+                    engine,
+                    &regions,
+                    self.camera_controls.dragging(),
+                );
+                (intent, settings_intent)
+            });
+        self.ui.end_frame(native(window), output);
+        self.menu_drawn = snapshot.phase == Phase::Menu;
+        self.wow_cursor.finish_frame(window);
+        self.world.update_interaction_feedback(
+            engine,
+            &snapshot,
+            self.wow_cursor.hovered(),
+            self.benilla.ui.selected_target(),
+        );
+        if let Err(error) = self.survivors_ui.persist_hud_layout() {
+            self.profile_warning.get_or_insert(error);
+        }
+        intent.resolve_modal_priority();
+        if let Some(settings) = settings_intent.apply {
+            let result = self
+                .settings_store
+                .as_ref()
+                .ok_or_else(|| text("client.settings.preserve").to_string())
+                .and_then(|store| store.save(&settings));
+            if result.is_ok() {
+                survivors_i18n::set_locale(settings.locale);
+                native(window).set_title(self.options.window_title());
+                settings_runtime::apply_video(engine, window, &settings.video);
+                if let Some(audio) = &mut self.audio {
+                    audio.apply_settings(&settings.audio);
+                }
+                self.locomotion_controls.cancel();
+                self.camera_controls.cancel();
+                self.client_settings = settings;
+                self.survivors_ui
+                    .set_control_hint(self.client_settings.bindings.movement_hint());
+                println!("client_settings_applied={:?}", self.client_settings);
+            }
+            self.settings_ui.apply_result(result);
+        } else if settings_intent.close {
+            self.settings_ui.dismiss();
+            println!("client_settings_cancelled=true");
+        }
+        if let Some(tab) = intent.open_armory {
+            self.survivors_ui.open_armory(tab);
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+        }
+        if intent.open_settings {
+            if self.simulation.snapshot().phase == Phase::Playing {
+                self.submit(Command::TogglePause);
+            }
+            self.settings_ui.open(&self.client_settings);
+            self.camera_controls.cancel();
+            self.locomotion_controls.cancel();
+            println!("client_settings_opened=true");
+        }
+        self.pointer_routing
+            .set_egui_regions(intent.pointer_regions.clone());
+        let mut regions = intent.pointer_regions;
+        {
+            let benilla = &self.benilla;
+            let scale = window.scale_factor().max(0.01);
+            regions.extend(
+                benilla
+                    .ui
+                    .pointer_regions()
+                    .into_iter()
+                    .map(|r| myth::egui::egui::Rect::from_min_max(r.min / scale, r.max / scale)),
+            );
+        }
+        self.camera_controls.set_regions(regions);
+        if let Some(command) = intent.choice_acknowledgement {
+            let current = self.simulation.snapshot();
+            let stamp = match command {
+                Command::ChooseUpgrade {
+                    index,
+                    offer_revision,
+                } => current
+                    .offer
+                    .as_ref()
+                    .filter(|o| o.revision == offer_revision && index < o.choices.len())
+                    .map(|_| (offer_revision, false)),
+                Command::ChooseEquipment { index, revision } => current
+                    .equipment
+                    .offer
+                    .as_ref()
+                    .filter(|o| o.revision == revision && index < o.choices.len())
+                    .map(|_| (revision, true)),
+                _ => None,
+            };
+            if let (Some((revision, equipment)), Some(audio)) = (stamp, &mut self.audio) {
+                audio.choice_pressed(current.run_id, revision, equipment);
+            }
+        }
+        if intent.select_class.is_some() || intent.select_region.is_some() {
+            if let Err(error) = self.select_content(intent.select_class, intent.select_region) {
+                self.profile_warning = Some(error);
+            }
+        }
+        if let Some(command) = intent.command {
+            let before_ui = self.simulation.snapshot();
+            let name = format!("{command:?}");
+            self.submit(command);
+            let after = self.simulation.snapshot();
+            println!(
+                "survivors_ui_input={}",
+                serde_json::json!({"command":name,"before_phase":format!("{:?}",before_ui.phase),"after_phase":format!("{:?}",after.phase),"before_revision":before_ui.offer.as_ref().map(|o|o.revision),"after_revision":after.offer.as_ref().map(|o|o.revision),"rerolls":after.rerolls_remaining,"layout":self.survivors_ui.stats()})
+            );
+        }
+        let gear = self.simulation.snapshot().gear;
+        let talents = self.simulation.snapshot().talents.profile;
+        // Original Game+0x6a8 drains every generated offer into Profile.seen.
+        // Record both the drawn offer and any newly rerolled one, independently of selection.
+        for equipment in [&snapshot.equipment, &self.simulation.snapshot().equipment] {
+            let offered = equipment
+                .offer
+                .iter()
+                .flat_map(|o| o.choices.iter().map(|c| c.id));
+            for id in equipment.items.iter().map(|i| i.id).chain(offered) {
+                if !self.discovered_jewelry.contains(&id) {
+                    self.discovered_jewelry.push(id);
+                }
+            }
+        }
+        if events
+            .iter()
+            .any(|event| matches!(event, survivors_core::Event::RunEnded { won: true }))
+        {
+            if let Err(error) = self.progress.record_victory(snapshot.region_id) {
+                self.profile_warning = Some(message(
+                    "client.progress.update",
+                    &[("error", format!("{error:?}"))],
+                ));
+            }
+        }
+        self.survivors_ui
+            .set_class_progress(self.progress.snapshot());
+        self.survivors_ui.set_discoveries(&self.discovered_jewelry);
+        if self.progress.snapshot() != self.saved_progress
+            || gear != self.saved_gear
+            || talents != self.saved_talents
+            || self.discovered_jewelry != self.saved_discoveries
+        {
+            if let Some(store) = &self.profile_store {
+                if let Err(error) = store.save_for_class_progress(
+                    self.options.selection.class_id,
+                    &gear,
+                    &talents,
+                    &self.saved_appearance,
+                    &self.discovered_jewelry,
+                    &self.progress.snapshot(),
+                ) {
+                    eprintln!("equipment_profile_save_failed={error}");
+                    self.profile_warning = Some(message(
+                        "client.profile.save",
+                        &[("error", error.to_string())],
+                    ));
+                } else {
+                    self.saved_progress = self.progress.snapshot();
+                    self.saved_gear = gear;
+                    self.saved_talents = talents;
+                    self.saved_discoveries = self.discovered_jewelry.clone();
+                }
+            }
+        }
+        self.exit |= intent.quit;
+        let second = snapshot.elapsed as u32;
+        if second / 10 != self.last_log_second / 10 || snapshot.phase != before.phase {
+            println!(
+                "phase={:?} t={:.2} level={} hp={:.1} kills={} enemies={} x={:.2} z={:.2} hash={:016x}",
+                snapshot.phase,
+                snapshot.elapsed,
+                snapshot.hero.level,
+                snapshot.hero.hp,
+                snapshot.kills,
+                snapshot.enemies.len(),
+                snapshot.hero.position.x,
+                snapshot.hero.position.z,
+                self.simulation.state_hash()
+            );
+            self.last_log_second = second;
+        }
+    }
+
+    fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
+        self.benilla.after_animation(engine, &self.world);
+        // Always drain; disabling audio must not queue stale attacks for later.
+        let cast_events = self.world.drain_hero_cast_events(engine);
+        if let Some(audio) = &mut self.audio {
+            let snapshot = self.simulation.snapshot();
+            for event in cast_events {
+                if let Some(position) =
+                    self.world
+                        .hero_sound_event_point(engine, event.bone, event.offset)
+                {
+                    audio.animation_event(
+                        &snapshot,
+                        event.attack_id,
+                        event.instance,
+                        event.ident,
+                        position,
+                    );
+                }
+            }
+            if let Some((clip, time)) = self.world.hero_animation_sample(engine) {
+                audio.animation_sample(&snapshot, clip, time, |bone, offset| {
+                    self.world.hero_sound_event_point(engine, bone, offset)
+                });
+            }
+        }
+        self.target_portrait.request(
+            self.benilla
+                .ui
+                .selected_target()
+                .and_then(|id| self.world.enemy_portrait_role(id)),
+        );
+        self.target_portrait.render(engine);
+        self.benilla
+            .ui
+            .set_target_portrait_ready(self.target_portrait.ready());
+        self.player_portrait
+            .request(Some(class_presentation::player_portrait_role(
+                &self.simulation.snapshot(),
+            )));
+        self.player_portrait.render(engine);
+        self.benilla
+            .ui
+            .set_player_portrait_ready(self.player_portrait.ready());
+        if self.survivors_ui.preview_visible() || !self.character_preview.ready() {
+            let rotation = if self.benilla.ui.character_rect().is_some() {
+                self.benilla.ui.character_facing()
+            } else {
+                self.survivors_ui.preview_rotation()
+            };
+            self.character_preview.render(engine, rotation, 1. / 60.);
+        }
+        let Some(composer) = engine.compose_frame() else {
+            return;
+        };
+        self.ui
+            .resolve_textures(composer.device(), composer.resource_manager());
+        let ui = &mut self.ui;
+        let benilla = &mut self.benilla;
+        let world = &self.world;
+        composer
+            .add_custom_pass(HookStage::BeforePostProcess, move |graph, bb| {
+                world.wire_haze(graph, bb)
+            })
+            .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
+                let blackboard = benilla.wire(graph, blackboard);
+                let surface_out = graph.add_pass("Survivors HUD", |builder| {
+                    let target =
+                        builder.mutate_texture(blackboard.surface_out, "Survivors HUD Output");
+                    (
+                        UiPassNode {
+                            pass: ui,
+                            target_tex: target,
+                        },
+                        target,
+                    )
+                });
+                GraphBlackboard {
+                    surface_out,
+                    ..blackboard
+                }
+            })
+            .render();
+        if !self.first_frame_logged {
+            println!(
+                "first_surface_frame_ms={}",
+                self.options.launch_elapsed_ms()
+            );
+            self.first_frame_logged = true;
+        }
+        if self.menu_drawn && !self.menu_frame_logged {
+            println!("menu_first_frame_ms={}", self.options.launch_elapsed_ms());
+            self.menu_frame_logged = true;
+        }
+    }
+
+    fn should_exit(&self) -> bool {
+        self.exit
+    }
+}

@@ -10,7 +10,7 @@ catalogs = pe.catalogs()
 english, chinese = catalogs["en"], catalogs["zh-CN"]
 keys = sorted(key for key in english if key.startswith("ability.") and key.endswith(".name") and key in chinese)
 names = {english[key]: chinese[key] for key in keys}
-target = root / "crates/survivors_client/src/wow_ui/cast-names-zh-CN.json"
+target = root / "crates/survivors_client/src/presentation/wow_ui/cast-names-zh-CN.json"
 target.write_text(json.dumps(names, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 proof = root / "artifacts/presentation-polish/status-names-source.json"
 proof.parent.mkdir(parents=True, exist_ok=True)

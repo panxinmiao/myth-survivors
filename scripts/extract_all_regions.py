@@ -102,7 +102,7 @@ def actions(data):
  return out
 def write_tables(data):
  core=ROOT/'crates/survivors_core/src';native=ROOT/'crates/wow_import/src'
- p=core/'content.rs';s=p.read_text(encoding='utf8');start=s.rfind('#[derive',0,s.index('pub enum RegionId'));end=s.index('impl Config',start)
+ p=core/'content/identity.rs';s=p.read_text(encoding='utf8');start=s.rfind('#[derive',0,s.index('pub enum RegionId'));end=s.index('impl Config',start)
  s=s[:start]+identity(data,'RegionId')+s[end:]
  old='''        if region_id == RegionId::Duskwood {
             config.zone_multiplier = 0.97;
@@ -118,9 +118,9 @@ def write_tables(data):
  if 'config.victory_seconds = config.bosses.last()' not in s:
   s=s.replace('        config.bosses = crate::encounter::region_bosses(region_id);','        config.bosses = crate::encounter::region_bosses(region_id);\n        config.victory_seconds = config.bosses.last().map_or(960., |b| b.spawn_seconds);')
  p.write_text(s,encoding='utf8')
- p=core/'encounter.rs';s=p.read_text(encoding='utf8');start=s.index('#[derive');end=s.index('#[derive(Clone, Debug, PartialEq)]\npub struct BossEncounter',start);s=s[:start]+boss_ids(data)+'\n'+s[end:]
+ p=core/'content/encounter/mod.rs';s=p.read_text(encoding='utf8');start=s.index('#[derive');end=s.index('#[derive(Clone, Debug, PartialEq)]\npub struct BossEncounter',start);s=s[:start]+boss_ids(data)+'\n'+s[end:]
  if 'mod region_data;' not in s:s+='\nmod region_data;\npub use region_data::{region_enemies,region_bosses,actor_scale};\n'
- p.write_text(s,encoding='utf8');(core/'encounter').mkdir(exist_ok=True);(core/'encounter/region_data.rs').write_text(encounters(data),encoding='utf8')
+ p.write_text(s,encoding='utf8');(core/'content/encounter').mkdir(parents=True,exist_ok=True);(core/'content/encounter/region_data.rs').write_text(encounters(data),encoding='utf8')
  (core/'simulation/all_region_actions_data.rs').write_text(actions(data),encoding='utf8')
  p=native/'native_region.rs';s=p.read_text(encoding='utf8');start=s.index('#[derive');end=s.index('#[cfg(test)]',start);s=s[:start]+identity(data,'RegionIdentity',True)+'\n'+s[end:];p.write_text(s,encoding='utf8')
  (native/'region_actors.rs').write_text(actors(data),encoding='utf8')

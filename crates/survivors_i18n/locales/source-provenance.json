@@ -1,0 +1,34 @@
+{
+  "source_executable": "AzerothSurvivors.exe",
+  "exe_sha256": "0258b8a43d9ba3170b15e5fc07a646a606eb2972a5dd6aa0e6349a07ec390e2c",
+  "upstream_locale_codes": {
+    "zh-CN": "zh-CN",
+    "en-US": "en"
+  },
+  "source_entries": 2929,
+  "locales": {
+    "zh-CN": {
+      "entries": 2929,
+      "sha256": "f3a12d254f0022997520bc8ef6252485c5ca7bf1292481dba4ad4da3ba2e94ad"
+    },
+    "en-US": {
+      "entries": 2929,
+      "sha256": "befaecceda162b874f1c3b746bdedfb4f95c77b1594b10c5ca77435ad7f22f6e"
+    }
+  },
+  "removed_redundant_subsets": [
+    {
+      "former_file": "original-zh-CN.json",
+      "entries": 62,
+      "sha256": "c1d040ae04f01266a1d437096d1d166610dac81dccf19eb008ddb3d63143debd",
+      "relation": "Every entry identical in complete source catalog; redundant runtime subset removed"
+    },
+    {
+      "former_file": "warrior-detail-zh-CN.json",
+      "entries": 28,
+      "sha256": "da4459e627c61f4e963d274ea282fdf2b99caf284f8a9914d22c3075d14836e2",
+      "relation": "Every entry identical in complete source catalog; redundant runtime subset removed"
+    }
+  ],
+  "boundary": "Original labels and templates only; numeric substitutions and gameplay stay in survivors_core. Application and settings copy have separate catalogs."
+}

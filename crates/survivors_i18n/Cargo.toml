@@ -1,0 +1,9 @@
+[package]
+name = "survivors_i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Game-local text catalogs and named formatting without simulation or renderer dependencies"
+
+[dependencies]
+serde_json.workspace = true
