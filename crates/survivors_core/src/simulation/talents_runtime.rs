@@ -27,7 +27,7 @@ pub(super) struct TalentRuntimeState {
 impl Simulation {
     /// Shared original secondary-hit context also suppresses equipment procs.
     pub(super) fn talent_proc_active(&self) -> bool {
-        self.talent_runtime.proc_guard || self.warrior_proc_active()
+        self.talent_runtime.proc_guard || self.warrior_proc_active() || self.classes.proc_guard
     }
     pub(super) fn talent_stunned(&self, id: EntityId) -> bool {
         self.talent_runtime
@@ -100,6 +100,10 @@ impl Simulation {
         };
         if self.config.class_id == ClassId::Warrior {
             self.begin_warrior_talents();
+            return;
+        }
+        if self.config.class_id != ClassId::Mage {
+            self.begin_class_talents();
             return;
         }
         let bonuses = self.talents.bonuses();

@@ -44,7 +44,7 @@ pub fn detail(key: &str) -> &'static str {
     CATALOG
         .get_or_init(|| {
             let mut catalog: BTreeMap<String, String> =
-                serde_json::from_str(include_str!("original-detail-zh-CN.json"))
+                serde_json::from_str(include_str!("all-content-zh-CN.json"))
                     .expect("original detail catalog");
             let warrior: BTreeMap<String, String> =
                 serde_json::from_str(include_str!("warrior-detail-zh-CN.json"))
@@ -61,7 +61,7 @@ pub fn detail(key: &str) -> &'static str {
 }
 
 pub fn new_spell_description(choice: &survivors_core::UpgradeChoice, max_hp: f32) -> String {
-    use survivors_core::{ClassId, SkillId, SpellBehavior};
+    use survivors_core::{ClassId, ReactiveDetailsSnapshot as Reactive, SkillId, SpellBehavior};
     let Some(skill) = choice.preview.as_ref() else {
         return choice.description_zh.clone();
     };
@@ -70,16 +70,8 @@ pub fn new_spell_description(choice: &survivors_core::UpgradeChoice, max_hp: f32
         let s = format!("{n:.1}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
     };
-    let school = match skill.id {
-        id if id.class_id() == ClassId::Warrior => "物理",
-        SkillId::Fireball
-        | SkillId::FireBlast
-        | SkillId::Flamestrike
-        | SkillId::Pyroblast
-        | SkillId::BlastWave => "火焰",
-        SkillId::ArcaneMissiles | SkillId::ArcaneExplosion | SkillId::Polymorph => "奥术",
-        _ => "冰霜",
-    };
+    let school =
+        ["物理", "神圣", "火焰", "自然", "冰霜", "暗影", "奥术"][usize::from(skill.id.school())];
     let hit = substitute(
         detail("{dmg} {school} damage"),
         &[
@@ -244,13 +236,45 @@ pub fn new_spell_description(choice: &survivors_core::UpgradeChoice, max_hp: f32
                 ("school", school.into()),
                 ("secs", number(skill.duration)),
                 ("ticks", skill.periodic_ticks.to_string()),
-                // The current Rend runtime refreshes its own bleed; it must
-                // not advertise the unrelated stacking-DoT template.
                 (
                     "stack",
-                    detail(" Bosses and elites are targeted first.").into(),
+                    substitute(detail(" Stacks up to {cap} times on one enemy: bosses and elites take every stack first, then enemies not yet afflicted, then the rest."),
+                        &[("cap", skill.dot_stack_cap.to_string())]),
                 ),
             ],
+        ),
+        SpellBehavior::Chain => {
+            let mut values = values.to_vec();
+            values.push(("n", skill.target_count.saturating_sub(1).to_string()));
+            substitute(detail("Strikes the nearest enemy within {range} yd for {hit}, then jumps to up to {n} more enemies within {r} yd of the last, 8% weaker with each jump."), &values)
+        },
+        SpellBehavior::Totem => {
+            let does = substitute(detail("deals {hit} to every enemy within {r} yd of it"), &values);
+            substitute(detail("Drops a totem beside you for {dur} sec once enemies are within 25 yd. Every {every} sec it {does}."), &[("dur",number(skill.duration)),("every",number(skill.tick_interval)),("does",does)])
+        },
+        SpellBehavior::Buff if def.status == 6 => substitute(
+            detail("Heals you for {amount}, {share}% of your max health, {over}. Cast when you fall below 85% health."),
+            &[("amount",number(skill.status_amount * max_hp)),("share",number(skill.status_amount * 100.)),("over",if skill.duration > 0. {substitute(detail("over {dur} sec"), &[("dur",number(skill.duration))])} else {detail("at once").into()})],
+        ),
+        SpellBehavior::Buff if def.status == 7 => substitute(
+            detail("Absorbs the next {amount} damage you take, {share}% of your max health. Cast again once the shield breaks."),
+            &[("amount",number(skill.absorb)),("share",number(skill.absorb / max_hp.max(1.) * 100.))],
+        ),
+        SpellBehavior::Buff if def.status == 12 => substitute(
+            detail("Makes you immune to all damage for {dur} sec. Cast when you fall below 35% health."),
+            &[("dur",number(skill.duration))],
+        ),
+        SpellBehavior::Buff if def.status == 9 => substitute(
+            detail("Your cooldowns recover {p}% faster for {dur} sec.{in_fight}"),
+            &[("p",number(skill.status_amount*100.)),("dur",number(skill.duration)),("in_fight",String::new())],
+        ),
+        SpellBehavior::Buff if def.status == 10 => substitute(
+            detail("Your demons deal {d}% more damage for {dur} sec. Cast once enemies are within 30 yd and a demon fights for you."),
+            &[("d",number(skill.status_amount*100.)),("dur",number(skill.duration))],
+        ),
+        SpellBehavior::Buff if def.status == 13 => substitute(
+            detail("For {dur} sec, enemies that hit you in melee take {n} damage.{in_fight}"),
+            &[("n",number(skill.status_amount)),("dur",number(skill.duration)),("in_fight",String::new())],
         ),
         SpellBehavior::Buff => substitute(
             detail("Increases all your damage by {p}% for {dur} sec.{in_fight}"),
@@ -260,6 +284,42 @@ pub fn new_spell_description(choice: &survivors_core::UpgradeChoice, max_hp: f32
                 ("in_fight", String::new()),
             ],
         ),
+        SpellBehavior::Reactive if skill.id != SkillId::Bloodrage => {
+            let mut fields = values.to_vec();
+            fields.extend([("dmg",format!("{:.0}",skill.damage)),("iv",number(skill.cooldown)),("dur",number(skill.duration))]);
+            let whom = if skill.target_count == 1 {detail("the nearest enemy").into()} else {
+                substitute(detail("the {n} nearest enemies"), &values)
+            };
+            fields.push(("whom",whom));
+            let template = match skill.reactive.as_ref().expect("core reactive details for source tooltip") {
+                Reactive::Redemption {chance,..} => {
+                    fields.push(("p",number(chance*100.)));
+                    "Enemies you slay have a {p}% chance to burst in holy light, dealing {dmg} Holy damage to every enemy within {r} yd of the body. A burst's kills may set off one more. At most two bursts a second."
+                },
+                Reactive::HuntersMark {damage_increase,..} => {
+                    fields.push(("p",number(damage_increase*100.)));
+                    "Marks the toughest enemy within {range} yd: it takes {p}% more damage from everything. When it dies the mark explodes, dealing {dmg} Arcane damage to every enemy within {r} yd, at most once every {iv} sec, and a second later marks the next."
+                },
+                Reactive::SealFate {points_per_second,..} => {
+                    fields.push(("per_sec",number(*points_per_second)));
+                    "Your strikes build combo points, a critical strike two, at most {per_sec} a second. At 5 points a free Eviscerate strikes {whom} within {range} yd for {dmg} Physical damage, doubled against an enemy below 30% health. Bosses and elites are targeted first, then the most wounded below 30% health."
+                },
+                Reactive::Lightwell {summon_range,..} => {
+                    fields.push(("near",number(*summon_range)));
+                    "Every {iv} sec, once enemies are within {near} yd, a Lightwell rises where you stand. For {dur} sec it strikes {whom} within {range} yd of it for {dmg} Holy damage every second."
+                },
+                Reactive::CallOfFlame => "Your totems explode in flame when they expire, dealing {dmg} Fire damage to every enemy within {r} yd of them, at most once every {iv} sec.",
+                Reactive::SoulFire {shard_interval,..} => {
+                    fields.push(("secs",number(*shard_interval)));
+                    "Your kills gather soul shards, at most one every {secs} sec. At 5 shards a free Soulfire strikes {whom} within {range} yd for {dmg} Fire damage."
+                },
+                Reactive::FaerieFire {hit_fraction,targets_per_hit,per_second} => {
+                    fields.extend([("p",number(hit_fraction*100.)),("arcs",targets_per_hit.to_string()),("per_sec",number(*per_second))]);
+                    "Marks {whom} within {range} yd, a boss or an elite first. Your hits on a marked enemy arc {p}% of their damage, up to {dmg}, as Nature damage to the {arcs} enemies nearest it within {r} yd, at most {per_sec} times a second for each mark. When a marked enemy dies, its mark moves to one nearby."
+                },
+            };
+            substitute(detail(template), &fields)
+        },
         SpellBehavior::Reactive => substitute(
             detail(
                 "Each of your hits fills {rage} rage, at most {per_sec} a second. At 100 rage you erupt, dealing {dmg} Physical damage to every enemy within {r} yd, at most once every {iv} sec. Rage drains when you stop fighting.",
@@ -460,6 +520,118 @@ mod tests {
     }
 
     #[test]
+    fn every_class_new_spell_card_resolves_the_original_description_template() {
+        // Reactive parameter payloads have their own explicit cases below.
+        // This covers every other selectable spell, including physical/Holy/
+        // Nature/Shadow schools and non-damaging heals, pets and buffs.
+        for id in SkillId::ALL {
+            if id.definition().behavior == survivors_core::SpellBehavior::Reactive {
+                continue;
+            }
+            let text = described_skill(warrior_preview(id));
+            assert!(!text.trim().is_empty(), "{id:?}");
+            assert!(!text.contains('{') && !text.contains('}'), "{id:?}: {text}");
+            assert!(!text.contains("must use"), "{id:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn reactive_and_buff_source_descriptions_use_effective_rule_parameters() {
+        use survivors_core::ReactiveDetailsSnapshot as R;
+        let rows = [
+            (
+                SkillId::Redemption,
+                R::Redemption {
+                    chance: 0.17,
+                    per_second: 2.,
+                    max_chain_depth: 2,
+                },
+                "17%",
+            ),
+            (
+                SkillId::HuntersMark,
+                R::HuntersMark {
+                    damage_increase: 0.33,
+                    retarget_delay: 1.,
+                },
+                "33%",
+            ),
+            (
+                SkillId::SealFate,
+                R::SealFate {
+                    points: 5,
+                    critical_points: 2,
+                    points_per_second: 2.7,
+                    execute_threshold: 0.3,
+                    execute_multiplier: 2.,
+                },
+                "2.7",
+            ),
+            (
+                SkillId::Lightwell,
+                R::Lightwell {
+                    summon_range: 29.,
+                    pulse_interval: 1.,
+                    max_instances: 3,
+                },
+                "29",
+            ),
+            (SkillId::CallOfFlame, R::CallOfFlame, "21.8"),
+            (
+                SkillId::SoulFire,
+                R::SoulFire {
+                    shards: 5,
+                    shard_interval: 1.3,
+                    projectile_speed: 24.,
+                },
+                "1.3",
+            ),
+            (
+                SkillId::FaerieFire,
+                R::FaerieFire {
+                    hit_fraction: 0.91,
+                    targets_per_hit: 2,
+                    per_second: 4.,
+                },
+                "91%",
+            ),
+        ];
+        for (id, reactive, needle) in rows {
+            let mut skill = warrior_preview(id);
+            skill.reactive = Some(reactive);
+            let text = described_skill(skill);
+            assert!(
+                !text.contains('{') && !text.contains("must use"),
+                "{id:?}: {text}"
+            );
+            // Damage is rounded to an integer by the original template.
+            let needle = if id == SkillId::CallOfFlame {
+                "22"
+            } else {
+                needle
+            };
+            assert!(text.contains(needle), "{id:?}: {text}");
+        }
+        for id in [
+            SkillId::AdrenalineRush,
+            SkillId::DemonicEmpowerment,
+            SkillId::Thorns,
+        ] {
+            let mut skill = warrior_preview(id);
+            skill.status_amount = 0.53;
+            let text = described_skill(skill);
+            assert!(!text.contains('{'), "{id:?}: {text}");
+            assert!(
+                text.contains(if id == SkillId::Thorns { "0.5" } else { "53%" }),
+                "{id:?}: {text}"
+            );
+        }
+        let mut heal = warrior_preview(SkillId::HolyLight);
+        heal.duration = 0.;
+        assert!(!described_skill(heal).contains("0秒"));
+    }
+
+    #[test]
     fn every_warrior_new_card_has_complete_source_copy_and_physical_school() {
         for id in SkillId::WARRIOR {
             let text = described_skill(warrior_preview(id));
@@ -501,6 +673,16 @@ mod tests {
         assert!(!shield.contains("吸收") && !shield.contains("护盾"));
         let slow = described_skill(warrior_preview(SkillId::ThunderClap));
         assert!(slow.contains("减速50%，持续3秒"));
+    }
+
+    #[test]
+    fn stacking_dot_copy_uses_the_rule_snapshot_cap_including_rend() {
+        let mut dot = warrior_preview(SkillId::Corruption);
+        dot.dot_stack_cap = 4;
+        assert!(described_skill(dot).contains("最多叠加4次"));
+        let mut rend = warrior_preview(SkillId::Rend);
+        rend.dot_stack_cap = 4;
+        assert!(described_skill(rend).contains("最多叠加4次"));
     }
 
     #[test]

@@ -2,12 +2,13 @@
 //! Source IDs, displays, stat lists and scaling: original-equipment.json.
 //! Persistence belongs to the client; this module validates ownership/loadouts.
 use crate::{ClassId, EquipmentBonuses};
-#[path = "warrior_gear_data.rs"]
-mod warrior;
+#[path = "all_class_gear_data.rs"]
+mod catalog;
 
 /// The human Mage catalog has five ordinary tiers and one Alliance PvP tier.
 /// Horde PvP uses separate source IDs ending in 60 and is not this catalog.
 pub const MAGE_GEAR_QUALITY_COUNT: u8 = 6;
+pub const GEAR_SLOT_COUNT: usize = 10;
 pub const MAGE_GEAR_COUNT: usize = 9 * MAGE_GEAR_QUALITY_COUNT as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,35 +24,32 @@ impl GearId {
         ids
     };
     pub fn from_raw(raw: u32) -> Option<Self> {
-        let base = match raw / 1000 {
-            108 => 108000,
-            101 => 101000,
-            _ => return None,
-        };
+        let class = ClassId::from_raw(raw.checked_sub(100000)?.checked_div(1000)? as u8)?;
+        let base = 100000 + u32::from(class.raw()) * 1000;
         let n = raw.checked_sub(base)?;
-        (n / 100 < 9 && n % 100 <= 50 && n % 10 == 0).then_some(Self(raw))
+        (n / 100 < class.gear_slot_count() as u32 && n % 100 <= 50 && n % 10 == 0)
+            .then_some(Self(raw))
     }
     pub fn from_parts(slot: usize, quality: u8) -> Option<Self> {
         (slot < 9 && quality < MAGE_GEAR_QUALITY_COUNT)
             .then_some(Self(108000 + slot as u32 * 100 + quality as u32 * 10))
     }
     pub fn from_parts_for_class(class: ClassId, slot: usize, quality: u8) -> Option<Self> {
-        (slot < 9 && quality < 6).then_some(Self(
+        (slot < class.gear_slot_count() && quality < 6).then_some(Self(
             100000 + u32::from(class.raw()) * 1000 + slot as u32 * 100 + quality as u32 * 10,
         ))
     }
     pub fn for_class(class: ClassId) -> Vec<Self> {
-        (0..9)
+        (0..class.gear_slot_count())
             .flat_map(|slot| {
                 (0..6).map(move |q| Self::from_parts_for_class(class, slot, q).unwrap())
             })
             .collect()
     }
     pub const fn class_id(self) -> ClassId {
-        if self.0 / 1000 == 101 {
-            ClassId::Warrior
-        } else {
-            ClassId::Mage
+        match ClassId::from_raw(((self.0 - 100000) / 1000) as u8) {
+            Some(class) => class,
+            None => unreachable!(),
         }
     }
     pub fn raw(self) -> u32 {
@@ -64,21 +62,28 @@ impl GearId {
         (self.0 % 100 / 10) as u8
     }
     /// Original zh-CN item name, distinct from the equipment-slot label.
-    /// `set.mage.*` / `set.pvp.Field Marshal's` + `noun.cloth.0..7`;
-    /// weapons use their complete `weapon.mage.*` / `weapon.pvp.*` names.
-    /// Catalog evidence: artifacts/progression-restoration/amulets-gear-names.json.
+    /// SHA0258 VA1458d02d1 reads the class gear record's armor byte at +0x128;
+    /// VA14703bea0 / VA14703bec0 map 1..4 to cloth/leather/mail/plate.
+    /// Armor appends that category's source noun to the set name. Weapons use
+    /// their complete source name, including the separate PvP catalog.
     pub fn display_name_zh(self) -> String {
         let definition = self.definition();
         if self.slot_index() < 8 {
-            let noun = if self.class_id() == ClassId::Warrior {
-                [
-                    "头盔", "肩铠", "胸甲", "腰带", "护腿", "战靴", "护腕", "护手",
-                ][self.slot_index()]
-            } else {
-                [
+            let nouns = match self.class_id() {
+                ClassId::Mage | ClassId::Priest | ClassId::Warlock => [
                     "头饰", "衬肩", "长袍", "腰带", "护腿", "长靴", "护腕", "手套",
-                ][self.slot_index()]
+                ],
+                ClassId::Rogue | ClassId::Druid => [
+                    "头盔", "护肩", "胸甲", "腰带", "短裤", "长靴", "护腕", "手套",
+                ],
+                ClassId::Hunter | ClassId::Shaman => [
+                    "头盔", "护肩", "胸甲", "腰带", "护腿", "胫甲", "护腕", "护手",
+                ],
+                ClassId::Warrior | ClassId::Paladin => [
+                    "头盔", "肩铠", "胸甲", "腰带", "腿铠", "战靴", "护腕", "护手",
+                ],
             };
+            let noun = nouns[self.slot_index()];
             format!("{}{noun}", definition.name_zh)
         } else {
             definition.name_zh.to_owned()
@@ -87,40 +92,22 @@ impl GearId {
     pub fn definition(self) -> GearDefinition {
         let slot = self.slot_index();
         let q = self.quality() as usize;
+        let (armor, weapons, sets, names, _) = class_catalog(self.class_id());
         GearDefinition {
             id: self,
-            inventory_slot: [0, 2, 4, 5, 6, 7, 8, 9, 15][slot],
+            inventory_slot: [0, 2, 4, 5, 6, 7, 8, 9, 15, 16][slot],
             slot_name: [
-                "头部", "肩部", "胸部", "腰部", "腿部", "脚部", "腕部", "手部", "主手",
+                "头部", "肩部", "胸部", "腰部", "腿部", "脚部", "腕部", "手部", "主手", "副手",
             ][slot],
-            name_zh: if self.class_id() == ClassId::Warrior {
-                if slot < 8 {
-                    warrior::SET_NAMES[q]
-                } else {
-                    warrior::WEAPON_NAMES[q]
-                }
-            } else if slot < 8 {
-                ["学徒", "博学者", "奥术师", "灵风", "霜火", "战地元帅"][q]
+            name_zh: if slot < 8 {
+                sets[q]
             } else {
-                [
-                    "学徒法杖",
-                    "博学者法杖",
-                    "奥术师法杖",
-                    "统御法杖",
-                    "埃提耶什，守护者的传说之杖",
-                    "大元帅的长杖",
-                ][q]
+                names[slot - 8][q]
             },
-            display_id: if self.class_id() == ClassId::Warrior {
-                if slot < 8 {
-                    warrior::ARMOR_DISPLAYS[q][slot]
-                } else {
-                    warrior::WEAPON_DISPLAYS[q]
-                }
-            } else if slot < 8 {
-                ARMOR_DISPLAYS[q][slot]
+            display_id: if slot < 8 {
+                armor[q][slot]
             } else {
-                [2778, 2943, 5554, 34250, 35632, 31764][q]
+                weapons[slot - 8][q]
             },
         }
     }
@@ -129,8 +116,8 @@ impl GearId {
         let q = self.quality() as usize;
         let base_scale = [1.0, 1.7, 2.5, 3.5, 4.6, 4.0][q] * 0.7;
         let affix_scale = [0.0, 1.0, 1.6, 2.4, 3.4, 2.9][q] * 0.7;
-        let bases = if self.class_id() == ClassId::Warrior && slot == 8 {
-            warrior::WEAPON_BASE
+        let bases = if slot >= 8 {
+            class_catalog(self.class_id()).4[slot - 8]
         } else {
             BASE[slot]
         };
@@ -163,6 +150,38 @@ impl GearId {
         out
     }
 }
+type ClassGearCatalog = (
+    &'static [[u32; 8]; 6],
+    &'static [[u32; 6]],
+    &'static [&'static str; 6],
+    &'static [[&'static str; 6]],
+    &'static [&'static [(u8, f32)]],
+);
+fn class_catalog(class: ClassId) -> ClassGearCatalog {
+    macro_rules! entry {
+        ($c:ident) => {
+            (
+                &catalog::$c::ARMOR_DISPLAYS,
+                &catalog::$c::WEAPON_DISPLAYS,
+                &catalog::$c::SET_NAMES,
+                &catalog::$c::WEAPON_NAMES,
+                catalog::$c::WEAPON_BASE,
+            )
+        };
+    }
+    match class {
+        ClassId::Mage => entry!(mage),
+        ClassId::Warrior => entry!(warrior),
+        ClassId::Paladin => entry!(paladin),
+        ClassId::Hunter => entry!(hunter),
+        ClassId::Rogue => entry!(rogue),
+        ClassId::Priest => entry!(priest),
+        ClassId::Shaman => entry!(shaman),
+        ClassId::Warlock => entry!(warlock),
+        ClassId::Druid => entry!(druid),
+    }
+}
+
 fn scaled(tag: u8, value: f32, scale: f32) -> f32 {
     if tag == 2 {
         (value * scale).round()
@@ -170,15 +189,6 @@ fn scaled(tag: u8, value: f32, scale: f32) -> f32 {
         value * scale
     }
 }
-const ARMOR_DISPLAYS: [[u32; 8]; 6] = [
-    [8415, 0, 2163, 4444, 1883, 14046, 4094, 2164],
-    [31087, 30211, 29591, 29596, 29273, 29594, 29597, 29593],
-    [31517, 30586, 30581, 30583, 30582, 30587, 30584, 30585],
-    [34218, 34254, 34038, 34046, 34039, 34044, 34045, 34041],
-    [36440, 35326, 35523, 35519, 35522, 35525, 35677, 35521],
-    // VA 14703a3e8. Source zero displays fall back to tier 3 (1458d0654..666).
-    [32978, 33004, 32981, 34046, 28715, 33009, 34045, 32988],
-];
 const BASE: [&[(u8, f32)]; 9] = [
     &[(2, 12.0), (3, 0.01)],
     &[(10, 0.04), (2, 6.0)],
@@ -225,7 +235,7 @@ pub struct GearBonuses {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GearProfileSnapshot {
     pub owned: Vec<GearId>,
-    pub equipped: [Option<GearId>; 9],
+    pub equipped: [Option<GearId>; GEAR_SLOT_COUNT],
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GearError {
@@ -237,7 +247,7 @@ pub enum GearError {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GearProfile {
     owned: Vec<GearId>,
-    equipped: [Option<GearId>; 9],
+    equipped: [Option<GearId>; GEAR_SLOT_COUNT],
 }
 impl GearProfile {
     pub fn from_snapshot(snapshot: GearProfileSnapshot) -> Result<Self, GearError> {
@@ -334,6 +344,57 @@ impl GearProfile {
 mod tests {
     use super::*;
     #[test]
+    fn all_498_localized_items_match_original_armor_nouns_and_slots() {
+        // Independent oracle extracted from SHA0258's class/PvP gear records,
+        // class record +0x128 armor byte and original zh-CN noun.* strings.
+        // Each source row contributes LE u32 ID, inventory slot, display ID,
+        // UTF-8 complete item name and a zero separator to FNV-1a-64. Source
+        // iteration is slot, then quality; no renderer or JSON dependency.
+        let catalogs = [
+            (ClassId::Mage, 54, 0xa9176c062ea2b3b5u64),
+            (ClassId::Warrior, 54, 0x4a8ce6ce217e973c),
+            (ClassId::Paladin, 54, 0xe3cdaff73c20e4a2),
+            (ClassId::Hunter, 54, 0x05ed6da5ec87ad61),
+            (ClassId::Rogue, 60, 0x614620bb744360ec),
+            (ClassId::Priest, 54, 0x8914794fa2088fa2),
+            (ClassId::Shaman, 60, 0x463801e85ed34fab),
+            (ClassId::Warlock, 54, 0x489c62e4c2663216),
+            (ClassId::Druid, 54, 0x0aee29c50a3ea596),
+        ];
+        let mut total = 0;
+        for (class, count, expected) in catalogs {
+            let items = GearId::for_class(class);
+            assert_eq!(items.len(), count);
+            let mut hash = 0xcbf29ce484222325u64;
+            for id in items {
+                assert_eq!(GearId::from_raw(id.raw()), Some(id));
+                assert_eq!(id.class_id(), class);
+                let definition = id.definition();
+                assert_eq!(definition.id, id);
+                let name = id.display_name_zh();
+                let bytes = id
+                    .raw()
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(u32::from(definition.inventory_slot).to_le_bytes())
+                    .chain(definition.display_id.to_le_bytes())
+                    .chain(name.bytes())
+                    .chain([0]);
+                for byte in bytes {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                }
+                total += 1;
+            }
+            assert_eq!(
+                hash,
+                expected,
+                "{} source item names/slots/displays",
+                class.key()
+            );
+        }
+        assert_eq!(total, 498);
+    }
+    #[test]
     fn localized_item_names_use_source_nouns_in_all_fifty_four_entries() {
         let nouns = [
             "头饰", "衬肩", "长袍", "腰带", "护腿", "长靴", "护腕", "手套",
@@ -368,7 +429,11 @@ mod tests {
     }
     #[test]
     fn source_id_bounds_and_display_mapping() {
-        assert!(GearId::from_raw(107000).is_none());
+        assert!(GearId::from_raw(106000).is_none());
+        assert_eq!(
+            GearId::from_raw(107000).unwrap().class_id(),
+            ClassId::Shaman
+        );
         assert!(GearId::from_raw(108001).is_none());
         assert!(GearId::from_raw(108060).is_none());
         let staff = GearId::from_raw(108840).unwrap();

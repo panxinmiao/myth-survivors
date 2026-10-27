@@ -17,6 +17,18 @@ pub struct CastAnimationEvent {
     pub offset: [f32; 3],
 }
 
+/// Independent visual readback. Audio keeps its own marker drain.
+#[derive(Clone, Default)]
+pub(crate) struct MissileReleaseFrame {
+    pub owner: Option<myth::prelude::NodeHandle>,
+    pub instance: u64,
+    pub has_animation: bool,
+    pub live: bool,
+    pub ended: bool,
+    pub markers: Vec<Vec3>,
+    pub fallback: Option<Vec3>,
+}
+
 #[derive(Default)]
 pub(super) struct CastEventState {
     bound: Option<(u64, u64)>,
@@ -33,6 +45,7 @@ impl CastEventState {
         self.bound = None;
         self.cursor = None;
         self.pending.clear();
+        self.timeline.clear();
     }
     pub fn drain(&mut self) -> Vec<CastAnimationEvent> {
         std::mem::take(&mut self.pending)

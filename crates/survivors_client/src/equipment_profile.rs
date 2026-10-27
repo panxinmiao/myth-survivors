@@ -1,6 +1,7 @@
 //! Myth-owned account progression. Never opens the original client's saves.
 //! v1/v2 Mage profiles migrate in memory; the first successful save backs up
-//! their exact bytes before replacing them with a class-keyed v3 account.
+//! their exact bytes before replacing them with a class-keyed v4 account.
+//! v3's nine-slot class records are padded in memory for the optional offhand.
 use serde_json::{json, Map, Value};
 use std::{
     fs::{self, OpenOptions},
@@ -13,7 +14,7 @@ use survivors_core::{
     TalentProfileSnapshot,
 };
 
-const VERSION: u64 = 3;
+const VERSION: u64 = 4;
 const FORMAT: &str = "myth-survivors-equipment";
 const MAX_PROFILE_BYTES: usize = 256 * 1024;
 static SAVE_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -74,7 +75,7 @@ pub struct AppearanceProfile {
     pub hair_color: u8,
     pub facial_hair: u8,
     /// None means display the currently equipped item in that slot.
-    pub visual_overrides: [Option<GearId>; 9],
+    pub visual_overrides: [Option<GearId>; 10],
 }
 impl Default for AppearanceProfile {
     fn default() -> Self {
@@ -86,7 +87,7 @@ impl Default for AppearanceProfile {
             hair_style: 0,
             hair_color: 0,
             facial_hair: 0,
-            visual_overrides: [None; 9],
+            visual_overrides: [None; 10],
         }
     }
 }
@@ -95,7 +96,7 @@ impl AppearanceProfile {
     /// authoritative equipped IDs for gameplay and saving. Unsupported race /
     /// customization options remain preserved data until their native rigs are
     /// implemented; this adapter does not fabricate those choices.
-    pub fn visual_equipped(&self, equipped: &[Option<GearId>; 9]) -> [Option<GearId>; 9] {
+    pub fn visual_equipped(&self, equipped: &[Option<GearId>; 10]) -> [Option<GearId>; 10] {
         std::array::from_fn(|slot| self.visual_overrides[slot].or(equipped[slot]))
     }
 }
@@ -106,6 +107,7 @@ pub struct ProfileStore {
 pub struct ProfileLoad {
     pub class_id: ClassId,
     pub profile: GearProfileSnapshot,
+    pub progress: survivors_core::ClassProgressSnapshot,
     pub talents: TalentProfileSnapshot,
     pub appearance: AppearanceProfile,
     pub discovered_jewelry: Vec<JewelryId>,
@@ -207,8 +209,14 @@ impl ProfileStore {
                     AppearanceProfile::default(),
                 ),
             };
+        let progress = read_progress(
+            class_id,
+            account.value["classes"].get(class_id.raw().to_string()),
+            &profile,
+        )?;
         Ok(ProfileLoad {
             class_id,
+            progress,
             profile,
             talents,
             appearance,
@@ -239,8 +247,16 @@ impl ProfileStore {
         talents: &TalentProfileSnapshot,
         discovered_jewelry: &[JewelryId],
     ) -> Result<(), ProfileError> {
-        self.save_class(ClassId::Mage, snapshot, talents, None, discovered_jewelry)
+        self.save_class(
+            ClassId::Mage,
+            snapshot,
+            talents,
+            None,
+            discovered_jewelry,
+            None,
+        )
     }
+    #[cfg(test)]
     pub fn save_for_class(
         &self,
         class_id: ClassId,
@@ -255,6 +271,28 @@ impl ProfileStore {
             talents,
             Some(appearance),
             discovered_jewelry,
+            None,
+        )
+    }
+    pub fn save_for_class_progress(
+        &self,
+        class_id: ClassId,
+        snapshot: &GearProfileSnapshot,
+        talents: &TalentProfileSnapshot,
+        appearance: &AppearanceProfile,
+        discovered_jewelry: &[JewelryId],
+        progress: &survivors_core::ClassProgressSnapshot,
+    ) -> Result<(), ProfileError> {
+        if progress.class_id != class_id {
+            return Err(invalid("progress belongs to another class"));
+        }
+        self.save_class(
+            class_id,
+            snapshot,
+            talents,
+            Some(appearance),
+            discovered_jewelry,
+            Some(progress),
         )
     }
     fn save_class(
@@ -264,6 +302,7 @@ impl ProfileStore {
         talents: &TalentProfileSnapshot,
         appearance: Option<&AppearanceProfile>,
         discovered_jewelry: &[JewelryId],
+        progress: Option<&survivors_core::ClassProgressSnapshot>,
     ) -> Result<(), ProfileError> {
         validate_gear(class_id, snapshot)?;
         validate_talents(class_id, talents)?;
@@ -294,7 +333,13 @@ impl ProfileStore {
         let appearance = appearance.unwrap_or(&preserved_appearance);
         validate_appearance(class_id, snapshot, appearance)?;
         let mut class_value = old_class.unwrap_or_else(|| json!({}));
-        class_value["owned"] = json!(snapshot.owned.iter().map(|id| id.raw()).collect::<Vec<_>>());
+        let mut owned = snapshot.owned.clone();
+        if class_value.get("owned").is_some() {
+            owned.extend(read_gear(class_id, &class_value)?.owned);
+        }
+        owned.sort_by_key(|id| id.raw());
+        owned.dedup();
+        class_value["owned"] = json!(owned.iter().map(|id| id.raw()).collect::<Vec<_>>());
         class_value["equipped"] = json!(snapshot.equipped.map(|id| id.map(GearId::raw)));
         merge_record_fields(
             &mut class_value["talents"],
@@ -304,7 +349,27 @@ impl ProfileStore {
             &mut class_value["appearance"],
             serialize_appearance(appearance),
         );
+        let disk = read_progress(class_id, Some(&class_value), snapshot)?;
+        let progress = if let Some(progress) = progress {
+            let mut progress = survivors_core::ClassProgress::from_snapshot(progress.clone())
+                .map_err(|_| invalid("invalid class progress"))?
+                .snapshot();
+            progress.unlocked_count = progress.unlocked_count.max(disk.unlocked_count);
+            progress.completed.extend(disk.completed);
+            progress.completed.sort_by_key(|region| region.raw());
+            progress.completed.dedup();
+            survivors_core::ClassProgress::from_snapshot(progress)
+                .map_err(|_| invalid("invalid merged progress"))?
+                .snapshot()
+        } else {
+            disk
+        };
+        merge_record_fields(
+            &mut class_value["progress"],
+            json!({"unlocked_count":progress.unlocked_count,"completed":progress.completed.iter().map(|region|region.key()).collect::<Vec<_>>() }),
+        );
         account.value["classes"][class_key] = class_value;
+        account.value["version"] = json!(VERSION);
         let mut discoveries = read_discoveries(&account.value)?;
         discoveries.extend_from_slice(discovered_jewelry);
         discoveries.sort();
@@ -396,7 +461,7 @@ fn read_account(path: &Path) -> Result<AccountProfile, ProfileError> {
         return Err(invalid("wrong format"));
     }
     let migrated_from_legacy = version < VERSION;
-    if migrated_from_legacy {
+    if version <= 2 {
         if value["class_id"].as_u64() != Some(8) {
             return Err(invalid("legacy profile is not Mage"));
         }
@@ -431,7 +496,8 @@ fn read_account(path: &Path) -> Result<AccountProfile, ProfileError> {
             return Err(invalid("class record must be an object"));
         }
         if let Some(class_id) = ClassId::from_raw(raw) {
-            read_class(class_id, class)?;
+            let (gear, _, _) = read_class(class_id, class)?;
+            read_progress(class_id, Some(class), &gear)?;
         }
         // A future class is opaque to this build. It is never selected, granted
         // or modified, but saving a known class must preserve its exact JSON.
@@ -466,12 +532,12 @@ fn parse_gear_id(value: &Value) -> Result<GearId, ProfileError> {
         .and_then(GearId::from_raw)
         .ok_or_else(|| invalid("unknown gear ID"))
 }
-fn parse_slots(value: &Value) -> Result<[Option<GearId>; 9], ProfileError> {
+fn parse_slots(value: &Value) -> Result<[Option<GearId>; 10], ProfileError> {
     let values = value
         .as_array()
-        .filter(|a| a.len() == 9)
-        .ok_or_else(|| invalid("expected 9 equipment slots"))?;
-    let mut slots = [None; 9];
+        .filter(|a| matches!(a.len(), 9 | 10))
+        .ok_or_else(|| invalid("expected 9 legacy or 10 equipment slots"))?;
+    let mut slots = [None; 10];
     for (i, value) in values.iter().enumerate() {
         if !value.is_null() {
             slots[i] = Some(parse_gear_id(value)?);
@@ -482,7 +548,7 @@ fn parse_slots(value: &Value) -> Result<[Option<GearId>; 9], ProfileError> {
 fn read_gear(class_id: ClassId, value: &Value) -> Result<GearProfileSnapshot, ProfileError> {
     let owned = value["owned"]
         .as_array()
-        .filter(|a| a.len() <= 9 * 6)
+        .filter(|a| a.len() <= class_id.gear_slot_count() * 6)
         .ok_or_else(|| invalid("missing or oversized owned list"))?
         .iter()
         .map(parse_gear_id)
@@ -495,7 +561,7 @@ fn read_gear(class_id: ClassId, value: &Value) -> Result<GearProfileSnapshot, Pr
     Ok(snapshot)
 }
 fn validate_gear(class_id: ClassId, snapshot: &GearProfileSnapshot) -> Result<(), ProfileError> {
-    if snapshot.owned.len() > 9 * 6
+    if snapshot.owned.len() > class_id.gear_slot_count() * 6
         || snapshot
             .owned
             .iter()
@@ -683,3 +749,39 @@ fn validate_appearance(
 #[cfg(test)]
 #[path = "equipment_profile_tests.rs"]
 mod tests;
+
+fn read_progress(
+    class_id: ClassId,
+    value: Option<&Value>,
+    gear: &GearProfileSnapshot,
+) -> Result<survivors_core::ClassProgressSnapshot, ProfileError> {
+    use survivors_core::{ClassProgress, ClassProgressSnapshot, RegionId};
+    let Some(value) = value.and_then(|value| value.get("progress")) else {
+        return Ok(ClassProgress::from_legacy_gear(class_id, &gear.owned).snapshot());
+    };
+    let unlocked_count = value["unlocked_count"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or_else(|| invalid("invalid unlocked region count"))?;
+    let completed = value["completed"]
+        .as_array()
+        .ok_or_else(|| invalid("invalid completed regions"))?
+        .iter()
+        .map(|key| {
+            let key = key
+                .as_str()
+                .ok_or_else(|| invalid("invalid completed region key"))?;
+            RegionId::ALL
+                .into_iter()
+                .find(|region| region.key() == key)
+                .ok_or_else(|| invalid("unknown completed region"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    ClassProgress::from_snapshot(ClassProgressSnapshot {
+        class_id,
+        unlocked_count,
+        completed,
+    })
+    .map(|progress| progress.snapshot())
+    .map_err(|_| invalid("invalid class progression"))
+}

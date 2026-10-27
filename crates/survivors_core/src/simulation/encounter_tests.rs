@@ -11,7 +11,7 @@ fn original_xp_pickups_auto_pull_after_six_seconds_and_arrive_by_rule_deadline()
         },
     );
     begin_stationary(&mut sim);
-    sim.skill_levels = [0; SkillId::ALL.len()];
+    sim.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
     sim.drop_xp(Vec2::new(64.0, 0.0), 1.0);
     let born = sim.ticks;
     for _ in 0..360 {
@@ -109,10 +109,10 @@ fn fire_blast_cycles_a_single_target_with_staggered_unique_releases() {
         },
     );
     begin_stationary(&mut sim);
-    sim.skill_levels = [0; SkillId::ALL.len()];
+    sim.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
     sim.skill_levels[SkillId::FireBlast.index()] = 1;
     sim.skill_target_count[SkillId::FireBlast.index()] = 3;
-    sim.cooldowns = [1000.0; SkillId::ALL.len()];
+    sim.cooldowns = [1000.0; crate::SKILL_STORAGE_COUNT];
     sim.cooldowns[SkillId::FireBlast.index()] = 0.0;
     let id = sim.add_enemy(
         Vec2::new(10.0, 0.0),
@@ -158,10 +158,10 @@ fn fire_blast_cycles_a_single_target_with_staggered_unique_releases() {
             .count(),
         3
     );
-    sim.skill_levels = [0; SkillId::ALL.len()];
+    sim.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
     sim.skill_levels[SkillId::Fireball.index()] = 1;
     sim.skill_target_count[SkillId::Fireball.index()] = 3;
-    sim.cooldowns = [1000.0; SkillId::ALL.len()];
+    sim.cooldowns = [1000.0; crate::SKILL_STORAGE_COUNT];
     sim.cooldowns[SkillId::Fireball.index()] = 0.0;
     sim.cast_skills(&mut hits);
     assert_eq!(
@@ -263,7 +263,7 @@ fn clock_config() -> Config {
 fn complete_original_timeline_uses_exact_ticks_and_final_death_can_leave_earlier_bosses_alive() {
     let mut sim = Simulation::with_config(42, clock_config());
     begin_stationary(&mut sim);
-    sim.skill_levels = [0; SkillId::ALL.len()];
+    sim.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
     let mut spawns = Vec::new();
     for tick in 1..=960 * 60 {
         sim.step(FIXED_DT);
@@ -369,7 +369,7 @@ fn full_sixteen_minute_clock_replays_at_thirty_and_sixty_hz() {
     let mut b = Simulation::with_config(19, clock_config());
     for sim in [&mut a, &mut b] {
         begin_stationary(sim);
-        sim.skill_levels = [0; SkillId::ALL.len()];
+        sim.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
     }
     for _ in 0..960 * 30 {
         a.step(FIXED_DT);
@@ -513,7 +513,7 @@ fn ranged_enemy_cast_uses_the_rule_clock_and_leaving_range_prevents_release_dama
         },
     );
     begin_stationary(&mut sim);
-    sim.skill_levels = [0; SkillId::ALL.len()];
+    sim.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
     let spec = EnemyArchetype {
         attack_interval: 0.4,
         speed: 0.0,

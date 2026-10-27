@@ -83,6 +83,9 @@ pub fn spell_amulet_bonuses(item: EquippedJewelry, skill: crate::SkillId) -> Spe
     if let SpellAmuletProc::RepeatExplosion(fraction) = def.proc {
         out.repeat_explosion_fraction = fraction * scale;
     }
+    for e in source_spell_amulet_effects(skill) {
+        if e.tag==13 {out.repeat_explosion_fraction+=e.f(1)*scale;}
+    }
     out
 }
 
@@ -119,6 +122,7 @@ fn spell_amulet_description(item: EquippedJewelry) -> Vec<String> {
         SpellAmuletProc::RepeatExplosion(fraction) => format!("会再次爆炸，造成其伤害的{:.0}%", fraction * scale * 100.0),
     });
     }
+    for e in source_spell_amulet_effects(def.skill){if let Some(line)=crate::class_effects::effect_description(*e,scale){lines.push(line);}}
     let skill_name = def.skill.definition().name_zh;
     lines
         .into_iter()

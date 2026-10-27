@@ -455,7 +455,9 @@ impl HazardDecal {
     pub fn batches(&self, texture_base: usize, core_elapsed: f32) -> Vec<FxBatch> {
         let h = &self.sample;
         let mut result = Vec::new();
-        let color = if h.active {
+        let color = if h.safe {
+            [0.15, 0.8, 1.0]
+        } else if h.active {
             [1., 0.28, 0.08]
         } else {
             [1., 0.5, 0.12]
@@ -533,9 +535,11 @@ mod tests {
             direction: CoreVec2::new(1., 0.),
             shape,
             remaining: 1.,
+            active_remaining: 0.,
             cast_time: 2.,
             active: false,
             damage: 0.,
+            safe: false,
         }
     }
     fn terrain(_: CoreVec2, _: CoreVec2) -> Vec<[[f32; 3]; 3]> {

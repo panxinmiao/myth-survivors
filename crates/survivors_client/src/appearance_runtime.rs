@@ -8,7 +8,7 @@ use survivors_core::{ClassId, GearId};
 
 pub struct AppearanceReady {
     pub class_id: ClassId,
-    pub display_ids: [u32; 9],
+    pub display_ids: [u32; 10],
     pub show_helmet: bool,
     pub world: NativeAppearance,
     pub preview: NativeAppearance,
@@ -22,7 +22,7 @@ struct Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Look {
     class_id: ClassId,
-    display_ids: [u32; 9],
+    display_ids: [u32; 10],
     show_helmet: bool,
 }
 
@@ -54,7 +54,9 @@ impl AppearanceRuntime {
                             look.class_id.raw(),
                             MageAppearanceRequest {
                                 display_ids: look.display_ids,
-                                weapon_sheathed: look.class_id == ClassId::Mage,
+                                weapon_sheathed: crate::class_presentation::weapon_sheathed(
+                                    look.class_id,
+                                ),
                                 show_helmet: look.show_helmet,
                             },
                         )?;
@@ -94,13 +96,13 @@ impl AppearanceRuntime {
     /// Safe to call every frame. A failed request is not retried until equipment
     /// or visibility changes, so unavailable art never creates a busy retry loop.
     #[cfg(test)]
-    pub fn request(&mut self, equipped: &[Option<GearId>; 9], show_helmet: bool) {
+    pub fn request(&mut self, equipped: &[Option<GearId>; 10], show_helmet: bool) {
         self.request_for_class(ClassId::Mage, equipped, show_helmet);
     }
     pub fn request_for_class(
         &mut self,
         class_id: ClassId,
-        equipped: &[Option<GearId>; 9],
+        equipped: &[Option<GearId>; 10],
         show_helmet: bool,
     ) {
         let displays = equipped.map(|id| id.map_or(0, |id| id.definition().display_id));
@@ -183,9 +185,9 @@ mod tests {
             completed: 0,
             discarded: 0,
         };
-        runtime.request_for_class(ClassId::Mage, &[None; 9], true);
+        runtime.request_for_class(ClassId::Mage, &[None; 10], true);
         let mage = work.try_recv().unwrap();
-        runtime.request_for_class(ClassId::Warrior, &[None; 9], true);
+        runtime.request_for_class(ClassId::Warrior, &[None; 10], true);
         let warrior = work.try_recv().unwrap();
         assert_eq!(mage.display_ids, warrior.display_ids);
         assert_ne!(mage, warrior);
@@ -197,7 +199,7 @@ mod tests {
         assert!(runtime.poll().is_none());
         assert_eq!(runtime.discarded, 1);
         assert!(runtime.error().is_none());
-        runtime.request_for_class(ClassId::Warrior, &[None; 9], true);
+        runtime.request_for_class(ClassId::Warrior, &[None; 10], true);
         assert!(work.try_recv().is_err());
     }
 
@@ -214,7 +216,7 @@ mod tests {
             completed: 0,
             discarded: 0,
         };
-        let mut equipped = [None; 9];
+        let mut equipped = [None; 10];
         equipped[0] = GearId::from_parts(0, 4);
         runtime.request(&equipped, true);
         let visible = work.try_recv().unwrap();

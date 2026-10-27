@@ -1,4 +1,4 @@
-//! Rigid source M2 cards follow animated pivots and face the current camera.
+//! Source M2 cards and welded skin palettes face the current camera.
 //! Facing law adapted from pinned benilla-world/src/billboard.rs::billboard_basis.
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
 //!
@@ -10,6 +10,7 @@ use myth::prelude::*;
 use myth::scene::{
     BehaviorContext, BehaviorMetadata, BehaviorOwner, BehaviorPhase, BehaviorResult,
 };
+mod palette;
 
 #[derive(Clone, Copy)]
 enum CameraFrame {
@@ -37,6 +38,22 @@ pub(crate) fn attach_fixed(
     camera_world: Affine3A,
 ) -> Result<usize> {
     attach_inner(scene, root, CameraFrame::Fixed(camera_world))
+}
+
+/// A source pose mixer already evaluates parent-frame flags after torso
+/// blending. Transfer this rig's palette ownership instead of applying the
+/// same flags twice. Camera-facing cards remain independently installed.
+pub(crate) fn claim_source_pose_palette(scene: &mut Scene, root: NodeHandle) -> Result<()> {
+    let camera = palette::installed_camera(scene, root);
+    scene.remove_behavior(&format!("wow-palette-source-{root:?}"));
+    scene.remove_behavior(&format!("wow-palette-facing-{root:?}"));
+    // If installed before the torso mixer, reinstall surviving equipment/card
+    // writers after it. Otherwise a camera-facing item uses last frame's hand.
+    if let Some(camera) = camera {
+        scene.remove_behavior(&format!("wow-billboards-{root:?}"));
+        attach_inner(scene, root, camera)?;
+    }
+    Ok(())
 }
 
 fn attach_inner(scene: &mut Scene, root: NodeHandle, camera: CameraFrame) -> Result<usize> {
@@ -85,6 +102,7 @@ fn attach_inner(scene: &mut Scene, root: NodeHandle, camera: CameraFrame) -> Res
             kind,
         });
     }
+    let palette_count = palette::attach(scene, root, camera, &nodes)?;
     let count = cards.len();
     if count != 0 {
         let mut metadata = BehaviorMetadata::new(format!("wow-billboards-{root:?}"));
@@ -92,7 +110,7 @@ fn attach_inner(scene: &mut Scene, root: NodeHandle, camera: CameraFrame) -> Res
         metadata.phase = BehaviorPhase::AfterAnimation;
         scene.add_behavior(metadata, FaceCards { camera, cards })?;
     }
-    Ok(count)
+    Ok(count + palette_count)
 }
 
 struct FaceCards {

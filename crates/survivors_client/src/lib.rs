@@ -8,6 +8,7 @@ mod camera;
 mod camera_controls;
 mod capture_ui;
 mod character_preview;
+mod class_presentation;
 mod combat_text;
 mod content_selection;
 mod equipment_profile;
@@ -182,6 +183,8 @@ struct Game {
     profile_store: Option<equipment_profile::ProfileStore>,
     saved_gear: survivors_core::GearProfileSnapshot,
     saved_talents: survivors_core::TalentProfileSnapshot,
+    progress: survivors_core::ClassProgress,
+    saved_progress: survivors_core::ClassProgressSnapshot,
     saved_appearance: equipment_profile::AppearanceProfile,
     discovered_jewelry: Vec<survivors_core::JewelryId>,
     saved_discoveries: Vec<survivors_core::JewelryId>,
@@ -227,6 +230,7 @@ struct Game {
 struct MapFallback {
     target_portrait: unit_portrait::UnitPortrait,
     audio: Option<wow_audio::PreparedRegionAudio>,
+    effects: benilla_effects::BenillaEffects,
     world: SceneView,
     scene: myth::assets::SceneHandle,
     simulation: Simulation,
@@ -294,53 +298,78 @@ impl Game {
             self.options.seed,
             selection.config(&self.options.package.as_ref().unwrap().config),
         );
-        let (gear, talents, appearance) = if selection.class_id == self.options.selection.class_id {
-            (
-                current.gear,
-                current.talents.profile,
-                self.saved_appearance.clone(),
-            )
-        } else if let Some(store) = &self.profile_store {
-            // Commit pending progress before leaving a class; a failed save blocks the switch.
-            store
-                .save_for_class(
-                    self.options.selection.class_id,
-                    &current.gear,
-                    &current.talents.profile,
-                    &self.saved_appearance,
-                    &self.discovered_jewelry,
+        let (gear, talents, appearance, progress) =
+            if selection.class_id == self.options.selection.class_id {
+                (
+                    current.gear,
+                    current.talents.profile,
+                    self.saved_appearance.clone(),
+                    self.progress.snapshot(),
                 )
-                .map_err(|e| e.to_string())?;
-            let loaded = store
-                .load_for_class(selection.class_id)
-                .map_err(|e| e.to_string())?;
-            if loaded.recovered_from_backup {
-                return Err("目标职业存档需要恢复，请先保留备份。".into());
+            } else if let Some(store) = &self.profile_store {
+                // Commit pending progress before leaving a class; a failed save blocks the switch.
+                store
+                    .save_for_class_progress(
+                        self.options.selection.class_id,
+                        &current.gear,
+                        &current.talents.profile,
+                        &self.saved_appearance,
+                        &self.discovered_jewelry,
+                        &self.progress.snapshot(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let loaded = store
+                    .load_for_class(selection.class_id)
+                    .map_err(|e| e.to_string())?;
+                if loaded.recovered_from_backup {
+                    return Err("目标职业存档需要恢复，请先保留备份。".into());
+                }
+                self.discovered_jewelry = loaded.discovered_jewelry;
+                (
+                    loaded.profile,
+                    loaded.talents,
+                    loaded.appearance,
+                    loaded.progress,
+                )
+            } else {
+                // A read error must never hide/replace an existing character's progress.
+                if self.profile_warning.is_some() {
+                    return Err("存档未正常读取，暂不切换职业，以保留现有进度。".into());
+                }
+                let empty = next.snapshot();
+                (
+                    empty.gear,
+                    empty.talents.profile,
+                    equipment_profile::AppearanceProfile::default(),
+                    survivors_core::ClassProgress::new(selection.class_id).snapshot(),
+                )
+            };
+        let progress =
+            survivors_core::ClassProgress::from_snapshot(progress).map_err(|e| format!("{e:?}"))?;
+        if !progress.is_unlocked(selection.region_id) {
+            if !class_changed {
+                return Err("请先用此职业通关前一区域。".into());
             }
-            self.discovered_jewelry = loaded.discovered_jewelry;
-            (loaded.profile, loaded.talents, loaded.appearance)
-        } else {
-            // A read error must never hide/replace an existing character's progress.
-            if self.profile_warning.is_some() {
-                return Err("存档未正常读取，暂不切换职业，以保留现有进度。".into());
-            }
-            let empty = next.snapshot();
-            (
-                empty.gear,
-                empty.talents.profile,
-                equipment_profile::AppearanceProfile::default(),
-            )
-        };
+            selection.region_id = survivors_core::RegionId::Elwynn;
+            next = Simulation::with_config(
+                self.options.seed,
+                selection.config(&self.options.package.as_ref().unwrap().config),
+            );
+        }
         next.restore_gear(gear.clone())
             .map_err(|e| format!("装备恢复失败：{e:?}"))?;
         next.restore_talents(talents.clone())
             .map_err(|e| format!("天赋恢复失败：{e:?}"))?;
         self.simulation = next;
         self.options.selection = selection;
-        self.saved_gear = gear;
-        self.saved_talents = talents;
+        self.progress = progress;
+        if class_changed {
+            self.saved_progress = self.progress.snapshot();
+            self.saved_gear = gear;
+            self.saved_talents = talents;
+            self.saved_discoveries = self.discovered_jewelry.clone();
+        }
         self.saved_appearance = appearance;
-        self.saved_discoveries = self.discovered_jewelry.clone();
         self.survivors_ui.content_changed();
         self.benilla.clear_run();
         self.benilla.ui.select_target(None);
@@ -362,6 +391,11 @@ impl Game {
         Ok(())
     }
     fn submit(&mut self, command: Command) {
+        if command == Command::Start && !self.progress.is_unlocked(self.options.selection.region_id)
+        {
+            self.profile_warning = Some("请先用此职业通关前一区域。".into());
+            return;
+        }
         if matches!(command, Command::Start)
             && (!self.options.package.as_ref().unwrap().region_ready()
                 || self.options.package.as_ref().unwrap().config.region_id
@@ -406,6 +440,9 @@ impl Game {
         engine: &mut Engine,
         prepared: &mut map_loading::PreparedMap,
     ) -> Result<(), String> {
+        if prepared.effects.is_none() {
+            return Err("地图特效尚未完成准备".into());
+        }
         let current = self.simulation.snapshot();
         let mut simulation = Simulation::with_config(
             self.options.seed,
@@ -426,6 +463,9 @@ impl Game {
         .map_err(|e| e.to_string())?;
         let target_portrait = unit_portrait::UnitPortrait::new(engine, &prepared.package)
             .map_err(|e| e.to_string())?;
+        let player_form_portraits =
+            unit_portrait::UnitPortrait::prepare_player_forms(engine, &prepared.package)
+                .map_err(|e| e.to_string())?;
         let previous_scene = engine.scene_manager.active_handle();
         let result = SceneView::new(engine, &simulation.snapshot(), &options);
         let mut world = match result {
@@ -461,7 +501,12 @@ impl Game {
                 return Err(error.to_string());
             }
         }
+        self.player_portrait
+            .install_player_forms(player_form_portraits);
         self.benilla.install_region(&prepared.package, attachments);
+        let previous_effects = self
+            .benilla
+            .replace_effects(prepared.effects.take().expect("checked prepared effects"));
         self.benilla
             .ui
             .set_target_portrait(target_portrait.texture_view());
@@ -483,6 +528,7 @@ impl Game {
         self.map_fallback = Some(MapFallback {
             target_portrait: previous_target_portrait,
             audio: previous_audio,
+            effects: previous_effects,
             world: std::mem::replace(&mut self.world, world),
             scene: previous_scene.expect("active menu scene"),
             simulation: std::mem::replace(&mut self.simulation, simulation),
@@ -509,6 +555,7 @@ impl Game {
                 engine.scene_manager.remove_scene(scene);
             }
             self.target_portrait = fallback.target_portrait;
+            self.benilla.replace_effects(fallback.effects);
             self.benilla
                 .ui
                 .set_target_portrait(self.target_portrait.texture_view());
@@ -718,7 +765,9 @@ impl Game {
     }
 }
 
-impl AppHandler for Game {
+// Keep the content-rich client on the heap across the platform event loop and
+// handler initialization; Windows' main thread has only a 1 MiB default stack.
+impl AppHandler for Box<Game> {
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
         native(window).set_min_inner_size(Some(winit::dpi::LogicalSize::new(960.0, 640.0)));
         let options = OPTIONS.get().expect("startup options").clone();
@@ -741,10 +790,13 @@ impl AppHandler for Game {
             };
         let mut profile_warning = None;
         let mut discovered_jewelry = Vec::new();
+        let mut class_progress = survivors_core::ClassProgress::new(options.selection.class_id);
         let mut saved_appearance = equipment_profile::AppearanceProfile::default();
         if let Some(store) = &profile_store {
             match store.load_for_class(options.selection.class_id) {
                 Ok(loaded) => {
+                    class_progress = survivors_core::ClassProgress::from_snapshot(loaded.progress)
+                        .expect("validated progress");
                     println!(
                         "profile_identity={}",
                         serde_json::json!({"class":loaded.class_id.raw(),"legacy_migration_pending":loaded.migrated_from_legacy})
@@ -771,6 +823,7 @@ impl AppHandler for Game {
                 }
             }
         }
+        let saved_progress = class_progress.snapshot();
         let saved_gear = simulation.snapshot().gear;
         let saved_talents = simulation.snapshot().talents.profile;
         let snapshot = simulation.snapshot();
@@ -826,6 +879,7 @@ impl AppHandler for Game {
             wgpu::FilterMode::Linear,
         );
         survivors_ui.set_preview(preview_id);
+        survivors_ui.set_class_progress(class_progress.snapshot());
         survivors_ui.set_discoveries(&discovered_jewelry);
         let appearance = appearance_runtime::AppearanceRuntime::new(Arc::clone(
             &options.package.as_ref().unwrap().source,
@@ -879,11 +933,13 @@ impl AppHandler for Game {
             "menu_initialized_ms={}",
             OPTIONS.get().unwrap().launch_elapsed_ms()
         );
-        Self {
+        Box::new(Game {
             simulation,
             profile_store,
             saved_gear,
             saved_talents,
+            progress: class_progress,
+            saved_progress,
             saved_appearance,
             saved_discoveries: discovered_jewelry.clone(),
             discovered_jewelry,
@@ -924,7 +980,7 @@ impl AppHandler for Game {
             menu_drawn: false,
             menu_frame_logged: false,
             map_fallback: None,
-        }
+        })
     }
 
     fn on_event(&mut self, engine: &mut Engine, window: &dyn Window, event: &dyn Any) -> bool {
@@ -1565,24 +1621,37 @@ impl AppHandler for Game {
                 }
             }
         }
+        if events
+            .iter()
+            .any(|event| matches!(event, survivors_core::Event::RunEnded { won: true }))
+        {
+            if let Err(error) = self.progress.record_victory(snapshot.region_id) {
+                self.profile_warning = Some(format!("区域进度未能更新：{error:?}"));
+            }
+        }
+        self.survivors_ui
+            .set_class_progress(self.progress.snapshot());
         self.survivors_ui.set_discoveries(&self.discovered_jewelry);
-        if gear != self.saved_gear
+        if self.progress.snapshot() != self.saved_progress
+            || gear != self.saved_gear
             || talents != self.saved_talents
             || self.discovered_jewelry != self.saved_discoveries
         {
             if let Some(store) = &self.profile_store {
-                if let Err(error) = store.save_for_class(
+                if let Err(error) = store.save_for_class_progress(
                     self.options.selection.class_id,
                     &gear,
                     &talents,
                     &self.saved_appearance,
                     &self.discovered_jewelry,
+                    &self.progress.snapshot(),
                 ) {
                     eprintln!("equipment_profile_save_failed={error}");
                     self.profile_warning = Some(format!(
                         "装备进度保存失败：{error}。请保留游戏窗口以免丢失本次进度。"
                     ));
                 } else {
+                    self.saved_progress = self.progress.snapshot();
                     self.saved_gear = gear;
                     self.saved_talents = talents;
                     self.saved_discoveries = self.discovered_jewelry.clone();
@@ -1592,9 +1661,18 @@ impl AppHandler for Game {
         self.exit |= intent.quit;
         let second = snapshot.elapsed as u32;
         if second / 10 != self.last_log_second / 10 || snapshot.phase != before.phase {
-            println!("phase={:?} t={:.2} level={} hp={:.1} kills={} enemies={} x={:.2} z={:.2} hash={:016x}",
-                snapshot.phase, snapshot.elapsed, snapshot.hero.level, snapshot.hero.hp, snapshot.kills,
-                snapshot.enemies.len(), snapshot.hero.position.x, snapshot.hero.position.z, self.simulation.state_hash());
+            println!(
+                "phase={:?} t={:.2} level={} hp={:.1} kills={} enemies={} x={:.2} z={:.2} hash={:016x}",
+                snapshot.phase,
+                snapshot.elapsed,
+                snapshot.hero.level,
+                snapshot.hero.hp,
+                snapshot.kills,
+                snapshot.enemies.len(),
+                snapshot.hero.position.x,
+                snapshot.hero.position.z,
+                self.simulation.state_hash()
+            );
             self.last_log_second = second;
         }
     }
@@ -1602,7 +1680,7 @@ impl AppHandler for Game {
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         self.benilla.after_animation(engine, &self.world);
         // Always drain; disabling audio must not queue stale attacks for later.
-        let cast_events = self.world.drain_hero_cast_events();
+        let cast_events = self.world.drain_hero_cast_events(engine);
         if let Some(audio) = &mut self.audio {
             let snapshot = self.simulation.snapshot();
             for event in cast_events {
@@ -1635,6 +1713,10 @@ impl AppHandler for Game {
         self.benilla
             .ui
             .set_target_portrait_ready(self.target_portrait.ready());
+        self.player_portrait
+            .request(Some(class_presentation::player_portrait_role(
+                &self.simulation.snapshot(),
+            )));
         self.player_portrait.render(engine);
         self.benilla
             .ui
@@ -1709,6 +1791,17 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(parent)?;
     }
     let mut simulation = simulation(options);
+    // A ready capture can exercise actual, legally restored class talents and
+    // forms without inventing a second presentation-only player state. Only an
+    // explicit isolated profile directory is read, and captures never save it.
+    if options.capture_ui.as_deref() == Some("ready") {
+        if let Some(directory) = &options.profile_directory {
+            let loaded = equipment_profile::ProfileStore::in_directory(directory)
+                .load_for_class(options.selection.class_id)?;
+            simulation.restore_gear(loaded.profile)?;
+            simulation.restore_talents(loaded.talents)?;
+        }
+    }
     let mut engine = Engine::new(RendererInitConfig::default(), renderer_settings());
     pollster::block_on(engine.init_headless(options.size.0, options.size.1, None))?;
     let mut world = SceneView::new(&mut engine, &simulation.snapshot(), options)?;
@@ -1773,7 +1866,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let mut initial_appearance_key = None;
-    if options.inspect.is_none() && options.selection.class_id == survivors_core::ClassId::Warrior {
+    if options.inspect.is_none() {
         let appearance = options
             .package
             .as_ref()
@@ -1787,7 +1880,9 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                         .gear
                         .equipped
                         .map(|id| id.map_or(0, |id| id.definition().display_id)),
-                    weapon_sheathed: false,
+                    weapon_sheathed: class_presentation::weapon_sheathed(
+                        options.selection.class_id,
+                    ),
                     show_helmet: capture_show_helmet,
                 },
             )?;
@@ -1869,7 +1964,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     ) {
         if options.capture_ui.as_deref() != Some("menu") {
             // Explicit presentation fixtures, never restored into the user's profile.
-            let owned = (0..9)
+            let owned = (0..options.selection.class_id.gear_slot_count())
                 .filter_map(|s| {
                     survivors_core::GearId::from_parts_for_class(
                         options.selection.class_id,
@@ -1879,7 +1974,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect::<Vec<_>>();
             simulation.restore_gear(survivors_core::GearProfileSnapshot {
-                equipped: std::array::from_fn(|i| Some(owned[i])),
+                equipped: std::array::from_fn(|i| owned.get(i).copied()),
                 owned,
             })?;
             let mut profile = survivors_core::TalentProfile::from_snapshot(
@@ -1929,6 +2024,10 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("armory-profile capture requires an explicit --profile-dir")?;
             let saved = equipment_profile::ProfileStore::in_directory(directory)
                 .load_for_class(options.selection.class_id)?;
+            survivors_ui
+                .as_mut()
+                .unwrap()
+                .set_class_progress(saved.progress.clone());
             simulation.restore_gear(saved.profile)?;
             simulation.restore_talents(saved.talents)?;
         }
@@ -1959,8 +2058,9 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                     options.selection.class_id.raw(),
                     myth_wow_assets::MageAppearanceRequest {
                         display_ids,
-                        weapon_sheathed: options.selection.class_id
-                            == survivors_core::ClassId::Mage,
+                        weapon_sheathed: class_presentation::weapon_sheathed(
+                            options.selection.class_id,
+                        ),
                         show_helmet: capture_show_helmet,
                     },
                 )?;
@@ -2084,7 +2184,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 benilla.after_animation(&engine, &world);
             }
             // Silent capture consumes the same one-shot pose queue as native render.
-            world.drain_hero_cast_events();
+            world.drain_hero_cast_events(&engine);
             preview_state = Some(state);
         }
     } else if matches!(
@@ -2140,8 +2240,10 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 },
                 remaining: 1.6,
+                active_remaining: 0.,
                 cast_time: 1.6,
                 active: false,
+                safe: false,
                 damage: 0.,
             }];
         }
@@ -2278,7 +2380,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 benilla.queue(&state, &events, survivors_core::FIXED_DT, options.size);
                 benilla.after_animation(&engine, &world);
             }
-            world.drain_hero_cast_events();
+            world.drain_hero_cast_events(&engine);
             if frame % 3 == 0 {
                 if let Some(directory) = options
                     .capture_frames
@@ -2454,6 +2556,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             preview.render(&engine, 0.4, 1. / 60.);
         }
         if let (Some(portrait), Some(view)) = (&mut player_portrait, &mut benilla) {
+            portrait.request(Some(class_presentation::player_portrait_role(&state)));
             portrait.render(&engine);
             view.ui.set_player_portrait_ready(portrait.ready());
         }
@@ -2610,7 +2713,7 @@ fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
             "native_assets":options.package.as_ref().map(|p|p.manifest["source"].clone()),
             "native_loading":options.package.as_ref().map(|p|p.manifest["native_loading"].clone()),
             "loading_ui_fixture":loading_preview.as_ref().map(|_| "Actual loading UI renderer, original BLPs; synthetic 2048/4096 near-atlas progress for visual inspection only"),
-            "appearance_fixture":serde_json::json!({"show_helmet":capture_show_helmet,"equipped_display_ids":state.gear.equipped.map(|id| id.map_or(0, |v| v.definition().display_id)),"read_only_profile":options.capture_ui.as_deref()==Some("armory-profile")}),
+            "appearance_fixture":serde_json::json!({"show_helmet":capture_show_helmet,"equipped_display_ids":state.gear.equipped.map(|id| id.map_or(0, |v| v.definition().display_id)),"read_only_profile":options.capture_ui.as_deref()==Some("armory-profile") || (options.capture_ui.as_deref()==Some("ready") && options.profile_directory.is_some())}),
             "fixture":if matches!(options.capture_ui.as_deref(),Some("guardian"|"bosscast"|"castfx")) {Some("presentation-only guardian HP, position and awake fixture; optional cloned cast/hazard timer and source event; no gameplay damage; actual source target portrait and FrameXML".to_owned())} else if options.capture_ui.as_deref()==Some("buffs") {Some("presentation-only shield156 and Perception6/10sec snapshot; original BuffFrame reads same native feed".to_owned())} else if options.capture_ui.as_deref()==Some("equipment") {Some("presentation-only frozen original equipment offer; real core UI command transactions tested separately".to_owned())} else if matches!(options.capture_ui.as_deref(), Some("markers"|"decals")) {Some("presentation-only synthetic four hazard shapes and three pickup kinds; no rule mutation or native interaction acceptance".to_owned())} else if options.fall_lab {Some("explicit 20-yard triangle platform above imported ground; real core contacts, no snapshot edits".to_owned())} else {options.effect.map(|s|format!("presentation-only synthetic {s:?}; no rule mutation"))},
             "world_feedback_fixture":match options.capture_ui.as_deref() {
                 Some("feedback")=>Some("presentation-only three original rune models, two timed buffs, one new and one duplicate GearLooted notification; no rule or profile mutation"),
@@ -2702,7 +2805,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
-            println!("Myth Survivors — one current client\n  --data WOW_DATA_DIR (native MPQ resources, no import step)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior --region elwynn|duskwood\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 2 classes x 2 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (13 mage / 11 warrior spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)");
+            println!(
+                "Myth Survivors — one current client\n  --data WOW_DATA_DIR (native MPQ resources, no import step)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
+            );
             return Ok(());
         }
         let value = args
@@ -2722,18 +2827,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--profile-dir" => options.profile_directory = Some(PathBuf::from(value)),
             "--seed" => options.seed = value.parse()?,
             "--class" => {
-                options.selection.class_id = match value.as_str() {
-                    "mage" => survivors_core::ClassId::Mage,
-                    "warrior" => survivors_core::ClassId::Warrior,
-                    _ => return Err("--class requires mage|warrior".into()),
-                }
+                options.selection.class_id = survivors_core::ClassId::ALL
+                    .into_iter()
+                    .find(|id| id.key() == value)
+                    .ok_or_else(|| {
+                        format!(
+                            "Unknown class {value}; expected {}",
+                            survivors_core::ClassId::ALL.map(|id| id.key()).join("|")
+                        )
+                    })?;
             }
             "--region" => {
-                options.selection.region_id = match value.as_str() {
-                    "elwynn" => survivors_core::RegionId::Elwynn,
-                    "duskwood" => survivors_core::RegionId::Duskwood,
-                    _ => return Err("--region requires elwynn|duskwood".into()),
-                }
+                options.selection.region_id = survivors_core::RegionId::ALL
+                    .into_iter()
+                    .find(|id| id.key() == value)
+                    .ok_or_else(|| {
+                        format!(
+                            "Unknown region {value}; expected {}",
+                            survivors_core::RegionId::ALL.map(|id| id.key()).join("|")
+                        )
+                    })?;
             }
             "--camera-yaw" => options.camera_yaw = value.parse()?,
             "--camera-pitch" => options.camera_pitch = value.parse()?,
@@ -2961,7 +3074,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_title(title)
         .with_inner_size(size.0, size.1)
         .with_settings(renderer_settings())
-        .run::<Game>()?;
+        .run::<Box<Game>>()?;
     if smoke && SMOKE_STATUS.load(Ordering::Relaxed) != 1 {
         return Err(
             "Native smoke did not complete a victory and restart; see native-smoke.json".into(),

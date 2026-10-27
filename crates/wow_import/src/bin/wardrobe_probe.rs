@@ -6,7 +6,7 @@ use wow_import::{export_mage_appearance, MageAppearanceRequest};
 fn main() -> Result<()> {
     let mut data = PathBuf::from(r"Data");
     let mut out = PathBuf::from("artifacts/progression-restoration/wardrobe");
-    let mut displays = [0; 9];
+    let mut displays = [0; 10];
     let mut sheathed = true;
     let mut show_helmet = true;
     let mut args = std::env::args().skip(1);

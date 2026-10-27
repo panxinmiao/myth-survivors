@@ -61,8 +61,10 @@ pub(super) fn presentation_fixture(base: &Snapshot) -> (Snapshot, Vec<survivors_
             direction: CoreVec2::new(0., -1.),
             shape,
             remaining: 1.,
+            active_remaining: if i % 2 == 1 { 1. } else { 0. },
             cast_time: 2.,
             active: i % 2 == 1,
+            safe: false,
             damage: 0.,
         })
         .collect();

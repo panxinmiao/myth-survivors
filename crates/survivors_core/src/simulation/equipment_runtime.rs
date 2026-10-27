@@ -2,6 +2,31 @@
 use super::*;
 use std::collections::VecDeque;
 
+impl RegionId {
+    /// Source base drops, before the selected adventure difficulty multiplier.
+    /// Final-boss weapons are separate rolls; foreign-region bosses have no row.
+    pub fn gear_drops_for_boss(self, class: ClassId, boss: BossId) -> Vec<(GearId, f32)> {
+        if boss.index() / 5 != usize::from(self.raw()) {
+            return Vec::new();
+        }
+        let slot = self.gear_drop_slots()[boss.stage()];
+        let slots = if boss.stage() == 4 {
+            8..class.gear_slot_count()
+        } else {
+            slot..slot + 1
+        };
+        slots
+            .map(|slot| {
+                (
+                    GearId::from_parts_for_class(class, slot, self.gear_quality())
+                        .expect("source class and region gear"),
+                    self.gear_drop_chance(),
+                )
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LootKind {
     Gold,
@@ -133,16 +158,18 @@ impl Simulation {
         if let Some(boss_id) = boss_id {
             let killed = self.bosses.iter().filter(|b| b.defeated).count() as u32;
             self.add_loot(LootKind::Gold, position, 40 + 20 * killed);
-            // Original Elwynn belongs to zone-pair group 0. Its first four
-            // bosses each roll one fixed white armor piece; the final boss rolls
-            // class weapons (one staff for Mage). Not a random slot/quality roll.
-            let slot = self.config.region_id.gear_drop_slots()[boss_id.index() % 5];
+            // Each source zone selects its tier and four fixed armor slots;
+            // the final boss rolls each class weapon independently (including
+            // Rogue/Shaman's second weapon). Slot/quality are not random.
             let difficulty = (1.0 + 2.0 * (self.config.enemy_density - 100.0) / 100.0).min(2.0);
-            if self.rng.f32() < 0.6 * difficulty {
-                self.loot.gear_drops.push(
-                    GearId::from_parts_for_class(self.config.class_id, slot, 0)
-                        .expect("source Mage gear"),
-                );
+            for (id, chance) in self
+                .config
+                .region_id
+                .gear_drops_for_boss(self.config.class_id, boss_id)
+            {
+                if self.rng.f32() < chance * difficulty {
+                    self.loot.gear_drops.push(id);
+                }
             }
             // AppUpdate drains the original game's drop queue and grants it to
             // the permanent profile in this same frame, regardless of outcome.
@@ -258,6 +285,25 @@ impl Simulation {
         self.maybe_open_equipment_offer();
     }
 
+    pub(super) fn equipment_context(&self) -> EquipmentContext {
+        // Original pool filter VA14597c580 is based on source spell behavior,
+        // not a whitelist of the first two migrated classes. Ground AoE does
+        // not satisfy the kind-6 target-DoT gate.
+        EquipmentContext {
+            has_periodic_damage: self.skill_order.iter().any(|skill| {
+                self.skill_levels[skill.index()] > 0
+                    && skill.definition().behavior == SpellBehavior::TargetDot
+            }),
+            has_buffs: self.skill_order.iter().any(|skill| {
+                self.skill_levels[skill.index()] > 0
+                    && matches!(
+                        skill.definition().behavior,
+                        SpellBehavior::Buff | SpellBehavior::Barrier
+                    )
+            }),
+        }
+    }
+
     pub(super) fn maybe_open_equipment_offer(&mut self) {
         if self.phase != Phase::Playing
             || self.pending_levels > 0
@@ -268,13 +314,7 @@ impl Simulation {
         let Some(source) = self.loot.pending.pop_front() else {
             return;
         };
-        let context = EquipmentContext {
-            // Source 0x14597c580 gates this pool on spell kind 6 (target DoT).
-            // None of the restored thirteen Mage spells has that kind; ground AoE is kind 3.
-            has_periodic_damage: self.skill_levels[SkillId::Rend.index()] > 0,
-            has_buffs: self.skill_levels[SkillId::IceBarrier.index()] > 0
-                || self.skill_levels[SkillId::BattleShout.index()] > 0,
-        };
+        let context = self.equipment_context();
         // Source first draws three distinct reward categories, then materializes
         // their cards. There is ONE weight-2.5 new-amulet entry, not sixteen.
         let mut pool: Vec<_> = self

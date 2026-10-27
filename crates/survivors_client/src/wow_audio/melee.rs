@@ -9,16 +9,18 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use survivors_core::{ClassId, Event, Phase, Snapshot};
 
-// Source WeaponDef at file 0x7037298. Gear generator 1458d0cbb..d02
-// overrides only legendary quality4 from sword2H (8) to mace2H (5).
-const SUBCLASSES: [u32; 6] = [8, 8, 8, 8, 5, 8];
-const MATERIAL: u32 = 1;
+// Weapon fields come from the exact-SHA all-class equipment generator.
+const MISS_1H: u32 = 7080;
 const MISS_2H: u32 = 7081;
-
 #[derive(Clone)]
-struct Routes {
+struct RouteSet {
     swing: [[u32; 2]; 6],
     impact: [[[u32; 10]; 2]; 6],
+    miss: [u32; 6],
+}
+#[derive(Clone)]
+struct Routes {
+    classes: BTreeMap<u8, RouteSet>,
 }
 impl Routes {
     fn load(chain: &mut bf::Chain) -> Result<Self> {
@@ -26,22 +28,48 @@ impl Routes {
         let impacts = bf::load_weapon_impact_catalog(chain)?;
         let materials = bf::load_material_catalog(chain)?;
         let subclasses = bf::load_item_sub_classes(chain)?;
-        let mut out = Self {
-            swing: [[0; 2]; 6],
-            impact: [[[0; 10]; 2]; 6],
-        };
-        for (q, subclass) in SUBCLASSES.into_iter().enumerate() {
-            for critical in [false, true] {
-                out.swing[q][usize::from(critical)] = subclasses
-                    .weapon_swing_size(2, subclass)
-                    .and_then(|weight| swings.kit(weight, critical))
-                    .unwrap_or(0);
+        let mut classes = BTreeMap::new();
+        for raw in ClassId::ALL.into_iter().map(ClassId::raw).chain([0]) {
+            let mut out = RouteSet {
+                swing: [[0; 2]; 6],
+                impact: [[[0; 10]; 2]; 6],
+                miss: [MISS_1H; 6],
+            };
+            for q in 0..6 {
+                let weapon = myth_wow_assets::class_weapon(raw, 0, q as u8);
+                let subclass = weapon
+                    .filter(|w| w.item_class == 2)
+                    .map_or(13, |w| w.subclass);
+                let material = weapon.map_or(0, |w| w.material);
+                out.miss[q] = if weapon.is_some_and(|w| w.inventory_type == 17) {
+                    MISS_2H
+                } else {
+                    MISS_1H
+                };
+                for critical in [false, true] {
+                    out.swing[q][usize::from(critical)] = subclasses
+                        .weapon_swing_size(2, subclass)
+                        .and_then(|weight| swings.kit(weight, critical))
+                        .unwrap_or(0);
+                }
+                if let Some(row) = impacts.get(subclass, materials.is_metal(material)) {
+                    out.impact[q] = [row.impact, row.crit];
+                }
             }
-            if let Some(row) = impacts.get(subclass, materials.is_metal(MATERIAL)) {
-                out.impact[q] = [row.impact, row.crit];
-            }
+            classes.insert(raw, out);
         }
-        Ok(out)
+        Ok(Self { classes })
+    }
+    fn for_snapshot(&self, snapshot: &Snapshot) -> &RouteSet {
+        let raw = if crate::class_presentation::form_display(snapshot.hero.form_spell_id).is_some()
+        {
+            0
+        } else {
+            snapshot.class_id.raw()
+        };
+        self.classes
+            .get(&raw)
+            .expect("source class weapon audio route")
     }
 }
 
@@ -81,19 +109,19 @@ impl Melee {
         self.attacks.clear();
     }
     pub fn kit_ids(&self) -> Vec<u32> {
-        let mut kits = vec![MISS_2H];
-        kits.extend(self.routes.swing.iter().flatten().copied());
-        // Current victims are creatures: armor/parry/shield columns cannot be
-        // reached, so do not decode unrelated player-victim sound assets.
-        kits.extend(self.routes.impact.iter().flatten().flat_map(|row| {
-            [
-                bf::impact_slot::FLESH,
-                bf::impact_slot::STONE,
-                bf::impact_slot::WOOD,
-                bf::impact_slot::ETHEREAL,
-            ]
-            .map(|slot| row[slot])
-        }));
+        let mut kits = vec![MISS_1H, MISS_2H];
+        for routes in self.routes.classes.values() {
+            kits.extend(routes.swing.iter().flatten().copied());
+            kits.extend(routes.impact.iter().flatten().flat_map(|row| {
+                [
+                    bf::impact_slot::FLESH,
+                    bf::impact_slot::STONE,
+                    bf::impact_slot::WOOD,
+                    bf::impact_slot::ETHEREAL,
+                ]
+                .map(|slot| row[slot])
+            }));
+        }
         kits.sort_unstable();
         kits.dedup();
         kits.retain(|v| *v != 0);
@@ -109,13 +137,14 @@ impl Melee {
             self.reset();
             self.run = Some(snapshot.run_id);
         }
-        if snapshot.class_id != ClassId::Warrior || snapshot.phase == Phase::Menu {
+        if snapshot.phase == Phase::Menu {
             self.attacks.clear();
             return;
         }
         let quality = snapshot.gear.equipped[8]
-            .filter(|item| item.class_id() == ClassId::Warrior)
+            .filter(|item| item.class_id() == snapshot.class_id)
             .map_or(0, |item| item.quality().min(5) as usize);
+        let routes = self.routes.for_snapshot(snapshot);
         for event in events {
             let Event::MeleeAttackResolved {
                 attack_id, hits, ..
@@ -125,8 +154,8 @@ impl Melee {
             };
             // Repeated host delivery must not rearm an already played attack.
             self.attacks.entry(*attack_id).or_insert_with(|| {
-                let swing = hits.first().map_or(MISS_2H, |hit| {
-                    self.routes.swing[quality][usize::from(hit.critical)]
+                let swing = hits.first().map_or(routes.miss[quality], |hit| {
+                    routes.swing[quality][usize::from(hit.critical)]
                 });
                 let contacts = hits
                     .iter()
@@ -136,7 +165,7 @@ impl Melee {
                             .get(&hit.creature_source_id)
                             .map_or(0, |v| v.impact_type);
                         Cue {
-                            kit: self.routes.impact[quality][usize::from(hit.critical)]
+                            kit: routes.impact[quality][usize::from(hit.critical)]
                                 [creature_slot(material)],
                             position: [hit.position.x, snapshot.hero.ground_y + 1., hit.position.z],
                         }
@@ -166,7 +195,6 @@ impl Melee {
         position: [f32; 3],
     ) -> Vec<Cue> {
         if self.run != Some(snapshot.run_id)
-            || snapshot.class_id != ClassId::Warrior
             || snapshot.phase != Phase::Playing
             || snapshot.waiting_for_movement
         {
@@ -198,7 +226,8 @@ impl Melee {
         json!({"source":"M2 $CSS/$AH + WeaponSwingSounds2/WeaponImpactSounds/ItemSubClass/Material/CreatureSoundData",
             "clock":"accepted live full-body or masked upper-body attack animation", "attack_contexts":self.attacks.len(),
             "swing_keys":self.swung,"contact_cues":self.contacts,"kit_ids":self.kit_ids(),
-            "weapon_subclasses_by_quality":SUBCLASSES,"weapon_material":MATERIAL,
+            "class_routes":self.routes.classes.keys().collect::<Vec<_>>(),
+            "weapon_fields":"SHA-bound class_weapon(class,hand,quality); forms use unarmed routing",
             "limits":["Player direct melee only; no invented periodic, exertion or injury vocal routes",
                 "Current core has confirmed hits and absent contacts; no parry/block/immune outcome model",
                 "This ports benilla routing, not proof original Survivors dispatched every attack identically"]})
@@ -226,13 +255,17 @@ mod tests {
         s
     }
     fn routes() -> Routes {
-        let mut r = Routes {
+        let mut row = RouteSet {
             swing: [[20, 21]; 6],
             impact: [[[30; 10], [31; 10]]; 6],
+            miss: [MISS_2H; 6],
         };
-        r.impact[4] = [[40; 10], [41; 10]];
-        r
+        row.impact[4] = [[40; 10], [41; 10]];
+        Routes {
+            classes: BTreeMap::from([(1, row)]),
+        }
     }
+
     fn resolved(id: u64, critical: bool) -> Event {
         Event::MeleeAttackResolved {
             attack_id: id,

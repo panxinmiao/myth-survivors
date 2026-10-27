@@ -108,8 +108,28 @@ impl CombatText {
                     damage,
                     critical,
                     ..
+                }
+                | Event::SummonHit {
+                    target,
+                    position,
+                    damage,
+                    critical,
+                    ..
+                }
+                | Event::PeriodicHit {
+                    target,
+                    position,
+                    damage,
+                    critical,
+                    ..
                 } => (target, position, damage, critical),
                 Event::AmuletHit {
+                    target,
+                    position,
+                    damage,
+                    ..
+                }
+                | Event::EnemyHazardHit {
                     target,
                     position,
                     damage,
@@ -398,5 +418,40 @@ mod tests {
                 .y
                 < viewport.center().y
         );
+    }
+
+    #[test]
+    fn environment_hit_uses_resolved_damage_once_without_a_warning_number() {
+        let mut snapshot = Simulation::new(9).snapshot();
+        snapshot.phase = Phase::Playing;
+        let mut text = CombatText::default();
+        text.sync(
+            &snapshot,
+            &[
+                Event::EnemyHazardTriggered {
+                    id: 10,
+                    owner: 8,
+                    spell_id: 20475,
+                    position: Vec2::ZERO,
+                    direction: Vec2::new(1., 0.),
+                    shape: survivors_core::HazardShape::Circle { radius: 3. },
+                    active_remaining: 0.,
+                },
+                Event::EnemyHazardHit {
+                    owner: 8,
+                    target: 12,
+                    spell_id: 20475,
+                    position: Vec2::new(3., 4.),
+                    damage: 37.,
+                },
+            ],
+            0.,
+            &|_, _| None,
+            &|_| 2.,
+        );
+        assert_eq!(text.texts.len(), 1);
+        assert_eq!(text.texts[0].text, "37");
+        assert_eq!(text.texts[0].target, 12);
+        assert!(!text.texts[0].critical);
     }
 }

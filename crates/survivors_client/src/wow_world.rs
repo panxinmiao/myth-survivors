@@ -223,6 +223,7 @@ struct PendingMageAppearance {
     key: String,
     model: ModelAsset,
     lease: myth_wow_assets::PublishedModel,
+    motion: Arc<ActorPoseSource>,
 }
 
 #[derive(Default)]
@@ -346,6 +347,7 @@ impl JumpPresentation {
 #[derive(Default)]
 struct CastClock {
     until: f32,
+    clip: &'static str,
 }
 
 struct StaticView {
@@ -411,6 +413,9 @@ pub struct WowWorld {
     cutaway_leaves: Vec<CutawayLeaf>,
     hero: Option<Actor>,
     talent_pet: Option<Actor>,
+    summons: BTreeMap<u64, Actor>,
+    hero_form: Option<Actor>,
+    form_events: Option<crate::wow_actor_pose::NativeAttackEvents>,
     motion_source: Arc<ActorPoseSource>,
     hero_pose: Option<ActorPoseHandle>,
     hero_jump: JumpPresentation,
@@ -508,6 +513,9 @@ impl WowWorld {
         }
         if let Some(instances) = region["instances"].as_array() {
             for instance in instances {
+                if instance["rendered_by_base"].as_bool() == Some(true) {
+                    continue;
+                }
                 let path = instance["asset_key"]
                     .as_str()
                     .ok_or_else(|| invalid("region instance native key missing"))?;
@@ -626,6 +634,9 @@ impl WowWorld {
             cutaway_leaves: Vec::new(),
             hero: None,
             talent_pet: None,
+            summons: BTreeMap::new(),
+            hero_form: None,
+            form_events: None,
             motion_source,
             class_id: snapshot.class_id,
             hero_pose: None,
@@ -676,11 +687,15 @@ impl WowWorld {
         }
         let lease = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
         let mut model = model_asset_from_value(lease.handle, &appearance.model, 1.0)?;
+        let motion = self
+            .motion_source
+            .for_appearance(&appearance.model, self.class_id)?;
         configure_class_pose(&mut model, self.class_id);
         self.pending_mage_appearance = Some(PendingMageAppearance {
             key: appearance.key.clone(),
             model,
             lease,
+            motion,
         });
         self.mage_appearance_error = None;
         Ok(())
@@ -829,6 +844,13 @@ impl WowWorld {
             if let Some(actor) = self.talent_pet.take() {
                 scene.remove_node(actor.root);
             }
+            for (_, actor) in std::mem::take(&mut self.summons) {
+                scene.remove_node(actor.root);
+            }
+            if let Some(actor) = self.hero_form.take() {
+                scene.remove_node(actor.root);
+            }
+            self.form_events = None;
             if let Some(actor) = self.hero.take() {
                 scene.remove_node(actor.root);
             }
@@ -871,7 +893,8 @@ impl WowWorld {
                 self.load_error = Some(error.to_string());
             }
             let installed = check_clips(scene, root, &pending.model.clips).and_then(|_| {
-                self.motion_source
+                pending
+                    .motion
                     .install(scene, root)
                     .map_err(|e| e.to_string())
             });
@@ -899,6 +922,7 @@ impl WowWorld {
                         next_attack_at: 0.0,
                     });
                     self.hero_pose = Some(pose);
+                    self.motion_source = pending.motion;
                     self.mage_asset = pending.model;
                     self.mage_appearance_key = Some(pending.key);
                     // Old scene nodes are gone; release their resources only now.
@@ -977,10 +1001,14 @@ impl WowWorld {
                                 } if attack_skill == *skill => Some(attack_id),
                                 _ => None,
                             });
-                    Some((*target - *origin, attack_id))
+                    Some((*target - *origin, attack_id, *skill))
                 }
                 _ => None,
             });
+        let release_clip = cast_request.and_then(|request| {
+            self.motion_source
+                .release_clip(request.2, request.1.is_some())
+        });
         for event in events {
             match *event {
                 Event::Landed {
@@ -1070,12 +1098,8 @@ impl WowWorld {
             let layered = source_cast_layered(self.hero_locomotion.flags);
             let accepted_cast = self.hero_pose.as_ref().is_some_and(|pose| {
                 pose.hold_airborne_base(self.hero_locomotion.airborne_cast_sequence.is_some());
-                let accepted = pose.sync(
-                    visual_dt,
-                    cast_request.is_some(),
-                    layered,
-                    snapshot.hero.hp > 0.,
-                );
+                let accepted =
+                    pose.sync_with_clip(visual_dt, release_clip, layered, snapshot.hero.hp > 0.);
                 if accepted {
                     if let Some(attack_id) = cast_request.and_then(|request| request.1) {
                         pose.bind_attack(attack_id);
@@ -1084,14 +1108,16 @@ impl WowWorld {
                 accepted
             });
             if accepted_cast && !layered {
+                let clip = release_clip.expect("accepted cast has a source clip");
+                self.cast_clock.clip = clip;
                 self.hero_locomotion
                     .accepted_cast(snapshot.hero.jump, layered);
                 self.cast_clock.until =
-                    self.clock + self.mage_asset.durations.get("cast").copied().unwrap_or(1.);
+                    self.clock + self.mage_asset.durations.get(clip).copied().unwrap_or(1.);
                 if let Err(error) = play_locomotion(
                     scene,
                     hero,
-                    "cast",
+                    clip,
                     &self.mage_asset,
                     self.hero_pose.as_ref(),
                     &mut self.transitions,
@@ -1139,7 +1165,7 @@ impl WowWorld {
                     "death"
                 } else if self.hero_locomotion.airborne_cast_sequence.is_some() {
                     // Swing over Jump/Fall holds bone 0 until contact.
-                    "cast"
+                    self.cast_clock.clip
                 } else if let Some(clip) = jump_clip {
                     clip
                 } else if snapshot.hero.jump.airborne
@@ -1156,7 +1182,7 @@ impl WowWorld {
                         snapshot.hero.speed * (2.5 / 7.),
                     )
                 } else if self.clock < self.cast_clock.until {
-                    "cast"
+                    self.cast_clock.clip
                 } else {
                     "idle"
                 };
@@ -1379,6 +1405,179 @@ impl WowWorld {
                 );
             }
         }
+        let alive_summons: BTreeSet<_> = snapshot.summons.iter().map(|summon| summon.id).collect();
+        self.summons.retain(|id, actor| {
+            if alive_summons.contains(id) {
+                true
+            } else {
+                scene.remove_node(actor.root);
+                false
+            }
+        });
+        for summon in snapshot
+            .summons
+            .iter()
+            .filter(|summon| summon.kind != survivors_core::SummonKind::GameObject)
+        {
+            let role = format!("display_{}", summon.display_id);
+            let Some(model) = self.enemy_assets.get(&role) else {
+                continue;
+            };
+            if !self.summons.contains_key(&summon.id) {
+                if let Some(prefab) = assets.prefabs.get(model.prefab) {
+                    let root = scene.instantiate(prefab.as_ref());
+                    if let Err(error) = crate::wow_billboards::attach(scene, root, self.camera) {
+                        self.load_error = Some(error.to_string());
+                    }
+                    self.summons.insert(
+                        summon.id,
+                        Actor {
+                            role: role.clone(),
+                            root,
+                            previous: summon.position,
+                            position: grounded(
+                                &self.package,
+                                summon.position,
+                                model.min_y,
+                                summon.scale,
+                            ),
+                            facing: summon.facing,
+                            clip: String::new(),
+                            scale: summon.scale,
+                            moving_until: 0.,
+                            next_attack_at: 0.,
+                        },
+                    );
+                }
+            }
+            if let Some(actor) = self.summons.get_mut(&summon.id) {
+                let attack = events.iter().any(
+                    |event| matches!(event,Event::SummonAttack{summon:id,..} if *id==summon.id),
+                );
+                if attack {
+                    actor.next_attack_at =
+                        self.clock + model.durations.get("attack").copied().unwrap_or(0.7);
+                }
+                actor.position =
+                    grounded(&self.package, summon.position, model.min_y, summon.scale);
+                scene
+                    .edit_node(actor.root)
+                    .set_position_vec(actor.position)
+                    .set_scale(summon.scale)
+                    .set_rotation(Quat::from_rotation_y(summon.facing));
+                let clip = if self.clock < actor.next_attack_at {
+                    "attack"
+                } else if summon.position.distance(actor.previous) > 0.001 {
+                    "run"
+                } else {
+                    "idle"
+                };
+                if attack {
+                    replay(scene, actor, clip, &model.clips, &mut self.transitions);
+                } else {
+                    play(scene, actor, clip, &model.clips, &mut self.transitions);
+                }
+                freeze(scene, actor.root, !animate);
+                actor.previous = summon.position;
+            }
+        }
+        let form = crate::class_presentation::form_display(snapshot.hero.form_spell_id);
+        if let Some(hero) = &self.hero {
+            set_subtree_visible(scene, hero.root, form.is_none());
+        }
+        if self.hero_form.as_ref().is_some_and(|actor| {
+            Some(actor.role.as_str()) != form.map(|display| format!("display_{display}")).as_deref()
+        }) {
+            if let Some(actor) = self.hero_form.take() {
+                scene.remove_node(actor.root);
+            }
+            self.form_events = None;
+        }
+        if let Some(display) = form {
+            let role = format!("display_{display}");
+            if let Some(model) = self.enemy_assets.get(&role) {
+                if self.hero_form.is_none() {
+                    if let Some(prefab) = assets.prefabs.get(model.prefab) {
+                        let root = scene.instantiate(prefab.as_ref());
+                        self.hero_form = Some(Actor {
+                            role,
+                            root,
+                            previous: snapshot.hero.position,
+                            position: Vec3::ZERO,
+                            facing: self.hero_locomotion.body_yaw,
+                            clip: String::new(),
+                            scale: 1.,
+                            moving_until: 0.,
+                            next_attack_at: 0.,
+                        });
+                        self.form_events = self
+                            .package
+                            .models
+                            .get(&format!("actors/display_{display}"))
+                            .map(|model| crate::wow_actor_pose::NativeAttackEvents::new(model));
+                    }
+                }
+                if let Some(actor) = &mut self.hero_form {
+                    let attack = events
+                        .iter()
+                        .any(|event| matches!(event, Event::MeleeAttackStarted { .. }));
+                    if let Some(attack_id) = events.iter().rev().find_map(|event| {
+                        if let Event::MeleeAttackStarted { attack_id, .. } = event {
+                            Some(*attack_id)
+                        } else {
+                            None
+                        }
+                    }) {
+                        if let Some(cursor) = &mut self.form_events {
+                            cursor.bind(attack_id);
+                        }
+                    }
+                    if attack {
+                        actor.next_attack_at =
+                            self.clock + model.durations.get("attack").copied().unwrap_or(0.7);
+                    }
+                    actor.position = hero_position(&snapshot.hero, model.min_y, actor.scale);
+                    scene
+                        .edit_node(actor.root)
+                        .set_position_vec(actor.position)
+                        .set_rotation(Quat::from_rotation_y(self.hero_locomotion.body_yaw))
+                        .set_scale(actor.scale);
+                    let motion_clip =
+                        self.hero
+                            .as_ref()
+                            .map(|human| human.clip.as_str())
+                            .filter(|clip| {
+                                matches!(
+                                    *clip,
+                                    "jump_start"
+                                        | "jump"
+                                        | "jump_end"
+                                        | "jump_land_run"
+                                        | "fall"
+                                        | "walk_backwards"
+                                ) && model.clips.contains_key(*clip)
+                            });
+                    let clip = if snapshot.hero.hp <= 0. {
+                        "death"
+                    } else if self.clock < actor.next_attack_at {
+                        "attack"
+                    } else if let Some(clip) = motion_clip {
+                        clip
+                    } else if snapshot.hero.position.distance(actor.previous) > 0.001 {
+                        "run"
+                    } else {
+                        "idle"
+                    };
+                    if attack {
+                        replay(scene, actor, clip, &model.clips, &mut self.transitions);
+                    } else {
+                        play(scene, actor, clip, &model.clips, &mut self.transitions);
+                    }
+                    freeze(scene, actor.root, !animate);
+                    actor.previous = snapshot.hero.position;
+                }
+            }
+        }
         if let Some(pet) = snapshot.talents.pet {
             if let Some(model) = self.enemy_assets.get("water_elemental") {
                 if self.talent_pet.is_none() {
@@ -1573,6 +1772,15 @@ impl WowWorld {
         if let Some(actor) = &self.hero {
             set_subtree_visible(scene, actor.root, false);
         }
+        if let Some(actor) = &self.hero_form {
+            set_subtree_visible(scene, actor.root, false);
+        }
+        if let Some(actor) = &self.talent_pet {
+            set_subtree_visible(scene, actor.root, false);
+        }
+        for actor in self.summons.values() {
+            set_subtree_visible(scene, actor.root, false);
+        }
         for actor in self.enemies.values() {
             set_subtree_visible(scene, actor.root, false);
         }
@@ -1714,22 +1922,73 @@ impl WowWorld {
     }
 
     /// Drain the actual live upper-body/full-body attack markers once per frame.
-    pub fn drain_hero_cast_events(&self) -> Vec<crate::wow_actor_pose::CastAnimationEvent> {
-        self.hero_pose
+    pub(crate) fn hero_missile_release_frame(
+        &self,
+        engine: &Engine,
+    ) -> crate::wow_actor_pose::MissileReleaseFrame {
+        let Some(pose) = &self.hero_pose else {
+            return Default::default();
+        };
+        let (mut frame, events) = pose.missile_release_sample();
+        frame.markers = events
+            .iter()
+            .filter(|event| [*b"$BWR", *b"$CSL", *b"$CSR", *b"$CST"].contains(&event.ident))
+            .filter_map(|event| {
+                self.hero_sound_event_point(engine, event.bone, event.offset)
+                    .map(Vec3::from_array)
+            })
+            .collect();
+        frame.fallback = pose
+            .missile_fallback_marker()
+            .and_then(|(bone, offset)| self.hero_sound_event_point(engine, bone, offset))
+            .map(Vec3::from_array)
+            .or_else(|| self.hero.as_ref().map(|hero| hero.position));
+        frame
+    }
+
+    /// Audio owns this drain; missile presentation has an independent readback.
+    pub fn drain_hero_cast_events(
+        &mut self,
+        engine: &Engine,
+    ) -> Vec<crate::wow_actor_pose::CastAnimationEvent> {
+        let human = self
+            .hero_pose
             .as_ref()
             .map(|pose| pose.drain_cast_events())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(actor) = &self.hero_form {
+            let time = engine
+                .scene_manager
+                .active_scene()
+                .and_then(|scene| scene.animation_mixers.get(actor.root))
+                .and_then(|mixer| {
+                    self.enemy_assets
+                        .get(&actor.role)
+                        .and_then(|model| model.clips.get(&actor.clip))
+                        .and_then(|clip| mixer.get_action(clip))
+                })
+                .map_or(0., |action| action.time);
+            return self.form_events.as_mut().map_or_else(Vec::new, |events| {
+                events.sample(time, actor.clip == "attack")
+            });
+        }
+        human
     }
 
     /// Read the base action after Myth has sampled its clock and pose this frame.
     pub fn hero_animation_sample(&self, engine: &Engine) -> Option<(&str, f32)> {
-        let hero = self.hero.as_ref()?;
+        let hero = self.hero_form.as_ref().or(self.hero.as_ref())?;
         let mixer = engine
             .scene_manager
             .active_scene()?
             .animation_mixers
             .get(hero.root)?;
-        let action = mixer.get_action(self.mage_asset.clips.get(&hero.clip)?)?;
+        let model = if self.hero_form.is_some() {
+            self.enemy_assets.get(&hero.role)?
+        } else {
+            &self.mage_asset
+        };
+        let action = mixer.get_action(model.clips.get(&hero.clip)?)?;
         Some((&hero.clip, action.time))
     }
 
@@ -1742,7 +2001,7 @@ impl WowWorld {
         offset: [f32; 3],
     ) -> Option<[f32; 3]> {
         let scene = engine.scene_manager.active_scene()?;
-        let root = self.hero.as_ref()?.root;
+        let root = self.hero_form.as_ref().or(self.hero.as_ref())?.root;
         let mixer = scene.animation_mixers.get(root)?;
         let name = format!("m2_bone_{bone}");
         let node = mixer
@@ -1767,10 +2026,11 @@ impl WowWorld {
     ) -> Option<Mat4> {
         let scene = engine.scene_manager.active_scene()?;
         let actor = match actor {
-            None => self.hero.as_ref(),
+            None => self.hero_form.as_ref().or(self.hero.as_ref()),
             Some(id) => self
                 .enemies
                 .get(&id)
+                .or_else(|| self.summons.get(&id))
                 .or_else(|| self.corpses.get(&id).map(|c| &c.actor)),
         }?;
         library.sample(scene, actor.root, &actor.role, tag)

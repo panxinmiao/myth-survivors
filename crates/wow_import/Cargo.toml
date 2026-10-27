@@ -16,3 +16,5 @@ benilla-adt.workspace = true
 benilla-wmo.workspace = true
 benilla-dbc.workspace = true
 
+
+sha2 = "0.10.9"

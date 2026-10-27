@@ -2,11 +2,15 @@
 //! Source SHA256: 0258b8a43d9ba3170b15e5fc07a646a606eb2972a5dd6aa0e6349a07ec390e2c
 // Keep the extracted decimal representation of the original f32 records auditable.
 #![allow(clippy::excessive_precision)]
+#[path = "all_class_spells.rs"]
+pub(crate) mod extra;
 #[path = "warrior_spells.rs"]
 pub(crate) mod warrior;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpellBehavior {
+    Chain,
+    Totem,
     Projectile,
     RepeatedTargets,
     SelfArea,
@@ -40,6 +44,26 @@ pub struct SpellDefinition {
     pub behavior: SpellBehavior,
     pub upgrade_tags: &'static [u8],
 }
+/// Exact auxiliary record VA146cc7988, outside the selectable class tables.
+pub(crate) const PENANCE: SpellDefinition = SpellDefinition {
+    key: "penance",
+    name_zh: "苦修",
+    icon: "Spell_Holy_SearingLight",
+    spell_id: 25912,
+    damage: 50.5,
+    cooldown: 2.2,
+    range: 26.,
+    radius: 0.,
+    targets: 3,
+    duration: 0.,
+    ticks: 0,
+    speed: 0.,
+    status: 0,
+    status_amount: 0.,
+    status_duration: 0.,
+    behavior: SpellBehavior::RepeatedTargets,
+    upgrade_tags: &[0, 1, 2],
+};
 pub(crate) const SPELLS: [SpellDefinition; 13] = [
     SpellDefinition {
         key: "frostbolt",

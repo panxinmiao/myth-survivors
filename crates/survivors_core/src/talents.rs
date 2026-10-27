@@ -4,12 +4,21 @@ use crate::{ClassId, EquipmentBonuses, SkillId};
 #[path = "warrior_talents_data.rs"]
 mod warrior_data;
 pub use warrior_data::WARRIOR_TALENTS;
+#[path = "extra_talents_data.rs"]
+mod extra_data;
 #[path = "warrior_talents.rs"]
 mod warrior_runtime;
 pub fn talents_for_class(class: ClassId) -> &'static [TalentDefinition] {
     match class {
         ClassId::Mage => &MAGE_TALENTS,
         ClassId::Warrior => &WARRIOR_TALENTS,
+        ClassId::Paladin => &extra_data::PALADIN_TALENTS,
+        ClassId::Hunter => &extra_data::HUNTER_TALENTS,
+        ClassId::Rogue => &extra_data::ROGUE_TALENTS,
+        ClassId::Priest => &extra_data::PRIEST_TALENTS,
+        ClassId::Shaman => &extra_data::SHAMAN_TALENTS,
+        ClassId::Warlock => &extra_data::WARLOCK_TALENTS,
+        ClassId::Druid => &extra_data::DRUID_TALENTS,
     }
 }
 
@@ -35,7 +44,18 @@ pub struct TalentDefinition {
 }
 impl TalentDefinition {
     pub fn description(self, rank: u8) -> String {
-        let value = self.primary_value * f32::from(rank.max(1));
+        let rank = rank.max(1);
+        // Dedicated source pet/special-effect projections are not all linear:
+        // e.g. the Infernal constructor stores 1 + .2 * (rank - 1).
+        let value = match self.key {
+            "summon_infernal" => 1. + 0.2 * f32::from(rank.saturating_sub(1)),
+            "summon_doomguard" => 0.2 * f32::from(rank.min(3) + 2),
+            "soul_devourer" => [0.005, 0.01, 0.02][usize::from(rank.min(3) - 1)],
+            "soul_link" | "dark_pact" => 0.05 * f32::from(rank),
+            "flurry_shaman" => 0.1 * f32::from(rank),
+            "pact_of_the_annihilan" | "butcher" => 20.,
+            _ => self.primary_value * f32::from(rank),
+        };
         let value = if self.description_zh.contains("{v}%") {
             value * 100.0
         } else {
@@ -46,7 +66,14 @@ impl TalentDefinition {
         } else {
             format!("{value:.1}")
         };
-        self.description_zh.replace("{v}", &text)
+        self.description_zh.replace("{v}", &text).replace(
+            "{v2}",
+            &if self.key == "aftermath" {
+                format!("{:.0}", 3. * f32::from(rank))
+            } else {
+                String::from("?")
+            },
+        )
     }
 }
 
@@ -84,10 +111,17 @@ pub enum TalentError {
     DependentTalent,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct TalentProfile {
     profile: TalentProfileSnapshot,
+    bonus_cache: std::sync::OnceLock<TalentBonuses>,
 }
+impl PartialEq for TalentProfile {
+    fn eq(&self, other: &Self) -> bool {
+        self.profile == other.profile
+    }
+}
+impl Eq for TalentProfile {}
 impl TalentProfile {
     pub fn from_snapshot(profile: TalentProfileSnapshot) -> Result<Self, TalentError> {
         if profile.active_loadout >= 3 {
@@ -97,10 +131,16 @@ impl TalentProfile {
         for ranks in &profile.loadouts {
             validate(ranks, earned, profile.class_id)?;
         }
-        Ok(Self { profile })
+        Ok(Self {
+            profile,
+            bonus_cache: Default::default(),
+        })
     }
     pub fn snapshot(&self) -> TalentProfileSnapshot {
         self.profile.clone()
+    }
+    pub fn class_id(&self) -> ClassId {
+        self.profile.class_id
     }
     pub fn ranks(&self) -> &[u8; TALENT_COUNT] {
         &self.profile.loadouts[self.profile.active_loadout as usize]
@@ -139,6 +179,7 @@ impl TalentProfile {
     pub fn learn(&mut self, index: usize) -> Result<(), TalentError> {
         self.can_learn(index)?;
         self.profile.loadouts[self.profile.active_loadout as usize][index] += 1;
+        self.bonus_cache.take();
         Ok(())
     }
     /// Preview the same whole-loadout validation used when removing one rank.
@@ -157,16 +198,19 @@ impl TalentProfile {
     pub fn unlearn(&mut self, index: usize) -> Result<(), TalentError> {
         self.can_unlearn(index)?;
         self.profile.loadouts[self.profile.active_loadout as usize][index] -= 1;
+        self.bonus_cache.take();
         Ok(())
     }
     pub fn reset(&mut self) {
         self.profile.loadouts[self.profile.active_loadout as usize] = [0; TALENT_COUNT];
+        self.bonus_cache.take();
     }
     pub fn select_loadout(&mut self, index: u8) -> Result<(), TalentError> {
         if index >= 3 {
             return Err(TalentError::InvalidIndex);
         }
         self.profile.active_loadout = index;
+        self.bonus_cache.take();
         Ok(())
     }
     pub fn award(&mut self, mut settlement: TalentSettlement) -> TalentSettlement {
@@ -177,8 +221,16 @@ impl TalentProfile {
         settlement
     }
     pub fn bonuses(&self) -> TalentBonuses {
+        self.bonus_cache
+            .get_or_init(|| self.compute_bonuses())
+            .clone()
+    }
+    fn compute_bonuses(&self) -> TalentBonuses {
         if self.profile.class_id == ClassId::Warrior {
             return self.warrior_bonuses();
+        }
+        if self.profile.class_id != ClassId::Mage {
+            return crate::class_effects::passive_bonuses(self);
         }
         let rank = |i| f32::from(self.ranks()[i]);
         let mut out = TalentBonuses::default();
@@ -255,7 +307,28 @@ fn requirements_met(ranks: &[u8; TALENT_COUNT], node: &TalentDefinition, class: 
         .filter(|n| n.tree == node.tree && n.row < node.row)
         .map(|n| u32::from(ranks[n.index]))
         .sum();
-    lower >= u32::from(node.row) * 5
+    let exclusions: &[(&str, &str)] = match class {
+        ClassId::Warlock => &[
+            ("soul_devourer", "soul_link"),
+            ("pact_of_the_annihilan", "butcher"),
+        ],
+        ClassId::Druid => &[("leader_of_pack", "cat_form")],
+        _ => &[],
+    };
+    let incompatible = exclusions.iter().any(|&(a, b)| {
+        let other = if node.key == a {
+            b
+        } else if node.key == b {
+            a
+        } else {
+            return false;
+        };
+        definitions
+            .iter()
+            .any(|n| n.key == other && ranks[n.index] > 0)
+    });
+    !incompatible
+        && lower >= u32::from(node.row) * 5
         && node
             .prerequisite
             .is_none_or(|i| ranks[i] == definitions[i].max_rank)
@@ -306,14 +379,17 @@ pub fn is_arcane(id: SkillId) -> bool {
     )
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TalentBonuses {
     pub stats: EquipmentBonuses,
-    pub damage: [f32; SkillId::ALL.len()],
-    pub cooldown_reduction: [f32; SkillId::ALL.len()],
-    pub area: [f32; SkillId::ALL.len()],
-    pub duration: [f32; SkillId::ALL.len()],
-    pub max_hp_damage: [f32; SkillId::ALL.len()],
+    pub damage: [f32; crate::SKILL_STORAGE_COUNT],
+    pub cooldown_reduction: [f32; crate::SKILL_STORAGE_COUNT],
+    pub area: [f32; crate::SKILL_STORAGE_COUNT],
+    pub duration: [f32; crate::SKILL_STORAGE_COUNT],
+    pub max_hp_damage: [f32; crate::SKILL_STORAGE_COUNT],
+    pub extra_targets: [u32; crate::SKILL_STORAGE_COUNT],
+    pub buff_strength: [f32; crate::SKILL_STORAGE_COUNT],
+    pub source_stats: [f32; 33],
     pub controlled_damage: f32,
     pub extra_arcane_missiles: u32,
     pub arcane_bounce: bool,
@@ -326,6 +402,34 @@ pub struct TalentBonuses {
     pub frostbite_chance: f32,
     pub splitting_ice: bool,
     pub water_elemental: bool,
+}
+
+impl Default for TalentBonuses {
+    fn default() -> Self {
+        Self {
+            stats: EquipmentBonuses::default(),
+            damage: [0.; crate::SKILL_STORAGE_COUNT],
+            cooldown_reduction: [0.; crate::SKILL_STORAGE_COUNT],
+            area: [0.; crate::SKILL_STORAGE_COUNT],
+            duration: [0.; crate::SKILL_STORAGE_COUNT],
+            max_hp_damage: [0.; crate::SKILL_STORAGE_COUNT],
+            controlled_damage: 0.,
+            extra_arcane_missiles: 0,
+            arcane_bounce: false,
+            clearcasting_chance: 0.,
+            echo_chain: false,
+            fire_stun_chance: 0.,
+            ignite: false,
+            hot_streak: false,
+            pyroclasm: false,
+            frostbite_chance: 0.,
+            splitting_ice: false,
+            water_elemental: false,
+            extra_targets: [0; crate::SKILL_STORAGE_COUNT],
+            buff_strength: [0.; crate::SKILL_STORAGE_COUNT],
+            source_stats: [0.; 33],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

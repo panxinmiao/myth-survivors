@@ -24,6 +24,8 @@ use serde_json::{json, Value};
 
 #[path = "model/character.rs"]
 mod character;
+#[path = "model/class_outfits.rs"]
+pub mod class_outfits;
 #[path = "model/native.rs"]
 mod native;
 #[path = "model/supplemental.rs"]
@@ -32,6 +34,7 @@ pub use native::{DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel, Decod
 pub use supplemental::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
 
 const SAMPLE_HZ: f32 = 30.0;
+use crate::region_actors::REGION_ACTOR_DISPLAYS;
 
 // Recovered from the original executable's 104-byte boss records at file
 // offset 0x6cb4a00 (SHA0258b8a4...). These are display IDs, not boss IDs690..694.
@@ -79,9 +82,16 @@ pub const DUSKWOOD_ENEMY_DISPLAYS: [(&str, u32, u32, f32); 12] = [
     ("enemy_710", 710, 366, 1.7),
     ("enemy_711", 711, 15961, 0.6),
 ];
-pub const AUX_DISPLAYS: [(&str, u32, u32, f32); 5] = [
+pub const AUX_DISPLAYS: [(&str, u32, u32, f32); 12] = [
     ("sheep", 0, 856, 1.0),
     ("enemy_9600", 9600, 10056, 0.7),
+    ("enemy_9601", 9601, 4589, 1.4),
+    ("enemy_9602", 9602, 1529, 1.6),
+    ("enemy_9603", 9603, 2030, 1.6),
+    ("enemy_9604", 9604, 4588, 1.4),
+    ("enemy_9605", 9605, 9832, 0.2),
+    ("enemy_9606", 9606, 16135, 1.0),
+    ("enemy_9608", 9608, 16111, 1.2),
     // Source summon table VA146cc35e8, rows7/9 (SHA0258): Web Cocoon / Restless Spirit.
     ("enemy_9607", 9607, 16213, 1.0),
     ("enemy_9609", 9609, 1825, 1.2),
@@ -106,7 +116,7 @@ pub fn export_selected_models(
 pub(crate) fn export_mage_loadout(
     chain: &mut Chain,
     out: &Path,
-    displays: [u32; 9],
+    displays: [u32; 10],
     sheathed: bool,
     show_helmet: bool,
 ) -> Result<Value> {
@@ -125,7 +135,7 @@ fn export_selected_models_inner(
     chain: &mut Chain,
     out: &Path,
     only: Option<&[&str]>,
-    wardrobe: Option<([u32; 9], bool, bool, u8)>,
+    wardrobe: Option<([u32; 10], bool, bool, u8)>,
     mut decoded: Option<&mut BTreeMap<String, DecodedModel>>,
     supplemental: Option<&SupplementalSource>,
 ) -> Result<Value> {
@@ -139,7 +149,7 @@ fn export_selected_models_inner(
         automatic = if only.is_none_or(|roles| {
             roles
                 .iter()
-                .any(|r| matches!(*r, "enemy_9600" | "enemy_9607"))
+                .any(|r| matches!(*r, "enemy_9600" | "enemy_9605" | "enemy_9607"))
         }) {
             SupplementalSource::from_environment(chain)?
         } else {
@@ -164,7 +174,12 @@ fn export_selected_models_inner(
                 ("attack", 16),
                 // Pinned benilla creature_anim/select.rs: two-handed swords,
                 // axes and maces use Attack2H 18; loose-grip staves use 19.
-                ("melee", 18),
+                (
+                    "melee",
+                    wardrobe.map_or(18, |(displays, _, _, class)| {
+                        crate::class_attack_animation(class, displays[8])
+                    }),
+                ),
                 ("cast", 52),
                 ("jump_start", 37),
                 ("jump", 38),
@@ -186,13 +201,7 @@ fn export_selected_models_inner(
             ],
         ),
     ];
-    for (name, _, display, _) in BOSS_DISPLAYS
-        .into_iter()
-        .chain(ENEMY_DISPLAYS)
-        .chain(DUSKWOOD_BOSS_DISPLAYS)
-        .chain(DUSKWOOD_ENEMY_DISPLAYS)
-        .chain(AUX_DISPLAYS)
-    {
+    for (name, _, display, _) in REGION_ACTOR_DISPLAYS.iter().copied().chain(AUX_DISPLAYS) {
         actors.push((
             name,
             display,
@@ -204,6 +213,33 @@ fn export_selected_models_inner(
                 ("death", 1),
             ],
         ));
+    }
+    if let Some(names) = only {
+        for &name in names {
+            if let Some(display) = name
+                .strip_prefix("display_")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                let mut clips = vec![
+                    ("idle", 0),
+                    ("walk", 4),
+                    ("run", 5),
+                    ("attack", 16),
+                    ("death", 1),
+                ];
+                if matches!(display, 2281 | 892) {
+                    clips.extend([
+                        ("walk_backwards", 13),
+                        ("jump_start", 37),
+                        ("jump", 38),
+                        ("jump_end", 39),
+                        ("jump_land_run", 187),
+                        ("fall", 40),
+                    ]);
+                }
+                actors.push((name, display, clips));
+            }
+        }
     }
     for (name, display, mut required) in actors {
         if only.is_some_and(|names| !names.contains(&name)) {
@@ -223,7 +259,7 @@ fn export_selected_models_inner(
             .model(display)
             .context("required creature display missing")?;
         let source = model_path(&creature.model_path);
-        let recovered = if matches!(name, "enemy_9600" | "enemy_9607") {
+        let recovered = if matches!(name, "enemy_9600" | "enemy_9605" | "enemy_9607") {
             supplemental::recover(chain, &source, &creature.textures, supplemental)?
         } else {
             None
@@ -284,10 +320,6 @@ fn export_selected_models_inner(
         } else {
             load_m2_mesh_skinned(chain, &source, &creature.textures)?
         };
-        ensure!(
-            meshes.iter().all(|mesh| !mesh.welded_billboard),
-            "{source}: non-separable billboard skin requires a palette adapter"
-        );
         let dressed = if name == "mage" {
             Some(
                 if let Some((displays, sheathed, show_helmet, class_id)) = wardrobe {
@@ -309,10 +341,34 @@ fn export_selected_models_inner(
         } else {
             None
         };
+        if let Some(id) = dressed
+            .as_ref()
+            .and_then(|d| d.provenance["ranged_weapon_visual"]["cast_animation"].as_u64())
+        {
+            let id = u16::try_from(id).context("Ranged cast animation outside u16")?;
+            let (resolved, direction) = playable
+                .get(id as usize)
+                .map_or((id, 0), |row| (row.resolved_id, row.dir_flags));
+            ensure!(
+                direction == 0,
+                "{source}: ranged release has unsupported direction {direction}"
+            );
+            let animation = all
+                .iter()
+                .find(|a| a.anim_id == resolved)
+                .with_context(|| {
+                    format!("{source}: ranged release {id} resolves to absent {resolved}")
+                })?;
+            bindings.insert("ranged".into(), json!({"requested_id":id,"resolved_id":resolved,"direction_flags":direction,
+                "sequence_index":animation.seq_index,"duration":animation.duration,"blend_time":animation.blend_time,
+                "move_speed":animation.move_speed,"looping":animation.looping}));
+            selected.push(("ranged", animation.clone()));
+        }
         ensure!(
             meshes.iter().all(|m| m.char_slot.is_none()),
             "{source}: unresolved character appearance"
         );
+        let live_palette = requires_live_palette(&skeleton);
         let rig = Rig {
             skeleton,
             globals: parse_m2_global_sequence_bones(&bytes),
@@ -320,10 +376,11 @@ fn export_selected_models_inner(
             // Duskwood beasts/undead inherit nonuniform parent scale. Preserve
             // their hierarchy rather than flattening it into an inexact TRS.
             // Existing Elwynn/player paths stay fixed.
-            hierarchical: creature.npc_appearance.is_some()
-                || DUSKWOOD_BOSS_DISPLAYS
+            hierarchical: live_palette
+                || creature.npc_appearance.is_some()
+                || REGION_ACTOR_DISPLAYS
                     .iter()
-                    .chain(DUSKWOOD_ENEMY_DISPLAYS.iter())
+                    .filter(|(_, entry, _, _)| !(600..=694).contains(entry))
                     .any(|(key, _, _, _)| *key == name),
         };
         let filename = format!("{name}.glb");
@@ -388,27 +445,27 @@ fn export_selected_models_inner(
         info["source_skeleton"]["flat_bake"] = json!(!rig.hierarchical);
         info["source_skeleton"]["hierarchy_preserved"] = json!(rig.hierarchical);
         info["rigid_billboards"] = json!(meshes.iter().enumerate().filter_map(|(batch,mesh)| mesh.billboard.as_ref().map(|card| json!({"batch":batch,"bone":card.bone,"kind":format!("{:?}",card.kind),"pivot_wow":card.pivot,"runtime":"Myth source-pivot rigid card, faced AfterAnimation"}))).collect::<Vec<_>>());
+        info["palette_billboards"] = json!({"active":live_palette,"parent_arm_bones":rig.skeleton.bones.iter().filter(|bone|bone.parent_arm.is_some()).count(),"welded_batches":meshes.iter().filter(|mesh|mesh.welded_billboard).count(),"runtime":"source hierarchy and weights retained; exact local affine palette replacement AfterAnimation"});
         info["identity"] = json!(name);
-        if let Some((_, boss_id, _, scale)) = BOSS_DISPLAYS
+        if let Some((_, boss_id, _, scale)) = REGION_ACTOR_DISPLAYS
             .iter()
-            .chain(DUSKWOOD_BOSS_DISPLAYS.iter())
+            .filter(|(key, _, _, _)| !key.starts_with("enemy_"))
             .find(|(key, _, _, _)| *key == name)
         {
             info["original_boss_id"] = json!(boss_id);
             info["world_scale"] = json!(scale);
-            info["identity_source"] = json!(
-                "Original SHA0258 executable boss tables: Elwynn0x6cb4a00/Duskwood0x6cb5868, stride104, ID+64, display+68"
-            );
+            info["identity_source"] =
+                json!("Original SHA0258 all12 zone boss tables, stride104, ID+64, display+68");
         }
-        if let Some((_, id, _, scale)) = ENEMY_DISPLAYS
+        if let Some((_, id, _, scale)) = REGION_ACTOR_DISPLAYS
             .iter()
-            .chain(DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .filter(|(key, _, _, _)| key.starts_with("enemy_"))
             .find(|(key, _, _, _)| *key == name)
         {
             info["original_enemy_id"] = json!(id);
             info["world_scale"] = json!(scale);
             info["identity_source"] = json!(
-                "Original SHA0258 executable enemy tables: Elwynn0x6cb3d00/Duskwood0x6cb4da8, stride80; source encounter JSON"
+                "Original SHA0258 all12 zone enemy tables, stride80; all-regions-source.json"
             );
         }
         if let Some((_, id, _, scale)) = AUX_DISPLAYS.iter().find(|(key, _, _, _)| *key == name) {
@@ -424,6 +481,8 @@ fn export_selected_models_inner(
         }
         if let Some(model) = native_model.as_mut() {
             model.metadata = info.clone();
+            native::preserve_equipment_palettes(chain, model)?;
+            info = model.metadata.clone();
         }
         if let (Some(sink), Some(model)) = (decoded.as_deref_mut(), native_model) {
             sink.insert(name.into(), model);
@@ -577,6 +636,17 @@ pub(crate) fn export_submeshes(
     write_model(chain, meshes, None, destination)
 }
 
+/// Parent-arm replacement can produce a genuinely sheared local matrix even
+/// without a billboard (e.g. Lasher). Keep authored local TRS tracks and defer
+/// both mechanisms to the same live affine palette instead of decomposing the
+/// replaced parent frame back into a lossy TRS.
+fn requires_live_palette(skeleton: &Skeleton) -> bool {
+    skeleton
+        .bones
+        .iter()
+        .any(|bone| bone.billboard.is_some() || bone.parent_arm.is_some())
+}
+
 struct Rig {
     skeleton: Skeleton,
     globals: Vec<GlobalSeqBone>,
@@ -629,7 +699,8 @@ fn axes(v: [f32; 3]) -> [f32; 3] {
 
 fn model_path(source: &str) -> String {
     let path = source.replace('/', "\\");
-    if path.to_ascii_lowercase().ends_with(".mdx") {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".mdx") || lower.ends_with(".mdl") {
         format!("{}.m2", &path[..path.len() - 4])
     } else {
         path
@@ -1292,6 +1363,16 @@ fn sample_pose(
     animation: &ModelAnimation,
     time: f32,
 ) -> Result<Vec<Mat4>> {
+    sample_pose_with_parent_arms(skeleton, globals, animation, time, true)
+}
+
+fn sample_pose_with_parent_arms(
+    skeleton: &Skeleton,
+    globals: &[GlobalSeqBone],
+    animation: &ModelAnimation,
+    time: f32,
+    apply_parent_arms: bool,
+) -> Result<Vec<Mat4>> {
     let mut pose = Vec::with_capacity(skeleton.bones.len());
     for (i, bone) in skeleton.bones.iter().enumerate() {
         let parent_idx = usize::try_from(bone.parent).ok().filter(|p| *p < i);
@@ -1326,6 +1407,7 @@ fn sample_pose(
         let parent = parent_idx.map(|p| pose[p]).unwrap_or(Mat4::IDENTITY);
         let parent = bone
             .parent_arm
+            .filter(|_| apply_parent_arms)
             .map(|a| parent_override(a, parent, bind))
             .unwrap_or(parent);
         let mat = parent * Mat4::from_scale_rotation_translation(s, r, bind + t);
@@ -1400,7 +1482,7 @@ pub fn decode_character_appearance(
     request: crate::MageAppearanceRequest,
 ) -> Result<DecodedModel> {
     ensure!(
-        matches!(class_id, 1 | 8),
+        matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
         "Unsupported character class {class_id}"
     );
     let mut result = BTreeMap::new();
@@ -1488,6 +1570,27 @@ pub fn export_decoded_static_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parent_frame_flags_require_live_affine_even_without_billboards() {
+        let mut skeleton = Skeleton {
+            bones: vec![benilla_formats::SkeletonBone {
+                parent: -1,
+                pivot: [0.; 3],
+                key_bone: -1,
+                billboard: None,
+                parent_arm: None,
+            }],
+        };
+        assert!(!requires_live_palette(&skeleton));
+        for flags in 1..8 {
+            skeleton.bones[0].parent_arm = ParentArm::from_bone_flags(flags);
+            assert!(requires_live_palette(&skeleton), "source flags {flags}");
+        }
+        skeleton.bones[0].parent_arm = None;
+        skeleton.bones[0].billboard = Some(benilla_formats::BillboardKind::Spherical);
+        assert!(requires_live_palette(&skeleton));
+    }
+
     #[test]
     fn axes_preserve_handedness_and_animation_pivots() {
         let c = basis();

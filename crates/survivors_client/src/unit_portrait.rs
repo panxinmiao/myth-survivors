@@ -11,11 +11,15 @@ use std::{collections::BTreeMap, error::Error};
 
 struct Model {
     prefab: PrefabHandle,
+    _lease: myth_wow_assets::PublishedModel,
     idle: String,
     camera: Camera,
     camera_world: Affine3A,
     authored: bool,
 }
+/// Prepared before a map transaction commits. Keeps the existing renderer,
+/// UI texture and dressed Human lease intact if either source form fails.
+pub(crate) struct PlayerFormModels(BTreeMap<String, Model>);
 struct PendingAppearance {
     key: String,
     idle: String,
@@ -37,6 +41,57 @@ pub struct UnitPortrait {
 fn convert(v: [f32; 3]) -> Vec3 {
     Vec3::new(-v[1], v[2], -v[0])
 }
+fn source_model(
+    engine: &Engine,
+    package: &WowPackage,
+    model: &serde_json::Value,
+) -> Result<Option<Model>, Box<dyn Error>> {
+    if model["source_missing"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let Some(key) = model["asset_key"].as_str() else {
+        return Ok(None);
+    };
+    let Some(source) = model["source_m2"].as_str() else {
+        return Ok(None);
+    };
+    let source_camera = parse_m2_portrait_camera(&package.source.read_actor_source_bytes(source)?);
+    let (eye, target, fovy, near, roll) = if let Some(c) = source_camera {
+        // benilla portrait/framing.rs corrected the older formats comment:
+        // the portrait target is square; the M2 field is a diagonal FOV.
+        (
+            convert(c.position),
+            convert(c.target),
+            (c.fov / std::f32::consts::SQRT_2).to_degrees(),
+            c.near_clip,
+            c.roll,
+        )
+    } else {
+        // Explicit fallback for models with no authored portrait camera.
+        let b = &model["idle_bounds"];
+        let h = b["max"][1].as_f64().unwrap_or(2.) as f32;
+        (
+            Vec3::new(0., h * 0.8, -h * 1.5),
+            Vec3::new(0., h * 0.7, 0.),
+            30.,
+            0.02,
+            0.,
+        )
+    };
+    let up = Quat::from_axis_angle((target - eye).normalize(), roll) * Vec3::Y;
+    let mut camera = Camera::new_perspective(fovy, 1., near.max(0.001));
+    let camera_world = Affine3A::from_mat4(Mat4::look_at_rh(eye, target, up).inverse());
+    camera.update_view_projection(&camera_world);
+    let lease = package.prefab_lease(&engine.assets, key)?;
+    Ok(Some(Model {
+        prefab: lease.handle,
+        _lease: lease,
+        idle: model["clips"]["idle"].as_str().unwrap_or("idle").into(),
+        camera,
+        camera_world,
+        authored: source_camera.is_some(),
+    }))
+}
 impl UnitPortrait {
     pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
         let renderer = engine.renderer.create_offscreen_view(128, 128)?;
@@ -45,53 +100,9 @@ impl UnitPortrait {
             .as_object()
             .ok_or("portrait models")?
         {
-            if model["source_missing"].as_bool() == Some(true) {
-                continue;
+            if let Some(model) = source_model(engine, package, model)? {
+                models.insert(role.clone(), model);
             }
-            let Some(key) = model["asset_key"].as_str() else {
-                continue;
-            };
-            let Some(source) = model["source_m2"].as_str() else {
-                continue;
-            };
-            let source_camera =
-                parse_m2_portrait_camera(&package.source.read_actor_source_bytes(source)?);
-            let (eye, target, fovy, near, roll) = if let Some(c) = source_camera {
-                // benilla portrait/framing.rs corrected the older formats comment:
-                // the portrait target is square; the M2 field is a diagonal FOV.
-                (
-                    convert(c.position),
-                    convert(c.target),
-                    (c.fov / std::f32::consts::SQRT_2).to_degrees(),
-                    c.near_clip,
-                    c.roll,
-                )
-            } else {
-                // Explicit fallback for models with no authored portrait camera.
-                let b = &model["idle_bounds"];
-                let h = b["max"][1].as_f64().unwrap_or(2.) as f32;
-                (
-                    Vec3::new(0., h * 0.8, -h * 1.5),
-                    Vec3::new(0., h * 0.7, 0.),
-                    30.,
-                    0.02,
-                    0.,
-                )
-            };
-            let up = Quat::from_axis_angle((target - eye).normalize(), roll) * Vec3::Y;
-            let mut camera = Camera::new_perspective(fovy, 1., near.max(0.001));
-            let camera_world = Affine3A::from_mat4(Mat4::look_at_rh(eye, target, up).inverse());
-            camera.update_view_projection(&camera_world);
-            models.insert(
-                role.clone(),
-                Model {
-                    prefab: package.prefab(&engine.assets, key)?,
-                    idle: model["clips"]["idle"].as_str().unwrap_or("idle").into(),
-                    camera,
-                    camera_world,
-                    authored: source_camera.is_some(),
-                },
-            );
         }
         let mut scene = Scene::new();
         scene
@@ -117,6 +128,30 @@ impl UnitPortrait {
             frame: 0,
         })
     }
+    /// The fast menu package omits combat actors. Prepare both original Druid
+    /// displays from the completed map package before changing the live catalog.
+    pub(crate) fn prepare_player_forms(
+        engine: &Engine,
+        package: &WowPackage,
+    ) -> Result<PlayerFormModels, Box<dyn Error>> {
+        let mut models = BTreeMap::new();
+        for display in [2281u32, 892] {
+            let role = format!("display_{display}");
+            let metadata = &package.manifest["models"][&role];
+            if metadata["display_id"].as_u64() != Some(u64::from(display)) {
+                return Err(format!("source player portrait display missing: {role}").into());
+            }
+            let model = source_model(engine, package, metadata)?
+                .ok_or_else(|| format!("source player portrait model unavailable: {role}"))?;
+            models.insert(role, model);
+        }
+        Ok(PlayerFormModels(models))
+    }
+
+    pub(crate) fn install_player_forms(&mut self, prepared: PlayerFormModels) {
+        self.models.extend(prepared.0);
+    }
+
     pub fn request(&mut self, role: Option<String>) {
         self.requested = role;
     }
@@ -231,5 +266,118 @@ impl UnitPortrait {
     }
     pub fn stats(&self) -> serde_json::Value {
         serde_json::json!({"requested":self.requested,"loaded":self.loaded,"appearance":self.appearance_key,"pending_appearance":self.pending_appearance.as_ref().map(|p|&p.key),"authored_camera":self.loaded.as_ref().and_then(|r|self.models.get(r)).is_some_and(|m|m.authored),"renders":self.frame,"asset_path":"native MPQ -> Myth prefab"})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use survivors_core::{ClassId, RegionId};
+
+    #[test]
+    #[ignore = "requires original MPQs and a native GPU; switches a menu portrait through source Druid displays"]
+    fn installed_player_portrait_switches_forms_without_replacing_dressed_human() {
+        let data =
+            std::env::var_os("MYTH_WOW_DATA").unwrap_or_else(|| r"Data".into());
+        let menu = WowPackage::load_menu(Path::new(&data)).unwrap();
+        let mut package = menu.load_region_for(RegionId::Elwynn, |_| {}).unwrap();
+        let mut engine = Engine::new(RendererInitConfig::default(), crate::renderer_settings());
+        pollster::block_on(engine.init_headless(128, 128, None)).unwrap();
+        // Reproduce native startup: the portrait was constructed from the small
+        // menu package, not the full-region package used by headless captures.
+        let mut portrait = UnitPortrait::new(&engine, &menu).unwrap();
+        assert!(!portrait.models.contains_key("display_2281"));
+        assert!(!portrait.models.contains_key("display_892"));
+        let appearance = menu
+            .source
+            .character_appearance(
+                ClassId::Druid.raw(),
+                myth_wow_assets::MageAppearanceRequest {
+                    display_ids: [0; 10],
+                    weapon_sheathed: false,
+                    show_helmet: true,
+                },
+            )
+            .unwrap();
+        portrait
+            .queue_mage_appearance(&engine, &appearance)
+            .unwrap();
+        portrait.request(Some("mage".into()));
+        for _ in 0..8 {
+            portrait.render(&engine);
+        }
+        assert!(portrait.ready());
+        let root = portrait.root;
+        let human = portrait.models["mage"].prefab;
+        let catalog_len = portrait.models.len();
+        // Missing the second source model cannot partially install the first or
+        // discard the still-renderable dressed Human.
+        let cat = package.manifest["models"]
+            .as_object_mut()
+            .unwrap()
+            .remove("display_892")
+            .unwrap();
+        assert!(UnitPortrait::prepare_player_forms(&engine, &package).is_err());
+        assert_eq!(portrait.root, root);
+        assert_eq!(portrait.models.len(), catalog_len);
+        assert!(portrait.ready());
+        package.manifest["models"]
+            .as_object_mut()
+            .unwrap()
+            .insert("display_892".into(), cat);
+        let prepared = UnitPortrait::prepare_player_forms(&engine, &package).unwrap();
+        portrait.install_player_forms(prepared);
+        assert_eq!(portrait.root, root);
+        assert_eq!(portrait.models["mage"].prefab, human);
+        assert_eq!(
+            portrait.appearance_key.as_deref(),
+            Some(appearance.key.as_str())
+        );
+        let output = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/all-content/form-portraits");
+        std::fs::create_dir_all(&output).unwrap();
+        let mut rows = Vec::new();
+        let mut pixels_by_role = BTreeMap::new();
+        for (index, role) in ["mage", "display_2281", "display_892", "mage"]
+            .into_iter()
+            .enumerate()
+        {
+            portrait.request(Some(role.into()));
+            for _ in 0..8 {
+                portrait.render(&engine);
+            }
+            assert!(portrait.ready(), "{role}: {}", portrait.stats());
+            assert_eq!(portrait.loaded.as_deref(), Some(role));
+            assert_eq!(portrait.models["mage"].prefab, human);
+            assert_eq!(
+                portrait.appearance_key.as_deref(),
+                Some(appearance.key.as_str())
+            );
+            let pixels = portrait.renderer.readback_pixels().unwrap();
+            assert_eq!(pixels.len(), 128 * 128 * 4);
+            let distinct: std::collections::BTreeSet<_> = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect();
+            assert!(distinct.len() > 16, "{role} rendered an empty portrait");
+            let path = output.join(format!("{index}-{role}.png"));
+            image::save_buffer(&path, &pixels, 128, 128, image::ColorType::Rgba8).unwrap();
+            pixels_by_role.insert(role.to_string(), pixels);
+            rows.push(serde_json::json!({"role":role,"portrait":portrait.stats(),
+                "distinct_rgb":distinct.len(),"image":path}));
+        }
+        assert_ne!(pixels_by_role["mage"], pixels_by_role["display_2281"]);
+        assert_ne!(pixels_by_role["mage"], pixels_by_role["display_892"]);
+        assert_ne!(
+            pixels_by_role["display_2281"],
+            pixels_by_role["display_892"]
+        );
+        std::fs::write(output.join("validation.json"), serde_json::to_vec_pretty(
+            &serde_json::json!({"passed":true,"evidence":"real menu-to-map catalog publication + original M2 portrait cameras + offscreen GPU; no OS input claim",
+                "partial_failure_kept_existing_portrait":true,"dressed_human_lease_preserved":true,"cases":rows})
+        ).unwrap()).unwrap();
     }
 }

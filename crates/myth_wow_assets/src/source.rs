@@ -12,6 +12,7 @@ use std::{
 use wow_import::{DecodedModel, MageAppearanceRequest};
 
 const APPEARANCE_CAPACITY: usize = 8;
+const ACTOR_CACHE_CAPACITY: usize = 96;
 #[derive(Clone, Debug)]
 pub struct NativeAppearance {
     pub key: String,
@@ -22,9 +23,23 @@ pub struct NativeAppearance {
 struct SourceState {
     chain: Chain,
     actors: BTreeMap<String, Arc<DecodedModel>>,
+    actor_order: VecDeque<String>,
     statics: BTreeMap<String, Arc<DecodedModel>>,
     pickups: Option<BTreeMap<String, Arc<DecodedModel>>>,
     appearances: VecDeque<NativeAppearance>,
+}
+impl SourceState {
+    fn touch_actor(&mut self, name: &str) {
+        self.actor_order.retain(|old| old != name);
+        self.actor_order.push_back(name.to_owned());
+        while self.actor_order.len() > ACTOR_CACHE_CAPACITY {
+            if let Some(old) = self.actor_order.pop_front() {
+                // Active maps own independent Arcs, so eviction only removes
+                // the source's reuse reference, never a live model.
+                self.actors.remove(&old);
+            }
+        }
+    }
 }
 pub struct WowSource {
     state: Mutex<SourceState>,
@@ -104,11 +119,12 @@ impl WowSource {
             }
         }
         let fingerprint = format!("{:x}", digest.finalize());
-        let provenance = json!({"format":"myth-native-v1","source_snapshot":fingerprint,"fingerprint_policy":"SHA256 of archive path/size/mtime snapshot plus appearance DBC contents and immutable exact supplemental dependency bytes; not full MPQ checksums","archives":archives,"supplemental_base":base_path,"supplemental_policy":"Primary paths and delete markers always win; exact allowlist only. Supplemental models/textures use the compatible MPQ chain; supplemental audio uses only sound.MPQ to avoid local patch audio re-encodes. Missing optional audio does not discard model recovery.","supplemental_dependencies":supplemental_provenance,"cache":"in-memory only; source reopened every process","benilla_commit":"7a403d0506fc4958f9aedb1f358d8032e3720240"});
+        let provenance = json!({"format":"myth-native-v1","source_snapshot":fingerprint,"fingerprint_policy":"SHA256 of archive path/size/mtime snapshot plus appearance DBC contents and immutable exact supplemental dependency bytes; not full MPQ checksums","archives":archives,"supplemental_base":base_path,"supplemental_policy":"Primary paths and delete markers always win; exact allowlist only. Supplemental models/textures use the compatible MPQ chain; legacy supplemental audio uses only sound.MPQ; regional, class and active creature audio additions use audited file hashes from exactly sound.MPQ or patch.MPQ, never local patch-3/4 re-encodes. Missing optional audio does not discard model recovery.","supplemental_dependencies":supplemental_provenance,"cache":"in-memory only; source reopened every process","benilla_commit":"7a403d0506fc4958f9aedb1f358d8032e3720240"});
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,
                 actors: BTreeMap::new(),
+                actor_order: VecDeque::new(),
                 statics: BTreeMap::new(),
                 pickups: None,
                 appearances: VecDeque::new(),
@@ -148,8 +164,9 @@ impl WowSource {
             .state
             .lock()
             .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
-        if let Some(model) = state.actors.get(name) {
-            return Ok(model.clone());
+        if let Some(model) = state.actors.get(name).cloned() {
+            state.touch_actor(name);
+            return Ok(model);
         }
         let mut decoded = wow_import::decode_selected_models_with_supplemental(
             &mut state.chain,
@@ -162,6 +179,7 @@ impl WowSource {
                 .with_context(|| format!("unknown actor {name}"))?,
         );
         state.actors.insert(name.into(), model.clone());
+        state.touch_actor(name);
         Ok(model)
     }
     pub fn actors(&self) -> Result<BTreeMap<String, Arc<DecodedModel>>> {
@@ -193,6 +211,11 @@ impl WowSource {
             "enemy_9600",
             "water_elemental",
         ];
+        for name in names {
+            if state.actors.contains_key(name) {
+                state.touch_actor(name);
+            }
+        }
         let missing: Vec<_> = names
             .into_iter()
             .filter(|name| !state.actors.contains_key(*name))
@@ -203,10 +226,21 @@ impl WowSource {
                 Some(&missing),
                 &self.supplemental,
             )? {
-                state.actors.insert(key, Arc::new(model));
+                state.actors.insert(key.clone(), Arc::new(model));
+                state.touch_actor(&key);
             }
         }
-        Ok(state.actors.clone())
+        // The startup package requests only these actors even if this source
+        // has previously decoded another region's catalog.
+        Ok(names
+            .into_iter()
+            .filter_map(|name| {
+                state
+                    .actors
+                    .get(name)
+                    .map(|model| (name.to_owned(), model.clone()))
+            })
+            .collect())
     }
     pub fn static_model(&self, path: &str) -> Result<Arc<DecodedModel>> {
         let key = path.replace('/', "\\").to_ascii_lowercase();
@@ -247,7 +281,7 @@ impl WowSource {
         request: MageAppearanceRequest,
     ) -> Result<NativeAppearance> {
         anyhow::ensure!(
-            matches!(class_id, 1 | 8),
+            matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
             "Unsupported character class {class_id}"
         );
         let mut digest = Sha256::new();
@@ -340,7 +374,7 @@ mod tests {
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let source = WowSource::open(Path::new(&data)).unwrap();
         let request = MageAppearanceRequest {
-            display_ids: [0; 9],
+            display_ids: [0; 10],
             weapon_sheathed: false,
             show_helmet: true,
         };
@@ -379,7 +413,7 @@ mod tests {
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let source = WowSource::open(Path::new(&data)).unwrap();
         let mut request = MageAppearanceRequest {
-            display_ids: [36440, 0, 0, 0, 0, 0, 0, 0, 0],
+            display_ids: [36440, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             weapon_sheathed: true,
             show_helmet: true,
         };

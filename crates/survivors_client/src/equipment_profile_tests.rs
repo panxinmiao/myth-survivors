@@ -1,5 +1,135 @@
 use super::*;
 
+#[test]
+fn class_progress_roundtrips_without_inventing_other_class_completions() {
+    use survivors_core::{ClassProgress, RegionId};
+    let s = store("progress-class-isolation");
+    let mut mage = ClassProgress::new(ClassId::Mage);
+    mage.record_victory(RegionId::Elwynn).unwrap();
+    mage.record_victory(RegionId::Duskwood).unwrap();
+    s.save_for_class_progress(
+        ClassId::Mage,
+        &gear_for(ClassId::Mage, 0),
+        &talent_fixture(ClassId::Mage, 800),
+        &AppearanceProfile::default(),
+        &[],
+        &mage.snapshot(),
+    )
+    .unwrap();
+    let untouched = json_at(s.path())["classes"]["8"].clone();
+    let warrior = ClassProgress::new(ClassId::Warrior);
+    s.save_for_class_progress(
+        ClassId::Warrior,
+        &gear_for(ClassId::Warrior, 1),
+        &talent_fixture(ClassId::Warrior, 500),
+        &AppearanceProfile::default(),
+        &[],
+        &warrior.snapshot(),
+    )
+    .unwrap();
+    assert_eq!(json_at(s.path())["classes"]["8"], untouched);
+    assert_eq!(
+        s.load_for_class(ClassId::Mage).unwrap().progress,
+        mage.snapshot()
+    );
+    assert_eq!(
+        s.load_for_class(ClassId::Warrior).unwrap().progress,
+        warrior.snapshot()
+    );
+    let mut document = json_at(s.path());
+    document["classes"]["8"]["progress"]["future_extension"] = json!({"retain":true});
+    write_json(&s, &document);
+    let loaded = s.load_for_class(ClassId::Mage).unwrap();
+    s.save_for_class(
+        ClassId::Mage,
+        &loaded.profile,
+        &loaded.talents,
+        &loaded.appearance,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        s.load_for_class(ClassId::Mage).unwrap().progress,
+        mage.snapshot()
+    );
+    assert_eq!(
+        json_at(s.path())["classes"]["8"]["progress"]["future_extension"],
+        json!({"retain":true})
+    );
+}
+
+#[test]
+fn stale_window_cannot_lower_saved_progress_or_erase_independent_completions() {
+    use survivors_core::{ClassProgress, ClassProgressSnapshot, RegionId};
+    let s = store("progress-stale-window");
+    let initial = ClassProgress::from_snapshot(ClassProgressSnapshot {
+        class_id: ClassId::Mage,
+        unlocked_count: 4,
+        completed: vec![],
+    })
+    .unwrap();
+    let gear = gear_for(ClassId::Mage, 0);
+    let talents = talent_fixture(ClassId::Mage, 500);
+    let save = |progress: &ClassProgress| {
+        s.save_for_class_progress(
+            ClassId::Mage,
+            &gear,
+            &talents,
+            &AppearanceProfile::default(),
+            &[],
+            &progress.snapshot(),
+        )
+        .unwrap()
+    };
+    save(&initial);
+    let mut first = ClassProgress::from_snapshot(s.load().unwrap().progress).unwrap();
+    let mut second = ClassProgress::from_snapshot(s.load().unwrap().progress).unwrap();
+    first.record_victory(RegionId::Ungoro).unwrap();
+    second.record_victory(RegionId::Elwynn).unwrap();
+    save(&first);
+    save(&second);
+    let merged = s.load().unwrap().progress;
+    assert_eq!(merged.unlocked_count, 5);
+    assert_eq!(merged.completed, vec![RegionId::Elwynn, RegionId::Ungoro]);
+    save(&initial);
+    assert_eq!(
+        s.load().unwrap().progress,
+        merged,
+        "a later stale save must remain monotonic"
+    );
+}
+
+#[test]
+fn invalid_or_foreign_progress_cannot_replace_primary_or_backup() {
+    use survivors_core::ClassProgress;
+    let s = store("progress-invalid-atomic");
+    s.save(&gear_for(ClassId::Mage, 0)).unwrap();
+    s.save(&gear_for(ClassId::Mage, 1)).unwrap();
+    let primary = fs::read(s.path()).unwrap();
+    let backup = fs::read(s.backup()).unwrap();
+    let current = s.load().unwrap();
+    for mut progress in [
+        ClassProgress::new(ClassId::Warrior).snapshot(),
+        ClassProgress::new(ClassId::Mage).snapshot(),
+    ] {
+        if progress.class_id == ClassId::Mage {
+            progress.unlocked_count = 0;
+        }
+        assert!(s
+            .save_for_class_progress(
+                ClassId::Mage,
+                &current.profile,
+                &current.talents,
+                &current.appearance,
+                &[],
+                &progress
+            )
+            .is_err());
+        assert_eq!(fs::read(s.path()).unwrap(), primary);
+        assert_eq!(fs::read(s.backup()).unwrap(), backup);
+    }
+}
+
 fn store(label: &str) -> ProfileStore {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/profile-tests");
     fs::create_dir_all(&root).unwrap();
@@ -19,6 +149,85 @@ fn gear_for(class_id: ClassId, quality: u8) -> GearProfileSnapshot {
     profile.grant(id);
     profile.equip(id).unwrap();
     profile.snapshot()
+}
+
+#[test]
+fn v3_nine_slot_account_migrates_only_on_save_and_keeps_other_classes() {
+    let s = store("v3-nine-slot");
+    for class in [ClassId::Mage, ClassId::Warrior] {
+        s.save_for_class(
+            class,
+            &gear_for(class, 2),
+            &talent_fixture(class, 500),
+            &AppearanceProfile::default(),
+            &[],
+        )
+        .unwrap();
+    }
+    let mut old = json_at(s.path());
+    old["version"] = json!(3);
+    for class in old["classes"].as_object_mut().unwrap().values_mut() {
+        class["equipped"].as_array_mut().unwrap().truncate(9);
+        class["appearance"]["visual_overrides"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(9);
+    }
+    let original = write_json(&s, &old);
+    let mage = s.load_for_class(ClassId::Mage).unwrap();
+    assert!(mage.migrated_from_legacy);
+    assert_eq!(mage.profile.equipped[9], None);
+    assert_eq!(mage.appearance.visual_overrides[9], None);
+    assert_eq!(fs::read(s.path()).unwrap(), original, "read-only migration");
+    s.save_for_class(
+        ClassId::Mage,
+        &mage.profile,
+        &mage.talents,
+        &mage.appearance,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(s.backup()).unwrap(),
+        original,
+        "exact v3 recovery bytes"
+    );
+    assert_eq!(json_at(s.path())["version"], 4);
+    assert_eq!(
+        s.load_for_class(ClassId::Warrior).unwrap().profile,
+        gear_for(ClassId::Warrior, 2)
+    );
+}
+
+#[test]
+fn all_nine_classes_keep_independent_gear_talents_and_optional_offhands() {
+    let s = store("nine-classes");
+    let mut expected = Vec::new();
+    for class in ClassId::ALL {
+        let mut profile = GearProfile::default();
+        for slot in 0..class.gear_slot_count() {
+            let id = GearId::from_parts_for_class(class, slot, 2).unwrap();
+            profile.grant(id);
+            profile.equip(id).unwrap();
+        }
+        let gear = profile.snapshot();
+        let talents =
+            TalentProfile::from_snapshot(talent_fixture(class, u32::from(class.raw()) * 100))
+                .unwrap()
+                .snapshot();
+        s.save_for_class(class, &gear, &talents, &AppearanceProfile::default(), &[])
+            .unwrap();
+        expected.push((class, gear, talents));
+    }
+    for (class, gear, talents) in expected {
+        let loaded = s.load_for_class(class).unwrap();
+        assert_eq!(loaded.profile, gear, "{class:?} gear");
+        assert_eq!(loaded.talents, talents, "{class:?} talents");
+        assert_eq!(
+            loaded.profile.equipped[9].is_some(),
+            class.gear_slot_count() == 10
+        );
+    }
 }
 fn talent_fixture(class_id: ClassId, xp: u32) -> TalentProfileSnapshot {
     let mut value = TalentProfileSnapshot::for_class(class_id);
@@ -113,7 +322,7 @@ fn legacy_v2_mage_progress_migrates_without_requiring_an_executable_hash() {
     assert_eq!(mage_after.talents, talents);
     assert_eq!(mage_after.discovered_jewelry, mage.discovered_jewelry);
     let persisted = json_at(s.path());
-    assert_eq!(persisted["version"], 3);
+    assert_eq!(persisted["version"], 4);
     assert_eq!(
         persisted["classes"]["8"]["talents"]["loadouts"][1]["imp_fireball"],
         1
@@ -140,7 +349,7 @@ fn legacy_v1_gear_migrates_with_zero_talents_and_unchanged_cosmetics() {
     s.save(&loaded.profile).unwrap();
     assert_eq!(fs::read(s.backup()).unwrap(), before);
     assert_eq!(s.load().unwrap().profile, gear);
-    assert_eq!(json_at(s.path())["version"], 3);
+    assert_eq!(json_at(s.path())["version"], 4);
 }
 
 #[test]
@@ -302,7 +511,15 @@ fn windows_atomic_replace_keeps_exact_prior_account_and_writer_lock_blocks_lost_
     assert!(lock_path.exists(), "stable lock path must not be unlinked");
     let second = gear_for(ClassId::Mage, 1);
     s.save(&second).unwrap();
-    assert_eq!(s.load().unwrap().profile, second);
+    assert_eq!(
+        s.load().unwrap().profile,
+        GearProfileSnapshot {
+            // A stale writer may choose a new loadout, but cannot erase already
+            // collected permanent items. This is independent of atomic replacement.
+            owned: vec![first.owned[0], second.owned[0]],
+            equipped: second.equipped,
+        }
+    );
     assert_eq!(fs::read(s.backup()).unwrap(), before);
     assert!(WriteLock::acquire(lock_path).is_ok());
     assert!(!fs::read_dir(s.path.parent().unwrap()).unwrap().any(|e| e
@@ -333,7 +550,13 @@ fn writer_process_exit_releases_os_lock_without_requiring_lock_file_deletion() {
     assert_eq!(fs::read(s.path()).unwrap(), before);
     let second = gear_for(ClassId::Mage, 1);
     s.save(&second).unwrap();
-    assert_eq!(s.load().unwrap().profile, second);
+    assert_eq!(
+        s.load().unwrap().profile,
+        GearProfileSnapshot {
+            owned: vec![first.owned[0], second.owned[0]],
+            equipped: second.equipped,
+        }
+    );
     assert_eq!(fs::read(s.backup()).unwrap(), before);
 }
 
@@ -390,7 +613,7 @@ fn saving_known_class_preserves_opaque_classes_and_additive_extension_fields() {
     let mut document = json_at(s.path());
     let other =
         json!({"owned":["future-class-item"],"talents":{"future-format":[7]},"opaque":{"x":true}});
-    document["classes"]["9"] = other.clone();
+    document["classes"]["99"] = other.clone();
     document["account_extension"] = json!({"last_menu":"custom"});
     document["classes"]["8"]["appearance"]["future_option"] = json!("keep");
     document["classes"]["8"]["talents"]["future_field"] = json!({"must":"survive"});
@@ -404,7 +627,7 @@ fn saving_known_class_preserves_opaque_classes_and_additive_extension_fields() {
     )
     .unwrap();
     let saved = json_at(s.path());
-    assert_eq!(saved["classes"]["9"], other);
+    assert_eq!(saved["classes"]["99"], other);
     assert_eq!(saved["account_extension"], document["account_extension"]);
     assert_eq!(saved["classes"]["8"]["appearance"]["future_option"], "keep");
     assert_eq!(

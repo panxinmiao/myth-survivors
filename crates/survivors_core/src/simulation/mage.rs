@@ -49,28 +49,37 @@ impl Simulation {
         } else {
             1.4
         };
-        let interval = if d.behavior == SpellBehavior::TargetDot {
-            interval / (1. + gear.dot_haste)
+        // TargetDoT dispatch VA145933436..4d0 rounds the duration's tick
+        // count first, then applies haste and rounds again. Its total damage
+        // also grows with duration/haste; it is not a refresh-only debuff.
+        let periodic_duration = if d.behavior == SpellBehavior::TargetDot {
+            ticks * interval
         } else {
-            interval
+            duration
         };
-        let ticks = if interval > 0. {
-            (duration / interval).round().max(1.)
+        let ticks = if d.behavior == SpellBehavior::TargetDot {
+            (ticks * (1. + gear.dot_haste)).round().max(1.)
         } else {
             ticks
         };
-        SkillSnapshot {
+        let mut snapshot = SkillSnapshot {
+            reactive: None,
             status_amount: d.status_amount
-                * if matches!(
-                    id,
-                    SkillId::BattleShout | SkillId::DemoralizingShout | SkillId::ShieldSlam
-                ) {
-                    (1. + gear.buff_strength) * (1. + necklace.buff_strength)
+                * if d.behavior == SpellBehavior::Buff && d.status == 6 {
+                    // Original cast145934bc0: healing uses the square root of
+                    // upgrade/passive damage, exactly like absorption strength.
+                    1.4 * ((1.0 + damage_bonus) * passive_damage).sqrt()
+                } else if matches!(d.behavior, SpellBehavior::Buff)
+                    || matches!(id, SkillId::DemoralizingShout | SkillId::ShieldSlam)
+                {
+                    (1. + gear.buff_strength)
+                        * (1. + necklace.buff_strength + talent.buff_strength[i])
                 } else {
                     1.
                 },
             status_duration: d.status_duration * (1. + talent.duration[i]),
             periodic_ticks: ticks as u32,
+            dot_stack_cap: self.dot_stack_limit(),
             id,
             level,
             cooldown_remaining: self.cooldowns[i].max(0.0),
@@ -84,32 +93,55 @@ impl Simulation {
                 } else {
                     1.0
                 })
-            .max(0.1),
+            .max(match id {
+                SkillId::SealFate | SkillId::HuntersMark => 2.,
+                SkillId::SoulFire => 3.,
+                SkillId::Lightwell => 6.,
+                SkillId::CallOfFlame => 1.5,
+                SkillId::Hellfire => 0.5,
+                _ => 0.1,
+            }),
             damage: if level == 0 {
                 0.0
             } else {
-                d.damage / d.ticks.max(1) as f32
+                d.damage
+                    / if d.behavior == SpellBehavior::Totem {
+                        1.
+                    } else if d.behavior == SpellBehavior::TargetDot {
+                        ticks.max(1.)
+                    } else {
+                        d.ticks.max(1) as f32
+                    }
                     * factor
                     * (1.0 + damage_bonus)
                     * passive_damage
                     * global
+                    * if d.behavior == SpellBehavior::TargetDot {
+                        duration / d.duration.max(0.01) * (1. + gear.dot_haste)
+                    } else {
+                        1.
+                    }
                     + self.max_hp() * talent.max_hp_damage[i] * global
             },
-            absorb: if id == SkillId::IceBarrier && level > 0 {
+            absorb: if matches!(id, SkillId::IceBarrier | SkillId::PowerWordShield) && level > 0 {
                 self.max_hp()
                     * d.status_amount
                     * 1.4
                     * ((1.0 + damage_bonus) * passive_damage).sqrt()
                     * (1.0 + gear.buff_strength)
-                    * (1.0 + necklace.buff_strength)
+                    * (1.0 + necklace.buff_strength + talent.buff_strength[i])
             } else {
                 0.0
             },
             radius,
-            duration,
+            duration: periodic_duration,
             range,
             projectile_speed: d.speed,
-            tick_interval: if ticks > 0.0 { duration / ticks } else { 0.0 },
+            tick_interval: if ticks > 0.0 {
+                periodic_duration / ticks
+            } else {
+                0.0
+            },
             proc_chance: if id == SkillId::Polymorph {
                 // VA1459691c0 compares a literal .12. Necklace Effect13 is a
                 // second explosion coefficient, not a trigger probability.
@@ -121,6 +153,7 @@ impl Simulation {
                 + self.gear.bonuses().bonus_projectiles
                 + gear.extra_targets
                 + necklace.extra_targets
+                + talent.extra_targets[i]
                 + if id == SkillId::ArcaneMissiles {
                     talent.extra_arcane_missiles
                 } else {
@@ -128,7 +161,13 @@ impl Simulation {
                 },
             rarity: self.skill_rarities[i],
             damage_bonus,
-        }
+        };
+        snapshot.reactive = ReactiveDetailsSnapshot::for_skill(
+            id,
+            snapshot.cooldown,
+            (1. + damage_bonus) * passive_damage,
+        );
+        snapshot
     }
 
     pub(super) fn receive_damage(&mut self, amount: f32, source: EntityId) {
@@ -139,6 +178,7 @@ impl Simulation {
         };
         let damage = (amount
             * self.warrior_enemy_multiplier(source)
+            * self.class_incoming_multiplier(source)
             * (1.0 - self.bonuses().damage_reduction.min(cap)))
         .max(0.0);
         let absorbed = self.hero_shield.min(damage);
@@ -151,7 +191,9 @@ impl Simulation {
             damage: damage - absorbed,
             hp: self.hp,
         });
+        self.class_received_damage(source, absorbed, shield_before);
         if self.hp == 0.0
+            && !self.class_prevent_death()
             && !self.warrior_prevent_death()
             && !self.amulet_prevent_death()
             && self.equipment.consume_revival()
@@ -306,9 +348,15 @@ impl Simulation {
                 // repeats separate from the fractional, bounded echo chain.
                 let chance = self.bonuses().double_cast.max(0.0);
                 let extra = self.talent_echo_count(chance);
+                // Source145907128 repeats the cast without dispatching another
+                // successful-cast event. Keep the original cast's proc path;
+                // only the extra echoes suppress recursive class triggers.
+                let class_guard = self.classes.proc_guard;
+                self.classes.proc_guard = true;
                 for _ in 0..extra {
                     self.cast_once(id, hits);
                 }
+                self.classes.proc_guard = class_guard;
                 self.talent_after_cast(hits);
             }
             self.cooldowns[i] = if fired { skill.cooldown } else { 0.2 };
@@ -316,6 +364,9 @@ impl Simulation {
     }
 
     pub(super) fn cast_once(&mut self, id: SkillId, hits: &mut Vec<Hit>) -> bool {
+        if id.index() >= 24 {
+            return self.cast_class_skill(id, hits);
+        }
         let skill = self.skill(id);
         match id {
             SkillId::Frostbolt

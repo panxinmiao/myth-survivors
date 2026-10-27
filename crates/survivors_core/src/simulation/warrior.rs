@@ -166,6 +166,14 @@ impl Simulation {
                     && self.guardian_status(e.id) != Some(GuardianStatus::Dormant)
                     && e.position.distance(self.position)
                         <= range + if area { e.radius } else { 0. }
+                    && (id != SkillId::Rend
+                        || self
+                            .warrior
+                            .bleeds
+                            .iter()
+                            .filter(|b| b.target == e.id && !b.deep && b.remaining > 0)
+                            .count()
+                            < self.dot_stack_limit() as usize)
             })
             .collect();
         candidates.sort_by(|a, b| {
@@ -185,6 +193,21 @@ impl Simulation {
                                     .distance(self.position)
                                     .total_cmp(&b.position.distance(self.position))
                             }
+                        })
+                    } else if id == SkillId::Rend {
+                        let layers = |target| {
+                            self.warrior
+                                .bleeds
+                                .iter()
+                                .filter(|dot| {
+                                    dot.target == target && !dot.deep && dot.remaining > 0
+                                })
+                                .count()
+                        };
+                        layers(a.id).cmp(&layers(b.id)).then_with(|| {
+                            a.position
+                                .distance(self.position)
+                                .total_cmp(&b.position.distance(self.position))
                         })
                     } else {
                         a.position
@@ -269,7 +292,8 @@ impl Simulation {
         }
         for target in targets {
             if id == SkillId::Rend {
-                self.warrior.bleeds.retain(|b| b.target != target || b.deep);
+                // Original generic TargetDoT preserves independent layers;
+                // source stat cap increases at levels 15, 30 and 45.
                 self.warrior.bleeds.push(Bleed {
                     target,
                     skill: id,
@@ -279,6 +303,13 @@ impl Simulation {
                     remaining: s.periodic_ticks,
                     deep: false,
                 });
+                if let Some(enemy) = self.enemies.iter().find(|e| e.id == target) {
+                    self.events.push(Event::DotApplied {
+                        skill: id,
+                        target,
+                        position: enemy.position,
+                    });
+                }
             } else {
                 let (damage, critical) = self.roll_damage(s.damage);
                 hits.push(Hit {
@@ -358,7 +389,12 @@ impl Simulation {
                 b.next += b.interval;
             }
         }
-        self.warrior_secondary(due);
+        let guard = self.warrior.proc_guard;
+        self.warrior.proc_guard = true;
+        for hit in due {
+            self.apply_periodic_hit(hit);
+        }
+        self.warrior.proc_guard = guard;
         self.warrior
             .bleeds
             .retain(|b| b.remaining > 0 && self.enemies.iter().any(|e| e.id == b.target));
@@ -384,6 +420,34 @@ impl Simulation {
             self.warrior.next_spin = self.ticks + 180;
             self.warrior_free_cast(SkillId::Whirlwind);
         }
+    }
+    pub(super) fn warrior_dot_effects(&self) -> Vec<DotEffectSnapshot> {
+        let mut result: Vec<DotEffectSnapshot> = vec![];
+        for b in self
+            .warrior
+            .bleeds
+            .iter()
+            .filter(|b| !b.deep && b.remaining > 0)
+        {
+            let remaining = (b.next + b.interval * u64::from(b.remaining - 1))
+                .saturating_sub(self.ticks) as f32
+                * FIXED_DT;
+            if let Some(row) = result
+                .iter_mut()
+                .find(|r| r.target == b.target && r.skill == b.skill)
+            {
+                row.stacks += 1;
+                row.remaining = row.remaining.max(remaining);
+            } else {
+                result.push(DotEffectSnapshot {
+                    skill: b.skill,
+                    target: b.target,
+                    remaining,
+                    stacks: 1,
+                });
+            }
+        }
+        result
     }
     pub(super) fn warrior_on_hit(&mut self, hit: Hit, position: Vec2, _max_hp: f32, killed: bool) {
         if self.config.class_id != ClassId::Warrior || self.warrior.proc_guard {

@@ -43,71 +43,15 @@ pub enum JewelryEffect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JewelryId(u8);
 impl JewelryId {
-    pub const ALL: [Self; 63] = [
-        Self(0),
-        Self(1),
-        Self(2),
-        Self(3),
-        Self(4),
-        Self(5),
-        Self(6),
-        Self(7),
-        Self(8),
-        Self(9),
-        Self(10),
-        Self(11),
-        Self(12),
-        Self(13),
-        Self(14),
-        Self(15),
-        Self(16),
-        Self(17),
-        Self(18),
-        Self(19),
-        Self(20),
-        Self(21),
-        Self(22),
-        Self(23),
-        Self(24),
-        Self(25),
-        Self(26),
-        Self(27),
-        Self(28),
-        Self(29),
-        Self(30),
-        Self(31),
-        Self(32),
-        Self(33),
-        Self(34),
-        Self(35),
-        Self(36),
-        Self(37),
-        Self(38),
-        Self(39),
-        Self(40),
-        Self(41),
-        Self(42),
-        Self(43),
-        Self(44),
-        Self(45),
-        Self(46),
-        Self(47),
-        Self(48),
-        Self(49),
-        Self(50),
-        Self(51),
-        Self(52),
-        Self(53),
-        Self(54),
-        Self(55),
-        Self(56),
-        Self(57),
-        Self(58),
-        Self(59),
-        Self(60),
-        Self(61),
-        Self(62),
-    ];
+    pub const ALL: [Self; 142] = {
+        let mut out = [Self(0); 142];
+        let mut i = 0;
+        while i < 142 {
+            out[i] = Self(i as u8);
+            i += 1;
+        }
+        out
+    };
     pub fn from_index(index: usize) -> Option<Self> {
         Self::ALL.get(index).copied()
     }
@@ -137,8 +81,10 @@ impl JewelryId {
             &amulets::AMULET_JEWELRY[self.index() - 23]
         } else if self.index() < 52 {
             &amulets::SPELL_AMULET_JEWELRY[self.index() - 39]
-        } else {
+        } else if self.index() < 63 {
             &amulets::WARRIOR_SPELL_AMULET_JEWELRY[self.index() - 52]
+        } else {
+            &amulets::extra::EXTRA_SPELL_AMULET_JEWELRY[self.index() - 63]
         }
     }
     pub fn amulet(self) -> Option<&'static AmuletDefinition> {
@@ -150,7 +96,9 @@ impl JewelryId {
     }
     /// Stable IDs 39..51 are the original thirteen Mage spell necklaces.
     pub fn spell_amulet(self) -> Option<&'static SpellAmuletDefinition> {
-        if self.index() >= 52 {
+        if self.index() >= 63 {
+            amulets::extra::EXTRA_SPELL_AMULET_DEFINITIONS.get(self.index() - 63)
+        } else if self.index() >= 52 {
             amulets::WARRIOR_SPELL_AMULETS.get(self.index() - 52)
         } else {
             self.index()
@@ -1065,7 +1013,18 @@ mod tests {
             near(amulet_rank_scale(id, 2), 1.2);
             assert_eq!(id.initial_item(0).quality, 4);
             assert_eq!(id.initial_item(4).value, 1.0);
-            assert!(amulet_description(id.initial_item(4)).len() >= 3);
+            let lines = amulet_description(id.initial_item(4));
+            let source = source_spell_amulet_effects(def.skill);
+            if source.is_empty() {
+                assert!(lines.len() >= 3, "{}", def.skill.name());
+            } else {
+                assert_eq!(
+                    lines.len(),
+                    source.len(),
+                    "{} must describe each original modifier/proc",
+                    def.skill.name()
+                );
+            }
         }
         assert_eq!(skills.len(), crate::SkillId::ALL.len());
     }

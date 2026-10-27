@@ -8,7 +8,7 @@ use myth::{
     prelude::{AssetServer, PrefabHandle},
 };
 pub use myth_wow_assets::region::RegionLoadProgress;
-use myth_wow_assets::{publish_model, DecodedModel, WowSource};
+use myth_wow_assets::{publish_model_scoped, DecodedModel, PublishedModel, WowSource};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -18,6 +18,9 @@ use std::{
     time::Instant,
 };
 use survivors_core::{ClassId, Config, Obstacle, RegionId, Vec2 as CoreVec2};
+#[cfg(test)]
+#[path = "wow_assets/all_content_tests.rs"]
+mod all_content_tests;
 
 pub struct WowPackage {
     pub manifest: Value,
@@ -34,7 +37,7 @@ pub struct WowPackage {
 
 struct NativePrefabCache {
     owner: Weak<AssetStorage<PrefabHandle, SharedPrefab>>,
-    handles: BTreeMap<String, PrefabHandle>,
+    handles: BTreeMap<String, PublishedModel>,
 }
 
 impl WowPackage {
@@ -155,10 +158,11 @@ impl WowPackage {
             "water_elemental".to_string(),
             "enemy_9600".to_string(),
         ];
-        if identity == RegionId::Duskwood {
-            roles.push("enemy_9607".to_string());
-            roles.push("enemy_9609".to_string());
-        }
+        roles.extend(
+            myth_wow_assets::region_actor_names(crate::content_selection::native_region(identity))
+                .iter()
+                .map(|name| (*name).to_owned()),
+        );
         roles.extend(definitions.bosses.iter().map(|b| b.id.key().to_owned()));
         roles.extend(
             definitions
@@ -166,6 +170,14 @@ impl WowPackage {
                 .iter()
                 .map(|e| format!("enemy_{}", e.id)),
         );
+        roles.extend(
+            survivors_core::SOURCE_PETS
+                .iter()
+                .map(|pet| format!("display_{}", pet.display_id)),
+        );
+        roles.extend([4587, 4589, 2281, 892].map(|display| format!("display_{display}")));
+        roles.sort();
+        roles.dedup();
         manifest["models"] = json!({});
         for role in roles {
             let model = source.actor(&role)?;
@@ -203,11 +215,17 @@ impl WowPackage {
             "unsupported collision schema",
         )?;
         let ground = Ground::from_json(&collision["ground"])?;
+        let indoor = matches!(
+            region["terrain_source"].as_str(),
+            Some("wdt_global_wmo" | "adt_wmo")
+        );
+        let sparse_ground = indoor || region["terrain_source"].as_str() == Some("adt_sparse");
         require(
-            ground.min.x <= -half
-                && ground.min.z <= -half
-                && ground.max.x >= half
-                && ground.max.z >= half,
+            indoor
+                || (ground.min.x <= -half
+                    && ground.min.z <= -half
+                    && ground.max.x >= half
+                    && ground.max.z >= half),
             "terrain does not bound the playable arena",
         )?;
         let battlefield_radius = finite(
@@ -226,7 +244,7 @@ impl WowPackage {
                     &region["gameplay_bounds"]["reentry_buffer"],
                     "battlefield reentry buffer",
                 )? == 6.
-                && battlefield_radius > 0.
+                && (battlefield_radius - identity.battlefield_radius()).abs() < 0.001
                 && battlefield_radius + 10.5 <= half,
             "battlefield circle must match original boundary behavior and fit imported ground",
         )?;
@@ -257,8 +275,8 @@ impl WowPackage {
                 "invalid obstacle dimensions",
             )?;
             require(
-                blocker["unique_id"].as_u64().is_some() && blocker["source"].as_str().is_some(),
-                "obstacle lacks source placement",
+                blocker_provenance(blocker),
+                "obstacle lacks source placement or explicit source-floor derivation",
             )?;
             config.obstacles.push(Obstacle { center, half_size });
         }
@@ -329,7 +347,7 @@ impl WowPackage {
         native_model(&models, text(&region["asset_key"], "terrain asset key")?)?;
         let visual_half = finite(&region["render_half_size"], "visual terrain half size")?;
         require(
-            visual_half >= 512.0 && visual_half > half,
+            (indoor && visual_half > 0.) || (visual_half >= 512.0 && visual_half > half),
             "visual terrain must extend beyond the combat region",
         )?;
         for layer in array(
@@ -385,14 +403,32 @@ impl WowPackage {
                 if (x as f32).hypot(z as f32) > battlefield_radius + 10. {
                     continue;
                 }
-                let y = ground
-                    .sample(CoreVec2::new(x as f32, z as f32))
-                    .ok_or_else(|| invalid("playable arena has an uncovered ground point"))?;
+                let Some(y) = ground.sample(CoreVec2::new(x as f32, z as f32)) else {
+                    if sparse_ground
+                        && config
+                            .obstacles
+                            .iter()
+                            .any(|b| touches(CoreVec2::new(x as f32, z as f32), b, 0.05))
+                    {
+                        continue;
+                    }
+                    return Err(invalid(&format!("playable arena has an uncovered ground point at ({x}, {z}); sparse_ground={sparse_ground}")).into());
+                };
                 y_min = y_min.min(y);
                 y_max = y_max.max(y);
             }
         }
-        require(y_max - y_min > 0.25, "expected real non-flat ADT ground")?;
+        require(
+            y_min.is_finite() && y_max.is_finite(),
+            "region has no source ground",
+        )?;
+        require(
+            ground.sample(start).is_some(),
+            "region start has no source floor",
+        )?;
+        // Flat authored floors (notably Gurubashi's arena) are valid source
+        // geometry. Coverage, finite heights, original mesh identity and holes
+        // have already been checked; Elwynn's relief is not a universal rule.
         let finished_at = started.elapsed();
         manifest["native_loading"] = json!({
             "mode":"region",
@@ -401,6 +437,7 @@ impl WowPackage {
             "actors_and_pickups_ms": 0,
             "region_decode_ms": region_at.as_millis(),
             "validation_ms": (finished_at - region_at).as_millis(),
+            "source_ground_height_range": [y_min, y_max],
             "total_ms": finished_at.as_millis(),
             "cpu_models": models.len(),
             "offline_cache_reads": 0,
@@ -418,7 +455,9 @@ impl WowPackage {
             models,
             ground,
             config,
-            prefabs: self.prefabs.clone(),
+            // The two-map CPU cache also bounds published GPU assets. A live
+            // world retains its own package; other views retain model leases.
+            prefabs: Arc::new(Mutex::new(Vec::new())),
             region_ready: true,
         })
     }
@@ -426,6 +465,11 @@ impl WowPackage {
     /// Publish a decoded source model once per asset server. World, portraits and
     /// character previews then instantiate the same native asset handles.
     pub fn prefab(&self, assets: &AssetServer, key: &str) -> Result<PrefabHandle> {
+        Ok(self.prefab_lease(assets, key)?.handle)
+    }
+
+    /// Offscreen views that can outlive a map must retain this model lease.
+    pub fn prefab_lease(&self, assets: &AssetServer, key: &str) -> Result<PublishedModel> {
         let mut caches = self
             .prefabs
             .lock()
@@ -456,11 +500,11 @@ impl WowPackage {
             key
         );
         if let Some(handle) = cache.get(&cache_key) {
-            return Ok(*handle);
+            return Ok(handle.clone());
         }
         let model = native_model(&self.models, key)?;
-        let prefab = publish_model(assets, model)?;
-        cache.insert(cache_key, prefab);
+        let prefab = publish_model_scoped(assets, model)?;
+        cache.insert(cache_key, prefab.clone());
         Ok(prefab)
     }
 }
@@ -659,7 +703,8 @@ impl Ground {
         let (x, z) = self.bin(point);
         self.bins[z * self.columns + x]
             .iter()
-            .find_map(|&i| self.triangles[i].height(point))
+            .filter_map(|&i| self.triangles[i].height(point))
+            .max_by(f32::total_cmp)
     }
 
     /// Presentation-only edge handling for effects and geometry outside the arena.
@@ -747,6 +792,18 @@ fn vec2(v: &Value, label: &str) -> Result<CoreVec2> {
     require(a.len() == 2, &format!("{label} must contain X/Z"))?;
     Ok(CoreVec2::new(finite(&a[0], label)?, finite(&a[1], label)?))
 }
+fn blocker_provenance(blocker: &Value) -> bool {
+    if blocker["source"].as_str().is_none_or(str::is_empty) {
+        return false;
+    }
+    blocker["unique_id"].as_u64().is_some()
+        || (matches!(
+            blocker["kind"].as_str(),
+            Some("source_terrain_void" | "wmo_floor_boundary")
+        ) && blocker["method"]
+            .as_str()
+            .is_some_and(|method| !method.is_empty()))
+}
 fn touches(p: CoreVec2, b: &Obstacle, radius: f32) -> bool {
     (p.x - b.center.x).abs() < b.half_size.x + radius
         && (p.z - b.center.z).abs() < b.half_size.z + radius
@@ -760,6 +817,25 @@ mod tests {
     use survivors_core::{Command, Simulation, FIXED_DT};
 
     #[test]
+    fn derived_hole_and_room_guards_require_explicit_source_provenance() {
+        assert!(blocker_provenance(
+            &json!({"unique_id":12,"source":"World\\tree.m2"})
+        ));
+        for kind in ["source_terrain_void", "wmo_floor_boundary"] {
+            assert!(blocker_provenance(
+                &json!({"kind":kind,"source":"original mesh","method":"physical source faces"})
+            ));
+            assert!(!blocker_provenance(
+                &json!({"kind":kind,"source":"original mesh"})
+            ));
+        }
+        assert!(!blocker_provenance(
+            &json!({"kind":"arbitrary","source":"mesh","method":"generated"})
+        ));
+        assert!(!blocker_provenance(&json!({"unique_id":12})));
+    }
+
+    #[test]
     fn exact_ground_uses_triangle_plane_and_preserves_missing_columns() {
         let ground =
             Ground::from_json(&json!({"positions":[[0,1,0],[4,9,0],[0,13,4]],"indices":[0,1,2]}))
@@ -769,6 +845,22 @@ mod tests {
         assert!(ground.sample(CoreVec2::new(3.0, 3.0)).is_none());
         assert!(ground.sample(CoreVec2::new(f32::NAN, 0.0)).is_none());
         assert!(ground.sample_visual(CoreVec2::new(99.0, 99.0)).is_finite());
+    }
+
+    #[test]
+    fn ground_support_prefers_selected_wmo_above_adt_independent_of_order() {
+        let points = [
+            [-4., -3.1342773, -4.],
+            [4., -3.1342773, -4.],
+            [0., -3.1342773, 4.],
+            [-4., -0.010479285, -4.],
+            [4., -0.010479285, -4.],
+            [0., -0.010479285, 4.],
+        ];
+        for indices in [[0, 1, 2, 3, 4, 5], [3, 4, 5, 0, 1, 2]] {
+            let ground = Ground::from_json(&json!({"positions":points,"indices":indices})).unwrap();
+            assert!((ground.sample(CoreVec2::ZERO).unwrap() + 0.010479285).abs() < 1e-5);
+        }
     }
 
     #[test]

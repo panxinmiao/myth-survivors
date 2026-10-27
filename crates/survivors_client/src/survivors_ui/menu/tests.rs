@@ -115,14 +115,10 @@ fn menu_selection_and_actions_follow_the_same_layout_at_supported_sizes() {
 }
 
 #[test]
-fn unavailable_catalog_entries_cannot_be_selected_or_started() {
+fn every_original_class_and_region_is_integrated_without_starting_on_selection() {
     let mut h = Harness::new(1440., 900.);
     let l = h.layout();
-    for (index, entry) in CLASSES
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| ClassId::from_raw(e.raw).is_none())
-    {
+    for (index, entry) in CLASSES.iter().enumerate() {
         let point = l.class.min
             + Vec2::new(
                 146.5 + (index % 3) as f32 * 82.,
@@ -130,16 +126,49 @@ fn unavailable_catalog_entries_cannot_be_selected_or_started() {
             ) * l.scale;
         let intent = h.click(point, vec![]);
         assert!(
-            intent.select_class.is_none() && intent.command.is_none(),
+            intent.select_class
+                == ClassId::from_raw(entry.raw).filter(|id| *id != h.state.class_id)
+                && intent.command.is_none(),
             "{}",
             entry.name
         );
     }
     let wsg = l.zone.min + Vec2::new(95., 57. + 211. + 7. + 47. + 7. + 23.5) * l.scale;
     let intent = h.click(wsg, vec![]);
-    assert!(intent.select_region.is_none() && intent.command.is_none());
+    assert_eq!(intent.select_region, Some(RegionId::WarsongGulch));
+    assert!(intent.command.is_none());
     assert_eq!(h.state.class_id, ClassId::Mage);
     assert_eq!(h.state.region_id, RegionId::Elwynn);
+}
+
+#[test]
+fn locked_regions_do_not_emit_selection_or_start_and_victory_unlocks_only_its_class() {
+    let mut h = Harness::new(1440., 900.);
+    let mut progress = survivors_core::ClassProgress::new(ClassId::Mage);
+    h.ui.set_class_progress(progress.snapshot());
+    h.frame(vec![]);
+    let l = h.layout();
+    let duskwood = l.zone.min + Vec2::new(95., 57. + 211. + 7. + 23.5) * l.scale;
+    assert!(h.click(duskwood, vec![]).select_region.is_none());
+    progress.record_victory(RegionId::Elwynn).unwrap();
+    h.ui.set_class_progress(progress.snapshot());
+    // A real victory returns through the result screen before this menu is
+    // shown. Present the updated menu before pressing it: egui 0.34 hit-tests
+    // prev_pass.widgets, whose Duskwood was previously Sense::hover().
+    let unlocked_frame = h.frame(vec![]).0;
+    assert!(unlocked_frame.select_region.is_none() && unlocked_frame.command.is_none());
+    assert_eq!(progress.unlocked_count(), 2);
+    assert_eq!(
+        h.click(duskwood, vec![]).select_region,
+        Some(RegionId::Duskwood)
+    );
+    h.state.region_id = RegionId::WarsongGulch;
+    assert!(h.click(l.start.center(), vec![]).command.is_none());
+    h.ui.set_class_progress(survivors_core::ClassProgress::new(ClassId::Warrior).snapshot());
+    h.state.class_id = ClassId::Warrior;
+    h.state.region_id = RegionId::Elwynn;
+    h.frame(vec![]);
+    assert!(h.click(duskwood, vec![]).select_region.is_none());
 }
 
 #[test]

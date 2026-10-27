@@ -2,6 +2,9 @@
 //! Source batches retain every M2/WMO material flag and authored animation loop.
 use super::*;
 use benilla_formats::BlpMipChain;
+#[path = "native/equipment.rs"]
+mod equipment;
+pub(super) use equipment::preserve_equipment_palettes;
 
 #[derive(Clone, Debug)]
 pub struct DecodedTexture {
@@ -16,6 +19,11 @@ pub struct DecodedBone {
     pub parent: Option<usize>,
     pub translation: Vec3,
     pub inverse_bind: Mat4,
+    /// Camera-facing palette arms, applied after source animation sampling.
+    pub billboard: Option<benilla_formats::BillboardKind>,
+    /// Authored parent-frame replacement, applied by the live affine palette.
+    /// This can be present even when the skeleton has no billboard bones.
+    pub parent_arm: Option<benilla_formats::ParentArm>,
 }
 #[derive(Clone, Debug)]
 pub struct DecodedBoneTrack {
@@ -203,11 +211,14 @@ pub(super) fn decode(
             m.joints.clear();
             m.weights.clear();
         }
-        let base = m
-            .texture
-            .as_ref()
-            .context("unresolved native texture slot")?;
-        let mut paths = vec![base.clone()];
+        // Type-3 bindings may be intentionally unbound (e.g. the AQ rifle
+        // and Medivh staff). Pinned benilla preserves these as texture=None;
+        // they are not a missing referenced BLP and must not abort the actor.
+        ensure!(
+            m.texture.is_some() || (m.char_slot.is_none() && m.skin_slot.is_none() && !m.icon_slot),
+            "unresolved native texture slot"
+        );
+        let mut paths = m.texture.iter().cloned().collect::<Vec<_>>();
         if let Some(t) = m.stage1.as_ref().and_then(|s| s.texture.clone()) {
             paths.push(t);
         }
@@ -248,8 +259,10 @@ pub(super) fn decode(
     let mut clip_meta = serde_json::Map::new();
     let mut checks = Vec::new();
     if let Some(rig) = rig {
+        let live_palette = requires_live_palette(&rig.skeleton);
         for (i, b) in rig.skeleton.bones.iter().enumerate() {
-            let parent = (rig.hierarchical && b.parent >= 0).then_some(b.parent as usize);
+            let parent =
+                ((rig.hierarchical || live_palette) && b.parent >= 0).then_some(b.parent as usize);
             let pivot = Vec3::from(b.pivot)
                 - parent
                     .map(|p| Vec3::from(rig.skeleton.bones[p].pivot))
@@ -259,6 +272,8 @@ pub(super) fn decode(
                 parent,
                 translation: Vec3::from(axes(pivot.to_array())),
                 inverse_bind: Mat4::from_translation(-Vec3::from(axes(b.pivot))),
+                billboard: b.billboard,
+                parent_arm: live_palette.then_some(b.parent_arm).flatten(),
             });
         }
         for (name, animation) in &rig.clips {
@@ -278,7 +293,13 @@ pub(super) fn decode(
             let ci = c.inverse();
             let mut max_residual = 0f32;
             for &time in &times {
-                let pose = sample_pose(&rig.skeleton, &rig.globals, animation, time)?;
+                let pose = sample_pose_with_parent_arms(
+                    &rig.skeleton,
+                    &rig.globals,
+                    animation,
+                    time,
+                    !live_palette,
+                )?;
                 for (i, m) in pose.iter().enumerate() {
                     let local = bones[i]
                         .parent

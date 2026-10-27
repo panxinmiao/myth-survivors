@@ -5,6 +5,7 @@ use crate::*;
 
 mod amulet_runtime;
 pub(crate) mod boss_horde;
+mod classes;
 pub mod equipment_runtime;
 pub mod guardians;
 mod mage;
@@ -115,6 +116,7 @@ pub struct Simulation {
     seed: u64,
     config: Config,
     warrior: warrior::WarriorRuntime,
+    classes: classes::ClassRuntime,
     phase: Phase,
     run_id: u64,
     rng: Rng,
@@ -148,16 +150,16 @@ pub struct Simulation {
     offer: Option<UpgradeOffer>,
     rerolls_remaining: u8,
     pending_levels: u32,
-    skill_levels: [u32; SkillId::ALL.len()],
-    cooldowns: [f32; SkillId::ALL.len()],
+    skill_levels: [u32; crate::SKILL_STORAGE_COUNT],
+    cooldowns: [f32; crate::SKILL_STORAGE_COUNT],
     skill_order: Vec<SkillId>,
-    skill_rarities: [UpgradeRarity; SkillId::ALL.len()],
-    skill_damage_bonus: [f32; SkillId::ALL.len()],
-    skill_damage_traits: [u32; SkillId::ALL.len()],
-    skill_cooldown_mult: [f32; SkillId::ALL.len()],
-    skill_target_count: [u32; SkillId::ALL.len()],
-    skill_area_bonus: [f32; SkillId::ALL.len()],
-    skill_duration_bonus: [f32; SkillId::ALL.len()],
+    skill_rarities: [UpgradeRarity; crate::SKILL_STORAGE_COUNT],
+    skill_damage_bonus: [f32; crate::SKILL_STORAGE_COUNT],
+    skill_damage_traits: [u32; crate::SKILL_STORAGE_COUNT],
+    skill_cooldown_mult: [f32; crate::SKILL_STORAGE_COUNT],
+    skill_target_count: [u32; crate::SKILL_STORAGE_COUNT],
+    skill_area_bonus: [f32; crate::SKILL_STORAGE_COUNT],
+    skill_duration_bonus: [f32; crate::SKILL_STORAGE_COUNT],
     waiting_for_movement: bool,
     enemies: Vec<Enemy>,
     gems: Vec<Gem>,
@@ -191,7 +193,7 @@ impl Simulation {
             config.start_position = Vec2::ZERO;
         }
         config.victory_seconds = finite(config.victory_seconds, 960.0).max(FIXED_DT);
-        let mut seen = [false; 10];
+        let mut seen = [false; BossId::ALL.len()];
         config.bosses.retain(|boss| {
             let unique = !seen[boss.id.index()];
             seen[boss.id.index()] = true;
@@ -222,7 +224,13 @@ impl Simulation {
             enemy.radius = finite(enemy.radius, 0.55).clamp(0.1, 4.0);
             enemy.xp = finite(enemy.xp, 1.0).max(0.0);
             enemy.spawn_cost = finite(enemy.spawn_cost, 1.0).max(0.01);
-            enemy.first_seconds = finite(enemy.first_seconds, 0.0).max(0.0);
+            // The source uses +Infinity for encounter-only templates. Keeping
+            // that sentinel prevents guardians/summons entering normal waves.
+            enemy.first_seconds = if enemy.first_seconds == f32::INFINITY {
+                f32::INFINITY
+            } else {
+                finite(enemy.first_seconds, 0.0).max(0.0)
+            };
             if let Some(ranged) = &mut enemy.ranged {
                 ranged.range = finite(ranged.range, 18.0).max(0.0);
                 ranged.cast_time = finite(ranged.cast_time, 1.6).max(FIXED_DT);
@@ -273,6 +281,7 @@ impl Simulation {
             boss_horde: Default::default(),
             guardians: Default::default(),
             warrior: Default::default(),
+            classes: Default::default(),
             config,
             phase: Phase::Menu,
             run_id: 0,
@@ -296,15 +305,15 @@ impl Simulation {
             rerolls_remaining: REROLLS_PER_RUN,
             pending_levels: 0,
             skill_levels: initial_skill_levels(class_id),
-            cooldowns: [0.15; SkillId::ALL.len()],
+            cooldowns: [0.15; crate::SKILL_STORAGE_COUNT],
             skill_order: vec![class_id.initial_skill()],
-            skill_rarities: [UpgradeRarity::Common; SkillId::ALL.len()],
-            skill_damage_bonus: [0.0; SkillId::ALL.len()],
-            skill_damage_traits: [0; SkillId::ALL.len()],
-            skill_cooldown_mult: [1.0; SkillId::ALL.len()],
+            skill_rarities: [UpgradeRarity::Common; crate::SKILL_STORAGE_COUNT],
+            skill_damage_bonus: [0.0; crate::SKILL_STORAGE_COUNT],
+            skill_damage_traits: [0; crate::SKILL_STORAGE_COUNT],
+            skill_cooldown_mult: [1.0; crate::SKILL_STORAGE_COUNT],
             skill_target_count: base_target_counts(),
-            skill_area_bonus: [0.0; SkillId::ALL.len()],
-            skill_duration_bonus: [0.0; SkillId::ALL.len()],
+            skill_area_bonus: [0.0; crate::SKILL_STORAGE_COUNT],
+            skill_duration_bonus: [0.0; crate::SKILL_STORAGE_COUNT],
             waiting_for_movement: true,
             enemies: Vec::new(),
             gems: Vec::new(),
@@ -614,15 +623,16 @@ impl Simulation {
         self.pending_levels = 0;
         self.skill_levels = initial_skill_levels(self.config.class_id);
         self.warrior = Default::default();
-        self.cooldowns = [0.15; SkillId::ALL.len()];
+        self.classes = Default::default();
+        self.cooldowns = [0.15; crate::SKILL_STORAGE_COUNT];
         self.skill_order = vec![self.config.class_id.initial_skill()];
-        self.skill_rarities = [UpgradeRarity::Common; SkillId::ALL.len()];
-        self.skill_damage_bonus = [0.0; SkillId::ALL.len()];
-        self.skill_damage_traits = [0; SkillId::ALL.len()];
-        self.skill_cooldown_mult = [1.0; SkillId::ALL.len()];
+        self.skill_rarities = [UpgradeRarity::Common; crate::SKILL_STORAGE_COUNT];
+        self.skill_damage_bonus = [0.0; crate::SKILL_STORAGE_COUNT];
+        self.skill_damage_traits = [0; crate::SKILL_STORAGE_COUNT];
+        self.skill_cooldown_mult = [1.0; crate::SKILL_STORAGE_COUNT];
         self.skill_target_count = base_target_counts();
-        self.skill_area_bonus = [0.0; SkillId::ALL.len()];
-        self.skill_duration_bonus = [0.0; SkillId::ALL.len()];
+        self.skill_area_bonus = [0.0; crate::SKILL_STORAGE_COUNT];
+        self.skill_duration_bonus = [0.0; crate::SKILL_STORAGE_COUNT];
         self.begin_talents();
         self.waiting_for_movement = true;
         self.enemies.clear();
@@ -727,7 +737,7 @@ impl Simulation {
         let base = base
             .combined(self.racial_bonuses(base.buff_strength))
             .combined(self.rune_bonuses());
-        self.warrior_bonuses(base)
+        self.class_runtime_bonuses(self.warrior_bonuses(base))
     }
     fn max_hp(&self) -> f32 {
         (self.config.hero_hp
@@ -759,10 +769,15 @@ impl Simulation {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            summons: self.class_summons(),
+            class_buffs: self.class_buffs(),
+            dot_effects: self.dot_effects(),
             class_id: self.config.class_id,
             region_id: self.config.region_id,
             phase: self.phase,
             hero: HeroSnapshot {
+                power_type: self.class_power_type(),
+                form_spell_id: self.classes.form,
                 power: if self.config.class_id == ClassId::Warrior {
                     self.warrior.rage
                 } else {
@@ -800,11 +815,13 @@ impl Simulation {
                     attack_range: e.attack_range,
                     attack_cooldown_remaining: e.attack_cd.max(0.0),
                     speed: e.speed,
-                    casting: e.casting_until.and_then(|end| {
-                        e.ranged.map(|ranged| EnemyCastSnapshot {
-                            spell_id: ranged.spell_id,
-                            remaining: end.saturating_sub(self.ticks) as f32 / 60.0,
-                            total: ranged.cast_time,
+                    casting: self.encounter_cast_snapshot(e.id).or_else(|| {
+                        e.casting_until.and_then(|end| {
+                            e.ranged.map(|ranged| EnemyCastSnapshot {
+                                spell_id: ranged.spell_id,
+                                remaining: end.saturating_sub(self.ticks) as f32 / 60.0,
+                                total: ranged.cast_time,
+                            })
                         })
                     }),
                     root_remaining: e.root,
@@ -837,6 +854,9 @@ impl Simulation {
                     ProjectileSnapshot {
                         id: p.id,
                         skill: p.skill,
+                        target: p.target,
+                        origin: p.origin,
+                        total: p.total,
                         position: p.origin + (target - p.origin) * t,
                         target_position: target,
                         remaining: p.remaining.max(0.0),
@@ -876,6 +896,7 @@ impl Simulation {
             bosses: self.bosses.clone(),
             enemy_hazards: self.enemy_hazard_snapshots(),
             boss_combat: self.boss_combat_snapshots(),
+            enemy_auras: self.enemy_aura_snapshots(),
             horde: self.horde_snapshot(),
             guardians: self.guardian_snapshot(),
             equipment: self.equipment.snapshot(),
@@ -909,10 +930,12 @@ impl Simulation {
         let mut hits = Vec::new();
         self.step_racial();
         self.step_talents(&mut hits);
+        self.tick_class_buffs(&mut hits);
         self.cast_skills(&mut hits);
         self.tick_areas(&mut hits);
         self.tick_projectiles(&mut hits);
         self.tick_warrior(&mut hits);
+        self.tick_classes(&mut hits);
         self.apply_queued_hits(hits);
         self.step_amulets();
         self.collect_gems();
@@ -1144,7 +1167,9 @@ impl Simulation {
                 && self.ticks >= seconds_to_ticks(self.bosses[index].spawn_seconds)
             {
                 let spec = self.config.bosses[index].clone();
-                let pos = self.spawn_position(spec.radius);
+                let Some(pos) = self.spawn_position(spec.radius) else {
+                    continue;
+                };
                 let id = self.add_boss(pos, &spec);
                 self.bosses[index].spawned = true;
                 self.bosses[index].entity_id = Some(id);
@@ -1200,8 +1225,11 @@ impl Simulation {
                 self.spawn_budget = self.spawn_budget.min(f64::from(spec.spawn_cost));
                 break;
             }
+            let Some(pos) = self.spawn_position(spec.radius) else {
+                self.spawn_budget = self.spawn_budget.min(f64::from(spec.spawn_cost));
+                break;
+            };
             self.spawn_budget -= f64::from(spec.spawn_cost);
-            let pos = self.spawn_position(spec.radius);
             self.add_enemy(pos, &spec);
             alive += 1;
         }
@@ -1218,15 +1246,18 @@ impl Simulation {
             let Some(spec) = self.choose_enemy(minute, false) else {
                 break;
             };
-            let pos = self.spawn_position(spec.radius);
+            let Some(pos) = self.spawn_position(spec.radius) else {
+                break;
+            };
             self.add_enemy(pos, &spec);
             alive += 1;
         }
         if self.ticks >= self.next_elite_tick && alive < actor_cap {
             self.next_elite_tick = self.ticks + seconds_to_ticks((55.0 - 2.5 * minute).max(25.0));
             if let Some(spec) = self.choose_enemy(minute, true) {
-                let pos = self.spawn_position(spec.radius);
-                self.add_enemy(pos, &spec);
+                if let Some(pos) = self.spawn_position(spec.radius) {
+                    self.add_enemy(pos, &spec);
+                }
             }
         }
     }
@@ -1269,7 +1300,7 @@ impl Simulation {
         eligible.last().map(|(enemy, _)| (*enemy).clone())
     }
 
-    fn spawn_position(&mut self, radius: f32) -> Vec2 {
+    fn spawn_position(&mut self, radius: f32) -> Option<Vec2> {
         let mut pos = Vec2::ZERO;
         for _ in 0..16 {
             let a = self.rng.range(0.0, std::f32::consts::TAU);
@@ -1281,10 +1312,10 @@ impl Simulation {
             let limit = self.config.arena_half_size - radius;
             pos.x = pos.x.clamp(-limit, limit);
             pos.z = pos.z.clamp(-limit, limit);
-            if !self.blocked(pos, radius)
+            if self.can_place_actor(pos, radius)
                 && pos.distance(self.position) >= self.config.spawn_radius.min(8.0)
             {
-                return pos;
+                return Some(pos);
             }
         }
         // A deterministic boundary scan prevents a clamped ring from spawning inside a wall.
@@ -1292,11 +1323,35 @@ impl Simulation {
         for i in 0..32 {
             let a = i as f32 * std::f32::consts::TAU / 32.0;
             let candidate = Vec2::new(a.cos(), a.sin()) * limit;
-            if !self.blocked(candidate, radius) && candidate.distance(self.position) > 4.0 {
-                return candidate;
+            if self.can_place_actor(candidate, radius) && candidate.distance(self.position) > 4.0 {
+                return Some(candidate);
             }
         }
-        self.collide(pos, pos, radius)
+        self.grounded_spawn_near(pos, self.position, radius)
+    }
+
+    fn can_place_actor(&self, position: Vec2, radius: f32) -> bool {
+        let limit = (self.config.arena_half_size - radius).max(0.0);
+        position.x.abs() <= limit
+            && position.z.abs() <= limit
+            && !self.blocked(position, radius)
+            && [
+                Vec2::ZERO,
+                Vec2::new(radius, 0.),
+                Vec2::new(-radius, 0.),
+                Vec2::new(0., radius),
+                Vec2::new(0., -radius),
+            ]
+            .into_iter()
+            .all(|offset| self.floor(position + offset).is_some())
+    }
+
+    /// Preserve the requested point when valid; otherwise search toward known
+    /// ground. This does not invent floor inside WMO holes or consume RNG.
+    fn grounded_spawn_near(&self, desired: Vec2, fallback: Vec2, radius: f32) -> Option<Vec2> {
+        (0..=64)
+            .map(|step| desired + (fallback - desired) * (step as f32 / 64.))
+            .find(|&point| self.can_place_actor(point, radius))
     }
 
     fn add_enemy(&mut self, position: Vec2, spec: &EnemyArchetype) -> EntityId {
@@ -1307,7 +1362,11 @@ impl Simulation {
             + 0.10 * minute
             + 0.036 * minute.powi(2)
             + if spec.elite { 0.00594 } else { 0.00704 } * minute.powi(3);
-        let hp = spec.hp * if spec.elite { 4.8 } else { 4.95 } * hp_curve * zone;
+        // SHA0258 14594e308..33a: the harder zones gain this late-run
+        // health factor on ordinary/elite spawns, capped at minute twenty.
+        let late_health =
+            1.0 + self.config.region_id.late_hp_factor() * (minute / 20.0).clamp(0.0, 1.0).powi(2);
+        let hp = spec.hp * if spec.elite { 4.8 } else { 4.95 } * hp_curve * zone * late_health;
         let damage_curve = 1.0 + 0.07 * minute + 0.015 * minute.powi(2) + 0.0002 * minute.powi(3);
         let damage = spec.damage * if spec.elite { 1.0 } else { 1.25 } * damage_curve * zone.sqrt();
         self.enemies.push(Enemy {
@@ -1401,6 +1460,9 @@ impl Simulation {
                 if e.slow == 0.0 {
                     e.slow_mult = 1.0;
                 }
+                continue;
+            }
+            if self.class_move_feared(actor) {
                 continue;
             }
             if self.move_dormant_guardian(actor) {
@@ -1629,8 +1691,30 @@ impl Simulation {
     }
 
     fn apply_hit(&mut self, hit: Hit) {
+        self.apply_hit_from(hit, None);
+    }
+
+    fn apply_hit_from(&mut self, hit: Hit, summon: Option<(EntityId, u32, bool)>) {
+        self.apply_hit_resolved(hit, summon, false);
+    }
+
+    fn apply_periodic_hit(&mut self, hit: Hit) {
+        self.apply_hit_resolved(hit, None, true);
+    }
+
+    fn apply_hit_resolved(
+        &mut self,
+        hit: Hit,
+        summon: Option<(EntityId, u32, bool)>,
+        periodic: bool,
+    ) {
         let attack = hit.attack_id;
-        let mut hit = self.warrior_adjust_hit(self.talent_adjust_hit(hit));
+        let pet = summon.is_some_and(|(_, _, pet)| pet);
+        let mut hit = if pet {
+            self.class_adjust_summon_hit(hit)
+        } else {
+            self.class_adjust_hit(self.warrior_adjust_hit(self.talent_adjust_hit(hit)))
+        };
         hit.damage = self.ward_adjusted_damage(hit.target, hit.damage);
         let Some(i) = self.enemies.iter().position(|e| e.id == hit.target) else {
             return;
@@ -1644,26 +1728,46 @@ impl Simulation {
         let talent_killed = enemy.hp <= hit.damage;
         enemy.hp = (enemy.hp - hit.damage).max(0.0);
         let definition = hit.skill.definition();
-        if definition.status == 1 {
+        if !pet && definition.status == 1 {
             enemy.slow = enemy.slow.max(definition.status_duration);
             enemy.slow_mult = enemy.slow_mult.min(if enemy.boss {
                 0.75
             } else {
                 1.0 - definition.status_amount
             });
-        } else if definition.status == 2 {
+        } else if !pet && definition.status == 2 {
             enemy.root = enemy
                 .root
                 .max(definition.status_amount * if enemy.boss { 0.3 } else { 1.0 });
         }
         self.damage_done += f64::from(hit.damage);
-        self.events.push(Event::Hit {
-            target: enemy.id,
-            position: enemy.position,
-            damage: hit.damage,
-            critical: hit.critical,
-            skill: hit.skill,
-        });
+        self.events
+            .push(if let Some((summon, spell_id, _)) = summon {
+                Event::SummonHit {
+                    summon,
+                    spell_id,
+                    target: enemy.id,
+                    position: enemy.position,
+                    damage: hit.damage,
+                    critical: hit.critical,
+                }
+            } else if periodic {
+                Event::PeriodicHit {
+                    target: enemy.id,
+                    position: enemy.position,
+                    damage: hit.damage,
+                    critical: hit.critical,
+                    skill: hit.skill,
+                }
+            } else {
+                Event::Hit {
+                    target: enemy.id,
+                    position: enemy.position,
+                    damage: hit.damage,
+                    critical: hit.critical,
+                    skill: hit.skill,
+                }
+            });
         if let Some((_, outcomes)) = attack.and_then(|id| self.warrior.attack_outcomes.get_mut(&id))
         {
             outcomes.push(MeleeHitOutcome {
@@ -1677,10 +1781,15 @@ impl Simulation {
             });
         }
         self.resolve_enemy_death(i);
-        self.talent_on_hit(hit, talent_position, talent_max_hp, talent_killed);
-        self.warrior_on_hit(hit, talent_position, talent_max_hp, talent_killed);
+        if !pet {
+            self.talent_on_hit(hit, talent_position, talent_max_hp, talent_killed);
+            self.warrior_on_hit(hit, talent_position, talent_max_hp, talent_killed);
+            self.class_on_hit(hit, talent_position, talent_max_hp, talent_killed);
+        }
         self.amulet_after_hit(hit.target, talent_position, hit.damage, hit.critical);
-        self.spell_amulet_after_hit(hit, talent_position, talent_max_hp, talent_killed);
+        if !pet {
+            self.spell_amulet_after_hit(hit, talent_position, talent_max_hp, talent_killed);
+        }
         let life = self.bonuses().lifesteal;
         self.hp = (self.hp + hit.damage * life).min(self.max_hp());
         if let Some((position, max_hp)) = popped {
@@ -2332,6 +2441,7 @@ impl Simulation {
         h.u64(u64::from(self.elite_kills));
         h.u64(self.endless as u64);
         self.hash_talents(&mut h);
+        self.classes.fingerprint(&mut h);
         self.hash_racial(&mut h);
         self.hash_runes(&mut h);
         for boss in &self.bosses {
@@ -2437,13 +2547,13 @@ impl Simulation {
     }
 }
 
-fn initial_skill_levels(class: ClassId) -> [u32; SkillId::ALL.len()] {
-    let mut levels = [0; SkillId::ALL.len()];
+fn initial_skill_levels(class: ClassId) -> [u32; crate::SKILL_STORAGE_COUNT] {
+    let mut levels = [0; crate::SKILL_STORAGE_COUNT];
     levels[class.initial_skill().index()] = 1;
     levels
 }
-fn base_target_counts() -> [u32; SkillId::ALL.len()] {
-    std::array::from_fn(|i| SkillId::ALL[i].definition().targets.max(1))
+fn base_target_counts() -> [u32; crate::SKILL_STORAGE_COUNT] {
+    std::array::from_fn(|i| SkillId::RUNTIME[i].definition().targets.max(1))
 }
 
 fn seconds_to_ticks(seconds: f32) -> u64 {

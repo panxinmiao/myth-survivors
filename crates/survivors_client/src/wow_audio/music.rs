@@ -105,15 +105,15 @@ struct OpenWorker {
     receive: Receiver<OpenResult>,
 }
 impl OpenWorker {
-    fn new(chain: Arc<Chain>) -> Result<Self> {
+    fn new(chain: Arc<Chain>, supplemental: myth_wow_assets::SupplementalSource) -> Result<Self> {
         let (send, requests) = mpsc::sync_channel::<OpenRequest>(1);
         let (results, receive) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("myth-music-open".into())
             .spawn(move || {
                 while let Ok(request) = requests.recv() {
-                    let stream = chain
-                        .read(&request.path)
+                    let stream = supplemental
+                        .read(&chain, &request.path)
                         .map_err(|e| e.to_string())
                         .and_then(|bytes| {
                             if bytes.len() > MAX_ENCODED {
@@ -140,12 +140,14 @@ pub(super) struct MusicController {
     areas: AreaSoundCatalog,
     kits: SoundKitCatalog,
     chain: Arc<Chain>,
+    supplemental: myth_wow_assets::SupplementalSource,
     worker: OpenWorker,
     schedule: Schedule,
     now: f64,
     run: Option<u64>,
     in_world: bool,
     area: Option<u32>,
+    interior: Option<super::rooms::InteriorAudio>,
     minute: u16,
     zone: Option<VoiceId>,
     lua: Option<VoiceId>,
@@ -167,22 +169,35 @@ pub(super) struct MusicController {
     stale_opens: u64,
 }
 impl MusicController {
+    #[cfg(test)]
     pub(super) fn new(data: &Path) -> Result<Self> {
+        let chain = bf::open_chain(data)?;
+        Self::new_with_source(
+            data,
+            myth_wow_assets::SupplementalSource::from_environment(&chain)?,
+        )
+    }
+    pub(super) fn new_with_source(
+        data: &Path,
+        supplemental: myth_wow_assets::SupplementalSource,
+    ) -> Result<Self> {
         let mut chain = bf::open_chain(data)?;
         let areas = bf::load_area_sound_catalog(&mut chain)?;
         let kits = bf::load_sound_kit_catalog(&mut chain)?;
         let chain = Arc::new(chain);
-        let worker = OpenWorker::new(Arc::clone(&chain))?;
+        let worker = OpenWorker::new(Arc::clone(&chain), supplemental.clone())?;
         Ok(Self {
             areas,
             kits,
             chain,
+            supplemental,
             worker,
             schedule: Schedule::default(),
             now: 0.0,
             run: None,
             in_world: false,
             area: None,
+            interior: None,
             minute: 720,
             zone: None,
             lua: None,
@@ -207,11 +222,13 @@ impl MusicController {
 
     /// `dt` is presentation time, including pause/choice overlays. The host
     /// supplies area and game-clock minute; this adapter never reads OS time.
+    #[allow(clippy::too_many_arguments)] // Source location, clock and lifecycle are independent inputs.
     pub(super) fn update(
         &mut self,
         engine: &mut AudioEngine,
         run: u64,
         area: Option<u32>,
+        interior: Option<super::rooms::InteriorAudio>,
         minute: u16,
         in_world: bool,
         dt: f32,
@@ -238,13 +255,16 @@ impl MusicController {
             self.glue_requested = self.request(Slot::Glue, GLUE_THEME.into(), GLUE_VOLUME, 0, None)
                 || self.failures.contains_key(GLUE_THEME);
         }
-        if in_world && self.automatic_enabled && area != self.area {
+        if in_world && self.automatic_enabled && (area != self.area || interior != self.interior) {
             self.area = area;
-            let resolved = area.and_then(|id| self.areas.resolve(id));
-            let row = resolved.as_ref().and_then(|r| r.music).map_or(0, |m| m.id);
-            let intro = resolved
-                .and_then(|r| r.intro)
-                .map(|i| (i.id, i.sound_id, i.min_delay_minutes));
+            self.interior = interior;
+            let resolved = super::rooms::resolve(
+                &self.areas,
+                super::rooms::AudioLocation { area, interior },
+                phase(minute),
+            );
+            let row = resolved.music;
+            let intro = resolved.intro;
             if self.schedule.enter(row, self.now) {
                 self.opening.retain(|p| p.slot != Slot::Zone);
                 if let Some(old) = self.zone.take() {
@@ -320,6 +340,7 @@ impl MusicController {
         }
         self.schedule = Schedule::default();
         self.area = None;
+        self.interior = None;
     }
 
     pub(super) fn lua_request(&mut self, engine: &mut AudioEngine, request: MusicRequest) {
@@ -376,9 +397,11 @@ impl MusicController {
         if self.failures.contains_key(&path) {
             return false;
         }
-        if !self.chain.contains(&path) {
-            self.failures
-                .insert(path, "not present in original MPQ patch chain".into());
+        if !self.supplemental.contains(&self.chain, &path) {
+            self.failures.insert(
+                path,
+                "not present in original MPQ or audited immutable supplement".into(),
+            );
             return false;
         }
         self.serial += 1;
@@ -482,6 +505,7 @@ impl MusicController {
         self.opening.retain(|p| p.slot == Slot::Glue);
         self.schedule = Schedule::default();
         self.area = None;
+        self.interior = None;
         self.current_path.clear();
         self.current_kit = 0;
         // Intro throttle is process-global in the source and survives a restart.
@@ -501,6 +525,8 @@ impl MusicController {
         json!({
             "source": "benilla 7a403d0506fc4958f9aedb1f358d8032e3720240 sound/zone.rs",
             "area": self.area, "minute_of_day": self.minute, "phase": phase(self.minute),
+            "wmo_audio_row": self.interior.map(|i| i.row_id),
+            "wmo_provider": self.interior.map(|i| i.sound_provider),
             "zone_music_row": self.schedule.row, "set_name": row.map(|r| &r.set_name),
             "sound_kits": row.map(|r| r.sounds),
             "silence_min_ms": row.map(|r| r.silence_min), "silence_max_ms": row.map(|r| r.silence_max),
@@ -571,7 +597,7 @@ mod tests {
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while music.zone.is_none() && std::time::Instant::now() < deadline {
-            music.update(&mut engine, 1, Some(12), 720, true, 0.01);
+            music.update(&mut engine, 1, Some(12), None, 720, true, 0.01);
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(
@@ -838,7 +864,7 @@ mod tests {
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while retry_music.glue_retry_at == 0. && std::time::Instant::now() < deadline {
-            retry_music.update(&mut limited, 0, None, 720, false, 0.01);
+            retry_music.update(&mut limited, 0, None, None, 720, false, 0.01);
             render(&mut limited, 256);
         }
         assert!(retry_music.glue_retry_at > retry_music.now);
@@ -847,7 +873,7 @@ mod tests {
         limited.stop_voice(blocker);
         render(&mut limited, 4800);
         while retry_music.glue.is_none() && std::time::Instant::now() < deadline {
-            retry_music.update(&mut limited, 0, None, 720, false, 0.01);
+            retry_music.update(&mut limited, 0, None, None, 720, false, 0.01);
             render(&mut limited, 256);
         }
         assert!(

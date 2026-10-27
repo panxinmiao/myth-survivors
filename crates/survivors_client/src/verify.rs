@@ -182,6 +182,27 @@ fn skill_value(skill: &survivors_core::SkillSnapshot) -> f32 {
                     0.0
                 }
         }
+        _ => {
+            use survivors_core::SpellBehavior;
+            let ticks = if matches!(
+                skill.id.definition().behavior,
+                SpellBehavior::GroundArea | SpellBehavior::Totem | SpellBehavior::TargetDot
+            ) {
+                skill.periodic_ticks.max(1) as f32
+            } else {
+                1.
+            };
+            let victims = if matches!(
+                skill.id.definition().behavior,
+                SpellBehavior::SelfArea | SpellBehavior::GroundArea
+            ) {
+                6.
+            } else {
+                skill.target_count.max(1) as f32
+            };
+            (skill.damage * ticks * victims + skill.absorb + skill.status_amount * 50.)
+                / skill.cooldown.max(0.1)
+        }
     }
 }
 
@@ -223,7 +244,7 @@ fn upgrade_value(snapshot: &Snapshot, choice: &survivors_core::UpgradeChoice) ->
 
 pub(crate) fn steering(snapshot: &Snapshot) -> Vec2 {
     let hero = snapshot.hero.position;
-    let melee = snapshot.class_id == survivors_core::ClassId::Warrior;
+    let melee = crate::class_presentation::melee_class(snapshot.class_id);
     let boundary = snapshot.arena.half_size - 1.0;
     let boss_goal = snapshot
         .enemies
@@ -488,11 +509,12 @@ pub(crate) fn steering(snapshot: &Snapshot) -> Vec2 {
     best.1
 }
 
-#[derive(Default)]
 struct Counts {
-    casts: [u64; SkillId::ALL.len()],
-    hits: [u64; SkillId::ALL.len()],
-    damage: [f64; SkillId::ALL.len()],
+    casts: [u64; SkillId::RUNTIME.len()],
+    hits: [u64; SkillId::RUNTIME.len()],
+    damage: [f64; SkillId::RUNTIME.len()],
+    summon_hits: u64,
+    summon_damage: f64,
     gems: u64,
     level_ups: u64,
     choices: u64,
@@ -513,6 +535,38 @@ struct Counts {
     guardian_deaths: u64,
     guardian_leashes: u64,
     guardian_status: std::collections::BTreeMap<usize, survivors_core::GuardianStatus>,
+}
+
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            casts: [0; SkillId::RUNTIME.len()],
+            hits: [0; SkillId::RUNTIME.len()],
+            damage: [0.; SkillId::RUNTIME.len()],
+            summon_hits: 0,
+            summon_damage: 0.,
+            gems: Default::default(),
+            level_ups: Default::default(),
+            choices: Default::default(),
+            boss_spawns: Default::default(),
+            boss_deaths: Default::default(),
+            boss_spawns_by_id: Default::default(),
+            boss_deaths_by_id: Default::default(),
+            enemies_by_id: Default::default(),
+            endings: Default::default(),
+            boss_actions: Default::default(),
+            hordes: Default::default(),
+            cache_purchases: Default::default(),
+            equipment_choices: Default::default(),
+            gold: Default::default(),
+            incoming_damage_by_actor: Default::default(),
+            guardian_damage: Default::default(),
+            guardian_awakenings: Default::default(),
+            guardian_deaths: Default::default(),
+            guardian_leashes: Default::default(),
+            guardian_status: Default::default(),
+        }
+    }
 }
 
 impl Counts {
@@ -538,9 +592,22 @@ impl Counts {
                     damage,
                     target,
                     ..
+                }
+                | Event::PeriodicHit {
+                    skill,
+                    damage,
+                    target,
+                    ..
                 } => {
                     self.hits[skill.index()] += 1;
                     self.damage[skill.index()] += f64::from(*damage);
+                    if let Some(total) = self.guardian_damage.get_mut(target) {
+                        *total += f64::from(*damage);
+                    }
+                }
+                Event::SummonHit { target, damage, .. } => {
+                    self.summon_hits += 1;
+                    self.summon_damage += f64::from(*damage);
                     if let Some(total) = self.guardian_damage.get_mut(target) {
                         *total += f64::from(*damage);
                     }
@@ -581,10 +648,11 @@ impl Counts {
 
     fn report(&self) -> Value {
         json!({
-            "skills": SkillId::ALL.map(|skill| json!({
+            "skills": SkillId::RUNTIME.into_iter().map(|skill| json!({
                 "skill": skill.name(), "casts": self.casts[skill.index()],
                 "hits": self.hits[skill.index()], "damage": self.damage[skill.index()]
-            })),
+            })).collect::<Vec<_>>(),
+            "summon_hits":self.summon_hits,"summon_damage":self.summon_damage,
             "boss_actions":self.boss_actions,"hordes":self.hordes,"cache_purchases":self.cache_purchases,"equipment_choices":self.equipment_choices,"gold_collected":self.gold,
             "gems_collected": self.gems, "level_ups": self.level_ups,
             "upgrade_choices": self.choices, "boss_spawns": self.boss_spawns,
@@ -969,8 +1037,10 @@ pub fn run_content(output: &Path) -> Result<(), Box<dyn Error>> {
     for class in survivors_core::ClassId::ALL {
         for region in survivors_core::RegionId::ALL {
             let config = Config::for_content(class, region);
-            let first = trace(42, config.clone(), 60 * 1800, true);
-            let repeat = trace(42, config, 60 * 1800, true);
+            // Only the QA horizon changes; source spawn times and run stats
+            // are unchanged. A weak fresh build can fight beyond 30 minutes.
+            let first = trace(42, config.clone(), 60 * 3600, true);
+            let repeat = trace(42, config, 60 * 3600, true);
             let deterministic = first.final_hash == repeat.final_hash
                 && first.snapshot == repeat.snapshot
                 && first.checkpoint_hashes == repeat.checkpoint_hashes;

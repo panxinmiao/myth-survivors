@@ -109,6 +109,15 @@ pub fn publish_model(assets: &AssetServer, model: &DecodedModel) -> Result<Prefa
     resources.permanent = true;
     Ok(resources.handle.expect("published prefab"))
 }
+/// Region-owned resources. Retain the lease while any scene uses the prefab;
+/// evicting a decoded map can then reclaim its geometry/materials/textures too.
+pub fn publish_model_scoped(assets: &AssetServer, model: &DecodedModel) -> Result<PublishedModel> {
+    let resources = Arc::new(publish_uncached(assets, model)?);
+    Ok(PublishedModel {
+        handle: resources.handle.expect("published prefab"),
+        _lease: resources,
+    })
+}
 /// Appearance resources are shared across world/preview/portrait and reclaimed
 /// after their final scene lease is dropped. The cache itself holds no strong references.
 pub fn publish_appearance(
@@ -155,86 +164,93 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
     for (batch, m) in model.meshes.iter().enumerate() {
         let billboard = m.billboard.as_ref().filter(|_| !model.bones.is_empty());
         ensure!(
-            !m.welded_billboard,
-            "non-separable billboard skin needs a palette adapter"
+            !m.welded_billboard || model.bones.iter().any(|bone| bone.billboard.is_some()),
+            "welded billboard skin has no source billboard bone"
         );
         ensure!(
             !m.positions.is_empty() && m.indices.iter().all(|&i| (i as usize) < m.positions.len()),
             "invalid native mesh indices"
         );
-        let name = m
-            .texture
-            .as_deref()
-            .context("native mesh texture unresolved")?;
-        let texture_key = (name.to_owned(), m.wrap_x, m.wrap_y, m.additive);
-        let texture = if let Some(h) = textures.get(&texture_key) {
-            *h
-        } else {
-            let image_key = (name.to_owned(), m.additive);
-            let image = if let Some(h) = images.get(&image_key) {
+        let texture = if let Some(name) = m.texture.as_deref() {
+            let texture_key = (name.to_owned(), m.wrap_x, m.wrap_y, m.additive);
+            let texture = if let Some(h) = textures.get(&texture_key) {
                 *h
             } else {
-                let source = model
-                    .textures
-                    .get(name)
-                    .with_context(|| format!("missing native image {name}"))?;
-                ensure!(!source.mips.is_empty(), "empty native image {name}");
-                let mut bytes = Vec::new();
-                for (level, mip) in source.mips.iter().enumerate() {
-                    let width = (source.width >> level).max(1);
-                    let height = (source.height >> level).max(1);
-                    ensure!(
-                        mip.len() == width as usize * height as usize * 4,
-                        "bad RGBA mip {name}/{level}"
-                    );
-                    let start = bytes.len();
-                    bytes.extend_from_slice(mip);
-                    if m.additive {
-                        // Explicit compatibility mapping until native additive pipeline exists.
-                        for p in bytes[start..].as_chunks_mut::<4>().0 {
-                            let v = u32::from(p[0].max(p[1]).max(p[2]));
-                            p[3] = ((u32::from(p[3]) * v + 127) / 255) as u8;
-                            for c in &mut p[..3] {
-                                *c = (u32::from(*c) * 255 + v / 2)
-                                    .checked_div(v)
-                                    .unwrap_or(0)
-                                    .min(255) as u8;
+                let image_key = (name.to_owned(), m.additive);
+                let image = if let Some(h) = images.get(&image_key) {
+                    *h
+                } else {
+                    let source = model
+                        .textures
+                        .get(name)
+                        .with_context(|| format!("missing native image {name}"))?;
+                    ensure!(!source.mips.is_empty(), "empty native image {name}");
+                    let mut bytes = Vec::new();
+                    for (level, mip) in source.mips.iter().enumerate() {
+                        let width = (source.width >> level).max(1);
+                        let height = (source.height >> level).max(1);
+                        ensure!(
+                            mip.len() == width as usize * height as usize * 4,
+                            "bad RGBA mip {name}/{level}"
+                        );
+                        let start = bytes.len();
+                        bytes.extend_from_slice(mip);
+                        if m.additive {
+                            // Explicit compatibility mapping until native additive pipeline exists.
+                            for p in bytes[start..].as_chunks_mut::<4>().0 {
+                                let v = u32::from(p[0].max(p[1]).max(p[2]));
+                                p[3] = ((u32::from(p[3]) * v + 127) / 255) as u8;
+                                for c in &mut p[..3] {
+                                    *c = (u32::from(*c) * 255 + v / 2)
+                                        .checked_div(v)
+                                        .unwrap_or(0)
+                                        .min(255) as u8;
+                                }
                             }
                         }
                     }
-                }
-                let mut image = Image::new(
-                    source.width,
-                    source.height,
-                    1,
-                    ImageDimension::D2,
-                    PixelFormat::Rgba8Unorm,
-                    Some(bytes),
-                );
-                image.mip_level_count = source.mips.len() as u32;
-                let h = assets.images.add(image);
-                resources.images.push(h);
-                images.insert(image_key, h);
+                    let mut image = Image::new(
+                        source.width,
+                        source.height,
+                        1,
+                        ImageDimension::D2,
+                        PixelFormat::Rgba8Unorm,
+                        Some(bytes),
+                    );
+                    image.mip_level_count = source.mips.len() as u32;
+                    let h = assets.images.add(image);
+                    resources.images.push(h);
+                    images.insert(image_key, h);
+                    h
+                };
+                let mut texture = Texture::new_2d(Some(name), image);
+                texture.sampler = TextureSampler::default();
+                texture.sampler.address_mode_u = if m.wrap_x {
+                    wgpu::AddressMode::Repeat
+                } else {
+                    wgpu::AddressMode::ClampToEdge
+                };
+                texture.sampler.address_mode_v = if m.wrap_y {
+                    wgpu::AddressMode::Repeat
+                } else {
+                    wgpu::AddressMode::ClampToEdge
+                };
+                // Authored mips are uploaded directly. Single-level composites request engine generation.
+                texture.generate_mipmaps = model.textures[name].mips.len() == 1;
+                let h = assets.textures.add(texture);
+                resources.textures.push(h);
+                textures.insert(texture_key, h);
                 h
             };
-            let mut texture = Texture::new_2d(Some(name), image);
-            texture.sampler = TextureSampler::default();
-            texture.sampler.address_mode_u = if m.wrap_x {
-                wgpu::AddressMode::Repeat
-            } else {
-                wgpu::AddressMode::ClampToEdge
-            };
-            texture.sampler.address_mode_v = if m.wrap_y {
-                wgpu::AddressMode::Repeat
-            } else {
-                wgpu::AddressMode::ClampToEdge
-            };
-            // Authored mips are uploaded directly. Single-level composites request engine generation.
-            texture.generate_mipmaps = model.textures[name].mips.len() == 1;
-            let h = assets.textures.add(texture);
-            resources.textures.push(h);
-            textures.insert(texture_key, h);
-            h
+            Some(texture)
+        } else {
+            ensure!(
+                m.char_slot.is_none() && m.skin_slot.is_none() && !m.icon_slot,
+                "native mesh texture unresolved"
+            );
+            // Preserve the source's unbound replaceable stage. An absent
+            // image uses the material's default sampler, as in benilla.
+            None
         };
         let settings = MaterialSettings {
             alpha_mode: if m.additive {
@@ -257,7 +273,7 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
         };
         let mut material: Material = if m.emissive || m.interior {
             let mat = UnlitMaterial::new(Vec4::ONE);
-            mat.set_map(Some(texture));
+            mat.set_map(texture);
             mat.set_alpha_test(if m.blend == ModelBlend::AlphaTest {
                 0.5
             } else {
@@ -267,7 +283,7 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
             mat.into()
         } else {
             let mat = PhysicalMaterial::new(Vec4::ONE);
-            mat.set_map(Some(texture));
+            mat.set_map(texture);
             mat.set_roughness(1.);
             mat.set_metalness(0.);
             mat.set_alpha_test(if m.blend == ModelBlend::AlphaTest {
@@ -371,6 +387,32 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
                 prefab.nodes[0].children_indices.push(bone_start + i);
             }
         }
+        // Non-rendering descriptors keep source animation target names intact.
+        // The client installs an exact-affine palette behavior from these flags.
+        for (i, bone) in model.bones.iter().enumerate() {
+            if bone.billboard.is_none() && bone.parent_arm.is_none() {
+                continue;
+            }
+            let kind = bone
+                .billboard
+                .map_or("None".to_owned(), |kind| format!("{kind:?}"));
+            let arm = bone.parent_arm.map_or(0, |arm| {
+                use benilla_formats::ParentBasis;
+                u8::from(arm.ignore_translate)
+                    | match arm.basis {
+                        ParentBasis::Keep => 0,
+                        ParentBasis::UnitNormalize => 2,
+                        ParentBasis::RootDirection => 4,
+                        ParentBasis::RootBasis => 6,
+                    }
+            });
+            let mut descriptor = PrefabNode::new();
+            descriptor.name = Some(format!("wow_palette_{i}_{kind}_{arm}"));
+            descriptor.transform.position = bone.translation;
+            let node = prefab.nodes.len();
+            prefab.nodes[bone_start + i].children_indices.push(node);
+            prefab.nodes.push(descriptor);
+        }
         prefab.skeletons.push(PrefabSkeleton {
             name: "M2_native_rig".into(),
             root_bone_index: model
@@ -378,7 +420,7 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
                 .iter()
                 .position(|b| b.parent.is_none())
                 .unwrap_or(0),
-            bone_indices: (bone_start..prefab.nodes.len()).collect(),
+            bone_indices: (bone_start..bone_start + model.bones.len()).collect(),
             inverse_bind_matrices: model
                 .bones
                 .iter()
@@ -487,6 +529,8 @@ mod tests {
                 },
                 translation: Vec3::ZERO,
                 inverse_bind: Mat4::IDENTITY,
+                billboard: None,
+                parent_arm: None,
             })
             .collect();
         model.clips = vec![DecodedClip {
@@ -605,5 +649,23 @@ mod tests {
             "native actors+pickup CPU decode/publication {:?}",
             start.elapsed()
         );
+    }
+    #[test]
+    fn region_publication_survives_a_live_scene_and_releases_after_cache_eviction() {
+        let assets = AssetServer::new();
+        let cached = publish_model_scoped(&assets, &animated_triangle(false)).unwrap();
+        let scene_lease = cached.clone();
+        let prefab = cached.handle;
+        let geometry = assets.prefabs.get(prefab).unwrap().nodes[1]
+            .mesh
+            .as_ref()
+            .unwrap()
+            .geometry;
+        drop(cached);
+        assert!(assets.prefabs.get(prefab).is_some());
+        assert!(assets.geometries.get(geometry).is_some());
+        drop(scene_lease);
+        assert!(assets.prefabs.get(prefab).is_none());
+        assert!(assets.geometries.get(geometry).is_none());
     }
 }

@@ -8,6 +8,8 @@ use survivors_core::RuneKind;
 pub(super) enum Key {
     Boundary(u64),
     Rune(u64),
+    Summon(u64),
+    Scene(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -25,6 +27,7 @@ struct ObjectModel {
 pub(super) struct WorldObjects {
     models: BTreeMap<u32, ObjectModel>,
     source: Vec<Value>,
+    doodads: Vec<(usize, Mat4, Clock, [f32; 4], bool)>,
 }
 
 impl WorldObjects {
@@ -37,9 +40,63 @@ impl WorldObjects {
 }
 
 impl BenillaEffects {
+    pub fn load_region_doodads(
+        &mut self,
+        source: &myth_wow_assets::WowSource,
+        manifest: &Value,
+    ) -> Result<()> {
+        self.world_objects.doodads.clear();
+        if let Some(rows) = manifest["region"]["effect_doodads"].as_array() {
+            source.with_chain(|chain| {
+                for row in rows {
+                    let path = row["source"]
+                        .as_str()
+                        .context("scene effect source missing")?;
+                    let model = self.load_model(chain, path)?;
+                    let position: [f32; 3] = serde_json::from_value(row["position"].clone())?;
+                    let rotation: [f32; 4] = serde_json::from_value(row["rotation"].clone())?;
+                    let scale = row["scale"]
+                        .as_f64()
+                        .context("scene effect scale missing")?
+                        as f32;
+                    let color: [u8; 4] = serde_json::from_value(row["source_color_rgba"].clone())?;
+                    anyhow::ensure!(
+                        position.iter().chain(&rotation).all(|n| n.is_finite())
+                            && scale.is_finite()
+                            && scale > 0.,
+                        "invalid scene effect transform"
+                    );
+                    let clock = Clock {
+                        slot: self.models[model].clip(0).map(|clip| clip.seq_index),
+                        frozen: false,
+                    };
+                    let transform = Mat4::from_scale_rotation_translation(
+                        Vec3::splat(scale),
+                        Quat::from_array(rotation),
+                        Vec3::from_array(position),
+                    );
+                    self.world_objects.doodads.push((
+                        model,
+                        transform,
+                        clock,
+                        color.map(|n| f32::from(n) / 255.),
+                        row["effect_only"].as_bool().unwrap_or(false),
+                    ));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     pub(super) fn load_world_objects(&mut self, chain: &mut Chain) -> Result<()> {
         let catalog = bf::load_gameobject_catalog(chain)?;
-        for display in [crate::battlefield_boundary::DISPLAY_ID, 5931, 5995, 5991] {
+        for display in [
+            crate::battlefield_boundary::DISPLAY_ID,
+            5931,
+            5995,
+            5991,
+            6671,
+        ] {
             let path = catalog
                 .model_path(display)
                 .with_context(|| format!("missing battlefield GO display {display}"))?;
@@ -83,6 +140,9 @@ impl BenillaEffects {
     pub(super) fn sync_world_objects(&mut self, snapshot: &Snapshot, ground: &dyn Fn(Vec2) -> f32) {
         let mut desired = BTreeMap::new();
         if snapshot.phase != Phase::Menu {
+            for (index, _) in self.world_objects.doodads.iter().enumerate() {
+                desired.insert(Key::Scene(index as u64), (0, Vec2::ZERO));
+            }
             for (index, point) in crate::battlefield_boundary::positions(&snapshot.arena)
                 .into_iter()
                 .enumerate()
@@ -97,6 +157,13 @@ impl BenillaEffects {
                     Key::Rune(rune.id),
                     (rune.kind.definition().display_id, rune.position),
                 );
+            }
+            for summon in snapshot
+                .summons
+                .iter()
+                .filter(|summon| summon.kind == survivors_core::SummonKind::GameObject)
+            {
+                desired.insert(Key::Summon(summon.id), (summon.display_id, summon.position));
             }
         }
         // A despawn removes the owned object and its particles together. No
@@ -114,26 +181,30 @@ impl BenillaEffects {
             {
                 continue;
             }
-            let Some(source) = self.world_objects.models.get(&display) else {
-                continue;
+            let (model, transform, clock, tint, draw_geometry) = if let Key::Scene(index) = key {
+                self.world_objects.doodads[index as usize]
+            } else {
+                let Some(source) = self.world_objects.models.get(&display) else {
+                    continue;
+                };
+                (
+                    source.model,
+                    Mat4::from_translation(at(point, ground)),
+                    source.clock,
+                    [1.; 4],
+                    true,
+                )
             };
-            let (model, clock) = (source.model, source.clock);
             let start = self.instances.len();
-            self.spawn(
-                model,
-                Stage::State,
-                Mat4::from_translation(at(point, ground)),
-                f32::MAX,
-                None,
-                None,
-                None,
-            );
+            self.spawn(model, Stage::State, transform, f32::MAX, None, None, None);
             if self.instances.len() > start {
                 let instance = self.instances.last_mut().unwrap();
                 instance.world_object = Some(key);
                 instance.object_clock = Some(clock);
                 // GO geometry is its own object, not spell ground-quad projection.
                 instance.ground_anchor = false;
+                instance.tint = tint;
+                instance.draw_geometry = draw_geometry;
             }
         }
     }

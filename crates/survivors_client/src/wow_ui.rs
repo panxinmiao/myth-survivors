@@ -38,6 +38,7 @@ const FULL_UV: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
 const CHARACTER_PREVIEW_TEXTURE: usize = usize::MAX;
 const TARGET_PORTRAIT_TEXTURE: usize = usize::MAX - 1;
 const PLAYER_PORTRAIT_TEXTURE: usize = usize::MAX - 2;
+const MINIMAP_COMPOSITE_TEXTURE: usize = usize::MAX - 3;
 
 fn spell_binding(skill: SkillId) -> (u32, &'static str, &'static str) {
     let definition = skill.definition();
@@ -149,7 +150,11 @@ pub struct WowUi {
     inventory: benilla_ui::script::InventorySlots,
     gear_icons: HashMap<u32, String>,
     minimap_catalog: benilla_formats::MinimapTranslate,
-    minimap_tiles: HashMap<(u32, u32), Option<usize>>,
+    minimap_tiles: HashMap<String, Option<usize>>,
+    minimap_directory: String,
+    minimap_interior: minimap::Interior,
+    minimap_draws: Vec<Draw>,
+    minimap_feet: myth::prelude::Vec3,
     player: survivors_core::Vec2,
     map_markers: Vec<(survivors_core::Vec2, u32, [f32; 4])>,
     map_origin: [f32; 2],
@@ -334,6 +339,10 @@ impl WowUi {
             gear_icons,
             minimap_catalog: Default::default(),
             minimap_tiles: HashMap::new(),
+            minimap_directory: "Azeroth".into(),
+            minimap_interior: Default::default(),
+            minimap_draws: Vec::new(),
+            minimap_feet: myth::prelude::Vec3::ZERO,
             player: survivors_core::Vec2::ZERO,
             map_markers: Vec::new(),
             map_origin: [-9396., -633.],
@@ -364,8 +373,26 @@ impl WowUi {
         Ok(ui)
     }
 
+    #[cfg(test)]
     pub fn set_map_origin(&mut self, wow_x: f32, wow_y: f32) {
         self.map_origin = [wow_x, wow_y];
+    }
+    pub fn set_map_region(&mut self, region: &Value) {
+        self.map_origin = [
+            region["center_wow"][0].as_f64().unwrap_or(0.) as f32,
+            region["center_wow"][1].as_f64().unwrap_or(0.) as f32,
+        ];
+        self.minimap_directory = region["map_directory"].as_str().unwrap_or("").into();
+        self.minimap_tiles.clear();
+        self.minimap_draws.clear();
+        self.minimap_interior = match minimap::Interior::parse(region) {
+            Ok(interior) => interior,
+            Err(error) => {
+                self.errors.push(format!("minimap region: {error:#}"));
+                Default::default()
+            }
+        };
+        self.script.set_minimap_inside(false);
     }
     pub fn set_facing(&mut self, radians: f32) {
         self.facing = radians;
@@ -475,7 +502,7 @@ impl WowUi {
         let guardian_command = if let Some(g) = guardian {
             format!(
                 "MythSurvivorsGuardian({}, {}, {})",
-                serde_json::to_string(&enemy_name(g)).unwrap(),
+                serde_json::to_string(&enemy_name(g, s.region_id)).unwrap(),
                 g.hp,
                 g.max_hp
             )
@@ -486,7 +513,10 @@ impl WowUi {
             script.set_unit_relations(Some(Rc::new(CombatRelations {
                 target: target.map(|e| e.id + 100),
             })));
-            script.set_unit("target", target.map(|e| enemy_state(e, s.hero.level)));
+            script.set_unit(
+                "target",
+                target.map(|e| enemy_state(e, s.hero.level, s.region_id)),
+            );
             if changed {
                 script.fire_event("PLAYER_TARGET_CHANGED", vec![]);
             }
@@ -516,6 +546,15 @@ impl WowUi {
         self.size = size;
         self.active_phase = s.phase;
         self.player = s.hero.position;
+        self.minimap_feet = myth::prelude::Vec3::new(
+            s.hero.position.x,
+            s.hero.ground_y + s.hero.jump.height,
+            s.hero.position.z,
+        );
+        let minimap_inside = self
+            .minimap_interior
+            .update(self.minimap_feet, s.hero.ground_y);
+        self.script.set_minimap_inside(minimap_inside);
         self.map_markers = s
             .guardians
             .lairs
@@ -590,7 +629,7 @@ impl WowUi {
                 max_health: display_health(s.hero.max_hp),
                 power: s.hero.power.max(0.).round() as u32,
                 max_power: s.hero.max_power.max(1.).round() as u32,
-                power_type: u8::from(s.class_id == survivors_core::ClassId::Warrior),
+                power_type: s.hero.power_type,
             };
             if Some(status) != self.last_status {
                 for event in [
@@ -599,8 +638,10 @@ impl WowUi {
                     "UNIT_LEVEL",
                     "UNIT_MANA",
                     "UNIT_RAGE",
+                    "UNIT_ENERGY",
                     "UNIT_MAXMANA",
                     "UNIT_MAXRAGE",
+                    "UNIT_MAXENERGY",
                     "UNIT_DISPLAYPOWER",
                     "PLAYER_XP_UPDATE",
                 ] {
@@ -720,7 +761,7 @@ impl WowUi {
                 "draw_quads":self.draws.iter().filter(|d|d.texture==CHARACTER_PREVIEW_TEXTURE).count(),
                 "source_size":[512,640],"reserved_stats_fraction":0.23},
             "minimap_tiles":self.minimap_tiles.values().filter(|id|id.is_some()).count(),
-            "minimap":{"world_xy":minimap::wow_position(self.map_origin,self.player),"grid":minimap::grid(minimap::wow_position(self.map_origin,self.player)),"required_tiles":minimap::tiles(minimap::wow_position(self.map_origin,self.player),self.script.minimap_radius_yd()),"missing_tiles":self.minimap_tiles.iter().filter(|(_,id)|id.is_none()).map(|(tile,_)|*tile).collect::<Vec<_>>(),"radius_yards":self.script.minimap_radius_yd(),"north_up":true,"arrow_screen_direction":minimap::arrow_direction(self.facing),"source":"MPQ md5translate.trs + original minimap BLP; original outdoor zoom table"},"action_uses_observed":self.action_uses,
+            "minimap":{"map_directory":self.minimap_directory,"interior":self.minimap_interior.evidence(),"composite_tiles":self.minimap_draws.len(),"world_xy":minimap::wow_position(self.map_origin,self.player),"grid":minimap::grid(minimap::wow_position(self.map_origin,self.player)),"required_tiles":minimap::tiles(minimap::wow_position(self.map_origin,self.player),self.script.minimap_radius_yd()),"missing_tiles":self.minimap_tiles.iter().filter(|(_,id)|id.is_none()).map(|(tile,_)|tile.clone()).collect::<Vec<_>>(),"radius_yards":self.script.minimap_radius_yd(),"north_up":true,"arrow_screen_direction":minimap::arrow_direction(self.facing),"source":"MPQ md5translate.trs + original minimap BLP; original outdoor zoom table"},"action_uses_observed":self.action_uses,
             "action_bar":{"racial_slot":8,"character_button":true,"talent_button":true,"spell_slots":survivors_core::MAX_SPELL_SLOTS,"known_spells":self.last_spells.len(),"spells":self.last_spells,"art":"stock Dwarf 384px strip + original gryphons","xp":"original MainMenuExpBar; core XP"},
             "unavailable_offline_host_calls":self.host.unavailable,
             "status_feed":self.status.stats(),
@@ -789,6 +830,7 @@ impl WowUi {
     }
     fn rebuild(&mut self) {
         self.draws.clear();
+        self.minimap_draws.clear();
         self.pointer_regions.clear();
         self.character_rect = None;
         // The original picker has its own surface; combat widgets belong to
@@ -1069,50 +1111,97 @@ impl WowUi {
         let tile_pixels = (r[2] - r[0]) * minimap::TILE_YARDS / (radius * 2.);
         let cx = (r[0] + r[2]) * 0.5;
         let cy = (r[1] + r[3]) * 0.5;
-        for (x, y) in minimap::tiles(world, radius) {
-            if !self.minimap_tiles.contains_key(&(x, y)) {
-                let path = self
-                    .minimap_catalog
-                    .tile("Azeroth", x, y)
-                    .map(|file| format!("textures\\Minimap\\{file}"));
-                let id = path.and_then(|path| self.texture(&path));
-                self.minimap_tiles.insert((x, y), id);
+        if self.minimap_interior.inside() {
+            // Source 256² composite, 1.5-radius target and middle two-thirds blit.
+            // Portal selection/room ordering happens before texture resolution.
+            for tile in self.minimap_interior.tiles(self.minimap_feet, radius) {
+                if !self.minimap_tiles.contains_key(&tile.key) {
+                    let path = self
+                        .minimap_catalog
+                        .get(&tile.key)
+                        .map(|hash| format!("textures\\Minimap\\{hash}"));
+                    let id = path.and_then(|path| self.texture(&path));
+                    self.minimap_tiles.insert(tile.key.clone(), id);
+                }
+                if let Some(texture) = self.minimap_tiles[&tile.key] {
+                    self.minimap_draws.push(Draw {
+                        corners: tile.corners,
+                        uv: FULL_UV,
+                        colors: [[1.; 4]; 4],
+                        texture,
+                        blend: BlendMode::AlphaKey,
+                        circular: false,
+                        desaturated: false,
+                        clip: [0., 0., 256., 256.],
+                        circle_rect: None,
+                    });
+                }
             }
-            let Some(id) = self.minimap_tiles[&(x, y)] else {
-                continue;
-            };
-            let l = cx + (x as f32 - map[0]) * tile_pixels;
-            let t = cy + (y as f32 - map[1]) * tile_pixels;
-            // Crop each tile to the circle's bounding square; circle UVs are
-            // evaluated against the whole minimap, independent of tile seams.
-            let rr = [
-                l.max(r[0]),
-                t.max(r[1]),
-                (l + tile_pixels).min(r[2]),
-                (t + tile_pixels).min(r[3]),
-            ];
-            if rr[0] >= rr[2] || rr[1] >= rr[3] {
-                continue;
-            }
-            let uv = [
-                [(rr[0] - l) / tile_pixels, (rr[1] - t) / tile_pixels],
-                [(rr[2] - l) / tile_pixels, (rr[1] - t) / tile_pixels],
-                [(rr[2] - l) / tile_pixels, (rr[3] - t) / tile_pixels],
-                [(rr[0] - l) / tile_pixels, (rr[3] - t) / tile_pixels],
-            ];
             self.quad(
-                rr,
-                uv,
+                r,
+                [
+                    [1. / 6., 1. / 6.],
+                    [5. / 6., 1. / 6.],
+                    [5. / 6., 5. / 6.],
+                    [1. / 6., 5. / 6.],
+                ],
                 [[1., 1., 1., alpha]; 4],
-                id,
+                MINIMAP_COMPOSITE_TEXTURE,
                 BlendMode::Blend,
-                false,
+                true,
                 false,
                 clip,
             );
             if let Some(draw) = self.draws.last_mut() {
-                draw.circular = true;
                 draw.circle_rect = Some(r);
+            }
+        } else {
+            for (x, y) in minimap::tiles(world, radius) {
+                let key = minimap::outdoor_key(&self.minimap_directory, x, y);
+                if !self.minimap_tiles.contains_key(&key) {
+                    let path = self
+                        .minimap_catalog
+                        .get(&key)
+                        .map(|file| format!("textures\\Minimap\\{file}"));
+                    let id = path.and_then(|path| self.texture(&path));
+                    self.minimap_tiles.insert(key.clone(), id);
+                }
+                let Some(id) = self.minimap_tiles[&key] else {
+                    continue;
+                };
+                let l = cx + (x as f32 - map[0]) * tile_pixels;
+                let t = cy + (y as f32 - map[1]) * tile_pixels;
+                // Crop each tile to the circle's bounding square; circle UVs are
+                // evaluated against the whole minimap, independent of tile seams.
+                let rr = [
+                    l.max(r[0]),
+                    t.max(r[1]),
+                    (l + tile_pixels).min(r[2]),
+                    (t + tile_pixels).min(r[3]),
+                ];
+                if rr[0] >= rr[2] || rr[1] >= rr[3] {
+                    continue;
+                }
+                let uv = [
+                    [(rr[0] - l) / tile_pixels, (rr[1] - t) / tile_pixels],
+                    [(rr[2] - l) / tile_pixels, (rr[1] - t) / tile_pixels],
+                    [(rr[2] - l) / tile_pixels, (rr[3] - t) / tile_pixels],
+                    [(rr[0] - l) / tile_pixels, (rr[3] - t) / tile_pixels],
+                ];
+                self.quad(
+                    rr,
+                    uv,
+                    [[1., 1., 1., alpha]; 4],
+                    id,
+                    BlendMode::Blend,
+                    false,
+                    false,
+                    clip,
+                );
+                if let Some(draw) = self.draws.last_mut() {
+                    draw.circular = true;
+                    draw.circle_rect = Some(r);
+                }
             }
         }
         // Guardian lairs stay at their authoritative world position through
@@ -1213,7 +1302,22 @@ impl WowUi {
         }
     }
 }
-fn enemy_name(e: &survivors_core::EnemySnapshot) -> String {
+fn enemy_names() -> &'static HashMap<(u8, u32), &'static str> {
+    static NAMES: std::sync::OnceLock<HashMap<(u8, u32), &'static str>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        survivors_core::RegionId::ALL
+            .into_iter()
+            .flat_map(|region| {
+                survivors_core::Config::for_content(survivors_core::ClassId::Mage, region)
+                    .enemy_types
+                    .into_iter()
+                    .map(move |enemy| ((region.raw(), enemy.id), enemy.name_zh))
+            })
+            .collect()
+    })
+}
+fn enemy_name(e: &survivors_core::EnemySnapshot, region: survivors_core::RegionId) -> String {
     if let Some(boss) = e.boss_id {
         boss.name_zh().into()
     } else if e.archetype_id == 9609 {
@@ -1223,30 +1327,22 @@ fn enemy_name(e: &survivors_core::EnemySnapshot) -> String {
     } else if e.archetype_id == 9600 {
         "卵囊".into()
     } else {
-        survivors_core::Config::for_content(
-            survivors_core::ClassId::Mage,
-            survivors_core::RegionId::Elwynn,
-        )
-        .enemy_types
-        .into_iter()
-        .chain(
-            survivors_core::Config::for_content(
-                survivors_core::ClassId::Mage,
-                survivors_core::RegionId::Duskwood,
-            )
-            .enemy_types,
-        )
-        .find(|a| a.id == e.archetype_id)
-        .map_or_else(|| format!("生物 {}", e.archetype_id), |a| a.name_zh.into())
+        enemy_names()
+            .get(&(region.raw(), e.archetype_id))
+            .map_or_else(|| format!("生物 {}", e.archetype_id), |name| (*name).into())
     }
 }
-fn enemy_state(e: &survivors_core::EnemySnapshot, level: u32) -> UnitState {
+fn enemy_state(
+    e: &survivors_core::EnemySnapshot,
+    level: u32,
+    region: survivors_core::RegionId,
+) -> UnitState {
     UnitState {
         exists: true,
         has_object: true,
         is_connected: true,
         guid: e.id + 100,
-        name: Some(enemy_name(e)),
+        name: Some(enemy_name(e, region)),
         health: display_health(e.hp),
         max_health: display_health(e.max_hp),
         level,
@@ -1276,16 +1372,12 @@ fn player_state(s: Option<&Snapshot>) -> UnitState {
         max_health: s.map_or(120, |s| display_health(s.hero.max_hp)),
         power: s.map_or(100, |s| s.hero.power.max(0.).round() as u32),
         max_power: s.map_or(100, |s| s.hero.max_power.max(1.).round() as u32),
-        power_type: u8::from(s.is_some_and(|s| s.class_id == survivors_core::ClassId::Warrior)),
+        power_type: s.map_or(0, |s| s.hero.power_type),
         level: s.map_or(1, |s| s.hero.level),
         class: Some(s.map_or("法师", |s| s.class_id.name_zh()).into()),
         class_file: Some(
             s.map_or("MAGE", |s| {
-                if s.class_id == survivors_core::ClassId::Warrior {
-                    "WARRIOR"
-                } else {
-                    "MAGE"
-                }
+                crate::class_presentation::class_file(s.class_id)
             })
             .into(),
         ),
@@ -1367,6 +1459,188 @@ mod preview_tests {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+    #[test]
+    #[ignore = "reads installed original FrameXML and local fonts"]
+    fn source_hud_keeps_living_health_and_core_resource_labels_across_all_classes_and_forms() {
+        use survivors_core::{
+            talents_for_class, ClassId, Command, Config, RegionId, Simulation, TalentProfile,
+            TalentProfileSnapshot,
+        };
+        fn entered(class: ClassId, form: Option<&str>) -> Snapshot {
+            let mut simulation =
+                Simulation::with_config(42, Config::for_content(class, RegionId::Elwynn));
+            if let Some(key) = form {
+                let definitions = talents_for_class(class);
+                let target = definitions.iter().find(|node| node.key == key).unwrap();
+                let mut saved = TalentProfileSnapshot::for_class(class);
+                saved.total_xp = 1_000_000;
+                let mut profile = TalentProfile::from_snapshot(saved).unwrap();
+                while profile.ranks()[target.index] == 0 {
+                    if profile.learn(target.index).is_ok() {
+                        break;
+                    }
+                    let next = definitions
+                        .iter()
+                        .find(|node| {
+                            node.tree == target.tree
+                                && node.row < target.row
+                                && !matches!(node.key, "leader_of_pack" | "cat_form")
+                                && profile.can_learn(node.index).is_ok()
+                        })
+                        .expect("a legal source path to the Druid form");
+                    profile.learn(next.index).unwrap();
+                }
+                simulation.restore_talents(profile.snapshot()).unwrap();
+            }
+            simulation.command(Command::Start).unwrap();
+            simulation.snapshot()
+        }
+        fn assert_bars(ui: &WowUi, state: &Snapshot) {
+            let health = display_health(state.hero.hp);
+            let max_health = display_health(state.hero.max_hp);
+            let power = state.hero.power.max(0.).round() as u32;
+            let max_power = state.hero.max_power.max(1.).round() as u32;
+            assert!(health > 0);
+            let expected_type = state.hero.power_type;
+            let check = format!(
+                r#"
+                local healthBar,powerBar=PlayerFrameHealthBar,PlayerFrameManaBar
+                local hmin,hmax=healthBar:GetMinMaxValues()
+                local pmin,pmax=powerBar:GetMinMaxValues()
+                local hr,hg,hb=healthBar:GetStatusBarColor()
+                local pr,pg,pb=powerBar:GetStatusBarColor()
+                local info=ManaBarColor[{expected_type}]
+                return UnitHealth('player')=={health} and UnitHealthMax('player')=={max_health}
+                    and healthBar:GetValue()=={health} and hmin==0 and hmax=={max_health}
+                    and healthBar:IsShown() and hg>0.5
+                    and healthBar.TextString==PlayerFrameHealthBarText
+                    and PlayerFrameHealthBarText:IsShown()
+                    and PlayerFrameHealthBarText:GetText()==string.format('%s %d / %d',HEALTH,{health},{max_health})
+                    and UnitPowerType('player')=={expected_type}
+                    and UnitMana('player')=={power} and UnitManaMax('player')=={max_power}
+                    and powerBar:GetValue()=={power} and pmin==0 and pmax=={max_power}
+                    and powerBar.prefix==info.prefix and powerBar.tooltipTitle==info.prefix
+                    and math.abs(pr-info.r)<0.0001 and math.abs(pg-info.g)<0.0001 and math.abs(pb-info.b)<0.0001
+                    and PlayerFrameManaBarText:IsShown()
+                    and PlayerFrameManaBarText:GetText()==string.format('%s %d / %d',info.prefix,{power},{max_power})
+            "#
+            );
+            let actual = ui.script.eval::<String>(r#"
+                local h=PlayerFrameHealthBar local _,max=h:GetMinMaxValues()
+                local r,g,b=h:GetStatusBarColor()
+                return string.format('health unit=%s value=%s max=%s rgb=%s,%s,%s text=%s; power type=%s prefix=%s text=%s',
+                    tostring(h.unit),tostring(h:GetValue()),tostring(max),tostring(r),tostring(g),tostring(b),
+                    tostring(PlayerFrameHealthBarText:GetText()),tostring(UnitPowerType('player')),
+                    tostring(PlayerFrameManaBar.prefix),tostring(PlayerFrameManaBarText:GetText()))
+            "#).unwrap();
+            assert!(
+                ui.script.eval::<bool>(&check).unwrap(),
+                "{}/{:?}: {actual}",
+                state.class_id.key(),
+                state.hero.form_spell_id
+            );
+            assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+            // WowUi::update already ran resolve -> extract -> convert. Check
+            // the source fill and the actual Myth draw list, not only Lua API
+            // values (a zero-width or omitted quad would still look black).
+            let quads = ui.script.extract();
+            let owned = |quad: &&ExtractedQuad| {
+                ui.script.quad_owner_name(quad.target).as_deref() == Some("PlayerFrameHealthBar")
+            };
+            let frame = quads
+                .iter()
+                .filter(owned)
+                .find(|quad| matches!(quad.content, QuadContent::Frame))
+                .and_then(|quad| quad.rect)
+                .expect("visible source health frame rect");
+            let fill = quads
+                .iter()
+                .filter(owned)
+                .find(|quad| {
+                    matches!(&quad.content, QuadContent::Texture { path: Some(path), .. }
+                    if path.ends_with("UI-StatusBar"))
+                })
+                .expect("visible source health fill texture");
+            let rect = fill.rect.expect("resolved source health fill rect");
+            assert!(fill.alpha > 0. && rect.width() > 0. && rect.height() > 0.);
+            assert!(
+                (rect.width() - frame.width() * health as f32 / max_health as f32).abs() < 0.01
+            );
+            let QuadContent::Texture {
+                color: Some(color), ..
+            } = &fill.content
+            else {
+                panic!("source health fill must retain its color");
+            };
+            assert!(color[1] > 0.5 && color[3] > 0.);
+            let seam = ui.size.1 as f32 / 768.;
+            let corners = [
+                [rect.left * seam, (768. - rect.top) * seam],
+                [rect.right * seam, (768. - rect.top) * seam],
+                [rect.right * seam, (768. - rect.bottom) * seam],
+                [rect.left * seam, (768. - rect.bottom) * seam],
+            ];
+            assert!(
+                ui.draws.iter().any(|draw| {
+                    draw.corners
+                        .iter()
+                        .flatten()
+                        .zip(corners.iter().flatten())
+                        .all(|(actual, expected)| (*actual - *expected).abs() < 0.01)
+                        && draw
+                            .colors
+                            .iter()
+                            .all(|color| color[1] > 0.5 && color[3] > 0.)
+                }),
+                "health fill must reach the Myth final draw list: {actual}"
+            );
+        }
+        let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
+        // Actual core snapshots, including source form/talent initialization;
+        // no client-side resource state or guessed form -> power mapping.
+        for (class, form, spell, power_type) in [
+            (ClassId::Mage, None, None, 0),
+            (ClassId::Rogue, None, None, 3),
+            (ClassId::Warrior, None, None, 1),
+            (ClassId::Druid, Some("leader_of_pack"), Some(9634), 1),
+            (ClassId::Druid, Some("cat_form"), Some(768), 3),
+            (ClassId::Druid, None, None, 0),
+            (ClassId::Mage, None, None, 0),
+        ] {
+            let state = entered(class, form);
+            assert_eq!(state.hero.form_spell_id, spell);
+            assert_eq!(state.hero.power_type, power_type);
+            ui.update(&state, 0., (1600, 900));
+            assert_bars(&ui, &state);
+        }
+        for class in ClassId::ALL {
+            // A new HUD is a first entry; the retained one also checks a live
+            // class switch with unchanged level/XP and no damage required.
+            let state = entered(class, None);
+            let mut first_entry =
+                WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
+            first_entry.update(&state, 0., (1600, 900));
+            assert_bars(&first_entry, &state);
+            ui.update(&state, 0., (1600, 900));
+            assert_bars(&ui, &state);
+        }
+    }
+    #[test]
+    fn target_names_include_every_region_roster_and_guardians() {
+        for region in survivors_core::RegionId::ALL {
+            let config = survivors_core::Config::for_content(survivors_core::ClassId::Mage, region);
+            assert!(!config.enemy_types.is_empty());
+            for enemy in config.enemy_types {
+                assert_eq!(
+                    enemy_names().get(&(region.raw(), enemy.id)).copied(),
+                    Some(enemy.name_zh),
+                    "missing target name in {}: {}",
+                    region.key(),
+                    enemy.id
+                );
+            }
+        }
+    }
     #[test]
     #[ignore = "reads installed original FrameXML and local fonts"]
     fn source_hud_switches_region_class_power_and_power_only_changes() {

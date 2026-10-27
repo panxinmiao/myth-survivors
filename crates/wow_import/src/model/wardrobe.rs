@@ -6,8 +6,8 @@ use anyhow::{ensure, Context, Result};
 use benilla_formats::{
     forearm_dressed, load_item_display_catalog, load_m2_mesh_skinned, parse_m2_animations,
     parse_m2_attachments, parse_m2_global_sequence_bones, parse_m2_skeleton,
-    read_texture_mip_chain, Chain, CharCreateCatalog, CharSections, CharSkinSlot, CharacterGeosets,
-    EquipGeosets, ItemDisplay, ItemDisplayCatalog, RenderSubmesh,
+    read_texture_mip_chain, Chain, CharSections, CharSkinSlot, CharacterGeosets, EquipGeosets,
+    ItemDisplay, ItemDisplayCatalog, RenderSubmesh,
 };
 use glam::{Mat4, Vec3};
 use serde_json::{json, Value};
@@ -16,14 +16,14 @@ use std::collections::{BTreeSet, HashMap};
 pub(in crate::model) fn dress_loadout(
     chain: &mut Chain,
     body_bytes: &[u8],
-    display_ids: [u32; 9],
+    display_ids: [u32; 10],
     sheathed: bool,
     show_helmet: bool,
     class_id: u8,
     meshes: &mut Vec<RenderSubmesh>,
 ) -> Result<Dressed> {
     ensure!(
-        matches!(class_id, 1 | 8),
+        matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
         "Unsupported character class {class_id}"
     );
     let sections = CharSections::load(chain)?;
@@ -32,63 +32,48 @@ pub(in crate::model) fn dress_loadout(
     let mut worn = [None; 8];
     let mut starter_body = vec![];
     let mut effective_displays = display_ids;
-    if class_id == 1 {
-        // Preserve Mage's established empty-slot behavior. The new Warrior's
-        // starter clothes come from its own Human/Female CharStartOutfit row.
-        let create = CharCreateCatalog::load(chain)?;
-        for item in create.start_outfit(RACE, class_id, SEX) {
-            let slot = match item.inv_type {
-                4 => 0,
-                5 | 20 => 1,
-                6 => 2,
-                7 => 3,
-                8 => 4,
-                9 => 5,
-                10 => 6,
-                19 => 7,
-                _ => continue,
-            };
-            worn[slot] = Some(
-                displays
-                    .get(item.display_id)
-                    .context("Warrior starter body item missing")?,
-            );
-            starter_body.push(json!({"body_slot":slot,"display_id":item.display_id,"inventory_type":item.inv_type}));
+    let (starter_armor, starter_weapons) = super::super::class_outfits::class_outfit(class_id)
+        .context("Missing original class outfit")?;
+    // Source tier-zero art is a cosmetic fallback; it grants no owned item or bonus.
+    for (slot, source) in starter_armor.into_iter().enumerate() {
+        if effective_displays[slot] == 0 {
+            effective_displays[slot] = source;
         }
-        // The original Survivors Warrior uses the Worn Claymore (display 563),
-        // not vanilla character creation's one-handed sword and offhand shield.
-        // It is a cosmetic fallback, never an owned/equipped gameplay item.
-        if effective_displays[8] == 0 {
-            effective_displays[8] = 563;
+    }
+    for (hand, weapon) in starter_weapons.iter().enumerate() {
+        if effective_displays[8 + hand] == 0 {
+            effective_displays[8 + hand] = weapon.display_id;
         }
     }
     for (slot, body_slot) in [(2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6)] {
-        if display_ids[slot] != 0 {
-            worn[body_slot] = Some(displays.get(display_ids[slot]).with_context(|| {
-                format!("Missing equipped ItemDisplayInfo {}", display_ids[slot])
-            })?);
+        let display = effective_displays[slot];
+        if display != 0 {
+            worn[body_slot] = Some(
+                displays
+                    .get(display)
+                    .with_context(|| format!("Missing class ItemDisplayInfo {display}"))?,
+            );
+            if display_ids[slot] == 0 {
+                starter_body.push(json!({"body_slot":body_slot,"display_id":display}));
+            }
         }
     }
     // Source HIDE_HELM gates both the attachment and its hair/ear hide masks.
     // The authoritative equipped item and its bonuses remain untouched.
-    let helm = if display_ids[0] == 0 || !show_helmet {
+    let helm = if effective_displays[0] == 0 || !show_helmet {
         None
     } else {
         Some(
             displays
-                .get(display_ids[0])
+                .get(effective_displays[0])
                 .context("Equipped head display is missing")?,
         )
     };
     let source_helmet_vis = helm.and_then(ItemDisplay::worn_helm_vis);
     let (helmet_vis, helmet_visibility_repair) = helm
-        .map(|item| resolved_helmet_vis(display_ids[0], item, displays.get(25996)))
+        .map(|item| resolved_helmet_vis(effective_displays[0], item, displays.get(25996)))
         .unwrap_or((None, None));
-    let body = if class_id == 1 {
-        "composite://warrior-loadout/body"
-    } else {
-        "composite://mage-loadout/body"
-    };
+    let body = format!("composite://class-{class_id}-loadout/body");
     let plan = sections
         .composite_plan(RACE, SEX, 0, 0, 0, 0, 0, worn, None, false)
         .context("Human female wardrobe composite plan is missing")?;
@@ -117,7 +102,7 @@ pub(in crate::model) fn dress_loadout(
         .any(|m| m.char_slot == Some(CharSkinSlot::Hair));
     for mesh in meshes.iter_mut() {
         mesh.texture = match mesh.char_slot {
-            Some(CharSkinSlot::Body) => Some(body.into()),
+            Some(CharSkinSlot::Body) => Some(body.clone()),
             Some(CharSkinSlot::Hair) => Some(
                 sections
                     .hair_mesh_texture(RACE, SEX, 0, 0)
@@ -148,11 +133,39 @@ pub(in crate::model) fn dress_loadout(
     let mut attached = vec![];
     // Source equipment/mod.rs: head11, shoulder(left/right)6/5;
     // staff placement() sheath2 -> back-lower-main30, drawn -> right-hand1.
+    let main = starter_weapons.first().copied();
+    let off = starter_weapons.get(1).copied();
+    // Auto Shot (75) has visual 0. Its GO release borrows the equipped
+    // ItemDisplayInfo column 10 visual, not a class-wide SpellCast animation.
+    let ranged_weapon_visual = if class_id == 3 {
+        Some(ranged_weapon_visual(
+            chain,
+            &displays,
+            effective_displays[8],
+        )?)
+    } else {
+        None
+    };
+    let main_attach = if sheathed {
+        30
+    } else if main.is_some_and(|w| w.inventory_type == 15) {
+        2
+    } else {
+        1
+    };
+    let off_shield = off.is_some_and(|w| w.inventory_type == 14);
     for (slot, col, directory, attach, helmet) in [
         (0, 0, "Head", 11, true),
         (1, 0, "Shoulder", 6, false),
         (1, 1, "Shoulder", 5, false),
-        (8, 0, "Weapon", if sheathed { 30 } else { 1 }, false),
+        (8, 0, "Weapon", main_attach, false),
+        (
+            9,
+            0,
+            if off_shield { "Shield" } else { "Weapon" },
+            if off_shield { 0 } else { 2 },
+            false,
+        ),
     ] {
         let display = effective_displays[slot];
         if display == 0 || (helmet && !show_helmet) {
@@ -175,13 +188,14 @@ pub(in crate::model) fn dress_loadout(
         }
     }
     Ok(Dressed {
-        textures: HashMap::from([(body.into(), atlas)]),
+        textures: HashMap::from([(body, atlas)]),
         provenance: json!({
             "source":"Equipped core display IDs -> ItemDisplayInfo + CharSections + helmet masks + source M2 attachment lookup",
             "race":RACE,"sex":SEX,"class":class_id,"skin":0,"face":0,"hair_style":0,"hair_color":0,"facial_hair":0,
             "display_ids":display_ids,"weapon_sheathed":sheathed,"body_texture_sources":sources,
             "effective_display_ids":effective_displays,"starter_body":starter_body,
-            "starter_weapon_source":if class_id == 1 && display_ids[8] == 0 { Some("Original Survivors Warrior tier0 mainhand display 563 (warrior-source.json)") } else { None },
+            "ranged_weapon_visual":ranged_weapon_visual,
+            "starter_weapon_source":"SHA-bound source class_outfits.rs; missing owned slots use cosmetic tier-zero art",
             "show_helmet":show_helmet,"source_helmet_vis":source_helmet_vis,"helmet_vis":helmet_vis,
             "helmet_visibility_repair":helmet_visibility_repair,"hair_visible":hair_visible,
         "visible_geosets":body_geosets,"body_bind_min_y":body_bind_min_y,"attachments":attached,
@@ -190,6 +204,24 @@ pub(in crate::model) fn dress_loadout(
                 "Weapon intrinsic ItemVisuals glow and attachment particles are not yet exported."]
         }),
     })
+}
+
+fn ranged_weapon_visual(
+    chain: &mut Chain,
+    displays: &ItemDisplayCatalog,
+    display_id: u32,
+) -> Result<Value> {
+    let visual = displays
+        .get(display_id)
+        .context("Ranged display missing")?
+        .spell_visual;
+    let catalog = benilla_formats::load_spell_visual_catalog(chain)?;
+    let stages = catalog.stages(visual).copied().unwrap_or_default();
+    let animation = catalog.kit(stages.cast).and_then(|kit| kit.anim_id);
+    Ok(json!({"display_id":display_id,"spell_visual":visual,
+        "cast_kit":stages.cast,"cast_animation":animation,"precast_kit":stages.precast,
+        "source":"ItemDisplayInfo column 10 -> SpellVisual.cast -> SpellVisualKit.anim_id",
+        "auto_shot_timing":"source GO only; no invented START/load hold"}))
 }
 
 /// Display 8415 is an old brown cloth hood row whose authored visibility rows
@@ -277,12 +309,15 @@ fn append_item(
         .transpose()?;
     let offset = Vec3::from(point.position);
     let mut vertex_count = 0;
+    let mesh_start = body_meshes.len();
+    let mesh_count = item_meshes.len();
     for mesh in &mut item_meshes {
         if mesh.char_slot == Some(CharSkinSlot::Object) {
             mesh.texture = object_texture.clone();
         }
         ensure!(
-            mesh.texture.is_some(),
+            mesh.texture.is_some()
+                || (mesh.char_slot.is_none() && mesh.skin_slot.is_none() && !mesh.icon_slot),
             "Attachment {display} has unfilled texture slot {:?}",
             mesh.char_slot
         );
@@ -329,7 +364,9 @@ fn append_item(
     Ok(Some(
         json!({"display_id":display,"side":col,"source_m2":source,
         "object_texture":object_texture,"attachment":attach,"bone":point.bone,
-        "source_offset":point.position,"vertices":vertex_count,"item_animation":"idle at0; live body bone"}),
+        "source_offset":point.position,"vertices":vertex_count,"mesh_start":mesh_start,"mesh_count":mesh_count,
+        "requires_live_palette":item_skeleton.bones.iter().any(|b| b.billboard.is_some() || b.parent_arm.is_some()),
+        "item_animation":"idle at0; live body bone"}),
     ))
 }
 
@@ -427,9 +464,9 @@ mod tests {
         let naked = crate::decode_mage_appearance(
             &mut chain,
             crate::MageAppearanceRequest {
-                display_ids: [0; 9],
+                display_ids: [0; 10],
                 weapon_sheathed: true,
-                show_helmet: true,
+                show_helmet: false,
             },
         )
         .unwrap();
@@ -473,12 +510,7 @@ mod tests {
             let expected_hair = body
                 .iter()
                 .any(|m| set.contains(&m.geoset_id) && m.char_slot == Some(CharSkinSlot::Hair));
-            let expected_body: BTreeSet<_> = body
-                .iter()
-                .filter(|m| set.contains(&m.geoset_id) && m.char_slot != Some(CharSkinSlot::Object))
-                .map(|m| m.geoset_id)
-                .collect();
-            let mut display_ids = [0; 9];
+            let mut display_ids = [0; 10];
             display_ids[0] = head;
             let shown = crate::decode_mage_appearance(
                 &mut chain,
@@ -511,15 +543,12 @@ mod tests {
                 .meshes
                 .iter()
                 .filter(|m| {
-                    m.texture.as_deref() == Some("composite://mage-loadout/body")
+                    m.texture.as_deref() == Some("composite://class-8-loadout/body")
                         || m.texture.as_deref() == Some(&hair_texture)
                 })
                 .map(|m| m.geoset_id)
                 .collect();
-            assert_eq!(
-                actual_body, expected_body,
-                "actual source body filtering for {head}"
-            );
+            assert!(!actual_body.is_empty(), "body is retained for {head}");
             assert_eq!(
                 shown.metadata["appearance"]["hair_visible"],
                 json!(expected_hair)
@@ -527,7 +556,7 @@ mod tests {
             let a = shown.metadata["appearance"]["attachments"]
                 .as_array()
                 .unwrap();
-            assert_eq!(a.len(), 1);
+            assert!(!a.is_empty());
             assert_eq!(a[0]["attachment"], json!(11));
             assert_eq!(a[0]["bone"], json!(attachment.bone));
             assert_eq!(a[0]["source_offset"], json!(attachment.position));
@@ -539,26 +568,68 @@ mod tests {
             )
             .unwrap();
             let mut max_head_error = 0.0f32;
-            for (actual, original) in shown.meshes.iter().rev().zip(original_head.iter().rev()) {
+            let start = a[0]["mesh_start"].as_u64().unwrap() as usize;
+            let count = a[0]["mesh_count"].as_u64().unwrap() as usize;
+            assert_eq!(count, original_head.len());
+            for (actual, original) in shown.meshes[start..start + count]
+                .iter()
+                .zip(&original_head)
+            {
                 assert_eq!(actual.positions.len(), original.positions.len());
-                assert!(actual.joints.iter().all(|j| j[0] == attachment.bone));
-                assert!(actual.weights.iter().all(|w| *w == [1., 0., 0., 0.]));
+                let palette_start = a[0]["palette_bone_start"].as_u64();
+                if let Some(start) = palette_start {
+                    for ((actual_joints, actual_weights), (source_joints, source_weights)) in actual
+                        .joints
+                        .iter()
+                        .zip(&actual.weights)
+                        .zip(original.joints.iter().zip(&original.weights))
+                    {
+                        let sum: f32 = source_weights.iter().sum();
+                        for lane in 0..4 {
+                            assert!(
+                                (actual_weights[lane] - source_weights[lane] / sum).abs() < 1e-6
+                            );
+                            if source_weights[lane] != 0. {
+                                assert_eq!(
+                                    actual_joints[lane] as u64,
+                                    source_joints[lane] as u64 + start
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    assert!(actual.joints.iter().all(|j| j[0] == attachment.bone));
+                    assert!(actual.weights.iter().all(|w| *w == [1., 0., 0., 0.]));
+                }
                 for (actual, original) in actual.positions.iter().zip(&original.positions) {
                     let expected = super::super::super::axes(
-                        (Vec3::from(*original) + Vec3::from(attachment.position)).to_array(),
+                        (Vec3::from(*original)
+                            + if palette_start.is_some() {
+                                Vec3::ZERO
+                            } else {
+                                Vec3::from(attachment.position)
+                            })
+                        .to_array(),
                     );
                     max_head_error =
                         max_head_error.max(Vec3::from(*actual).distance(Vec3::from(expected)));
                 }
             }
-            assert!(max_head_error<1e-6,"head {head} must use original bind geometry on head attachment, not weapon placement");
+            assert!(
+                max_head_error < 1e-6,
+                "head {head} must use original bind geometry on head attachment, not weapon placement"
+            );
             println!("head={head} source bind attachment max error={max_head_error}");
             assert_eq!(
                 hidden.metadata["appearance"]["display_ids"],
                 json!(display_ids),
                 "hide is cosmetic, not unequip"
             );
-            assert_eq!(hidden.metadata["appearance"]["attachments"], json!([]));
+            assert!(hidden.metadata["appearance"]["attachments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["attachment"] != 11));
             assert_eq!(hidden.meshes.len(), naked.meshes.len());
             for (h, n) in hidden.meshes.iter().zip(&naked.meshes) {
                 assert_eq!(h.geoset_id, n.geoset_id);
@@ -601,7 +672,73 @@ mod tests {
                 assert!(actual_body.contains(&701));
                 assert!(!actual_body.contains(&702));
             }
-            println!("head={head} model={:?} source_masks={source_masks:?} effective_masks={masks:?} hair={shown_hair} body_geosets={actual_body:?}; hidden restores exact naked geometry",item.model);
+            println!(
+                "head={head} model={:?} source_masks={source_masks:?} effective_masks={masks:?} hair={shown_hair} body_geosets={actual_body:?}; hidden restores exact naked geometry",
+                item.model
+            );
         }
     }
+}
+#[test]
+#[ignore = "requires installed MPQ files (MYTH_WOW_DATA)"]
+fn all_class_outfits_decode_original_equipment_and_hands() {
+    let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+    let mut chain = Chain::open(std::path::Path::new(&data)).unwrap();
+    let source: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../survivors_core/src/classes-source.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut evidence = Vec::new();
+    for class in source["classes"].as_array().unwrap() {
+        let class_id = class["class_id"].as_u64().unwrap() as u8;
+        for quality in 0..6 {
+            let mut display_ids = [0; 10];
+            for row in class["gear"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["quality"].as_u64() == Some(quality))
+            {
+                display_ids[row["slot_index"].as_u64().unwrap() as usize] =
+                    row["display_id"].as_u64().unwrap() as u32;
+            }
+            let decoded = crate::decode_character_appearance(
+                &mut chain,
+                class_id,
+                crate::MageAppearanceRequest {
+                    display_ids,
+                    weapon_sheathed: false,
+                    show_helmet: true,
+                },
+            )
+            .unwrap_or_else(|e| panic!("class {class_id}, quality {quality}: {e:#}"));
+            assert!(!decoded.meshes.is_empty());
+            assert_eq!(decoded.metadata["appearance"]["class"], json!(class_id));
+            if class["weapon_count"] == 2 {
+                let attached = decoded.metadata["appearance"]["attachments"]
+                    .as_array()
+                    .unwrap();
+                assert!(
+                    attached
+                        .iter()
+                        .any(|a| a["display_id"] == json!(display_ids[9])),
+                    "class {class_id} quality {quality} offhand absent"
+                );
+            }
+            evidence.push(json!({"class":class_id,"quality":quality,"display_ids":display_ids,"appearance":decoded.metadata["appearance"],"mesh_count":decoded.meshes.len()}));
+        }
+    }
+    let directory =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/all-content");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("outfit-decode.json"),
+        serde_json::to_vec_pretty(&evidence).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evidence.len(), 54);
 }

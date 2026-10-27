@@ -12,7 +12,9 @@ pub struct CharacterPreview {
     scene: Scene,
     view: ViewInstance,
     camera: Camera,
+    camera_world: Affine3A,
     prefab: PrefabHandle,
+    _initial_lease: myth_wow_assets::PublishedModel,
     root: Option<NodeHandle>,
     idle: String,
     frame: u64,
@@ -23,7 +25,7 @@ impl CharacterPreview {
     pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
         let renderer = engine.renderer.create_offscreen_view(512, 640)?;
         let model = &package.manifest["models"]["mage"];
-        let prefab = package.prefab(
+        let initial_lease = package.prefab_lease(
             &engine.assets,
             model["asset_key"]
                 .as_str()
@@ -41,15 +43,18 @@ impl CharacterPreview {
             .set_position(-3., 5., -4.)
             .look_at(Vec3::Y);
         let mut camera = Camera::new_perspective(30., 512. / 640., 0.05);
-        camera.update_view_projection(&Affine3A::from_mat4(
+        let camera_world = Affine3A::from_mat4(
             Mat4::look_at_rh(Vec3::new(0., 1.25, -4.5), Vec3::new(0., 1.05, 0.), Vec3::Y).inverse(),
-        ));
+        );
+        camera.update_view_projection(&camera_world);
         Ok(Self {
             renderer,
             scene,
             view: ViewInstance::new(),
             camera,
-            prefab,
+            camera_world,
+            prefab: initial_lease.handle,
+            _initial_lease: initial_lease,
             root: None,
             idle: model["clips"]["idle"]
                 .as_str()
@@ -89,6 +94,11 @@ impl CharacterPreview {
         if let Some((lease, idle)) = &self.pending {
             if let Some(prefab) = engine.assets.prefabs.get(lease.handle) {
                 let root = self.scene.instantiate(prefab.as_ref());
+                if let Err(error) =
+                    crate::wow_billboards::attach_fixed(&mut self.scene, root, self.camera_world)
+                {
+                    eprintln!("character preview palette: {error}");
+                }
                 if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
                     mixer.play(idle);
                 }
@@ -104,6 +114,11 @@ impl CharacterPreview {
         if self.root.is_none() {
             if let Some(prefab) = engine.assets.prefabs.get(self.prefab) {
                 let root = self.scene.instantiate(prefab.as_ref());
+                if let Err(error) =
+                    crate::wow_billboards::attach_fixed(&mut self.scene, root, self.camera_world)
+                {
+                    eprintln!("character preview palette: {error}");
+                }
                 if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
                     mixer.play(&self.idle);
                 }

@@ -116,3 +116,12 @@ pub fn amulet_description(item: EquippedJewelry) -> Vec<String> {
 // Generated record values are kept readable to audit against amulets-source.json.
 include!("amulets_data.rs");
 include!("spell_amulets.rs");
+
+#[path = "all_class_amulets.rs"]
+pub(crate) mod extra;
+pub fn source_spell_amulet_effects(skill: crate::SkillId) -> &'static [crate::SourceEffect] {
+    extra::EXTRA_SPELL_AMULET_EFFECTS
+        .iter()
+        .find(|(id, _)| *id == skill)
+        .map_or(&[], |(_, effects)| *effects)
+}

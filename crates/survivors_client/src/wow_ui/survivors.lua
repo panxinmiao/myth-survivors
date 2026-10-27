@@ -302,15 +302,16 @@ function MythSurvivorsRefreshBars()
   MainMenuBarOverlayFrame:Show()
   MainMenuBarMaxLevelBar:Hide()
   UnitFrameHealthBar_Update(PlayerFrameHealthBar,"player")
+  TextStatusBar_UpdateTextString(PlayerFrameHealthBar)
   PlayerFrameHealthBar:Show()
-  PlayerFrameManaBar:SetMinMaxValues(0,UnitManaMax("player"))
-  PlayerFrameManaBar:SetValue(UnitMana("player"))
-  local powerType=UnitPowerType("player")
-  local color=ManaBarColor[powerType] or ManaBarColor[0]
-  PlayerFrameManaBar:SetStatusBarColor(color.r,color.g,color.b)
+  PlayerFrameHealthBarText:Show()
+  -- Stock UnitFrame.lua owns the resource color, localized prefix and tooltip.
+  -- Its ManaBarColor includes Energy/Focus as well as Mana/Rage; a binary
+  -- class/name choice would overwrite Rogue and shapeshifted Druid labels.
+  UnitFrameManaBar_Update(PlayerFrameManaBar,"player")
+  UnitFrame_UpdateManaType(PlayerFrame)
+  TextStatusBar_UpdateTextString(PlayerFrameManaBar)
   PlayerFrameManaBar:Show()
-  local powerName=powerType==1 and RAGE or MANA
-  PlayerFrameManaBarText:SetText(string.format("%s %d / %d",powerName,UnitMana("player"),UnitManaMax("player")))
   PlayerFrameManaBarText:Show()
   MythSurvivorsLayoutActionBar()
 end

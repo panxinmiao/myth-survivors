@@ -1,8 +1,8 @@
-//! Source-local M2 torso layering on Myth's existing flat imported skin.
+//! Source-local M2 torso layering on Myth's imported skin hierarchy.
 //! Adapted from pinned benilla model.rs, rig_anim/pose.rs and creature_anim/driver.rs.
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
 //!
-//! The source hierarchy is evaluated BEFORE flattening; a model-space masked
+//! The source hierarchy is evaluated BEFORE imported-local conversion; a model-space masked
 //! blend would sever the torso from the live pelvis. This late behavior runs
 //! after Myth's clock/animation update and before world matrices and skinning.
 //! Full-body transitions and strafe countertwist share this source pose path.
@@ -35,6 +35,9 @@ use transition::{BaseSample, BaseTransitions};
 mod events;
 pub use events::CastAnimationEvent;
 use events::CastEventState;
+pub(crate) use events::MissileReleaseFrame;
+mod native_events;
+pub use native_events::NativeAttackEvents;
 
 const OVERLAY_WEIGHT: f32 = 8.;
 const RELEASE_FADE: f32 = 0.150;
@@ -44,11 +47,19 @@ pub struct ActorPoseSource {
     skeleton: Skeleton,
     globals: Vec<GlobalSeqBone>,
     clips: BTreeMap<String, ModelAnimation>,
+    animations: Vec<ModelAnimation>,
     upper_root: Option<usize>,
     upper_mask: Vec<bool>,
 }
 
 impl ActorPoseSource {
+    pub fn release_clip(
+        &self,
+        skill: survivors_core::SkillId,
+        melee: bool,
+    ) -> Option<&'static str> {
+        release_clip(skill, melee, self.clips.contains_key("ranged"))
+    }
     /// Reads the same M2 and selected file sequences recorded by the local exporter.
     #[cfg(test)]
     pub fn load(data: &Path, manifest: &Value) -> Result<Arc<Self>> {
@@ -115,8 +126,54 @@ impl ActorPoseSource {
             skeleton,
             globals: parse_m2_global_sequence_bones(&bytes),
             clips,
+            animations: all,
             upper_root,
             upper_mask,
+        }))
+    }
+
+    /// Rebind authored clip names after changing the visible weapon. The raw
+    /// body and rig stay the same; no MPQ decode or gameplay state is repeated.
+    pub fn for_appearance(
+        &self,
+        model: &Value,
+        class: survivors_core::ClassId,
+    ) -> Result<Arc<Self>> {
+        let mut clips = self.clips.clone();
+        // The previous weapon's optional release must not survive a new loadout
+        // with no source substitute visual (or a class switch).
+        clips.remove("ranged");
+        for row in model["validation"]["animations"]
+            .as_array()
+            .context("appearance clip metadata missing")?
+        {
+            let name = row["name"]
+                .as_str()
+                .context("appearance clip name missing")?;
+            let sequence = row["sequence_index"]
+                .as_u64()
+                .context("appearance sequence missing")? as usize;
+            let clip = self
+                .animations
+                .iter()
+                .find(|clip| clip.seq_index == sequence)
+                .with_context(|| format!("appearance sequence {sequence} missing"))?;
+            clips.insert(name.into(), clip.clone());
+        }
+        if class == survivors_core::ClassId::Warrior {
+            clips.insert(
+                "cast".into(),
+                clips.get("melee").context("melee clip missing")?.clone(),
+            );
+        }
+        Ok(Arc::new(Self {
+            source: self.source.clone(),
+            skeleton: self.skeleton.clone(),
+            globals: self.globals.clone(),
+            clips,
+            animations: self.animations.clone(),
+            upper_root: self.upper_root,
+            upper_mask: self.upper_mask.clone(),
         }))
     }
 
@@ -141,6 +198,18 @@ impl ActorPoseSource {
                 .with_context(|| format!("imported actor missing {name}"))?;
             joints.push(node);
         }
+        // Native models with parent-frame flags retain their hierarchy. Older
+        // unflagged imports are flat. The pose is model-space in both cases;
+        // resolve the actual imported parent instead of assuming flat joints.
+        let parents = joints
+            .iter()
+            .map(|&joint| {
+                scene
+                    .node(joint)
+                    .and_then(|node| node.parent())
+                    .and_then(|parent| joints.iter().position(|&bone| bone == parent))
+            })
+            .collect();
         let state = Arc::new(Mutex::new(State {
             root: Some(root),
             ..Default::default()
@@ -154,10 +223,15 @@ impl ActorPoseSource {
                 source: Arc::clone(self),
                 root,
                 joints,
+                parents,
                 state: Arc::clone(&state),
                 previous_rotations: vec![Quat::IDENTITY; self.skeleton.bones.len()],
             },
         )?;
+        // This behavior evaluates all source parent arms as part of the mixed
+        // hierarchy and publishes exact affine locals. It is the sole writer
+        // for this character rig; ordinary actors still use the generic palette.
+        crate::wow_billboards::claim_source_pose_palette(scene, root)?;
         Ok(ActorPoseHandle {
             source: Arc::clone(self),
             state,
@@ -179,8 +253,8 @@ impl ActorPoseSource {
             math::apply_globals(&mut plain, &self.globals, clock.time);
             Some(compose(&self.skeleton, &plain)?)
         };
-        for (age, weight) in overlays {
-            let cast = &self.clips["cast"];
+        for (name, age, weight) in clock.named_samples() {
+            let cast = &self.clips[name];
             let overlay = sample_locals(&self.skeleton, cast, age.min(cast.duration));
             for (i, local) in locals.iter_mut().enumerate() {
                 if self.upper_mask[i] {
@@ -217,8 +291,8 @@ impl ActorPoseSource {
             .iter()
             .map(|b| (b.node, false, b.name.as_str(), b.time, b.weight))
             .collect();
-        for (time, weight) in clock.samples() {
-            contributions.push((self.clips["cast"].seq_index, true, "cast", time, weight));
+        for (name, time, weight) in clock.named_samples() {
+            contributions.push((self.clips[name].seq_index, true, name, time, weight));
         }
         contributions.sort_by_key(|c| (c.0, c.1));
         for (_, masked, name, time, weight) in contributions {
@@ -351,7 +425,35 @@ impl ActorPoseHandle {
     /// Once per WorldView update. dt is the existing presentation dt (zero when
     /// paused); a release is an animation request only and never consumes the FX.
     /// Returns whether a fresh one-shot was accepted, for the stationary base route.
+    #[cfg(test)]
     pub fn sync(&self, dt: f32, cast_release: bool, layered: bool, alive: bool) -> bool {
+        self.sync_with_melee(dt, cast_release, layered, alive, false)
+    }
+
+    #[cfg(test)]
+    pub fn sync_with_melee(
+        &self,
+        dt: f32,
+        cast_release: bool,
+        layered: bool,
+        alive: bool,
+        melee: bool,
+    ) -> bool {
+        self.sync_with_clip(
+            dt,
+            cast_release.then_some(if melee { "melee" } else { "cast" }),
+            layered,
+            alive,
+        )
+    }
+
+    pub fn sync_with_clip(
+        &self,
+        dt: f32,
+        release: Option<&'static str>,
+        layered: bool,
+        alive: bool,
+    ) -> bool {
         let mut state = self.state.lock().expect("actor pose state poisoned");
         state.frame_dt = if dt.is_finite() {
             dt.clamp(0., 0.25)
@@ -364,16 +466,57 @@ impl ActorPoseHandle {
             state.yaw_gap = 0.;
             state.previous_animated = None;
             state.events.clear();
+            state.missile_events.clear();
         }
-        let cast = &self.source.clips["cast"];
-        state.clock.sync(
+        let name = state
+            .clock
+            .live
+            .map_or(release.unwrap_or("cast"), |cast| cast.clip);
+        let cast = &self.source.clips[name];
+        let accepted = state.clock.sync_with_clip(
             dt,
-            cast_release,
+            release.is_some(),
             layered && self.source.upper_root.is_some(),
             alive,
             cast.duration,
             cast.blend_time,
-        )
+            name,
+        );
+        if accepted {
+            let instance = state.clock.accepted;
+            state.missile_events.clear();
+            state.missile_events.bind(instance, 0);
+        }
+        accepted
+    }
+
+    pub(crate) fn missile_release_sample(&self) -> (MissileReleaseFrame, Vec<CastAnimationEvent>) {
+        let mut state = self.state.lock().expect("actor pose state poisoned");
+        let frame = MissileReleaseFrame {
+            owner: state.root,
+            instance: state.clock.accepted,
+            has_animation: self.source.clips.contains_key("ranged"),
+            live: state.alive && state.clock.live.is_some(),
+            ended: state.clock.live.is_none() && state.clock.event_sample.is_some(),
+            ..Default::default()
+        };
+        (frame, state.missile_events.drain())
+    }
+
+    pub(crate) fn missile_fallback_marker(&self) -> Option<(u16, [f32; 3])> {
+        [*b"$CSL", *b"$CSR", *b"$CST"]
+            .into_iter()
+            .find_map(|ident| {
+                let event = self
+                    .source
+                    .animations
+                    .iter()
+                    .flat_map(|a| &a.events)
+                    .find(|e| e.ident == ident)?;
+                let bone = self.source.skeleton.bones.get(event.bone as usize)?;
+                let p = Vec3::from_array(event.position) - Vec3::from_array(bone.pivot);
+                Some((event.bone, [-p.y, p.z, -p.x]))
+            })
     }
 
     /// Bind only a one-shot accepted by `sync`, never a suppressed auto-cast.
@@ -412,10 +555,23 @@ impl ActorPoseHandle {
     }
 }
 
+fn release_clip(
+    skill: survivors_core::SkillId,
+    melee: bool,
+    has_ranged: bool,
+) -> Option<&'static str> {
+    if skill == survivors_core::SkillId::AutoShot {
+        has_ranged.then_some("ranged")
+    } else {
+        Some(if melee { "melee" } else { "cast" })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Cast {
     age: f32,
     masked: bool,
+    clip: &'static str,
 }
 #[derive(Clone, Copy)]
 struct Fade {
@@ -438,6 +594,7 @@ struct CastClock {
     event_sample: Option<Cast>,
 }
 impl CastClock {
+    #[cfg(test)]
     fn sync(
         &mut self,
         dt: f32,
@@ -446,6 +603,19 @@ impl CastClock {
         alive: bool,
         duration: f32,
         blend: f32,
+    ) -> bool {
+        self.sync_with_clip(dt, release, layered, alive, duration, blend, "cast")
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sync_with_clip(
+        &mut self,
+        dt: f32,
+        release: bool,
+        layered: bool,
+        alive: bool,
+        duration: f32,
+        blend: f32,
+        clip: &'static str,
     ) -> bool {
         self.event_sample = None;
         let dt = if dt.is_finite() {
@@ -480,6 +650,7 @@ impl CastClock {
             self.live = Some(Cast {
                 age: 0.,
                 masked: layered,
+                clip,
             });
         }
         if let Some(live) = &mut self.live {
@@ -494,6 +665,7 @@ impl CastClock {
             self.event_sample = Some(Cast {
                 age: live.age.min(duration),
                 masked: live.masked,
+                clip: live.clip,
             });
             if live.age >= duration {
                 live.age = duration;
@@ -517,6 +689,13 @@ impl CastClock {
     }
 
     fn samples(&self) -> Vec<(f32, f32)> {
+        self.named_samples()
+            .into_iter()
+            .map(|(_, age, weight)| (age, weight))
+            .collect()
+    }
+
+    fn named_samples(&self) -> Vec<(&'static str, f32, f32)> {
         let live = self.live.filter(|c| c.masked);
         let mut samples = Vec::with_capacity(2);
         let lambda = self.fade.map_or(0., fade_lambda);
@@ -527,13 +706,13 @@ impl CastClock {
                 OVERLAY_WEIGHT * lambda / (1. + OVERLAY_WEIGHT * (1. - lambda))
             };
             if weight > 0. {
-                samples.push((out.age, weight));
+                samples.push((out.clip, out.age, weight));
             }
         }
         if let Some(live) = live {
             let weight = OVERLAY_WEIGHT * (1. - lambda);
             if weight > 0. {
-                samples.push((live.age, weight));
+                samples.push((live.clip, live.age, weight));
             }
         }
         samples
@@ -564,11 +743,13 @@ struct State {
     yaw_gap: f32,
     previous_animated: Option<Vec<math::Local>>,
     events: CastEventState,
+    missile_events: CastEventState,
 }
 struct PoseBehavior {
     source: Arc<ActorPoseSource>,
     root: NodeHandle,
     joints: Vec<NodeHandle>,
+    parents: Vec<Option<usize>>,
     state: Arc<Mutex<State>>,
     previous_rotations: Vec<Quat>,
 }
@@ -581,15 +762,16 @@ impl SceneLogic for PoseBehavior {
             return;
         };
         let name = action.clip().name.clone();
-        let base_is_cast = self
-            .source
-            .clips
-            .get(&name)
-            .is_some_and(|clip| clip.seq_index == self.source.clips["cast"].seq_index);
         let action_time = action.time;
         let action_weight = action.weight;
         let mut state = self.state.lock().expect("actor pose state poisoned");
         let clock = state.clock.clone();
+        let base_is_cast = clock.event_sample.is_some_and(|sample| {
+            self.source
+                .clips
+                .get(&name)
+                .is_some_and(|clip| clip.seq_index == self.source.clips[sample.clip].seq_index)
+        });
         let frame_dt = state.frame_dt;
         let result = self
             .source
@@ -618,8 +800,8 @@ impl SceneLogic for PoseBehavior {
         };
         let c = math::basis();
         let ci = c.inverse();
-        for (i, (node, matrix)) in self.joints.iter().zip(model).enumerate() {
-            let matrix = c * matrix * ci;
+        for (i, node) in self.joints.iter().enumerate() {
+            let matrix = c * imported_local(&model, self.parents[i], i) * ci;
             let (scale, rotation, position) = decompose_safe(matrix, self.previous_rotations[i]);
             if !scale.is_finite() || !rotation.is_finite() || !position.is_finite() {
                 state.error = Some(format!("nonfinite mixed actor bone {i}"));
@@ -635,6 +817,10 @@ impl SceneLogic for PoseBehavior {
                 transform.rotation = rotation;
                 transform.scale = scale;
             });
+            // Parent-frame replacement can introduce shear. TRS is retained
+            // for animation/editing, while skinning receives the exact matrix.
+            // This also replaces a prior frame's correction when TRS is unchanged.
+            scene.set_node_local_affine_override(*node, Some(Affine3A::from_mat4(matrix)));
         }
         state.base = name;
         state.frames += 1;
@@ -648,7 +834,15 @@ impl SceneLogic for PoseBehavior {
                     (action_time, base_is_cast && action_weight > 0.)
                 };
                 state.events.sample(
-                    &self.source.clips["cast"],
+                    &self.source.clips[sample.clip],
+                    &self.source.skeleton,
+                    clock.accepted,
+                    time,
+                    sample.masked,
+                    audible,
+                );
+                state.missile_events.sample(
+                    &self.source.clips[sample.clip],
                     &self.source.skeleton,
                     clock.accepted,
                     time,
@@ -658,6 +852,10 @@ impl SceneLogic for PoseBehavior {
             }
         }
     }
+}
+
+fn imported_local(model: &[Mat4], parent: Option<usize>, bone: usize) -> Mat4 {
+    parent.map_or(model[bone], |parent| model[parent].inverse() * model[bone])
 }
 
 fn in_subtree(skeleton: &Skeleton, mut i: usize, root: usize) -> bool {

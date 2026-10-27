@@ -19,7 +19,9 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
         // Warrior absorption comes from Shield Slam / its talents and amulet.
         // The shared core shield total has no per-source provenance, so do not
         // invent an Ice Barrier or an expiry for it.
-        let def = if mage {
+        let def = if s.class_id == survivors_core::ClassId::Priest {
+            SkillId::PowerWordShield
+        } else if mage {
             SkillId::IceBarrier
         } else {
             SkillId::ShieldSlam
@@ -67,6 +69,26 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
                 ..Default::default()
             },
             description: "战斗怒吼提高你造成的伤害。".into(),
+        });
+    }
+    for buff in &s.class_buffs {
+        if buff.remaining <= 0. || (buff.skill.definition().status == 7 && s.hero.shield > 0.) {
+            continue;
+        }
+        let def = buff.skill.definition();
+        auras.push(PlayerAura {
+            state: AuraState {
+                spell_id: def.spell_id,
+                name: Some(def.name_zh.into()),
+                icon: Some(format!(r"Interface\Icons\{}", def.icon)),
+                count: 1,
+                level,
+                helpful: true,
+                duration: buff.total.into(),
+                expiration_time: now + f64::from(buff.remaining),
+                ..Default::default()
+            },
+            description: def.name_zh.into(),
         });
     }
     let racial = s.racial;
@@ -163,21 +185,14 @@ fn current_cast(s: &Snapshot, selected: Option<u64>) -> Option<CastDisplay> {
                     spell,
                     remaining: remaining.min(total),
                     total,
-                    owner_name: enemy_name(enemy),
+                    owner_name: enemy_name(enemy, s.region_id),
                     priority,
                     distance: enemy.position.distance(s.hero.position),
                 });
             }
         };
-        if enemy.boss || guardian {
-            for hazard in s
-                .enemy_hazards
-                .iter()
-                .filter(|h| h.owner == enemy.id && !h.active)
-            {
-                push(hazard.spell_id, hazard.remaining, hazard.cast_time);
-            }
-        }
+        // The core owns the actual cast window. Scheduled later waves and
+        // grid cells remain warning hazards after the caster has finished.
         if let Some(cast) = enemy.casting {
             push(cast.spell_id, cast.remaining, cast.total);
         }
@@ -223,6 +238,20 @@ impl StatusFeed {
         // snapshot remainder exactly, including pause, level-up and capture.
         self.auras = player_auras(s, script.now());
         self.auras.extend(rune_auras(s, script.now(), &self.spells));
+        if let Some(spell) = s.hero.form_spell_id.and_then(|id| self.spells.get(id)) {
+            self.auras.push(PlayerAura {
+                state: AuraState {
+                    spell_id: spell.id,
+                    name: Some(spell.name.clone()),
+                    icon: spell.icon.clone(),
+                    count: 1,
+                    helpful: true,
+                    until_cancelled: true,
+                    ..Default::default()
+                },
+                description: spell.name.clone(),
+            });
+        }
         let aura_ids: Vec<_> = self.auras.iter().map(|a| a.state.spell_id).collect();
         let changed = aura_ids != self.aura_ids;
         self.aura_ids = aura_ids;
@@ -336,7 +365,7 @@ mod tests {
         assert!(!auras[0].description.contains("再次施放"));
     }
     #[test]
-    fn cast_feed_uses_hazard_clock_and_clears_active_dead_or_removed_owners() {
+    fn cast_feed_uses_caster_clock_without_extending_it_to_later_hazard_waves() {
         let mut sim = survivors_core::Simulation::new(42);
         sim.command(survivors_core::Command::Start).unwrap();
         sim.command(survivors_core::Command::Move(survivors_core::Vec2::new(
@@ -349,6 +378,11 @@ mod tests {
         let mut s = sim.snapshot();
         let enemy = s.enemies.first_mut().unwrap();
         enemy.boss = true;
+        enemy.casting = Some(survivors_core::EnemyCastSnapshot {
+            spell_id: 6524,
+            remaining: 0.8,
+            total: 1.6,
+        });
         let id = enemy.id;
         s.enemy_hazards.push(survivors_core::EnemyHazardSnapshot {
             id: 9000,
@@ -358,19 +392,25 @@ mod tests {
             position: enemy.position,
             direction: survivors_core::Vec2::new(0., 1.),
             shape: survivors_core::HazardShape::Circle { radius: 5. },
-            remaining: 0.8,
-            cast_time: 1.6,
+            remaining: 3.8,
+            active_remaining: 0.,
+            cast_time: 4.6,
             active: false,
             damage: 10.,
+            safe: false,
         });
         let cast = current_cast(&s, None).unwrap();
         assert_eq!(cast.spell, 6524);
         assert_eq!(cast.remaining / cast.total, 0.5);
         s.phase = Phase::Paused;
         assert_eq!(current_cast(&s, None).unwrap().remaining, 0.8);
-        s.enemy_hazards[0].active = true;
+        s.enemies[0].casting = None;
         assert!(current_cast(&s, None).is_none());
-        s.enemy_hazards[0].active = false;
+        s.enemies[0].casting = Some(survivors_core::EnemyCastSnapshot {
+            spell_id: 6524,
+            remaining: 0.8,
+            total: 1.6,
+        });
         s.enemies[0].hp = 0.;
         assert!(current_cast(&s, None).is_none());
         s.enemies.clear();

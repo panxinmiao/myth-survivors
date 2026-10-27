@@ -4811,6 +4811,7 @@ dependencies = [
  "glam 0.32.1",
  "image",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

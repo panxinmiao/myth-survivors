@@ -97,7 +97,7 @@ fn periodic_warrior_hits_do_not_start_or_resolve_an_animation_attack() {
     s.apply_queued_hits(hits);
     assert!(s.events.iter().any(|e| matches!(
         e,
-        Event::Hit {
+        Event::PeriodicHit {
             skill: SkillId::Rend,
             ..
         }
@@ -106,6 +106,25 @@ fn periodic_warrior_hits_do_not_start_or_resolve_an_animation_attack() {
         e,
         Event::MeleeAttackStarted { .. } | Event::MeleeAttackResolved { .. }
     )));
+}
+
+#[test]
+fn rend_uses_source_level_layer_cap_and_snapshot_aura() {
+    let mut s = fixture(SkillId::Rend);
+    let target = target(&mut s, Vec2::new(2., 0.));
+    s.level = 30;
+    for _ in 0..3 {
+        assert!(s.cast_warrior(SkillId::Rend, &mut vec![]));
+    }
+    assert!(!s.cast_warrior(SkillId::Rend, &mut vec![]));
+    assert_eq!(s.warrior.bleeds.len(), 3);
+    let rows = s.snapshot().dot_effects;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target, target);
+    assert_eq!(rows[0].stacks, 3);
+    assert!(rows[0].remaining > 0.);
+    s.command(Command::Restart).unwrap();
+    assert!(s.snapshot().dot_effects.is_empty());
 }
 
 fn fixture(skill: SkillId) -> Simulation {
@@ -600,7 +619,7 @@ fn class_pool_and_profile_validation_are_isolated_and_restart_clears_rage() {
         assert!(s
             .restore_gear(GearProfileSnapshot {
                 owned: vec![gear],
-                equipped: [None; 9]
+                equipped: [None; crate::GEAR_SLOT_COUNT]
             })
             .is_err());
         s.phase = Phase::Playing;
@@ -620,7 +639,7 @@ fn class_pool_and_profile_validation_are_isolated_and_restart_clears_rage() {
     assert_eq!(s.snapshot().skills[0].id, SkillId::Cleave);
 }
 #[test]
-fn all_four_content_combinations_replay_and_duskwood_never_spawns_elwynn_guardians() {
+fn all_content_combinations_replay_and_duskwood_never_spawns_elwynn_guardians() {
     for class in ClassId::ALL {
         for region in RegionId::ALL {
             let mut config = Config::for_content(class, region);
@@ -628,6 +647,7 @@ fn all_four_content_combinations_replay_and_duskwood_never_spawns_elwynn_guardia
             config.xp_rate = 0.;
             config.enemy_density = 0.;
             config.obstacles.clear();
+            let final_seconds = config.victory_seconds;
             let mut a = Simulation::with_config(919, config.clone());
             let mut b = Simulation::with_config(919, config);
             a.command(Command::Start).unwrap();
@@ -640,13 +660,49 @@ fn all_four_content_combinations_replay_and_duskwood_never_spawns_elwynn_guardia
             b.step(1. / 60.);
             a.command(Command::Move(Vec2::ZERO)).unwrap();
             b.command(Command::Move(Vec2::ZERO)).unwrap();
-            for _ in 0..28950 {
+            // New regions run 18/20 minutes. Environmental hazards can also
+            // defeat a guardian and grant a direct level despite xp_rate=0.
+            // Resolve the same public choices on each render boundary so a
+            // real reward modal cannot silently stop this clock replay.
+            for _ in 0..((final_seconds + 5.) * 30.) as usize + 1024 {
                 a.step(1. / 30.);
                 b.step(1. / 60.);
                 b.step(1. / 60.);
+                for sim in [&mut a, &mut b] {
+                    for _ in 0..64 {
+                        let command = if let Some(offer) = &sim.offer {
+                            Command::ChooseUpgrade {
+                                index: 0,
+                                offer_revision: offer.revision,
+                            }
+                        } else if let Some(offer) = sim.equipment.snapshot().offer {
+                            Command::ChooseEquipment {
+                                index: 0,
+                                revision: offer.revision,
+                            }
+                        } else {
+                            break;
+                        };
+                        sim.command(command).unwrap();
+                        sim.skill_levels.fill(0);
+                    }
+                }
+                if a.elapsed() >= final_seconds + 5. || matches!(a.phase, Phase::Won | Phase::Lost)
+                {
+                    break;
+                }
             }
             assert_eq!(a.state_hash(), b.state_hash(), "{class:?} {region:?}");
-            assert!(a.elapsed() > 964.);
+            assert!(
+                a.elapsed() >= final_seconds,
+                "{class:?} {region:?}: elapsed={} phase={:?} hp={} guardians={} pending_levels={} equipment_offer={:?}",
+                a.elapsed(),
+                a.phase,
+                a.hp,
+                a.guardians.kills,
+                a.pending_levels,
+                a.snapshot().equipment.offer
+            );
             assert_eq!(a.bosses.iter().filter(|b| b.spawned).count(), 5);
             if region == RegionId::Duskwood {
                 assert!(a

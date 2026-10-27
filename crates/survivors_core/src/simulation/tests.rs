@@ -28,7 +28,7 @@ fn extracted_spell_and_xp_reference_points_are_preserved() {
     assert_eq!(xp_to_next(20), 207.0);
     assert_eq!(xp_to_next(40), 693.0);
     let mut s = Simulation::new(42);
-    s.skill_levels = [0; SkillId::ALL.len()];
+    s.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
     for (skill, rank) in [
         (SkillId::Frostbolt, 2),
         (SkillId::FrostNova, 3),
@@ -177,7 +177,7 @@ fn due_projectiles_hit_once_and_death_drops_once_even_with_duplicate_targets() {
     s.command(Command::Start).unwrap();
     s.command(Command::Move(Vec2::new(1.0, 0.0))).unwrap();
     s.command(Command::Move(Vec2::ZERO)).unwrap();
-    s.cooldowns = [999.0; SkillId::ALL.len()];
+    s.cooldowns = [999.0; crate::SKILL_STORAGE_COUNT];
     let id = s.add_enemy(Vec2::new(10.0, 0.0), &EnemyArchetype::default());
     s.enemies[0].hp = 1.0;
     for serial in 100..102 {
@@ -1503,7 +1503,7 @@ fn mage_waits_for_planar_input_with_one_fireball_and_restart_clears_build() {
     s.command(Command::Restart).unwrap();
     assert!(s.waiting_for_movement);
     assert_eq!(s.snapshot().skills.len(), 1);
-    assert_eq!(s.skill_damage_bonus, [0.; SkillId::ALL.len()]);
+    assert_eq!(s.skill_damage_bonus, [0.; crate::SKILL_STORAGE_COUNT]);
     assert_eq!(s.elapsed(), 0.);
 }
 
@@ -1546,7 +1546,7 @@ fn class_offers_learn_then_enhance_in_acquisition_order_and_cap_at_six() {
         order
     );
     assert_eq!(s.snapshot().skills.len(), MAX_SPELL_SLOTS);
-    s.skill_levels = [MAX_SKILL_LEVEL; SkillId::ALL.len()];
+    s.skill_levels = [MAX_SKILL_LEVEL; crate::SKILL_STORAGE_COUNT];
     s.roll_offer();
     assert_eq!(s.offer.as_ref().unwrap().choices.len(), 1);
     assert_eq!(s.offer.as_ref().unwrap().choices[0].kind, UpgradeKind::Heal);
@@ -1562,7 +1562,7 @@ fn original_fireball_is_single_target_fire_blast_is_instant_and_fire_never_slows
         e.hp = 1000.;
         e.max_hp = 1000.;
     });
-    s.cooldowns = [999.; SkillId::ALL.len()];
+    s.cooldowns = [999.; crate::SKILL_STORAGE_COUNT];
     s.cooldowns[SkillId::Fireball.index()] = 0.;
     let mut hits = vec![];
     s.cast_skills(&mut hits);
@@ -1634,7 +1634,7 @@ fn ground_areas_have_exact_pulses_and_expire_on_the_fixed_clock() {
         s.command(Command::Start).unwrap();
         let target = s.add_enemy(Vec2::new(10., 0.), &EnemyArchetype::default());
         s.skill_levels[skill.index()] = rank;
-        s.cooldowns = [999.; SkillId::ALL.len()];
+        s.cooldowns = [999.; crate::SKILL_STORAGE_COUNT];
         s.cooldowns[skill.index()] = 0.;
         let mut hits = Vec::new();
         s.cast_skills(&mut hits);

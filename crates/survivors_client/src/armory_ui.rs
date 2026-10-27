@@ -73,7 +73,7 @@ impl ArmoryUi {
         let mut chain = Chain::open(data)?;
         let displays = benilla_formats::load_item_display_catalog(&mut chain)?;
         for class_id in ClassId::ALL {
-            for slot in 0..9 {
+            for slot in 0..class_id.gear_slot_count() {
                 for quality in 0..survivors_core::MAGE_GEAR_QUALITY_COUNT {
                     let id = GearId::from_parts_for_class(class_id, slot, quality).unwrap();
                     // The original Apprentice shoulders have no model display (0),
@@ -117,14 +117,11 @@ impl ArmoryUi {
                 )?;
             }
         }
-        for tree in [
-            "MageArcane",
-            "MageFire",
-            "MageFrost",
-            "WarriorArms",
-            "WarriorFury",
-            "WarriorProtection",
-        ] {
+        for tree in ClassId::ALL
+            .into_iter()
+            .flat_map(crate::class_presentation::trees)
+            .map(|(_, base)| base)
+        {
             for corner in ["TopLeft", "TopRight", "BottomLeft", "BottomRight"] {
                 out.load(
                     ctx,
@@ -401,7 +398,11 @@ impl ArmoryUi {
         );
         section_title(&p, o, s, 215., 273., "装备", 300.);
         // Source visual order differs from the stable core inventory slot order.
-        for (row, slot) in [0, 1, 2, 7, 6, 3, 4, 5, 8].iter().copied().enumerate() {
+        for (row, slot) in [0, 1, 2, 7, 6, 3, 4, 5, 8, 9]
+            .into_iter()
+            .filter(|slot| *slot < state.class_id.gear_slot_count())
+            .enumerate()
+        {
             let r = box_at(o, s, 55., 296. + row as f32 * 48., 320., 41.);
             let worn = state.gear.equipped[slot];
             if button(
@@ -641,7 +642,7 @@ impl ArmoryUi {
         let p = ui.painter().clone();
         panel(&p, box_at(o, s, 410., 110., 795., 770.), s);
         section_title(&p, o, s, 807.5, 138., "收藏记录", 748.);
-        for slot in 0..9 {
+        for slot in 0..state.class_id.gear_slot_count() {
             label(
                 &p,
                 o + Vec2::new(638. + slot as f32 * 59., 157.) * s,
@@ -673,9 +674,13 @@ impl ArmoryUi {
             label(
                 &p,
                 o + Vec2::new(521., y + 23.) * s,
-                &format!("{owned}/9"),
+                &format!("{owned}/{}", state.class_id.gear_slot_count()),
                 12. * s,
-                if owned == 9 { GREEN } else { DIM },
+                if owned == state.class_id.gear_slot_count() {
+                    GREEN
+                } else {
+                    DIM
+                },
                 Align2::LEFT_CENTER,
             );
             label(
@@ -686,7 +691,7 @@ impl ArmoryUi {
                 DIM,
                 Align2::LEFT_CENTER,
             );
-            for slot in 0..9 {
+            for slot in 0..state.class_id.gear_slot_count() {
                 let id = GearId::from_parts_for_class(state.class_id, slot, q).unwrap();
                 let owned = state.gear.owned.contains(&id);
                 let r = box_at(o, s, 611. + slot as f32 * 59., y, 53., 53.);
@@ -730,9 +735,12 @@ impl ArmoryUi {
             ],
             Stroke::new(s, DIM.gamma_multiply(0.3)),
         );
+        let drops = source_gear_drops(state.class_id, state.region_id);
         let missing: Vec<_> = GearId::for_class(state.class_id)
             .into_iter()
-            .filter(|id| id.quality() == 0 && !state.gear.owned.contains(id))
+            .filter(|id| {
+                id.quality() == state.region_id.gear_quality() && !state.gear.owned.contains(id)
+            })
             .collect();
         label(
             &p,
@@ -742,7 +750,7 @@ impl ArmoryUi {
                 state.region_id.name_zh(),
                 missing
                     .iter()
-                    .filter(|id| region_drop_slots(state.region_id).contains(&id.slot_index()))
+                    .filter(|id| drops.iter().any(|drop| drop.gear == **id))
                     .count()
             ),
             12. * s,
@@ -751,7 +759,7 @@ impl ArmoryUi {
         );
         for (i, id) in missing
             .iter()
-            .filter(|id| region_drop_slots(state.region_id).contains(&id.slot_index()))
+            .filter(|id| drops.iter().any(|drop| drop.gear == **id))
             .enumerate()
         {
             let x = 427. + (i % 2) as f32 * 377.;
@@ -770,23 +778,17 @@ impl ArmoryUi {
                 o + Vec2::new(x + 42., y + 11.) * s,
                 &item_name(*id),
                 13. * s,
-                quality(0),
+                quality(id.quality()),
                 Align2::LEFT_CENTER,
             );
-            let boss = region_drop_slots(state.region_id)
+            let drop = drops
                 .iter()
-                .position(|v| *v == id.slot_index())
-                .unwrap();
+                .find(|drop| drop.gear == *id)
+                .expect("listed source drop");
             label(
                 &p,
                 o + Vec2::new(x + 42., y + 29.) * s,
-                &format!(
-                    "{} · 60%",
-                    survivors_core::Config::for_content(state.class_id, state.region_id).bosses
-                        [boss]
-                        .id
-                        .name_zh()
-                ),
+                &format!("{} · {:.0}%", drop.boss.name_zh(), drop.chance * 100.),
                 10. * s,
                 DIM,
                 Align2::LEFT_CENTER,
@@ -830,30 +832,19 @@ impl ArmoryUi {
                 r.min + Vec2::new(12., 17.) * s,
                 name,
                 18. * s,
-                if i <= 1 { GOLD } else { DIM },
+                GOLD,
                 Align2::LEFT_CENTER,
             );
-            let owned = region_drop_slots(if i == 1 {
-                RegionId::Duskwood
-            } else {
-                RegionId::Elwynn
-            })
-            .iter()
-            .filter(|slot| {
-                state
-                    .gear
-                    .owned
-                    .contains(&GearId::from_parts_for_class(state.class_id, **slot, *q).unwrap())
-            })
-            .count();
+            let region = RegionId::from_raw(i as u8).expect("source region order");
+            let drops = source_gear_drops(state.class_id, region);
+            let owned = drops
+                .iter()
+                .filter(|row| state.gear.owned.contains(&row.gear))
+                .count();
             label(
                 &p,
                 r.min + Vec2::new(12., 36.) * s,
-                &if i <= 1 {
-                    format!("{} · {owned}/5", quality_name(*q))
-                } else {
-                    format!("{} · 目录", quality_name(*q))
-                },
+                &format!("{} · {owned}/{}", quality_name(*q), drops.len()),
                 11. * s,
                 quality(*q),
                 Align2::LEFT_CENTER,
@@ -869,101 +860,84 @@ impl ArmoryUi {
             GOLD,
             Align2::LEFT_CENTER,
         );
-        if self.selected_zone <= 1 {
-            paragraph(
-                &p,
-                box_at(o, s, 680., 168., 508., 46.),
-                &format!(
-                    "{}为{}掉落普通品质的装备。每件装备单独掷骰，重复获得没有效果。",
-                    name,
-                    state.class_id.name_zh()
-                ),
-                13. * s,
-                DIM,
-            );
-            let region = if self.selected_zone == 0 {
-                survivors_core::RegionId::Elwynn
-            } else {
-                survivors_core::RegionId::Duskwood
-            };
-            let definitions = survivors_core::Config::for_content(state.class_id, region);
-            for (i, definition) in definitions.bosses.iter().enumerate() {
-                let boss = definition.id;
-                let slot = region_drop_slots(region)[i];
-                let id = GearId::from_parts_for_class(state.class_id, slot, q).unwrap();
-                let r = box_at(o, s, 680., 214. + i as f32 * 66., 508., 57.);
-                if button(ui, r, "", s, self.selected_gear == Some(id), true, 7300 + i).clicked() {
-                    self.selected_gear = Some(id);
-                    self.selected_slot = slot;
-                }
-                label(
-                    &p,
-                    r.min + Vec2::new(12., 22.) * s,
-                    boss.name_zh(),
-                    18. * s,
-                    Color32::from_rgb(226, 144, 99),
-                    Align2::LEFT_CENTER,
-                );
-                label(
-                    &p,
-                    r.min + Vec2::new(12., 42.) * s,
-                    ["3:00", "6:00", "9:00", "12:00", "16:00 · 最终首领"][i],
-                    11. * s,
-                    DIM,
-                    Align2::LEFT_CENTER,
-                );
-                self.gear_icon(
-                    &p,
-                    id,
-                    Rect::from_min_size(r.min + Vec2::new(212., 8.) * s, Vec2::splat(41. * s)),
-                );
-                label(
-                    &p,
-                    r.min + Vec2::new(262., 17.) * s,
-                    &item_name(id),
-                    13. * s,
-                    quality(q),
-                    Align2::LEFT_CENTER,
-                );
-                label(
-                    &p,
-                    r.min + Vec2::new(262., 33.) * s,
-                    &format!("60% · {}", id.definition().slot_name),
-                    11. * s,
-                    DIM,
-                    Align2::LEFT_CENTER,
-                );
-                label(
-                    &p,
-                    r.min + Vec2::new(262., 48.) * s,
-                    if state.gear.owned.contains(&id) {
-                        "已收集"
-                    } else {
-                        "尚未获得"
-                    },
-                    11. * s,
-                    if state.gear.owned.contains(&id) {
-                        GREEN
-                    } else {
-                        DIM
-                    },
-                    Align2::LEFT_CENTER,
-                );
+        let region = RegionId::from_raw(self.selected_zone as u8).expect("selected source region");
+        paragraph(
+            &p,
+            box_at(o, s, 680., 168., 508., 46.),
+            &format!(
+                "{}为{}掉落{}品质的装备。每件装备单独掷骰，重复获得没有效果。",
+                name,
+                state.class_id.name_zh(),
+                quality_name(q)
+            ),
+            13. * s,
+            DIM,
+        );
+        for (i, row) in source_gear_drops(state.class_id, region)
+            .into_iter()
+            .enumerate()
+        {
+            let id = row.gear;
+            let r = box_at(o, s, 680., 214. + i as f32 * 66., 508., 57.);
+            if button(ui, r, "", s, self.selected_gear == Some(id), true, 7300 + i).clicked() {
+                self.selected_gear = Some(id);
+                self.selected_slot = id.slot_index();
             }
-        } else {
-            paragraph(
+            label(
                 &p,
-                box_at(o, s, 680., 185., 500., 115.),
-                crate::survivors_ui::texts::detail(&format!("zone.{key}.blurb")),
-                16. * s,
-                DIM,
+                r.min + Vec2::new(12., 22.) * s,
+                row.boss.name_zh(),
+                18. * s,
+                Color32::from_rgb(226, 144, 99),
+                Align2::LEFT_CENTER,
             );
-            paragraph(
+            let seconds = row.time.round() as u32;
+            label(
                 &p,
-                box_at(o, s, 680., 318., 500., 66.),
-                "此区域尚未开放。当前可进行艾尔文森林与暮色森林冒险；其他区域显示原版目录。",
-                15. * s,
-                GOLD,
+                r.min + Vec2::new(12., 42.) * s,
+                &format!(
+                    "{}:{:02}{}",
+                    seconds / 60,
+                    seconds % 60,
+                    if row.boss.stage() == 4 {
+                        " · 最终首领"
+                    } else {
+                        ""
+                    }
+                ),
+                11. * s,
+                DIM,
+                Align2::LEFT_CENTER,
+            );
+            self.gear_icon(
+                &p,
+                id,
+                Rect::from_min_size(r.min + Vec2::new(212., 8.) * s, Vec2::splat(41. * s)),
+            );
+            label(
+                &p,
+                r.min + Vec2::new(262., 17.) * s,
+                &item_name(id),
+                13. * s,
+                quality(q),
+                Align2::LEFT_CENTER,
+            );
+            label(
+                &p,
+                r.min + Vec2::new(262., 33.) * s,
+                &format!("{:.0}% · {}", row.chance * 100., id.definition().slot_name),
+                11. * s,
+                DIM,
+                Align2::LEFT_CENTER,
+            );
+            let owned = state.gear.owned.contains(&id);
+            label(
+                &p,
+                r.min + Vec2::new(262., 48.) * s,
+                if owned { "已收集" } else { "尚未获得" },
+                11. * s,
+                if owned { GREEN } else { DIM },
+                Align2::LEFT_CENTER,
             );
         }
         self.gear_details(ui, state, o, s, intent);
@@ -1048,36 +1022,34 @@ impl ArmoryUi {
                 Command::EquipGear { id }
             });
         }
-        if id.quality() == 0 {
-            let descriptions = RegionId::ALL
-                .into_iter()
-                .filter_map(|region| {
-                    region_drop_slots(region)
-                        .iter()
-                        .position(|slot| *slot == id.slot_index())
-                        .map(|i| {
-                            format!(
-                                "掉落自 {} · {} · 60%",
-                                survivors_core::Config::for_content(state.class_id, region).bosses
-                                    [i]
-                                    .id
-                                    .name_zh(),
-                                region.name_zh()
-                            )
-                        })
-                })
-                .collect::<Vec<_>>();
-            if !descriptions.is_empty() {
-                paragraph(
-                    &p,
-                    box_at(o, s, 1243., 421., 299., 62.),
-                    &descriptions.join("\n"),
-                    12. * s,
-                    DIM,
-                );
-            }
+        let descriptions = RegionId::ALL
+            .into_iter()
+            .filter(|region| region.gear_quality() == id.quality())
+            .flat_map(|region| {
+                source_gear_drops(state.class_id, region)
+                    .into_iter()
+                    .filter(move |row| row.gear == id)
+                    .map(move |row| {
+                        format!(
+                            "掉落自 {} · {} · {:.0}%",
+                            row.boss.name_zh(),
+                            region.name_zh(),
+                            row.chance * 100.
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        if !descriptions.is_empty() {
+            paragraph(
+                &p,
+                box_at(o, s, 1243., 421., 299., 126.),
+                &descriptions.join("\n"),
+                12. * s,
+                DIM,
+            );
         }
     }
+
     fn codex(&mut self, ui: &mut egui::Ui, state: &Snapshot, o: Pos2, s: f32) {
         use survivors_core::{JewelryId, JewelryKind};
         let p = ui.painter().clone();
@@ -1411,11 +1383,8 @@ impl ArmoryUi {
         self.talent_hover.resize_with(nodes.len(), || {
             Tween::new(0., 0., 0., 0., Easing::EaseOutCubic)
         });
-        let tree_names = if state.class_id == ClassId::Mage {
-            ["奥术", "火焰", "冰霜"]
-        } else {
-            ["武器", "狂怒", "防护"]
-        };
+        let trees = crate::class_presentation::trees(state.class_id);
+        let tree_names = trees.map(|(name, _)| name);
         let profile = TalentProfile::from_snapshot(state.talents.profile.clone())
             .expect("validated core talents");
         let now = ui.input(|input| input.time);
@@ -1483,11 +1452,7 @@ impl ArmoryUi {
                 Align2::RIGHT_CENTER,
             );
             let bg = box_at(o, s, x + 12., 160., 359., 520.);
-            let base = if state.class_id == ClassId::Mage {
-                ["MageArcane", "MageFire", "MageFrost"]
-            } else {
-                ["WarriorArms", "WarriorFury", "WarriorProtection"]
-            }[tree];
+            let base = trees[tree].1;
             // Original 300 x 331 image stored in four power-of-two BLPs.
             // The right 44 columns and bottom 75 rows exclude transparent padding.
             for (corner, x, y, w, h, u, v) in [
@@ -2013,9 +1978,31 @@ fn gear_description(id: GearId) -> String {
         .collect::<Vec<_>>()
         .join("  ")
 }
-fn region_drop_slots(region: RegionId) -> [usize; 5] {
-    region.gear_drop_slots()
+
+struct SourceGearDrop {
+    boss: survivors_core::BossId,
+    time: f32,
+    gear: GearId,
+    chance: f32,
 }
+fn source_gear_drops(class: ClassId, region: RegionId) -> Vec<SourceGearDrop> {
+    survivors_core::Config::for_content(class, region)
+        .bosses
+        .into_iter()
+        .flat_map(|boss| {
+            region
+                .gear_drops_for_boss(class, boss.id)
+                .into_iter()
+                .map(move |(gear, chance)| SourceGearDrop {
+                    boss: boss.id,
+                    time: boss.spawn_seconds,
+                    gear,
+                    chance,
+                })
+        })
+        .collect()
+}
+
 fn talent_node_rect_for(class: ClassId, o: Pos2, s: f32, index: usize) -> Option<Rect> {
     let node = talents_for_class(class).get(index)?;
     let center = o + Vec2::new(
@@ -2640,7 +2627,7 @@ mod tests {
         let owned = GearId::from_parts(0, 1).unwrap();
         sim.restore_gear(survivors_core::GearProfileSnapshot {
             owned: vec![owned],
-            equipped: [None; 9],
+            equipped: [None; 10],
         })
         .unwrap();
         // Browsing a locked item is allowed; it cannot grant or equip the item.

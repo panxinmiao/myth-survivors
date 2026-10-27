@@ -22,6 +22,10 @@ use benilla_formats::{
 use glam::{Mat3, Quat, Vec3};
 use serde_json::{json, Value};
 
+mod interior;
+mod liquids;
+mod rooms;
+
 /// Stable source encounter identity, separate from class/loadout and GPU handles.
 /// Values below are literal SHA0258 zone rows, not estimated map locations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,70 +33,238 @@ pub enum RegionIdentity {
     #[default]
     Elwynn,
     Duskwood,
+    WarsongGulch,
+    Ungoro,
+    ArathiBasin,
+    Feralas,
+    GurubashiArena,
+    ScarletMonastery,
+    AlteracValley,
+    BlackrockMountain,
+    AhnQiraj,
+    Naxxramas,
 }
-
 impl RegionIdentity {
+    pub const ALL: [Self; 12] = [
+        Self::Elwynn,
+        Self::Duskwood,
+        Self::WarsongGulch,
+        Self::Ungoro,
+        Self::ArathiBasin,
+        Self::Feralas,
+        Self::GurubashiArena,
+        Self::ScarletMonastery,
+        Self::AlteracValley,
+        Self::BlackrockMountain,
+        Self::AhnQiraj,
+        Self::Naxxramas,
+    ];
+    pub const fn raw(self) -> u8 {
+        self as u8
+    }
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Elwynn),
+            1 => Some(Self::Duskwood),
+            2 => Some(Self::WarsongGulch),
+            3 => Some(Self::Ungoro),
+            4 => Some(Self::ArathiBasin),
+            5 => Some(Self::Feralas),
+            6 => Some(Self::GurubashiArena),
+            7 => Some(Self::ScarletMonastery),
+            8 => Some(Self::AlteracValley),
+            9 => Some(Self::BlackrockMountain),
+            10 => Some(Self::AhnQiraj),
+            11 => Some(Self::Naxxramas),
+            _ => None,
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.key() == key)
+    }
     pub const fn key(self) -> &'static str {
         match self {
             Self::Elwynn => "elwynn",
             Self::Duskwood => "duskwood",
+            Self::WarsongGulch => "wsg",
+            Self::Ungoro => "ungoro",
+            Self::ArathiBasin => "ab",
+            Self::Feralas => "feralas",
+            Self::GurubashiArena => "arena",
+            Self::ScarletMonastery => "sm",
+            Self::AlteracValley => "av",
+            Self::BlackrockMountain => "brm",
+            Self::AhnQiraj => "aq",
+            Self::Naxxramas => "naxx",
+        }
+    }
+    pub const fn name_zh(self) -> &'static str {
+        match self {
+            Self::Elwynn => "艾尔文森林",
+            Self::Duskwood => "暮色森林",
+            Self::WarsongGulch => "战歌峡谷",
+            Self::Ungoro => "安戈洛环形山",
+            Self::ArathiBasin => "阿拉希盆地",
+            Self::Feralas => "菲拉斯",
+            Self::GurubashiArena => "古拉巴什竞技场",
+            Self::ScarletMonastery => "血色修道院",
+            Self::AlteracValley => "奥特兰克山谷",
+            Self::BlackrockMountain => "黑石山",
+            Self::AhnQiraj => "安其拉之门",
+            Self::Naxxramas => "纳克萨玛斯",
+        }
+    }
+    // SHA0258 stores 3.14 for Ahn'Qiraj; preserve the source value, not PI.
+    #[allow(clippy::approx_constant)]
+    pub const fn heading(self) -> f32 {
+        match self {
+            Self::Elwynn => 1.6,
+            Self::Duskwood => 0.0,
+            Self::WarsongGulch => 1.57,
+            Self::Ungoro => 1.6,
+            Self::ArathiBasin => 4.0,
+            Self::Feralas => 6.05,
+            Self::GurubashiArena => 0.0,
+            Self::ScarletMonastery => 0.0,
+            Self::AlteracValley => 1.0,
+            Self::BlackrockMountain => 1.6,
+            Self::AhnQiraj => 3.14,
+            Self::Naxxramas => 0.0,
+        }
+    }
+    pub const fn battlefield_radius(self) -> f32 {
+        match self {
+            Self::Elwynn => 120.0,
+            Self::Duskwood => 120.0,
+            Self::WarsongGulch => 120.0,
+            Self::Ungoro => 120.0,
+            Self::ArathiBasin => 127.5,
+            Self::Feralas => 120.0,
+            Self::GurubashiArena => 32.0,
+            Self::ScarletMonastery => 150.0,
+            Self::AlteracValley => 135.0,
+            Self::BlackrockMountain => 120.0,
+            Self::AhnQiraj => 120.0,
+            Self::Naxxramas => 44.0,
         }
     }
     pub const fn center_wow(self) -> [f32; 3] {
         match self {
-            Self::Elwynn => [-9396., -633., 68.],
-            Self::Duskwood => [-10540., 180., 30.3],
+            Self::Elwynn => [-9396.0, -633.0, 68.0],
+            Self::Duskwood => [-10540.0, 180.0, 30.3],
+            Self::WarsongGulch => [1230.0, 1450.0, 310.0],
+            Self::Ungoro => [-6720.0, -1920.0, -272.2],
+            Self::ArathiBasin => [975.0, 1030.0, -45.0],
+            Self::Feralas => [-4680.0, 1300.0, 95.2],
+            Self::GurubashiArena => [-13204.0, 274.0, 21.9],
+            Self::ScarletMonastery => [1045.0, 1396.0, 27.0],
+            Self::AlteracValley => [-230.0, -290.0, 7.0],
+            Self::BlackrockMountain => [-7760.0, -1800.0, 132.8],
+            Self::AhnQiraj => [-7800.0, 1500.0, 1.5],
+            Self::Naxxramas => [3716.0, -5106.0, 141.3],
         }
     }
     pub const fn map_id(self) -> u32 {
-        0
-    }
-    pub const fn map_directory(self) -> &'static str {
-        "Azeroth"
+        match self {
+            Self::Elwynn => 0,
+            Self::Duskwood => 0,
+            Self::WarsongGulch => 489,
+            Self::Ungoro => 1,
+            Self::ArathiBasin => 529,
+            Self::Feralas => 1,
+            Self::GurubashiArena => 0,
+            Self::ScarletMonastery => 189,
+            Self::AlteracValley => 30,
+            Self::BlackrockMountain => 0,
+            Self::AhnQiraj => 1,
+            Self::Naxxramas => 533,
+        }
     }
     pub const fn area_id(self) -> u32 {
         match self {
             Self::Elwynn => 12,
             Self::Duskwood => 10,
+            Self::WarsongGulch => 3277,
+            Self::Ungoro => 490,
+            Self::ArathiBasin => 3358,
+            Self::Feralas => 357,
+            Self::GurubashiArena => 33,
+            Self::ScarletMonastery => 796,
+            Self::AlteracValley => 2597,
+            Self::BlackrockMountain => 46,
+            Self::AhnQiraj => 1377,
+            Self::Naxxramas => 3456,
         }
     }
-    pub const fn heading(self) -> f32 {
+    pub const fn map_directory(self) -> &'static str {
         match self {
-            Self::Elwynn => 1.6,
-            Self::Duskwood => 0.,
+            Self::Elwynn => "Azeroth",
+            Self::Duskwood => "Azeroth",
+            Self::WarsongGulch => "PVPZone03",
+            Self::Ungoro => "Kalimdor",
+            Self::ArathiBasin => "PVPZone04",
+            Self::Feralas => "Kalimdor",
+            Self::GurubashiArena => "Azeroth",
+            Self::ScarletMonastery => "MonasteryInstances",
+            Self::AlteracValley => "PVPZone01",
+            Self::BlackrockMountain => "Azeroth",
+            Self::AhnQiraj => "Kalimdor",
+            Self::Naxxramas => "Stratholme Raid",
         }
     }
-    pub const fn battlefield_radius(self) -> f32 {
-        120.
+    pub const fn loading_texture(self) -> &'static str {
+        match self {
+            Self::Elwynn => "loadscreeneasternkingdom",
+            Self::Duskwood => "loadscreenshadowfangkeep",
+            Self::WarsongGulch => "loadscreenwarsonggulch",
+            Self::Ungoro => "loadscreenkalimdor",
+            Self::ArathiBasin => "loadscreenarathibasin",
+            Self::Feralas => "loadscreendiremaul",
+            Self::GurubashiArena => "loadscreenzulgurub",
+            Self::ScarletMonastery => "loadscreenmonastery",
+            Self::AlteracValley => "loadscreenpvpbattleground",
+            Self::BlackrockMountain => "loadscreenblackrockspire",
+            Self::AhnQiraj => "loadscreenahnqiraj40man",
+            Self::Naxxramas => "loadscreennaxxramas",
+        }
     }
     pub const fn title(self) -> &'static str {
         match self {
             Self::Elwynn => "Elwynn Forest — The Defias Uprising",
             Self::Duskwood => "Duskwood — Night of the Nightbane",
+            Self::WarsongGulch => "Warsong Gulch — The Burning Legion",
+            Self::Ungoro => "Un'Goro Crater — The Primal Hunt",
+            Self::ArathiBasin => "Arathi Basin — The Highlands Rise",
+            Self::Feralas => "Feralas — The Gates of Dire Maul",
+            Self::GurubashiArena => "Gurubashi Arena — The Blood God Wakes",
+            Self::ScarletMonastery => "Scarlet Monastery — The Crusade's Last Stand",
+            Self::AlteracValley => "Alterac Valley — The Frozen Wilds",
+            Self::BlackrockMountain => "Blackrock Mountain — The Lord of Blackrock",
+            Self::AhnQiraj => "Gates of Ahn'Qiraj — The Old God Stirs",
+            Self::Naxxramas => "Naxxramas — The Scourge Invasion",
         }
     }
-    pub const fn loading_texture(self) -> &'static str {
+    pub const fn source_record(self) -> &'static str {
         match self {
-            Self::Elwynn => r"Interface\Glues\LoadingScreens\LoadScreenEasternKingdom.blp",
-            Self::Duskwood => r"Interface\Glues\LoadingScreens\LoadScreenShadowfangKeep.blp",
-        }
-    }
-    fn source_record(self) -> &'static str {
-        match self {
-            Self::Elwynn => {
-                "Original SHA0258 EXE zone row0x6cbf908: spawn(-9396,-633,68), radius120"
-            }
-            Self::Duskwood => {
-                "Original SHA0258 EXE zone row0x6cbf9f8: spawn(-10540,180,30.3), radius120"
-            }
+            Self::Elwynn => "SHA0258 zone row 0x6cbf908",
+            Self::Duskwood => "SHA0258 zone row 0x6cbf9f8",
+            Self::WarsongGulch => "SHA0258 zone row 0x6cbfae8",
+            Self::Ungoro => "SHA0258 zone row 0x6cbfbd8",
+            Self::ArathiBasin => "SHA0258 zone row 0x6cbfcc8",
+            Self::Feralas => "SHA0258 zone row 0x6cbfdb8",
+            Self::GurubashiArena => "SHA0258 zone row 0x6cbfea8",
+            Self::ScarletMonastery => "SHA0258 zone row 0x6cbff98",
+            Self::AlteracValley => "SHA0258 zone row 0x6cc0088",
+            Self::BlackrockMountain => "SHA0258 zone row 0x6cc0178",
+            Self::AhnQiraj => "SHA0258 zone row 0x6cc0268",
+            Self::Naxxramas => "SHA0258 zone row 0x6cc0358",
         }
     }
     fn static_asset_key(self, category: &str, index: usize, stem: &str) -> String {
-        // Preserve existing Elwynn keys; second and future maps cannot alias them
-        // in a shared AssetServer publication cache, even for identical ordinals.
-        match self {
-            Self::Elwynn => format!("{category}/{index}-{stem}"),
-            _ => format!("{category}/{}/{index}-{stem}", self.key()),
+        if self == Self::Elwynn {
+            format!("{category}/{index}-{stem}")
+        } else {
+            format!("{category}/{}/{index}-{stem}", self.key())
         }
     }
 }
@@ -161,7 +333,7 @@ pub fn region_source_metadata_for(identity: RegionIdentity, render_half: f32) ->
         json!({"region_id":identity.key(),"map_id":identity.map_id(),"area_id":identity.area_id(),
         "map_directory":map,"loading_texture":identity.loading_texture(),"heading":identity.heading(),
         "center_wow":center, "adts":adts,
-        "half_size":PLAY_HALF, "render_half_size":render_half}),
+        "half_size":PLAY_HALF.max((identity.battlefield_radius()+20.).ceil()), "render_half_size":render_half}),
     )
 }
 
@@ -221,11 +393,35 @@ fn decode_region_impl(
     progress: &mut impl FnMut(RegionLoadProgress),
 ) -> Result<NativeRegion> {
     let source_metadata = region_source_metadata_for(identity, render_half)?;
+    let maps = benilla_formats::load_map_catalog(chain)?;
+    let directory = maps
+        .directory(identity.map_id())
+        .context("encounter Map.dbc row missing")?;
+    ensure!(
+        directory == identity.map_directory(),
+        "Map.dbc directory differs from encounter identity: {directory}"
+    );
+    let wdt_path = format!(r"World\Maps\{directory}\{directory}.wdt");
+    let wdt = benilla_formats::WdtReader::new(
+        std::io::Cursor::new(chain.read(&wdt_path)?),
+        benilla_formats::WowVersion::Classic,
+    )
+    .read()?;
+    if wdt.is_one_object() {
+        return interior::decode(
+            chain,
+            identity,
+            wdt.global_wmo()
+                .context("one-object WDT has no global WMO")?,
+            progress,
+        );
+    }
+    let play_half = PLAY_HALF.max((identity.battlefield_radius() + 20.).ceil());
     let center = identity.center_wow();
     let terrain_key = format!("terrain/{}", identity.key());
     let surroundings_key = format!("{terrain_key}-surroundings");
     let bake_size = 4096;
-    let grid_side = (PLAY_HALF * 2.) as usize + 1;
+    let grid_side = (play_half * 2.) as usize + 1;
     let mut models = BTreeMap::new();
     let mut chunks = Vec::new();
     let mut doodads = BTreeMap::<u32, Doodad>::new();
@@ -235,6 +431,15 @@ fn decode_region_impl(
         .unwrap()
         .iter()
         .map(|v| v.as_str().unwrap().to_owned())
+        .filter(|path| {
+            let stem = path.trim_end_matches(".adt");
+            let mut parts = stem.rsplit('_');
+            let y = parts.next().and_then(|x| x.parse::<usize>().ok());
+            let x = parts.next().and_then(|x| x.parse::<usize>().ok());
+            x.zip(y)
+                .and_then(|(x, y)| wdt.get_tile(x, y))
+                .is_some_and(|tile| tile.has_adt)
+        })
         .collect();
     // ADT X follows world Y and ADT Y follows world X. Retain source placement IDs.
     progress(RegionLoadProgress {
@@ -262,9 +467,32 @@ fn decode_region_impl(
     let spawn_ground_wow = height_at(&chunks, center[0], center[1])
         .with_context(|| format!("{} spawn has no ADT ground", identity.key()))?;
     let center_z = center[2];
+    // Some original maps (MonasteryInstances) retain empty, Z=0 ADTs and put
+    // their entire real world in one MODF WMO. An ADT flag alone does not make
+    // that placeholder plane the character's floor.
+    let spawn_untextured = chunks
+        .iter()
+        .find(|c| chunk_uv(c, center[0], center[1]).is_some())
+        .is_some_and(|c| c.layer_textures.is_empty());
+    if spawn_untextured && (spawn_ground_wow - center_z).abs() > 10. && wmos.len() == 1 {
+        let source = wmos.values().next().unwrap();
+        let global = benilla_formats::GlobalWmo {
+            model: source.model.clone(),
+            position: source.position,
+            rotation: source.rotation,
+            doodad_set: source.doodad_set,
+            name_set: source.name_set,
+        };
+        let mut region = interior::decode(chain, identity, &global, progress)?;
+        region.metadata["terrain_source"] = json!("adt_wmo");
+        region.metadata["adts"] = json!(adts);
+        region.metadata["world_placement_source"] = json!({"kind":"ADT MODF","unique_id":source.unique_id,
+            "unused_adt_spawn_height":spawn_ground_wow,"reason":"untextured placeholder ADT is more than ten yards from the source spawn; source MODF supplies the real WMO floor"});
+        return Ok(region);
+    }
     let selected: Vec<&ChunkMesh> = chunks
         .iter()
-        .filter(|c| chunk_overlaps(c, center, render_half))
+        .filter(|c| !c.indices.is_empty() && chunk_overlaps(c, center, render_half))
         .collect();
     ensure!(
         !selected.is_empty(),
@@ -374,9 +602,9 @@ fn decode_region_impl(
     // Keep the existing 4096px detail around the player. The outer landscape
     // has its own texture and non-overlapping ring mesh, so widening the view
     // does not blur the combat ground or create coplanar z-fighting.
-    let (rgba, uncovered_pixels) = bake(PLAY_HALF, "terrain_near_atlas")?;
+    let (rgba, uncovered_pixels) = bake(play_half, "terrain_near_atlas")?;
     let (inner_vertices, inner_indices) =
-        terrain_section(&vertices, [-PLAY_HALF, -PLAY_HALF, PLAY_HALF, PLAY_HALF]);
+        terrain_section(&vertices, [-play_half, -play_half, play_half, play_half]);
     models.insert(
         terrain_key.clone(),
         Arc::new(terrain_model(
@@ -385,17 +613,17 @@ fn decode_region_impl(
             &inner_indices,
             rgba,
             bake_size,
-            PLAY_HALF,
+            play_half,
         )?),
     );
     let (outer_rgba, outer_uncovered_pixels) = bake(render_half, "terrain_far_atlas")?;
     let mut outer_vertices = Vec::new();
     let mut outer_indices = Vec::new();
     for rect in [
-        [-render_half, -render_half, -PLAY_HALF, render_half],
-        [PLAY_HALF, -render_half, render_half, render_half],
-        [-PLAY_HALF, -render_half, PLAY_HALF, -PLAY_HALF],
-        [-PLAY_HALF, PLAY_HALF, PLAY_HALF, render_half],
+        [-render_half, -render_half, -play_half, render_half],
+        [play_half, -render_half, render_half, render_half],
+        [-play_half, -render_half, play_half, -play_half],
+        [-play_half, play_half, play_half, render_half],
     ] {
         let (v, i) = terrain_section(&vertices, rect);
         let offset = outer_vertices.len() as u32;
@@ -414,6 +642,19 @@ fn decode_region_impl(
         )?),
     );
 
+    let connected_ground = interior::adt_ground(
+        chain,
+        &wmos,
+        center,
+        spawn_ground_wow - center_z,
+        &vertices,
+        &indices,
+        play_half,
+    )?;
+    let ground_at = |x: f32, z: f32| match &connected_ground {
+        Some(ground) => ground.sample(x, z),
+        None => ground_local(&chunks, center, x, z),
+    };
     let mut heights = Vec::<Option<f32>>::with_capacity(grid_side * grid_side);
     let mut missing_playable_samples = 0;
     let mut missing_sample_positions = Vec::new();
@@ -426,14 +667,17 @@ fn decode_region_impl(
     });
     for row in 0..grid_side {
         for col in 0..grid_side {
-            let x = col as f32 - PLAY_HALF;
-            let z = row as f32 - PLAY_HALF;
-            let h = height_at(&chunks, center[0] - z, center[1] - x).map(|h| h - center_z);
+            let x = col as f32 - play_half;
+            let z = row as f32 - play_half;
+            let h = match &connected_ground {
+                Some(ground) => ground.heights[row * grid_side + col],
+                None => ground_at(x, z),
+            };
             if let Some(y) = h {
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
             }
-            if x.abs() <= PLAY_HALF && z.abs() <= PLAY_HALF && h.is_none() {
+            if x.abs() <= play_half && z.abs() <= play_half && h.is_none() {
                 missing_sample_positions.push([x, z]);
                 if x * x + z * z <= (identity.battlefield_radius() + 10.).powi(2) {
                     missing_playable_samples += 1;
@@ -449,14 +693,27 @@ fn decode_region_impl(
             });
         }
     }
-    ensure!(
-        missing_playable_samples == 0,
-        "{} playable area contains {missing_playable_samples} missing terrain samples: {missing_sample_positions:?}", identity.key()
-    );
-
     let mut instances = Vec::new();
     let mut static_meshes = Vec::new();
     let mut blockers = Vec::new();
+    // A hole or an unreachable floor column remains unavailable to the 2D
+    // controller. Seal its projection without synthesizing replacement ground.
+    for row in 0..grid_side {
+        let mut col = 0;
+        while col < grid_side {
+            if heights[row * grid_side + col].is_some() {
+                col += 1;
+                continue;
+            }
+            let first = col;
+            while col < grid_side && heights[row * grid_side + col].is_none() {
+                col += 1;
+            }
+            blockers.push(json!({"center":[(first+col-1) as f32*0.5-play_half,row as f32-play_half],
+                "half_size":[(col-first) as f32*0.5,0.5],"kind":"source_terrain_void","source":"ADT holes / absent or unreachable source floor triangles",
+                "method":"null source heightfield columns; no replacement ground generated"}));
+        }
+    }
     let mut decoded_models = BTreeMap::<String, (String, Value)>::new();
     let mut omitted_noncollidable = 0;
     let mut static_triangles = 0usize;
@@ -512,13 +769,15 @@ fn decode_region_impl(
             transformed.iter().all(|v| v.is_finite()),
             "nonfinite static collision"
         );
-        if let Some((lo, hi)) = walking_bounds(&chunks, center, &transformed, &hull.indices) {
-            blockers.push(json!({
-                "center":[(lo.x+hi.x)*0.5,(lo.z+hi.z)*0.5],
-                "half_size":[((hi.x-lo.x)*0.5).max(0.03),((hi.z-lo.z)*0.5).max(0.03)],
+        for (center_xz, half_xz) in
+            projected_walls(&transformed, &hull.indices, play_half, |x, z| {
+                heights[(z + play_half) as usize * grid_side + (x + play_half) as usize]
+            })
+        {
+            blockers.push(json!({"center":center_xz,"half_size":half_xz,
                 "source":d.model,"unique_id":d.unique_id,
-                "method":"AABB of original M2 collision triangles clipped to ground-relative walking slab",
-                "walk_height_band":[WALK_LOW,WALK_HIGH]
+                "method":"one-yard original M2 wall triangles, retaining open wagons and arches",
+                "walk_height_band":[0.35,WALK_HIGH]
             }));
         }
         if camera_bounds(transformed.iter().copied()) {
@@ -540,6 +799,13 @@ fn decode_region_impl(
     let mut building_models = BTreeMap::<String, (String, Value)>::new();
     let mut building_instances = 0;
     let mut building_triangles = 0;
+    let mut wmo_rooms = Vec::new();
+    let mut source_liquids: Vec<_> = selected
+        .iter()
+        .flat_map(|chunk| chunk.liquids.iter())
+        .cloned()
+        .map(|liquid| (liquid, -axis(center), Quat::IDENTITY))
+        .collect();
     progress(RegionLoadProgress {
         stage: "terrain_buildings",
         completed: 0,
@@ -552,7 +818,29 @@ fn decode_region_impl(
             total: wmos.len(),
         });
         let p = local(w.position, center);
-        if p.x.abs() > render_half + 40. || p.z.abs() > render_half + 40. {
+        let rotation = placement_rotation(w.rotation);
+        let root_bytes = chain.read(&w.model)?;
+        let root = parse_wmo_root(&root_bytes)?;
+        // Instance origins can be thousands of yards from the visible room.
+        // Test transformed MOGI bounds, never the origin alone (Monastery).
+        let overlaps = root.group_infos().is_empty()
+            || root.group_infos().iter().any(|g| {
+                let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+                for x in [g.bbox_min[0], g.bbox_max[0]] {
+                    for y in [g.bbox_min[1], g.bbox_max[1]] {
+                        for z in [g.bbox_min[2], g.bbox_max[2]] {
+                            let v = p + rotation * axis([x, y, z]);
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                        }
+                    }
+                }
+                lo.x <= render_half
+                    && hi.x >= -render_half
+                    && lo.z <= render_half
+                    && hi.z >= -render_half
+            });
+        if !overlaps {
             continue;
         }
         let (file, validation) = if let Some(decoded) = building_models.get(&w.model) {
@@ -573,21 +861,39 @@ fn decode_region_impl(
             building_models.insert(w.model.clone(), (file.clone(), validation.clone()));
             (file, validation)
         };
-        let rotation = placement_rotation(w.rotation);
+        let stem = w.model.trim_end_matches(".wmo").trim_end_matches(".WMO");
+        let room_placement = rooms::Placement {
+            source: &w.model,
+            unique_id: w.unique_id,
+            wmo_id: benilla_formats::wmo_root_id(&root_bytes),
+            name_set: w.name_set,
+            position: p,
+            rotation,
+        };
+        for group in 0..root.group_count() {
+            let bytes = chain.read(&format!("{stem}_{group:03}.wmo"))?;
+            if let Some(room) = room_placement.group(group, &bytes, &root) {
+                wmo_rooms.push(room);
+            }
+            if let Some(liquid) = benilla_formats::wmo_group_liquid_mesh(&bytes) {
+                source_liquids.push((liquid, p, rotation));
+            }
+        }
         let physical = building_collision(chain, &w.model, false)?;
         let physical_positions: Vec<_> = physical
             .positions
             .iter()
             .map(|&v| p + rotation * axis(v))
             .collect();
-        if let Some((lo, hi)) =
-            walking_bounds(&chunks, center, &physical_positions, &physical.indices)
+        for (center_xz, half_xz) in
+            projected_walls(&physical_positions, &physical.indices, play_half, |x, z| {
+                heights[(z + play_half) as usize * grid_side + (x + play_half) as usize]
+            })
         {
-            blockers.push(json!({"center":[(lo.x+hi.x)*0.5,(lo.z+hi.z)*0.5],
-                "half_size":[((hi.x-lo.x)*0.5).max(0.03),((hi.z-lo.z)*0.5).max(0.03)],
+            blockers.push(json!({"center":center_xz,"half_size":half_xz,
                 "source":w.model,"unique_id":w.unique_id,"kind":"wmo",
-                "method":"AABB of physical WMO collision clipped to ground-relative walking slab",
-                "walk_height_band":[WALK_LOW,WALK_HIGH]}));
+                "method":"one-yard occupied cells from original wall triangles intersecting the ground-relative body slab; horizontal floors excluded",
+                "walk_height_band":[0.35,WALK_HIGH]}));
         }
         let hull = building_collision(chain, &w.model, true)?;
         let positions: Vec<_> = hull
@@ -611,46 +917,83 @@ fn decode_region_impl(
         completed: wmos.len(),
         total: wmos.len(),
     });
+    let liquid_info = liquids::append(
+        chain,
+        identity,
+        &source_liquids,
+        &mut models,
+        &mut instances,
+    )?;
     progress(RegionLoadProgress {
         stage: "terrain_metadata",
         completed: 0,
         total: 1,
     });
     ensure!(
-        !instances.is_empty() && !blockers.is_empty(),
-        "real region needs at least one actual static prop and collision blocker"
+        !instances.is_empty(),
+        "real region needs at least one actual static prop"
     );
-    // The original encounter spawn is the origin. Verify its actual ADT support
+    // The original encounter spawn is the origin. Verify its actual support
     // and a clear one-yard start margin against every imported blocker.
-    let start = [0.0f32, 0.0];
-    ensure!(
-        ground_local(&chunks, center, start[0], start[1]).is_some(),
-        "start has no terrain"
-    );
-    for b in &blockers {
-        let c = b["center"].as_array().unwrap();
-        let h = b["half_size"].as_array().unwrap();
-        ensure!(
-            (start[0] - c[0].as_f64().unwrap() as f32).abs() > h[0].as_f64().unwrap() as f32 + 1.0
-                || (start[1] - c[1].as_f64().unwrap() as f32).abs()
-                    > h[1].as_f64().unwrap() as f32 + 1.0,
-            "start overlaps prop {}",
-            b["unique_id"]
-        );
+    let clear_start = |p: [f32; 2]| {
+        ground_at(p[0], p[1]).is_some()
+            && blockers.iter().all(|b| {
+                let c = b["center"].as_array().unwrap();
+                let h = b["half_size"].as_array().unwrap();
+                (p[0] - c[0].as_f64().unwrap() as f32).abs() > h[0].as_f64().unwrap() as f32 + 1.
+                    || (p[1] - c[1].as_f64().unwrap() as f32).abs()
+                        > h[1].as_f64().unwrap() as f32 + 1.
+            })
+    };
+    let mut start = [0.0f32, 0.0];
+    if !clear_start(start) {
+        // A decoration can overlap the source spawn under the conservative 2D adapter.
+        // Move only to nearby original ground, retaining both source spawn and obstacle.
+        let mut candidates: Vec<_> = (-24..=24)
+            .flat_map(|z| (-24..=24).map(move |x| [x as f32 * 0.5, z as f32 * 0.5]))
+            .filter(|p| p[0] * p[0] + p[1] * p[1] <= 144.)
+            .collect();
+        candidates
+            .sort_by(|a, b| (a[0] * a[0] + a[1] * a[1]).total_cmp(&(b[0] * b[0] + b[1] * b[1])));
+        start = candidates
+            .into_iter()
+            .find(|&p| clear_start(p))
+            .context("source encounter spawn has no clear original ground within 12 yards")?;
     }
-    let ground_positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.p.to_array()).collect();
+    let spawn_ground_wow = ground_at(start[0], start[1])
+        .context("selected source spawn has no published support floor")?
+        + center_z;
+    let (ground_positions, ground_indices, ground_source) = match &connected_ground {
+        Some(ground) => (
+            ground.positions.clone(),
+            ground.indices.clone(),
+            "exact physical WMO and ADT triangles selected by source-spawn-connected floor samples"
+                .to_owned(),
+        ),
+        None => (
+            vertices.iter().map(|v| v.p.to_array()).collect::<Vec<_>>(),
+            indices.clone(),
+            format!(
+                "ADT MCVT fan triangles, holes retained, clipped to {}x{} yards",
+                render_half * 2.,
+                render_half * 2.
+            ),
+        ),
+    };
     let collision = json!({"schema":1,"coordinate_system":"local XZ ground, +Y up, yards; C(wow-center)=(-dy,dz,-dx)",
         "center_wow":center,
-        "ground":{"positions":ground_positions,"indices":indices,"source":format!("ADT MCVT fan triangles, holes retained, clipped to {}x{} yards", render_half*2.,render_half*2.)},
-        "heightfield":{"min":[-PLAY_HALF,-PLAY_HALF],"max":[PLAY_HALF,PLAY_HALF],"columns":grid_side,"rows":grid_side,"cell_size":1.0,
+        "ground":{"positions":ground_positions,"indices":ground_indices,"source":ground_source},
+        "heightfield":{"min":[-play_half,-play_half],"max":[play_half,play_half],"columns":grid_side,"rows":grid_side,"cell_size":1.0,
             "heights":heights,"order":"rows along +local Z, columns along +local X; null = no terrain; Y relative to center_wow[2]"},
         "static_meshes":static_meshes,"projected_blockers":blockers,
-        "limitations":["Rules use axis-aligned projections, which conservatively fill diagonal fence and irregular hull gaps.",
-            "Ground height is ADT only. This outdoor slice does not implement WMO interiors, floors, stairs or 3D character-controller contact.",
+        "limitations":["M2 and WMO walls use one-yard projected wall cells, preserving building courtyards and floor openings.",
+            "Indoor source spawns use one connected physical WMO/ADT floor sheet; outdoor spawns retain ADT support. Overlapping storeys do not form a full 3D navigation controller.",
             "Full static hull triangles are retained for future narrow-phase collision; current rules clip hulls to a -0.35..1.9 yard ground-relative walking band."]});
     let source_chunks: Vec<Value> = selected.iter().map(|c| json!({"index_x":c.index_x,"index_y":c.index_y,"northwest_wow":c.positions[0],"area_id":c.area_id,
         "holes":c.holes,"layers":c.layer_textures,"has_alpha":c.alpha_map.is_some(),"has_shadow":c.shadow.is_some()})).collect();
     let validation = json!({"terrain_vertices":vertices.len(),"terrain_triangles":indices.len()/3,"texture_sources":textures.len(),
+            "zero_layer_chunks":selected.iter().filter(|c|c.layer_textures.is_empty()).map(|c|json!({"northwest_wow":c.positions.first(),"triangles":c.indices.len()/3})).collect::<Vec<_>>(),
+            "zero_layer_material":"pinned benilla-assets/adt.rs pack_layers fallback RGB [107,133,82]; original MCVT geometry unchanged",
             "baked_texture_width":bake_size,"baked_texture_height":bake_size,"uncovered_texture_pixels":uncovered_pixels,
             "outer_uncovered_texture_pixels":outer_uncovered_pixels,"inner_terrain_triangles":inner_indices.len()/3,"surrounding_terrain_triangles":outer_indices.len()/3,
             "heightfield_samples":grid_side*grid_side,"missing_playable_ground_samples":missing_playable_samples,
@@ -666,28 +1009,30 @@ fn decode_region_impl(
         "sun_diffuse":atmosphere.sun_diffuse,"sun_color":atmosphere.sun_color,"ambient":atmosphere.ambient,
         "sky":atmosphere.sky,"glow":atmosphere.glow,"cloud_density":atmosphere.cloud_density,
         "color_space":"source sRGB 0..1","qualification":"Source point sample at fixed noon, not full weather/time/area-blended original renderer."});
-    let terrain_surroundings = json!([{"asset_key":surroundings_key,"inner_half_size":PLAY_HALF,"outer_half_size":render_half}]);
-    let metadata = json!({"name":identity.title(),"asset_key":terrain_key,
+    let terrain_surroundings = json!([{"asset_key":surroundings_key,"inner_half_size":play_half,"outer_half_size":render_half}]);
+    let metadata = json!({"name":identity.title(),"asset_key":terrain_key,"terrain_source":if connected_ground.is_some(){"adt_wmo"}else if missing_sample_positions.is_empty(){"adt"}else{"adt_sparse"},
+        "walk_surface_selection":connected_ground.as_ref().map(|ground| &ground.source),
         "region_id":identity.key(),"map_id":identity.map_id(),"area_id":identity.area_id(),
         "map_directory":identity.map_directory(),"heading":identity.heading(),"loading_texture":identity.loading_texture(),
         "source_lighting":source_lighting,
         "terrain_surroundings":terrain_surroundings,
         "collision_source":"source ADT/M2/WMO, decoded in memory",
         "center_wow":center,"coordinate_transform":"local=(-wowY+centerY,wowZ-centerZ,-wowX+centerX)","unit":"yard",
-        "half_size":PLAY_HALF,"render_half_size":render_half,"start_local":start,
+        "half_size":play_half,"render_half_size":render_half,"start_local":start,
+        "spawn_adapter":{"original_local":[0.,0.],"actual_local":start,"adjusted":start!=[0.,0.],"policy":"nearest original clear ground within 12 yards only when conservative collision overlaps source spawn"},
         "view_contract":view_contract,
         "original_spawn_wow":center,"spawn_ground_wow_z":spawn_ground_wow,
         "source_encounter":identity.source_record(),
         "gameplay_bounds":{"shape":"circle","origin":[0.0,0.0],"radius":identity.battlefield_radius(),"boundary_buffer":10.0,"reentry_buffer":6.0,"source":"original movement code: distance > radius+10 projects to radius+6"},
-        "playable_bounds":{"min":[-PLAY_HALF,-PLAY_HALF],"max":[PLAY_HALF,PLAY_HALF]},
-        "adts":adts,"chunks":source_chunks,"textures":texture_details,"instances":instances,"obstacles":blockers,
+        "playable_bounds":{"min":[-play_half,-play_half],"max":[play_half,play_half]},
+        "adts":adts,"chunks":source_chunks,"textures":texture_details,"instances":instances,"obstacles":blockers,"liquids":liquid_info,"wmo_rooms":wmo_rooms,
         "validation":validation,
         "limitations":collision["limitations"],
         "rendering_limits":[
             "MCLY/MCAL/MCSH composited to two CPU RGBA atlases; source sheen-mask specular is not reproduced.",
-            "ADT liquid layers and terrain detail-doodad scatter are not rendered.",
+            "Source liquid wet cells render with a static material adapter; animated ripples and liquid gameplay are not implemented. Terrain detail-doodad scatter is not rendered.",
             "M2 props without collision hulls remain omitted, matching the established outdoor region subset.",
-            "WMO root/group geometry and camera/physical hulls are decoded; interiors, portals and internal doodad sets are not assembled. Placement doodad_set is retained as source metadata."]});
+            "WMO root/group geometry, separate camera/physical hulls and liquids are decoded. ADT placement internal doodad sets and portal visibility remain pending; placement doodad_set is retained."]});
     progress(RegionLoadProgress {
         stage: "terrain_metadata",
         completed: 1,
@@ -746,38 +1091,104 @@ fn terrain_section(source: &[Vertex], rect: [f32; 4]) -> (Vec<Vertex>, Vec<u32>)
     (vertices, indices)
 }
 
-fn walking_bounds(
-    chunks: &[ChunkMesh],
-    center: [f32; 3],
+/// A building is a shell, not one solid box. Rasterize only walls at player height.
+fn projected_walls(
     positions: &[Vec3],
     indices: &[u32],
-) -> Option<(Vec3, Vec3)> {
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for triangle in indices.as_chunks::<3>().0 {
-        let polygon: Vec<_> = triangle
+    half: f32,
+    ground: impl Fn(f32, f32) -> Option<f32>,
+) -> Vec<([f32; 2], [f32; 2])> {
+    let half = half.ceil() as i32;
+    let side = (half * 2 + 1) as usize;
+    let mut cells = vec![false; side * side];
+    for tri in indices.as_chunks::<3>().0 {
+        let t = tri.map(|i| positions[i as usize]);
+        if (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero().y.abs() > 0.65 {
+            continue;
+        }
+        let lo = t.iter().fold(Vec3::splat(f32::INFINITY), |a, p| a.min(*p));
+        let hi = t
             .iter()
-            .map(|&i| Vertex {
-                p: positions[i as usize],
-                n: Vec3::Y,
-            })
-            .collect();
-        let distance =
-            |v: Vertex| v.p.y - ground_local(chunks, center, v.p.x, v.p.z).unwrap_or(v.p.y + 1000.);
-        let polygon = clip_polygon(&polygon, |v| distance(v) - WALK_LOW);
-        let polygon = clip_polygon(&polygon, |v| WALK_HIGH - distance(v));
-        for v in polygon {
-            lo = lo.min(v.p);
-            hi = hi.max(v.p);
+            .fold(Vec3::splat(f32::NEG_INFINITY), |a, p| a.max(*p));
+        for z in (lo.z.floor() as i32).max(-half)..=(hi.z.ceil() as i32).min(half) {
+            for x in (lo.x.floor() as i32).max(-half)..=(hi.x.ceil() as i32).min(half) {
+                let i = (z + half) as usize * side + (x + half) as usize;
+                if cells[i] {
+                    continue;
+                }
+                let Some(h) = ground(x as f32, z as f32) else {
+                    continue;
+                };
+                if hi.y < h + 0.35 || lo.y > h + WALK_HIGH {
+                    continue;
+                }
+                let polygon = t.map(|p| Vertex { p, n: Vec3::Y }).to_vec();
+                let polygon = clip_polygon(&polygon, |v| v.p.y - h - 0.35);
+                let polygon = clip_polygon(&polygon, |v| h + WALK_HIGH - v.p.y);
+                cells[i] = polygon
+                    .iter()
+                    .zip(polygon.iter().cycle().skip(1))
+                    .take(polygon.len())
+                    .any(|(a, b)| {
+                        let d = glam::Vec2::new(b.p.x - a.p.x, b.p.z - a.p.z);
+                        let p = glam::Vec2::new(x as f32 - a.p.x, z as f32 - a.p.z);
+                        let t = (p.dot(d) / d.length_squared().max(1e-10)).clamp(0., 1.);
+                        (p - d * t).length() < 0.55
+                    });
+            }
         }
     }
-    (lo.is_finite()
-        && hi.is_finite()
-        && hi.x >= -PLAY_HALF
-        && lo.x <= PLAY_HALF
-        && hi.z >= -PLAY_HALF
-        && lo.z <= PLAY_HALF)
-        .then_some((lo, hi))
+    let mut spans = Vec::new();
+    for z in 0..side {
+        let mut x = 0;
+        while x < side {
+            if !cells[z * side + x] {
+                x += 1;
+                continue;
+            }
+            let first = x;
+            while x < side && cells[z * side + x] {
+                x += 1;
+            }
+            spans.push((
+                [
+                    (first + x - 1) as f32 * 0.5 - half as f32,
+                    z as f32 - half as f32,
+                ],
+                [(x - first) as f32 * 0.5, 0.5],
+            ));
+        }
+    }
+    spans
+}
+
+#[cfg(test)]
+mod wall_projection_tests {
+    use super::*;
+    #[test]
+    fn horizontal_floor_and_hollow_room_do_not_block_the_spawn() {
+        let floor = [
+            Vec3::new(-4., 0.1, -4.),
+            Vec3::new(4., 0.1, -4.),
+            Vec3::new(4., 0.1, 4.),
+            Vec3::new(-4., 0.1, 4.),
+        ];
+        assert!(projected_walls(&floor, &[0, 1, 2, 0, 2, 3], 8., |_, _| Some(0.)).is_empty());
+        let wall = [
+            Vec3::new(-4., 0., -4.),
+            Vec3::new(4., 0., -4.),
+            Vec3::new(4., 3., -4.),
+            Vec3::new(-4., 3., -4.),
+        ];
+        let spans = projected_walls(&wall, &[0, 1, 2, 0, 2, 3], 8., |_, _| Some(0.));
+        assert!(!spans.is_empty());
+        assert!(spans
+            .iter()
+            .all(|(c, h)| c[0].abs() > h[0] + 1. || c[1].abs() > h[1] + 1.));
+        assert!(spans
+            .iter()
+            .any(|(c, h)| c[0].abs() <= h[0] && (-4. - c[1]).abs() <= h[1]));
+    }
 }
 
 fn building_collision(chain: &mut Chain, path: &str, camera: bool) -> Result<CollisionMesh> {
@@ -907,6 +1318,11 @@ impl PreparedChunk<'_> {
             .then_some([u.clamp(0., 1.), v.clamp(0., 1.)])
     }
     fn pixel(&self, uv: [f32; 2]) -> [u8; 4] {
+        // Exact pinned benilla-assets/adt.rs fallback layer: zero-layer chunks
+        // still carry authored MCVT triangles. This supplies their material only.
+        if self.layers.is_empty() {
+            return [107, 133, 82, 255];
+        }
         let tiled = [uv[0] * TERRAIN_LAYER_TILES, uv[1] * TERRAIN_LAYER_TILES];
         let layer = |texture: &Texture| {
             sample(
@@ -957,10 +1373,6 @@ impl<'a> PreparedTerrain<'a> {
         let mut lookup = BTreeMap::new();
         for (index, chunk) in selected.iter().enumerate() {
             let p = chunk.positions.first().context("empty terrain chunk")?;
-            ensure!(
-                !chunk.layer_textures.is_empty(),
-                "terrain chunk has no material layer"
-            );
             let layers = chunk
                 .layer_textures
                 .iter()
@@ -1094,10 +1506,8 @@ fn bake_atlas(
         );
         Ok(uncovered)
     })?;
-    ensure!(
-        uncovered_pixels == 0,
-        "terrain bake had {uncovered_pixels} uncovered pixels"
-    );
+    // Sparse battleground WDTs legitimately have no ADT outside their authored map.
+    // Those texels are never used by geometry; retain the count for validation.
     Ok((rgba, uncovered_pixels))
 }
 

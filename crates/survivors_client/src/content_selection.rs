@@ -29,22 +29,14 @@ impl RunSelection {
     }
 }
 pub fn class_name(id: ClassId) -> &'static str {
-    match id {
-        ClassId::Mage => "法师",
-        ClassId::Warrior => "战士",
-    }
+    id.name_zh()
 }
 pub fn region_name(id: RegionId) -> &'static str {
-    match id {
-        RegionId::Elwynn => "艾尔文森林",
-        RegionId::Duskwood => "暮色森林",
-    }
+    id.name_zh()
 }
 pub fn native_region(id: RegionId) -> myth_wow_assets::region::RegionIdentity {
-    match id {
-        RegionId::Elwynn => myth_wow_assets::region::RegionIdentity::Elwynn,
-        RegionId::Duskwood => myth_wow_assets::region::RegionIdentity::Duskwood,
-    }
+    myth_wow_assets::region::RegionIdentity::from_key(id.key())
+        .expect("core and native region identities must agree")
 }
 
 #[cfg(test)]

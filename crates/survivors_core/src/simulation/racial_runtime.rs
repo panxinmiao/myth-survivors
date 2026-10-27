@@ -93,7 +93,7 @@ mod tests {
             },
         );
         sim.command(Command::Start).unwrap();
-        sim.skill_levels = [0; SkillId::ALL.len()];
+        sim.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
         sim
     }
     fn start_clock(sim: &mut Simulation) {

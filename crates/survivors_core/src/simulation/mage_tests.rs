@@ -12,9 +12,9 @@ fn fixture(skill: SkillId) -> Simulation {
     );
     s.phase = Phase::Playing;
     s.waiting_for_movement = false;
-    s.skill_levels = [0; SkillId::ALL.len()];
+    s.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
     s.skill_levels[skill.index()] = 1;
-    s.cooldowns = [0.0; SkillId::ALL.len()];
+    s.cooldowns = [0.0; crate::SKILL_STORAGE_COUNT];
     s
 }
 fn target(s: &mut Simulation, p: Vec2) -> EntityId {
@@ -244,7 +244,7 @@ fn random_priority_pools_are_stable_and_arcane_retains_ordinary_elites() {
 #[test]
 fn thirteen_original_mage_records_keep_reference_damage_cd_and_target_counts() {
     let mut s = fixture(SkillId::Fireball);
-    s.skill_levels = [1; SkillId::ALL.len()];
+    s.skill_levels = [1; crate::SKILL_STORAGE_COUNT];
     // Independent fixed-client numeric reference points; ground values are per pulse.
     for (id, damage, cd, targets) in [
         (SkillId::Frostbolt, 51.1, 2.1, 1),

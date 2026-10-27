@@ -148,8 +148,10 @@ impl SurvivorsUi {
         );
         // Enter activates the focused control first (including tabs). A parked
         // focus on a class/region must never also enter a battlefield.
-        if response.clicked()
-            || (pressed(ui.ctx(), egui::Key::Enter) && ui.ctx().memory(|m| m.focused().is_none()))
+        if self.region_unlocked(state, state.region_id)
+            && (response.clicked()
+                || (pressed(ui.ctx(), egui::Key::Enter)
+                    && ui.ctx().memory(|m| m.focused().is_none())))
         {
             intent.command = Some(Command::Start);
         }
@@ -283,7 +285,14 @@ impl SurvivorsUi {
             ),
             (
                 "可选区域",
-                format!("{} / {}", RegionId::ALL.len(), REGIONS.len()),
+                format!(
+                    "{} / {}",
+                    self.menu_progress
+                        .as_ref()
+                        .filter(|p| p.class_id == state.class_id)
+                        .map_or(RegionId::ALL.len(), |p| p.unlocked_count as usize),
+                    REGIONS.len()
+                ),
             ),
         ]
         .iter()
@@ -385,9 +394,10 @@ impl SurvivorsUi {
             PAPER,
         );
         heading(&p, panel, 230., "装备", s);
-        for (i, item) in state.gear.equipped.iter().enumerate() {
+        let slots = state.class_id.gear_slot_count();
+        for (i, item) in state.gear.equipped.iter().take(slots).enumerate() {
             let r = Rect::from_min_size(
-                panel.min + Vec2::new(25. + i as f32 * 54., 258.) * s,
+                panel.min + Vec2::new(25. + i as f32 * (486. / slots as f32), 258.) * s,
                 Vec2::splat(43. * s),
             );
             p.rect_filled(r, 4. * s, Color32::from_rgb(5, 5, 4));
@@ -542,8 +552,9 @@ impl SurvivorsUi {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 7. * s;
                     for entry in REGIONS {
-                        let playable = RegionId::from_raw(entry.raw);
-                        let selected = playable == Some(state.region_id);
+                        let identity=RegionId::from_raw(entry.raw);
+                        let playable=identity.filter(|region|self.region_unlocked(state,*region));
+                        let selected = identity == Some(state.region_id);
                         let (r, response) = ui.allocate_exact_size(
                             Vec2::new(
                                 ui.available_width(),
@@ -650,9 +661,9 @@ impl SurvivorsUi {
                                 p,
                                 r.min + Vec2::new(13., 35.) * s,
                                 if playable.is_some() {
-                                    "普通 · 五场首领战"
+                                    "五场首领战"
                                 } else {
-                                    "尚未接入"
+                                    "尚未用此职业解锁"
                                 },
                                 11. * s,
                                 if playable.is_some() {
@@ -677,7 +688,13 @@ impl SurvivorsUi {
                             }
                         }
                         if playable.is_none() {
-                            response.on_hover_text("该区域尚未接入，暂时无法进入。");
+                            let previous=RegionId::from_raw(entry.raw.saturating_sub(1));
+                            if let Some(previous)=previous {
+                                let rules=survivors_core::Config::for_content(state.class_id,previous);
+                                if let Some(boss)=rules.bosses.last() {
+                                    response.on_hover_text(texts::substitute(texts::detail("{zone} is locked: a {class} opens it by defeating {boss} in {prev}."),&[("zone",entry.name.into()),("class",state.class_id.name_zh().into()),("prev",previous.name_zh().into()),("boss",boss.id.name_zh().into())]));
+                                }
+                            }
                         }
                     }
                 });

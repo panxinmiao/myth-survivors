@@ -24,6 +24,7 @@ const MUTED: Color32 = Color32::from_rgb(166, 151, 108);
 const PAPER: Color32 = Color32::from_rgb(224, 218, 192);
 
 pub struct SurvivorsUi {
+    menu_progress: Option<survivors_core::ClassProgressSnapshot>,
     menu_art: menu_catalog::MenuArt,
     menu_visible: bool,
     battlefield_hud: battlefield_hud::BattlefieldHud,
@@ -41,6 +42,15 @@ pub struct SurvivorsUi {
 }
 
 impl SurvivorsUi {
+    pub fn set_class_progress(&mut self, progress: survivors_core::ClassProgressSnapshot) {
+        self.menu_progress = Some(progress);
+    }
+    fn region_unlocked(&self, state: &Snapshot, region: survivors_core::RegionId) -> bool {
+        self.menu_progress
+            .as_ref()
+            .filter(|p| p.class_id == state.class_id)
+            .is_none_or(|p| region.raw() < p.unlocked_count)
+    }
     pub fn content_changed(&mut self) {
         self.focus = 0;
         self.revision = None;
@@ -113,6 +123,7 @@ impl SurvivorsUi {
         Ok(Self {
             menu_art: menu_catalog::MenuArt::new(ctx, data)?,
             menu_visible: true,
+            menu_progress: None,
             battlefield_hud: battlefield_hud::BattlefieldHud::default(),
             equipment: crate::equipment_ui::EquipmentUi::new(ctx, data)?,
             icons,
@@ -1636,6 +1647,7 @@ mod tests {
         SurvivorsUi {
             menu_art: menu_catalog::MenuArt::default(),
             menu_visible: false,
+            menu_progress: None,
             battlefield_hud: battlefield_hud::BattlefieldHud::default(),
             equipment: crate::equipment_ui::EquipmentUi::empty(),
             icons,

@@ -3,10 +3,12 @@
 mod builder;
 pub mod region;
 mod source;
-pub use builder::{publish_appearance, publish_model, PublishedModel};
+pub use builder::{publish_appearance, publish_model, publish_model_scoped, PublishedModel};
 pub use region::{decode_region, NativeRegion};
 pub use source::{NativeAppearance, WowSource};
+pub use wow_import::class_attack_animation;
 pub use wow_import::SupplementalSource;
+pub use wow_import::{class_outfit, class_weapon, region_actor_names, WeaponPresentation};
 pub use wow_import::{
     decode_selected_models, DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel,
     DecodedTexture, MageAppearanceRequest,

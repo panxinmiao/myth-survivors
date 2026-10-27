@@ -46,4 +46,26 @@ mod tests {
         arena.battlefield_radius = None;
         assert!(positions(&arena).is_empty());
     }
+
+    #[test]
+    fn every_source_zone_uses_its_own_return_boundary() {
+        for region in survivors_core::RegionId::ALL {
+            let config = survivors_core::Config::for_content(survivors_core::ClassId::Mage, region);
+            let points = positions(&Arena {
+                half_size: config.arena_half_size,
+                battlefield_radius: config.battlefield_radius,
+                obstacles: config.obstacles,
+            });
+            let boundary = region.battlefield_radius() + 10.;
+            assert_eq!(
+                points.len(),
+                (std::f32::consts::TAU * boundary / 12.).ceil() as usize
+            );
+            for (i, p) in points.iter().enumerate() {
+                assert!((p.length() - boundary).abs() < 0.001, "{}", region.key());
+                let next = points[(i + 1) % points.len()];
+                assert!(p.distance(next) > 0. && p.distance(next) <= 12.001);
+            }
+        }
+    }
 }

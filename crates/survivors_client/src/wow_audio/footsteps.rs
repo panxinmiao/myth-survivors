@@ -2,9 +2,9 @@
 //! Adapted from pinned benilla creature_anim/events.rs and sound/footsteps.rs.
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
 //!
-//! The current player wears cloth (silent armor foley). WMO room claims and
-//! swimming are not available to this adapter: uncertain floors/wet cells are
-//! silent rather than pretending the terrain underneath is the walked surface.
+//! WMO physical floor claims also supply the region's room audio identity.
+//! WMO footstep surface materials and swimming are not yet mapped: uncertain
+//! floors/wet cells stay silent rather than playing the buried outdoor grass.
 use anyhow::{Context, Result};
 use benilla_formats::{self as bf, Chain, ChunkMesh, FootstepCatalog};
 use serde_json::{json, Value};
@@ -53,7 +53,10 @@ pub(super) struct StepCue {
 
 pub(super) struct Footsteps {
     clips: BTreeMap<String, Clip>,
+    other_actors: BTreeMap<u32, (BTreeMap<String, Clip>, u32)>,
+    active_display: u32,
     chunks: Vec<ChunkMesh>,
+    rooms: super::rooms::Rooms,
     catalog: FootstepCatalog,
     class: u32,
     center: [f32; 3],
@@ -70,53 +73,15 @@ impl Footsteps {
     pub(super) fn new(data: &Path, manifest: &Value) -> Result<Self> {
         let mut chain = Chain::open(data)?;
         let model = &manifest["models"]["mage"];
-        let source = model["source_m2"]
-            .as_str()
-            .context("mage source M2 missing")?;
-        let bytes = chain.read(source)?;
-        let all = bf::parse_m2_animations(&bytes);
-        let skeleton = bf::parse_m2_skeleton(&bytes)?;
-        let mut clips = BTreeMap::new();
-        for entry in model["validation"]["animations"]
-            .as_array()
-            .context("mage animation metadata missing")?
-        {
-            let name = entry["name"].as_str().context("clip name missing")?;
-            let sequence = entry["sequence_index"]
-                .as_u64()
-                .context("sequence missing")?;
-            let animation = all
-                .iter()
-                .find(|a| a.seq_index == sequence as usize)
-                .context("authored animation missing")?;
-            let keys = animation
-                .events
-                .iter()
-                .filter(|e| e.ident == *b"$FSD")
-                .filter_map(|e| {
-                    let pivot = skeleton.bones.get(e.bone as usize)?.pivot;
-                    let [x, y, z] = std::array::from_fn(|i| e.position[i] - pivot[i]);
-                    Some(Key {
-                        time: e.time,
-                        bone: e.bone,
-                        offset: [-y, z, -x],
-                    })
-                })
-                .collect();
-            clips.insert(
-                name.to_owned(),
-                Clip {
-                    duration: animation.duration,
-                    keys,
-                },
-            );
+        let (clips, class) = actor_steps(&mut chain, model)?;
+        let mut other_actors = BTreeMap::new();
+        for display in [2281u32, 892] {
+            if let Some(model) = manifest["models"].get(format!("display_{display}")) {
+                other_actors.insert(display, actor_steps(&mut chain, model)?);
+            }
         }
-        let voices = bf::load_creature_voice_catalog(&mut chain)?;
-        let class = model["display_id"]
-            .as_u64()
-            .and_then(|d| voices.for_display(d as u32))
-            .map_or(0, |v| v.footstep_class);
         let catalog = bf::load_footstep_catalog(&mut chain)?;
+        let rooms = super::rooms::Rooms::new(manifest, bf::load_wmo_area_catalog(&mut chain)?)?;
         let center = serde_json::from_value(manifest["region"]["center_wow"].clone())?;
         let mut chunks = Vec::new();
         let mut missing_tiles = Vec::new();
@@ -150,7 +115,10 @@ impl Footsteps {
         }
         Ok(Self {
             clips,
+            other_actors,
+            active_display: 0,
             chunks,
+            rooms,
             catalog,
             class,
             center,
@@ -161,6 +129,24 @@ impl Footsteps {
         })
     }
 
+    pub(super) fn set_form(&mut self, display: Option<u32>) -> bool {
+        let display = display.unwrap_or(0);
+        if display == self.active_display {
+            return true;
+        }
+        let Some((clips, class)) = self.other_actors.remove(&display) else {
+            return false;
+        };
+        let old = (
+            std::mem::replace(&mut self.clips, clips),
+            std::mem::replace(&mut self.class, class),
+        );
+        self.other_actors.insert(self.active_display, old);
+        self.active_display = display;
+        self.reset_cursor();
+        true
+    }
+
     fn wow(&self, position: [f32; 3]) -> [f32; 3] {
         [
             self.center[0] - position[2],
@@ -169,8 +155,30 @@ impl Footsteps {
         ]
     }
 
+    #[cfg(test)]
     pub(super) fn zone_area(&self, position: [f32; 3]) -> Option<u32> {
-        bf::area_id_at(&self.chunks, self.wow(position))
+        self.audio_location(position).area
+    }
+
+    pub(super) fn audio_location(&self, position: [f32; 3]) -> super::rooms::AudioLocation {
+        let wow = self.wow(position);
+        let area = bf::area_id_at(&self.chunks, wow);
+        let terrain = self
+            .chunks
+            .iter()
+            .filter_map(|chunk| chunk.height_at(wow))
+            .map(|height| height - self.center[2])
+            .filter(|height| *height <= position[1] + 1.7)
+            .max_by(f32::total_cmp);
+        let room = self.rooms.at(position, terrain);
+        super::rooms::AudioLocation {
+            area: room
+                .as_ref()
+                .map(|r| r.area_table_id)
+                .filter(|id| *id != 0)
+                .or(area),
+            interior: room.as_ref().map(Into::into),
+        }
     }
 
     fn surface_kit(&self, position: [f32; 3]) -> Option<u32> {
@@ -192,7 +200,11 @@ impl Footsteps {
             .chunks
             .iter()
             .flat_map(|c| &c.layer_effect_ids)
-            .filter_map(|effect| self.catalog.resolve(self.class, Some(*effect)))
+            .flat_map(|effect| {
+                std::iter::once(self.class)
+                    .chain(self.other_actors.values().map(|(_, class)| *class))
+                    .filter_map(move |class| self.catalog.resolve(class, Some(*effect)))
+            })
             .map(|(dry, _)| dry)
             .filter(|id| *id != 0)
             .collect();
@@ -243,15 +255,66 @@ impl Footsteps {
 
     pub(super) fn evidence(&self) -> Value {
         json!({"source":"M2 $FSD / GroundEffectTexture / TerrainType / FootstepTerrainLookup",
-            "clock":"post-animation Myth base action", "footstep_class":self.class,
+            "clock":"post-animation Myth base action", "footstep_class":self.class,"active_form_display":self.active_display,
             "chunks":self.chunks.len(), "preloaded_kits":self.kit_ids(),
             "clips":self.clips.iter().map(|(name,c)| (name, json!({"duration":c.duration,
                 "keys":c.keys.iter().map(|k|k.time).collect::<Vec<_>>()}))).collect::<BTreeMap<_,_>>(),
             "emitted":self.emitted,"unknown_surface":self.unknown_surface,
             "missing_tiles":self.missing_tiles,
-            "limitations":["outdoor ADT floors only; WMO room ownership not ported",
+            "wmo_rooms":self.rooms.evidence(),
+            "limitations":["footstep material lookup supports dry ADT surfaces; WMO room audio is separate",
                 "wet cells silent until swimming/wading is represented", "player only; cloth foley silent"]})
     }
+}
+
+fn actor_steps(chain: &mut Chain, model: &Value) -> Result<(BTreeMap<String, Clip>, u32)> {
+    let source = model["source_m2"]
+        .as_str()
+        .context("mage source M2 missing")?;
+    let bytes = chain.read(source)?;
+    let all = bf::parse_m2_animations(&bytes);
+    let skeleton = bf::parse_m2_skeleton(&bytes)?;
+    let mut clips = BTreeMap::new();
+    for entry in model["validation"]["animations"]
+        .as_array()
+        .context("mage animation metadata missing")?
+    {
+        let name = entry["name"].as_str().context("clip name missing")?;
+        let sequence = entry["sequence_index"]
+            .as_u64()
+            .context("sequence missing")?;
+        let animation = all
+            .iter()
+            .find(|a| a.seq_index == sequence as usize)
+            .context("authored animation missing")?;
+        let keys = animation
+            .events
+            .iter()
+            .filter(|e| e.ident == *b"$FSD")
+            .filter_map(|e| {
+                let pivot = skeleton.bones.get(e.bone as usize)?.pivot;
+                let [x, y, z] = std::array::from_fn(|i| e.position[i] - pivot[i]);
+                Some(Key {
+                    time: e.time,
+                    bone: e.bone,
+                    offset: [-y, z, -x],
+                })
+            })
+            .collect();
+        clips.insert(
+            name.to_owned(),
+            Clip {
+                duration: animation.duration,
+                keys,
+            },
+        );
+    }
+    let voices = bf::load_creature_voice_catalog(chain)?;
+    let class = model["display_id"]
+        .as_u64()
+        .and_then(|d| voices.for_display(d as u32))
+        .map_or(0, |v| v.footstep_class);
+    Ok((clips, class))
 }
 
 fn wet_at(chunk: &ChunkMesh, wow: [f32; 3]) -> bool {
@@ -292,6 +355,118 @@ mod tests {
         assert_eq!(c.interval(1, "walk", 0.7), None);
         assert_eq!(c.interval(1, "walk", 0.8), Some(0.7));
         assert_eq!(c.interval(2, "walk", 0.), None);
+    }
+
+    #[test]
+    #[ignore = "requires original MPQs; decodes SM/Naxx and verifies actual room music PCM"]
+    fn installed_wmo_rooms_resolve_and_stream_from_actual_spawn_floor() {
+        use myth_audio::{AudioConfig, AudioEngine};
+        use myth_wow_assets::region::{decode_region_for, RegionIdentity};
+        use std::time::{Duration, Instant};
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+        let data = Path::new(&data);
+        let source = myth_wow_assets::WowSource::open(data).unwrap();
+        let mage = source.actor("mage").unwrap();
+        let mut reports = Vec::new();
+        for region in [RegionIdentity::ScarletMonastery, RegionIdentity::Naxxramas] {
+            let mut chain = Chain::open(data).unwrap();
+            let decoded = decode_region_for(&mut chain, region, 512.).unwrap();
+            let manifest = json!({"models":{"mage":mage.metadata},"region":decoded.metadata});
+            let steps = Footsteps::new(data, &manifest).unwrap();
+            let start: [f32; 2] =
+                serde_json::from_value(manifest["region"]["start_local"].clone()).unwrap();
+            let y =
+                manifest["region"]["spawn_ground_wow_z"].as_f64().unwrap() as f32 - steps.center[2];
+            let position = [start[0], y, start[1]];
+            let location = steps.audio_location(position);
+            assert!(
+                location.interior.is_some(),
+                "{} spawn floor did not claim a real WMO room: {position:?} {location:?}",
+                region.key()
+            );
+            let areas = bf::load_area_sound_catalog(&mut chain).unwrap();
+            let resolved = super::super::rooms::resolve(&areas, location, 0);
+            assert_ne!(
+                resolved.music,
+                0,
+                "{} original room music missing",
+                region.key()
+            );
+            let mut music = super::super::music::MusicController::new(data).unwrap();
+            let mut engine = AudioEngine::silent(AudioConfig {
+                master_volume: 1.,
+                ..Default::default()
+            });
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while music.evidence()["zone_path"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+                && Instant::now() < deadline
+            {
+                music.update(
+                    &mut engine,
+                    1,
+                    location.area,
+                    location.interior,
+                    720,
+                    true,
+                    0.01,
+                );
+                engine.render_offline_frames(256).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                !music.evidence()["zone_path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty(),
+                "{} {}",
+                region.key(),
+                music.evidence()
+            );
+            let mut peak = 0f32;
+            for _ in 0..375 {
+                for frame in engine.render_offline_frames(256).unwrap() {
+                    for sample in frame {
+                        peak = peak.max(sample.abs());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                peak > 0.0001,
+                "{} original room music opened without PCM",
+                region.key()
+            );
+            assert_eq!(engine.stats().stream_decode_errors, 0);
+            // Changing only the room, within the same AreaTable, must re-evaluate
+            // the override. Leaving the world also discards the old room claim.
+            music.update(&mut engine, 1, location.area, None, 720, true, 0.01);
+            assert!(music.evidence()["wmo_audio_row"].is_null());
+            music.update(
+                &mut engine,
+                1,
+                location.area,
+                location.interior,
+                720,
+                true,
+                0.01,
+            );
+            assert_eq!(music.evidence()["zone_music_row"], resolved.music);
+            music.update(&mut engine, 1, None, None, 720, false, 0.01);
+            assert!(music.evidence()["wmo_audio_row"].is_null());
+            reports.push(json!({"region":region.key(),"spawn_local":position,"area":location.area,
+                "wmo_audio_row":location.interior.unwrap().row_id,"music_row":resolved.music,
+                "ambience_kit":resolved.ambience,"music_pcm_peak":peak,"room_query":steps.rooms.evidence(),
+                "qualification":"actual native MPQ geometry + room tables + silent mixer PCM; no device or human listening claim"}));
+            engine.stop_all();
+            engine.render_offline_frames(4800).unwrap();
+        }
+        let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/all-content/wmo-audio-spawn.json");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        std::fs::write(out, serde_json::to_vec_pretty(&reports).unwrap()).unwrap();
     }
 
     #[test]

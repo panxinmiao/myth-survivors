@@ -6,7 +6,11 @@
 //! Positions use planar x/z plus an authoritative vertical jump arc, with no render handles
 //! or WoW data dependency. Optional ground triangles are ordinary level geometry.
 
+mod class_effects;
+mod class_pets_data;
 mod content;
+pub use class_effects::{SourceEffect, SOURCE_VISUAL_SPELLS};
+pub use class_pets_data::{SourcePetDefinition, SOURCE_PETS};
 mod encounter;
 pub use content::*;
 mod ground;
@@ -16,7 +20,9 @@ mod gear;
 pub use gear::*;
 mod equipment;
 pub use equipment::*;
+mod progression;
 mod racial;
+pub use progression::*;
 mod runes;
 mod spells;
 mod talents;
@@ -156,8 +162,99 @@ pub enum SkillId {
     Rend,
     ShieldSlam,
     Bloodrage,
+    Consecration,
+    Exorcism,
+    HammerOfWrath,
+    HolyShock,
+    HolyWrath,
+    Judgement,
+    HammerOfJustice,
+    HolyLight,
+    DivineShield,
+    HolyShield,
+    Redemption,
+    AutoShot,
+    ArcaneShot,
+    MultiShot,
+    SerpentSting,
+    Volley,
+    ExplosiveTrap,
+    ConcussiveShot,
+    AimedShot,
+    ImmolationTrap,
+    FrostTrap,
+    HuntersMark,
+    SinisterStrike,
+    Eviscerate,
+    BladeFlurry,
+    Rupture,
+    KidneyShot,
+    Gouge,
+    GhostlyStrike,
+    AdrenalineRush,
+    Backstab,
+    SliceAndDice,
+    SealFate,
+    Smite,
+    ShadowWordPain,
+    MindBlast,
+    HolyNova,
+    PowerWordShield,
+    Renew,
+    HolyFire,
+    MindFlay,
+    PsychicScream,
+    DevouringPlague,
+    Lightwell,
+    LightningBolt,
+    ChainLightning,
+    EarthShock,
+    FlameShock,
+    FrostShock,
+    LightningShield,
+    MagmaTotem,
+    SearingTotem,
+    FireNova,
+    HealingWave,
+    CallOfFlame,
+    ShadowBolt,
+    Corruption,
+    Immolate,
+    CurseOfAgony,
+    RainOfFire,
+    Hellfire,
+    DeathCoil,
+    SearingPain,
+    DrainLife,
+    Fear,
+    SoulFire,
+    DemonicEmpowerment,
+    Wrath,
+    Moonfire,
+    Starfire,
+    Hurricane,
+    InsectSwarm,
+    EntanglingRoots,
+    Rejuvenation,
+    Regrowth,
+    Thorns,
+    Swipe,
+    Shred,
+    FaerieFire,
+    /// Talent-only auxiliary spell; never enters the 103-spell choice pool.
+    Penance,
 }
+pub const SKILL_STORAGE_COUNT: usize = 104;
 impl SkillId {
+    pub const RUNTIME: [Self; SKILL_STORAGE_COUNT] = {
+        let mut values = [Self::Penance; SKILL_STORAGE_COUNT];
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            values[i] = Self::ALL[i];
+            i += 1;
+        }
+        values
+    };
     pub const MAGE: [Self; 13] = [
         Self::Frostbolt,
         Self::FrostNova,
@@ -186,7 +283,100 @@ impl SkillId {
         Self::ShieldSlam,
         Self::Bloodrage,
     ];
-    pub const ALL: [Self; 24] = [
+    pub const PALADIN: [Self; 11] = [
+        Self::Consecration,
+        Self::Exorcism,
+        Self::HammerOfWrath,
+        Self::HolyShock,
+        Self::HolyWrath,
+        Self::Judgement,
+        Self::HammerOfJustice,
+        Self::HolyLight,
+        Self::DivineShield,
+        Self::HolyShield,
+        Self::Redemption,
+    ];
+    pub const HUNTER: [Self; 11] = [
+        Self::AutoShot,
+        Self::ArcaneShot,
+        Self::MultiShot,
+        Self::SerpentSting,
+        Self::Volley,
+        Self::ExplosiveTrap,
+        Self::ConcussiveShot,
+        Self::AimedShot,
+        Self::ImmolationTrap,
+        Self::FrostTrap,
+        Self::HuntersMark,
+    ];
+    pub const ROGUE: [Self; 11] = [
+        Self::SinisterStrike,
+        Self::Eviscerate,
+        Self::BladeFlurry,
+        Self::Rupture,
+        Self::KidneyShot,
+        Self::Gouge,
+        Self::GhostlyStrike,
+        Self::AdrenalineRush,
+        Self::Backstab,
+        Self::SliceAndDice,
+        Self::SealFate,
+    ];
+    pub const PRIEST: [Self; 11] = [
+        Self::Smite,
+        Self::ShadowWordPain,
+        Self::MindBlast,
+        Self::HolyNova,
+        Self::PowerWordShield,
+        Self::Renew,
+        Self::HolyFire,
+        Self::MindFlay,
+        Self::PsychicScream,
+        Self::DevouringPlague,
+        Self::Lightwell,
+    ];
+    pub const SHAMAN: [Self; 11] = [
+        Self::LightningBolt,
+        Self::ChainLightning,
+        Self::EarthShock,
+        Self::FlameShock,
+        Self::FrostShock,
+        Self::LightningShield,
+        Self::MagmaTotem,
+        Self::SearingTotem,
+        Self::FireNova,
+        Self::HealingWave,
+        Self::CallOfFlame,
+    ];
+    pub const WARLOCK: [Self; 12] = [
+        Self::ShadowBolt,
+        Self::Corruption,
+        Self::Immolate,
+        Self::CurseOfAgony,
+        Self::RainOfFire,
+        Self::Hellfire,
+        Self::DeathCoil,
+        Self::SearingPain,
+        Self::DrainLife,
+        Self::Fear,
+        Self::SoulFire,
+        Self::DemonicEmpowerment,
+    ];
+    pub const DRUID: [Self; 12] = [
+        Self::Wrath,
+        Self::Moonfire,
+        Self::Starfire,
+        Self::Hurricane,
+        Self::InsectSwarm,
+        Self::EntanglingRoots,
+        Self::Rejuvenation,
+        Self::Regrowth,
+        Self::Thorns,
+        Self::Swipe,
+        Self::Shred,
+        Self::FaerieFire,
+    ];
+    pub const ALL: [Self; 103] = [
         Self::Frostbolt,
         Self::FrostNova,
         Self::Blizzard,
@@ -211,12 +401,99 @@ impl SkillId {
         Self::Rend,
         Self::ShieldSlam,
         Self::Bloodrage,
+        Self::Consecration,
+        Self::Exorcism,
+        Self::HammerOfWrath,
+        Self::HolyShock,
+        Self::HolyWrath,
+        Self::Judgement,
+        Self::HammerOfJustice,
+        Self::HolyLight,
+        Self::DivineShield,
+        Self::HolyShield,
+        Self::Redemption,
+        Self::AutoShot,
+        Self::ArcaneShot,
+        Self::MultiShot,
+        Self::SerpentSting,
+        Self::Volley,
+        Self::ExplosiveTrap,
+        Self::ConcussiveShot,
+        Self::AimedShot,
+        Self::ImmolationTrap,
+        Self::FrostTrap,
+        Self::HuntersMark,
+        Self::SinisterStrike,
+        Self::Eviscerate,
+        Self::BladeFlurry,
+        Self::Rupture,
+        Self::KidneyShot,
+        Self::Gouge,
+        Self::GhostlyStrike,
+        Self::AdrenalineRush,
+        Self::Backstab,
+        Self::SliceAndDice,
+        Self::SealFate,
+        Self::Smite,
+        Self::ShadowWordPain,
+        Self::MindBlast,
+        Self::HolyNova,
+        Self::PowerWordShield,
+        Self::Renew,
+        Self::HolyFire,
+        Self::MindFlay,
+        Self::PsychicScream,
+        Self::DevouringPlague,
+        Self::Lightwell,
+        Self::LightningBolt,
+        Self::ChainLightning,
+        Self::EarthShock,
+        Self::FlameShock,
+        Self::FrostShock,
+        Self::LightningShield,
+        Self::MagmaTotem,
+        Self::SearingTotem,
+        Self::FireNova,
+        Self::HealingWave,
+        Self::CallOfFlame,
+        Self::ShadowBolt,
+        Self::Corruption,
+        Self::Immolate,
+        Self::CurseOfAgony,
+        Self::RainOfFire,
+        Self::Hellfire,
+        Self::DeathCoil,
+        Self::SearingPain,
+        Self::DrainLife,
+        Self::Fear,
+        Self::SoulFire,
+        Self::DemonicEmpowerment,
+        Self::Wrath,
+        Self::Moonfire,
+        Self::Starfire,
+        Self::Hurricane,
+        Self::InsectSwarm,
+        Self::EntanglingRoots,
+        Self::Rejuvenation,
+        Self::Regrowth,
+        Self::Thorns,
+        Self::Swipe,
+        Self::Shred,
+        Self::FaerieFire,
     ];
     pub const fn class_id(self) -> ClassId {
-        if (self as usize) < 13 {
-            ClassId::Mage
-        } else {
-            ClassId::Warrior
+        match self as usize {
+            0..=12 => ClassId::Mage,
+            13..=23 => ClassId::Warrior,
+            24..=34 => ClassId::Paladin,
+            35..=45 => ClassId::Hunter,
+            46..=56 => ClassId::Rogue,
+            57..=67 => ClassId::Priest,
+            68..=78 => ClassId::Shaman,
+            79..=90 => ClassId::Warlock,
+            91..=102 => ClassId::Druid,
+            103 => ClassId::Priest,
+            _ => unreachable!(),
         }
     }
     pub const fn name(self) -> &'static str {
@@ -245,16 +522,97 @@ impl SkillId {
             Self::Rend => "Rend",
             Self::ShieldSlam => "Shield Slam",
             Self::Bloodrage => "Bloodrage",
+            Self::Consecration => "Consecration",
+            Self::Exorcism => "Exorcism",
+            Self::HammerOfWrath => "Hammer of Wrath",
+            Self::HolyShock => "Holy Shock",
+            Self::HolyWrath => "Holy Wrath",
+            Self::Judgement => "Judgement",
+            Self::HammerOfJustice => "Hammer of Justice",
+            Self::HolyLight => "Holy Light",
+            Self::DivineShield => "Divine Shield",
+            Self::HolyShield => "Holy Shield",
+            Self::Redemption => "Redemption",
+            Self::AutoShot => "Auto Shot",
+            Self::ArcaneShot => "Arcane Shot",
+            Self::MultiShot => "Multi-Shot",
+            Self::SerpentSting => "Serpent Sting",
+            Self::Volley => "Volley",
+            Self::ExplosiveTrap => "Explosive Trap",
+            Self::ConcussiveShot => "Concussive Shot",
+            Self::AimedShot => "Aimed Shot",
+            Self::ImmolationTrap => "Immolation Trap",
+            Self::FrostTrap => "Frost Trap",
+            Self::HuntersMark => "Hunter's Mark",
+            Self::SinisterStrike => "Sinister Strike",
+            Self::Eviscerate => "Eviscerate",
+            Self::BladeFlurry => "Blade Flurry",
+            Self::Rupture => "Rupture",
+            Self::KidneyShot => "Kidney Shot",
+            Self::Gouge => "Gouge",
+            Self::GhostlyStrike => "Ghostly Strike",
+            Self::AdrenalineRush => "Adrenaline Rush",
+            Self::Backstab => "Backstab",
+            Self::SliceAndDice => "Slice and Dice",
+            Self::SealFate => "Seal Fate",
+            Self::Smite => "Smite",
+            Self::ShadowWordPain => "Shadow Word: Pain",
+            Self::MindBlast => "Mind Blast",
+            Self::HolyNova => "Holy Nova",
+            Self::PowerWordShield => "Power Word: Shield",
+            Self::Renew => "Renew",
+            Self::HolyFire => "Holy Fire",
+            Self::MindFlay => "Mind Flay",
+            Self::PsychicScream => "Psychic Scream",
+            Self::DevouringPlague => "Devouring Plague",
+            Self::Lightwell => "Lightwell",
+            Self::LightningBolt => "Lightning Bolt",
+            Self::ChainLightning => "Chain Lightning",
+            Self::EarthShock => "Earth Shock",
+            Self::FlameShock => "Flame Shock",
+            Self::FrostShock => "Frost Shock",
+            Self::LightningShield => "Lightning Shield",
+            Self::MagmaTotem => "Magma Totem",
+            Self::SearingTotem => "Searing Totem",
+            Self::FireNova => "Fire Nova",
+            Self::HealingWave => "Healing Wave",
+            Self::CallOfFlame => "Call of Flame",
+            Self::ShadowBolt => "Shadow Bolt",
+            Self::Corruption => "Corruption",
+            Self::Immolate => "Immolate",
+            Self::CurseOfAgony => "Curse of Agony",
+            Self::RainOfFire => "Rain of Fire",
+            Self::Hellfire => "Hellfire",
+            Self::DeathCoil => "Death Coil",
+            Self::SearingPain => "Searing Pain",
+            Self::DrainLife => "Drain Life",
+            Self::Fear => "Fear",
+            Self::SoulFire => "Soulfire",
+            Self::DemonicEmpowerment => "Demonic Empowerment",
+            Self::Wrath => "Wrath",
+            Self::Moonfire => "Moonfire",
+            Self::Starfire => "Starfire",
+            Self::Hurricane => "Hurricane",
+            Self::InsectSwarm => "Insect Swarm",
+            Self::EntanglingRoots => "Entangling Roots",
+            Self::Rejuvenation => "Rejuvenation",
+            Self::Regrowth => "Regrowth",
+            Self::Thorns => "Thorns",
+            Self::Swipe => "Swipe",
+            Self::Shred => "Shred",
+            Self::FaerieFire => "Faerie Fire",
+            Self::Penance => "Penance",
         }
     }
     pub const fn index(self) -> usize {
         self as usize
     }
     pub fn definition(self) -> &'static SpellDefinition {
-        if self.index() < 13 {
-            &spells::SPELLS[self.index()]
-        } else {
-            &spells::warrior::WARRIOR_SPELLS[self.index() - 13]
+        match self.index() {
+            0..=12 => &spells::SPELLS[self.index()],
+            13..=23 => &spells::warrior::WARRIOR_SPELLS[self.index() - 13],
+            103 => &spells::PENANCE,
+            _ => &spells::extra::EXTRA_SPELLS[self.index() - 24],
         }
     }
 }
@@ -454,8 +812,29 @@ impl Default for Config {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummonKind {
+    Pet,
+    Totem,
+    GameObject,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummonSnapshot {
+    pub id: EntityId,
+    pub skill: SkillId,
+    pub display_id: u32,
+    pub position: Vec2,
+    pub facing: f32,
+    pub scale: f32,
+    pub remaining: Option<f32>,
+    pub kind: SummonKind,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeroSnapshot {
+    /// Source PowerType: 0 mana, 1 rage, 3 energy.
+    pub power_type: u8,
+    /// Source spell granting the persistent form (resolved through client DBC).
+    pub form_spell_id: Option<u32>,
     /// Mana for Mage; rage for Warrior. Rage is earned only while Bloodrage is owned.
     pub power: f32,
     pub max_power: f32,
@@ -491,10 +870,88 @@ pub struct JumpSnapshot {
     pub sequence: u64,
 }
 #[derive(Clone, Debug, PartialEq)]
+pub enum ReactiveDetailsSnapshot {
+    Redemption {
+        chance: f32,
+        per_second: f32,
+        max_chain_depth: u8,
+    },
+    HuntersMark {
+        damage_increase: f32,
+        retarget_delay: f32,
+    },
+    SealFate {
+        points: u8,
+        critical_points: u8,
+        points_per_second: f32,
+        execute_threshold: f32,
+        execute_multiplier: f32,
+    },
+    Lightwell {
+        summon_range: f32,
+        pulse_interval: f32,
+        max_instances: u8,
+    },
+    CallOfFlame,
+    SoulFire {
+        shards: u8,
+        shard_interval: f32,
+        projectile_speed: f32,
+    },
+    FaerieFire {
+        hit_fraction: f32,
+        targets_per_hit: u8,
+        per_second: f32,
+    },
+}
+impl ReactiveDetailsSnapshot {
+    pub(crate) fn for_skill(id: SkillId, cooldown: f32, damage_multiplier: f32) -> Option<Self> {
+        Some(match id {
+            SkillId::Redemption => Self::Redemption {
+                chance: (0.1 * id.definition().cooldown * 1.4 / cooldown.max(0.25)).min(0.2),
+                per_second: 2.,
+                max_chain_depth: 2,
+            },
+            SkillId::HuntersMark => Self::HuntersMark {
+                damage_increase: (damage_multiplier.sqrt() * 0.2).min(0.4),
+                retarget_delay: 1.,
+            },
+            SkillId::SealFate => Self::SealFate {
+                points: 5,
+                critical_points: 2,
+                points_per_second: 5. / cooldown.max(0.25),
+                execute_threshold: 0.3,
+                execute_multiplier: 2.,
+            },
+            SkillId::Lightwell => Self::Lightwell {
+                summon_range: 25.,
+                pulse_interval: 1.,
+                max_instances: 3,
+            },
+            SkillId::CallOfFlame => Self::CallOfFlame,
+            SkillId::SoulFire => Self::SoulFire {
+                shards: 5,
+                shard_interval: cooldown / 5.,
+                projectile_speed: 24.,
+            },
+            SkillId::FaerieFire => Self::FaerieFire {
+                hit_fraction: (damage_multiplier.sqrt() * 0.8).min(1.2),
+                targets_per_hit: 2,
+                per_second: 4.,
+            },
+            _ => return None,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
 pub struct SkillSnapshot {
+    /// Rule-owned parameters used by both reactive dispatch and the source tooltip.
+    pub reactive: Option<ReactiveDetailsSnapshot>,
     pub status_amount: f32,
     pub status_duration: f32,
     pub periodic_ticks: u32,
+    /// Rule-owned maximum simultaneous target DoT layers.
+    pub dot_stack_cap: u32,
     pub id: SkillId,
     pub level: u32,
     pub cooldown_remaining: f32,
@@ -550,6 +1007,10 @@ pub struct GemSnapshot {
 pub struct ProjectileSnapshot {
     pub id: EntityId,
     pub skill: SkillId,
+    /// Original GO identity and deadline; presentation must not infer the target.
+    pub target: EntityId,
+    pub origin: Vec2,
+    pub total: f32,
     pub position: Vec2,
     pub target_position: Vec2,
     pub remaining: f32,
@@ -690,7 +1151,28 @@ pub struct RunResult {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ClassBuffSnapshot {
+    pub skill: SkillId,
+    pub remaining: f32,
+    pub total: f32,
+    pub strength: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DotEffectSnapshot {
+    pub skill: SkillId,
+    pub target: EntityId,
+    /// Time until the last active layer's final scheduled tick.
+    pub remaining: f32,
+    pub stacks: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
+    pub enemy_auras: Vec<EnemyAuraSnapshot>,
+    pub summons: Vec<SummonSnapshot>,
+    pub class_buffs: Vec<ClassBuffSnapshot>,
+    pub dot_effects: Vec<DotEffectSnapshot>,
     pub class_id: ClassId,
     pub region_id: RegionId,
     pub phase: Phase,
@@ -731,6 +1213,14 @@ pub struct Snapshot {
     pub result: Option<RunResult>,
 }
 
+/// Authored enemy auras whose lifetime is owned by the simulation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnemyAuraSnapshot {
+    pub owner: EntityId,
+    pub spell_id: u32,
+    pub remaining: f32,
+}
+
 /// A confirmed direct melee contact, retained even if the target died this tick.
 /// Presentation can select sound/material without querying a despawned actor.
 #[derive(Clone, Debug, PartialEq)]
@@ -744,6 +1234,36 @@ pub struct MeleeHitOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    SummonAttack {
+        summon: EntityId,
+        target: EntityId,
+        spell_id: u32,
+    },
+    /// Source pet missile travel is scheduled by the core, not a visual timer.
+    SummonMissile {
+        id: u64,
+        summon: EntityId,
+        spell_id: u32,
+        origin: Vec2,
+        target: EntityId,
+        target_position: Vec2,
+        duration: f32,
+    },
+    /// A real summon contact. Never also emits a hero spell Hit for this contact.
+    SummonHit {
+        summon: EntityId,
+        spell_id: u32,
+        target: EntityId,
+        position: Vec2,
+        damage: f32,
+        critical: bool,
+    },
+    SourceSpellVisual {
+        spell_id: u32,
+        origin: Vec2,
+        target: Vec2,
+        duration: f32,
+    },
     /// Immediately precedes its Cast event. IDs are run-local presentation IDs;
     /// they never allocate entity IDs or consume gameplay RNG.
     MeleeAttackStarted {
@@ -831,6 +1351,10 @@ pub enum Event {
         spell_id: u32,
         position: Vec2,
         direction: Vec2,
+        /// Geometry survives instant hazards which leave the snapshot this tick.
+        shape: HazardShape,
+        /// Remaining active lifetime; zero for an instantaneous impact.
+        active_remaining: f32,
     },
     SpellBurst {
         skill: SkillId,
@@ -917,12 +1441,37 @@ pub enum Event {
         radius: f32,
         duration: f32,
     },
+    /// Emitted when a periodic payload actually reaches a living target and
+    /// adds/replaces a layer, distinct from its subsequent damage ticks.
+    DotApplied {
+        skill: SkillId,
+        target: EntityId,
+        position: Vec2,
+    },
+    /// Actual periodic damage. Presentation must not replay the spell's
+    /// initial impact for each tick; use dot_effects for its continuing aura.
+    PeriodicHit {
+        target: EntityId,
+        position: Vec2,
+        damage: f32,
+        critical: bool,
+        skill: SkillId,
+    },
     Hit {
         target: EntityId,
         position: Vec2,
         damage: f32,
         critical: bool,
         skill: SkillId,
+    },
+    /// An enemy hazard can damage other enemies (for example Living Bomb).
+    /// It is not a player spell hit and must not proc player talents.
+    EnemyHazardHit {
+        owner: EntityId,
+        target: EntityId,
+        spell_id: u32,
+        position: Vec2,
+        damage: f32,
     },
     EnemyDied {
         id: EntityId,

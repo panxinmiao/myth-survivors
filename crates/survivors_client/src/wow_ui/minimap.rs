@@ -1,6 +1,14 @@
-//! North-up outdoor grid from pinned benilla's minimap renderer.
+//! North-up outdoor grid and authored WMO interior minimaps from pinned benilla.
 //! WoW +X is north/up; +Y is west/left. Myth local +X/+Z is east/south.
 use survivors_core::Vec2;
+mod interior;
+#[cfg(test)]
+mod probe;
+pub(super) use interior::Interior;
+
+pub(super) fn outdoor_key(map: &str, x: u32, y: u32) -> String {
+    format!("{}\\map{x}_{y}.blp", map.to_ascii_lowercase())
+}
 
 pub const TILE_YARDS: f32 = 1600. / 3.;
 
@@ -33,6 +41,21 @@ pub fn arrow_direction(myth_yaw: f32) -> [f32; 2] {
 mod tests {
     use super::*;
     const ORIGIN: [f32; 2] = [-9396., -633.];
+    #[test]
+    fn tile_namespace_includes_actual_map_and_normalizes_case() {
+        assert_ne!(
+            outdoor_key("Azeroth", 32, 32),
+            outdoor_key("PVPZone03", 32, 32)
+        );
+        assert_ne!(
+            outdoor_key("PVPZone03", 32, 32),
+            outdoor_key("Kalimdor", 32, 32)
+        );
+        assert_eq!(
+            outdoor_key("PVPZone03", 32, 32),
+            outdoor_key("pvpzone03", 32, 32)
+        );
+    }
     #[test]
     fn current_spawn_loads_real_33_49_tile_at_every_original_zoom() {
         for zoom in 0..6 {

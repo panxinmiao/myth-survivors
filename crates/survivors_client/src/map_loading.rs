@@ -5,7 +5,7 @@ use crate::{
 };
 use myth::egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, TryRecvError},
@@ -19,6 +19,7 @@ use survivors_core::RegionId;
 pub struct PreparedMap {
     pub package: Arc<WowPackage>,
     pub audio: Option<PreparedRegionAudio>,
+    pub effects: Option<crate::benilla_effects::BenillaEffects>,
 }
 enum Message {
     Progress(RegionLoadProgress),
@@ -32,6 +33,7 @@ pub struct MapLoading {
     requested: Option<RegionId>,
     queued: Option<(Arc<WowPackage>, PathBuf, bool, RegionId)>,
     cache: BTreeMap<u8, Arc<WowPackage>>,
+    cache_order: VecDeque<u8>,
     prepared: Option<PreparedMap>,
     pub active: bool,
     pub installing: bool,
@@ -58,8 +60,21 @@ impl MapLoading {
     }
     pub fn remember(&mut self, package: Arc<WowPackage>) {
         if package.region_ready() {
-            self.cache.insert(package.config.region_id.raw(), package);
+            let key = package.config.region_id.raw();
+            self.cache.insert(key, package);
+            self.touch_cache(key);
+            // Keep the current and most recently used decoded scenes. Arc
+            // ownership lets an installed scene finish without pinning 12 maps.
+            while self.cache_order.len() > 2 {
+                if let Some(old) = self.cache_order.pop_front() {
+                    self.cache.remove(&old);
+                }
+            }
         }
+    }
+    fn touch_cache(&mut self, key: u8) {
+        self.cache_order.retain(|v| *v != key);
+        self.cache_order.push_back(key);
     }
     pub fn begin_region(
         &mut self,
@@ -74,11 +89,11 @@ impl MapLoading {
         if self.installing {
             return;
         }
-        if self
-            .prepared
-            .as_ref()
-            .is_some_and(|p| p.package.config.region_id == region && (!audio || p.audio.is_some()))
-        {
+        if self.prepared.as_ref().is_some_and(|p| {
+            p.package.config.region_id == region
+                && p.effects.is_some()
+                && (!audio || p.audio.is_some())
+        }) {
             return;
         }
         if let Some(old) = self.prepared.take() {
@@ -94,6 +109,9 @@ impl MapLoading {
         self.started = Some(Instant::now());
         self.progress = None;
         let cached = self.cache.get(&region.raw()).cloned();
+        if cached.is_some() {
+            self.touch_cache(region.raw());
+        }
         let (send, receive) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("myth-map-loader".into())
@@ -121,7 +139,26 @@ impl MapLoading {
                         completed: 1,
                         total: 1,
                     }));
-                    Ok::<_, anyhow::Error>(PreparedMap { package, audio })
+                    let _ = send.send(Message::Progress(RegionLoadProgress {
+                        stage: "region_fx",
+                        completed: 0,
+                        total: 1,
+                    }));
+                    let mut effects = crate::benilla_effects::BenillaEffects::load_with_source(
+                        &data,
+                        &package.source,
+                    )?;
+                    effects.load_region_doodads(&package.source, &package.manifest)?;
+                    let _ = send.send(Message::Progress(RegionLoadProgress {
+                        stage: "region_fx",
+                        completed: 1,
+                        total: 1,
+                    }));
+                    Ok::<_, anyhow::Error>(PreparedMap {
+                        package,
+                        audio,
+                        effects: Some(effects),
+                    })
                 }));
                 let result = match result {
                     Ok(result) => result.map_err(|e| format!("{e:#}")),
@@ -198,6 +235,7 @@ impl MapLoading {
         self.retain_prepared(PreparedMap {
             package,
             audio: None,
+            effects: None,
         });
     }
     pub fn retain_prepared(&mut self, prepared: PreparedMap) {
@@ -230,6 +268,7 @@ const STAGES: &[(&str, &str)] = &[
     ("terrain_metadata", "整理地图数据"),
     ("region_validation", "检查场景完整性"),
     ("region_audio", "准备区域声音"),
+    ("region_fx", "准备法术与场景特效"),
 ];
 fn stage_fraction(progress: Option<&RegionLoadProgress>, installing: bool) -> (f32, String) {
     if installing {
@@ -238,11 +277,19 @@ fn stage_fraction(progress: Option<&RegionLoadProgress>, installing: bool) -> (f
     let Some(p) = progress else {
         return (0., "正在准备战场…".into());
     };
+    // Indoor WDT/WMO maps use the same progress slots as the corresponding
+    // outdoor work, without presenting ADT labels or jumping back to zero.
+    let (stage, custom_label) = match p.stage {
+        "wmo_geometry" => ("terrain_mesh", Some("构建室内建筑")),
+        "wmo_doodads" => ("terrain_props", Some("读取室内物件")),
+        _ => (p.stage, None),
+    };
     let (index, (_, label)) = STAGES
         .iter()
         .enumerate()
-        .find(|(_, s)| s.0 == p.stage)
+        .find(|(_, s)| s.0 == stage)
         .unwrap_or((0, &STAGES[0]));
+    let label = custom_label.unwrap_or(label);
     let fraction = if p.total == 0 {
         0.
     } else {
@@ -256,8 +303,7 @@ fn stage_fraction(progress: Option<&RegionLoadProgress>, installing: bool) -> (f
 }
 
 pub struct LoadingUi {
-    art: Option<egui::TextureHandle>,
-    duskwood_art: Option<egui::TextureHandle>,
+    art: BTreeMap<u8, egui::TextureHandle>,
     border: Option<egui::TextureHandle>,
     fill: Option<egui::TextureHandle>,
 }
@@ -269,19 +315,12 @@ pub struct LoadIntent {
 impl LoadingUi {
     pub fn new(ctx: &egui::Context, data: &Path) -> Self {
         let mut out = Self {
-            art: None,
-            duskwood_art: None,
+            art: BTreeMap::new(),
             border: None,
             fill: None,
         };
         let result = (|| -> anyhow::Result<()> {
-            let mut chain = benilla_formats::Chain::open(data)?;
-            let maps = benilla_formats::load_map_catalog(&mut chain)?;
-            let screens = benilla_formats::load_loading_screens(&mut chain)?;
-            let art = maps
-                .loading_screen_id(0)
-                .and_then(|id| screens.path(id))
-                .ok_or_else(|| anyhow::anyhow!("Eastern Kingdom loading screen missing"))?;
+            let chain = benilla_formats::Chain::open(data)?;
             let load = |path: &str| -> anyhow::Result<egui::TextureHandle> {
                 let decoded = benilla_blp::decode(&chain.read(path)?)?;
                 let mip = decoded
@@ -297,10 +336,21 @@ impl LoadingUi {
                     egui::TextureOptions::LINEAR,
                 ))
             };
-            out.art = Some(load(art)?);
-            out.duskwood_art = Some(load(
-                r"Interface\Glues\LoadingScreens\LoadScreenShadowfangKeep.blp",
-            )?);
+            for region in myth_wow_assets::region::RegionIdentity::ALL {
+                let path = format!(
+                    r"Interface\Glues\LoadingScreens\{}.blp",
+                    region.loading_texture()
+                );
+                match load(&path) {
+                    Ok(texture) => {
+                        out.art.insert(region.raw(), texture);
+                    }
+                    Err(error) => eprintln!(
+                        "region_loading_art_missing={} path={path} error={error:#}",
+                        region.key()
+                    ),
+                }
+            }
             out.border = Some(load("Interface\\Glues\\LoadingBar\\Loading-BarBorder.blp")?);
             out.fill = Some(load("Interface\\Glues\\LoadingBar\\Loading-BarFill.blp")?);
             Ok(())
@@ -324,11 +374,7 @@ impl LoadingUi {
         );
         let rect = Rect::from_center_size(screen.center(), fit);
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
-        let art = if state.region() == RegionId::Duskwood {
-            &self.duskwood_art
-        } else {
-            &self.art
-        };
+        let art = self.art.get(&state.region().raw());
         if let Some(art) = art {
             painter.image(art.id(), rect, uv, Color32::WHITE);
         }
@@ -551,12 +597,26 @@ mod tests {
         let data = std::env::var_os("MYTH_WOW_DATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"Data"));
-        // The gate treats packages as opaque. A menu package keeps this test
-        // small while exercising real Arc ownership without decoding terrain.
-        let package = Arc::new(WowPackage::load_menu(&data).unwrap());
+        // A completed result includes the real terrain and deferred FX. A menu
+        // package with effects=None is deliberately incomplete and must not be
+        // accepted as a cached success by the production gate.
+        let package = Arc::new(
+            WowPackage::load_menu(&data)
+                .unwrap()
+                .load_region_for(RegionId::Elwynn, |_| {})
+                .unwrap(),
+        );
+        let mut effects =
+            crate::benilla_effects::BenillaEffects::load_with_source(&data, &package.source)
+                .unwrap();
+        effects
+            .load_region_doodads(&package.source, &package.manifest)
+            .unwrap();
         let (tx, rx) = mpsc::channel();
         let mut gate = MapLoading {
             job: Some(rx),
+            job_region: Some(RegionId::Elwynn),
+            requested: Some(RegionId::Elwynn),
             active: true,
             jobs_started: 1,
             ..Default::default()
@@ -565,6 +625,7 @@ mod tests {
         tx.send(Message::Ready(Box::new(Ok(PreparedMap {
             package: package.clone(),
             audio: None,
+            effects: Some(effects),
         }))))
         .unwrap();
         gate.poll();
@@ -580,7 +641,7 @@ mod tests {
         assert_eq!(gate.jobs_started, 1, "entry must reuse decoded data");
 
         gate.installing = true;
-        gate.retain_decoded(prepared.package);
+        gate.retain_prepared(prepared);
         gate.fail("GPU scene unavailable".into());
         for _ in 0..3 {
             gate.poll();
@@ -589,12 +650,38 @@ mod tests {
         assert!(gate.prepared.is_some());
         assert!(gate.active);
         assert!(!gate.installing);
-        gate.begin(package.clone(), data, false);
+        gate.begin(package.clone(), data.clone(), false);
         assert!(gate.error.is_none());
         assert!(Arc::ptr_eq(
             &gate.take_prepared().unwrap().package,
             &package
         ));
         assert_eq!(gate.jobs_started, 1, "retry must not decode the map again");
+
+        // A post-install render failure has retained terrain only. Explicit
+        // retry must prepare FX again while reusing the same decoded package;
+        // merely keeping the error screen open may never spawn that worker.
+        gate.retain_decoded(package.clone());
+        gate.fail("render publication unavailable".into());
+        for _ in 0..3 {
+            gate.poll();
+            assert!(gate.take_prepared().is_none());
+            assert!(gate.job.is_none());
+        }
+        gate.begin(package.clone(), data, false);
+        assert_eq!(gate.jobs_started, 2, "only an explicit retry prepares FX");
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while gate.job.is_some() && Instant::now() < deadline {
+            gate.poll();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(gate.job.is_none(), "retry worker did not finish");
+        assert!(gate.error.is_none(), "{:?}", gate.error);
+        let retried = gate.take_prepared().expect("explicit retry completes FX");
+        assert!(
+            Arc::ptr_eq(&retried.package, &package),
+            "terrain was decoded again"
+        );
+        assert!(retried.effects.is_some());
     }
 }

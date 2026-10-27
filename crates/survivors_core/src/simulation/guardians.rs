@@ -1,4 +1,4 @@
-//! Original Elwynn guardian lairs, awakening, respawn, scaling and free rewards.
+//! Source zone guardian lairs, awakening, respawn, scaling and free rewards.
 //! Source SHA and instruction addresses: artifacts/progression-restoration/guardians-source.json.
 use super::boss_horde::{Ability, Action};
 use super::*;
@@ -48,28 +48,44 @@ include!("guardians_data.rs");
 fn content_abilities(entry: u32) -> Vec<Ability> {
     if (709..=711).contains(&entry) {
         super::boss_horde::duskwood_guardian_abilities(entry)
-    } else {
+    } else if (609..=611).contains(&entry) {
         abilities(entry)
+    } else {
+        super::boss_horde::all_region_guardian_abilities(entry)
     }
 }
 fn content_phases(entry: u32) -> Vec<(f32, Action)> {
     if (709..=711).contains(&entry) {
         super::boss_horde::duskwood_guardian_phases(entry)
-    } else {
+    } else if (609..=611).contains(&entry) {
         phases(entry)
+    } else {
+        super::boss_horde::all_region_guardian_phases(entry)
     }
 }
 
-fn stats(spec: &EnemyArchetype, seconds: f32, kills: u32, zone: f32) -> (f32, f32) {
+fn stats(
+    spec: &EnemyArchetype,
+    seconds: f32,
+    kills: u32,
+    zone: f32,
+    region: RegionId,
+) -> (f32, f32) {
     let m = seconds / 60.;
-    let anchors = [(3., 3600.), (6., 9000.), (9., 17000.), (12., 28000.)];
-    let curve = if m <= 3. {
-        3600. * (0.6 + 0.4 * m / 3.)
+    // Source 1459835ae passes this zone's boss vector to 1459c7870.
+    // Non-final bosses supply the health interpolation anchors.
+    let anchors: Vec<_> = crate::encounter::region_bosses(region)
+        .into_iter()
+        .filter(|b| !b.final_boss)
+        .map(|b| (b.spawn_seconds / 60., b.hp))
+        .collect();
+    let curve = if m <= anchors[0].0 {
+        anchors[0].1 * (0.6 + 0.4 * m / anchors[0].0)
     } else {
         let upper = anchors
             .iter()
             .position(|(minute, _)| *minute >= m)
-            .unwrap_or(3);
+            .unwrap_or(anchors.len() - 1);
         let (t0, h0) = anchors[upper - 1];
         let (t1, h1) = anchors[upper];
         h0 + (h1 - h0) * (m - t0) / (t1 - t0)
@@ -86,15 +102,7 @@ fn stats(spec: &EnemyArchetype, seconds: f32, kills: u32, zone: f32) -> (f32, f3
     (hp, damage)
 }
 fn model_scale(entry: u32) -> f32 {
-    (match entry {
-        609 => 2.03,
-        610 => 1.62,
-        611 => 2.97,
-        709 => 1.2,
-        710 => 1.7,
-        711 => 0.6,
-        _ => 1.,
-    }) * GUARDIAN_MODEL_SCALE
+    crate::encounter::actor_scale(entry) * GUARDIAN_MODEL_SCALE
 }
 
 impl Simulation {
@@ -194,7 +202,7 @@ impl Simulation {
         if !self.guardians.initialized {
             self.guardians.initialized = true;
             // Explicit empty enemy fixtures must remain empty. Source lairs are
-            // a normal Elwynn rule, not additional actors in isolated unit tests.
+            // a normal zone rule, not additional actors in isolated unit tests.
             if self.config.max_enemies == 0 {
                 return;
             }
@@ -202,10 +210,7 @@ impl Simulation {
                 .config
                 .enemy_types
                 .iter()
-                .filter(|e| match self.config.region_id {
-                    RegionId::Elwynn => matches!(e.id, 609..=611),
-                    RegionId::Duskwood => matches!(e.id, 709..=711),
-                })
+                .filter(|e| self.config.region_id.guardian_entries().contains(&e.id))
                 .map(|e| e.id)
                 .collect();
             if pool.is_empty() {
@@ -216,8 +221,9 @@ impl Simulation {
                 .battlefield_radius
                 .unwrap_or(self.config.arena_half_size);
             for i in 0..4 {
-                let angle =
-                    1.6 + std::f32::consts::FRAC_PI_4 + i as f32 * std::f32::consts::FRAC_PI_2;
+                let angle = self.config.region_id.heading()
+                    + std::f32::consts::FRAC_PI_4
+                    + i as f32 * std::f32::consts::FRAC_PI_2;
                 // Original WoW XY -> Myth XZ is (-y,-x).
                 let ray = Vec2::new(-angle.sin(), -angle.cos());
                 let home = [0.70, 0.62, 0.54, 0.46, 0.38]
@@ -225,7 +231,20 @@ impl Simulation {
                     .map(|f| ray * (radius * f))
                     .find(|p| !self.blocked(*p, 4.) && self.floor(*p).is_some())
                     .unwrap_or_else(|| {
-                        self.collide(ray * (radius * 0.5), ray * (radius * 0.5), 1.)
+                        // Indoor source geometry has holes. Walk the fallback
+                        // ray from the validated entrance, stopping at a wall
+                        // or absent floor rather than inventing ground.
+                        let start = self.config.start_position;
+                        let target = ray * (radius * 0.5);
+                        let mut valid = start;
+                        for step in 1..=100 {
+                            let point = start + (target - start) * (step as f32 / 100.);
+                            if self.blocked(point, 1.) || self.floor(point).is_none() {
+                                break;
+                            }
+                            valid = point;
+                        }
+                        valid
                     });
                 let entry = pool[i % pool.len()];
                 self.guardians.lairs.push(Lair {
@@ -255,12 +274,21 @@ impl Simulation {
                 continue;
             };
             if lair.entity.is_none() && self.ticks >= lair.respawn {
-                let id = self.add_enemy(lair.home, &spec);
+                let Some(home) = self.grounded_spawn_near(
+                    lair.home,
+                    self.config.start_position,
+                    spec.radius * GUARDIAN_MODEL_SCALE,
+                ) else {
+                    continue;
+                };
+                lair.home = home;
+                let id = self.add_enemy(home, &spec);
                 let (hp, damage) = stats(
                     &spec,
                     self.elapsed(),
                     state.kills,
                     self.config.zone_multiplier * self.config.run_multiplier,
+                    self.config.region_id,
                 );
                 let e = self.enemies.last_mut().unwrap();
                 e.hp = hp;
@@ -318,6 +346,7 @@ impl Simulation {
                     self.ticks as f32 * FIXED_DT,
                     state.kills,
                     self.config.zone_multiplier * self.config.run_multiplier,
+                    self.config.region_id,
                 );
                 if hp > e.max_hp {
                     e.hp = hp * (e.hp / e.max_hp);
@@ -475,12 +504,15 @@ mod tests {
     #[test]
     fn source_hp_curve_extrapolates_and_kill_scaling_is_separate() {
         let spec = elwynn_enemies().into_iter().find(|e| e.id == 609).unwrap();
-        let (hp, dmg) = stats(&spec, 0., 0, 0.82);
+        let (hp, dmg) = stats(&spec, 0., 0, 0.82, RegionId::Elwynn);
         assert!((hp - 3690.).abs() < 0.01);
-        let (scaled, scaled_dmg) = stats(&spec, 0., 4, 0.82);
+        let (scaled, scaled_dmg) = stats(&spec, 0., 4, 0.82, RegionId::Elwynn);
         assert!((scaled / hp - 2.).abs() < 0.001);
         assert!((scaled_dmg / dmg - 1.2).abs() < 0.001);
-        assert!(stats(&spec, 960., 0, 0.82).0 > stats(&spec, 720., 0, 0.82).0);
+        assert!(
+            stats(&spec, 960., 0, 0.82, RegionId::Elwynn).0
+                > stats(&spec, 720., 0, 0.82, RegionId::Elwynn).0
+        );
     }
     #[test]
     fn first_occupation_is_at_twenty_seconds_and_restart_resets_lairs() {

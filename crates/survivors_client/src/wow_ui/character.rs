@@ -31,8 +31,13 @@ impl WowUi {
             let slot = def.inventory_slot as usize + 1;
             let name = id.display_name_zh();
             let warrior = id.class_id() == survivors_core::ClassId::Warrior;
-            let inventory_type = if warrior && id.slot_index() == 2 {
-                5 // Chest, not the Mage robe inventory type.
+            let weapon = id.slot_index().checked_sub(8).and_then(|hand| {
+                myth_wow_assets::class_weapon(id.class_id().raw(), hand, id.quality())
+            });
+            let inventory_type = if let Some(weapon) = weapon {
+                weapon.inventory_type
+            } else if !matches!(id.class_id().raw(), 5 | 8 | 9) && id.slot_index() == 2 {
+                5
             } else {
                 gear_inventory_type(id.slot_index())
             };
@@ -44,17 +49,18 @@ impl WowUi {
                     name: name.clone(),
                     quality,
                     inventory_type,
-                    class: if id.slot_index() == 8 { 2 } else { 4 },
-                    subclass: if id.slot_index() == 8 { 10 } else { 1 },
+                    class: weapon.map_or(4, |weapon| weapon.item_class),
+                    subclass: weapon.map_or(1, |weapon| weapon.subclass),
                     // The extracted Warrior gear rows carry displays and stats,
                     // not Item.dbc subclass IDs. Keep the actual slot/type line
                     // and omit an unproven cloth/staff classification.
-                    hide_subclass: warrior,
+                    hide_subclass: weapon.is_none()
+                        && id.class_id() != survivors_core::ClassId::Mage,
                     bonding: 1,
                     stackable: 1,
                     icon: icon.clone(),
-                    sub_class_display: (!warrior).then(|| {
-                        if id.slot_index() == 8 {
+                    sub_class_display: (weapon.is_none() && !warrior).then(|| {
+                        if id.slot_index() >= 8 {
                             "法杖"
                         } else {
                             "布甲"

@@ -7,8 +7,10 @@
 //! events and area music scheduling stay separate from the neutral mixer.
 
 mod footsteps;
+mod hazards;
 mod melee;
 mod music;
+mod rooms;
 
 use anyhow::{Context, Result};
 use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
@@ -47,6 +49,7 @@ const UI_NAMES: &[&str] = &[
 
 #[derive(Clone, Copy, Default)]
 struct SpellSounds {
+    channeled: bool,
     precast: Option<u32>,
     cast: Option<u32>,
     impact: Option<u32>,
@@ -68,7 +71,10 @@ enum LoopKey {
     Missile(u64),
     Area(u64),
     Barrier,
+    Buff(u32),
+    EnemyBuff(u64, u32),
     Cast(u64, u32),
+    Hazard(u64, u8),
     Ambience,
 }
 
@@ -91,7 +97,8 @@ enum VoiceLane {
 }
 
 struct MissileFlight {
-    skill: SkillId,
+    spell_id: u32,
+    impact_on_arrival: bool,
     position: Vec2,
     target: u64,
     target_position: Vec2,
@@ -170,6 +177,7 @@ pub(crate) struct WowAudio {
     kits: SoundKitCatalog,
     areas: bf::AreaSoundCatalog,
     spells: HashMap<u32, SpellSounds>,
+    auto_shot_weapons: HashMap<u32, SpellSounds>,
     creatures: HashMap<u32, CreatureSounds>,
     clips: HashMap<String, ClipId>,
     failures: BTreeMap<String, String>,
@@ -183,7 +191,9 @@ pub(crate) struct WowAudio {
     loops: HashMap<LoopKey, LoopVoice>,
     channels: Vec<ChannelVoice>,
     visual_flights: HashMap<u64, MissileFlight>,
+    summon_flights: HashMap<(u64, u32, u64), Vec<f32>>,
     seen_missiles: HashMap<u64, f32>,
+    hazard_lifecycle: crate::benilla_effects::hazards::Lifecycle,
     choice_ack: Option<ChoiceAck>,
     choice_sound_pending: bool,
     ambience: u32,
@@ -231,7 +241,9 @@ impl WowAudio {
         self.channels
             .retain(|channel| self.engine.is_playing(channel.voice));
         self.visual_flights.clear();
+        self.summon_flights.clear();
         self.seen_missiles.clear();
+        self.hazard_lifecycle.clear();
         self.melee.reset();
         let mut kits: HashSet<_> = prepared
             .creatures
@@ -272,11 +284,12 @@ impl WowAudio {
         let voice_table = bf::load_creature_voice_catalog(&mut chain)?;
         let zones = bf::load_area_sound_catalog(&mut chain)?;
         let mut spells = HashMap::new();
-        for id in SkillId::ALL
+        for id in SkillId::RUNTIME
             .into_iter()
             .map(|s| s.definition().spell_id)
             .chain(survivors_core::BOSS_VISUAL_SPELLS.iter().copied())
-            .chain([6524, 15284, 20549, 20600, 15237, 12654])
+            .chain(survivors_core::SOURCE_VISUAL_SPELLS.iter().copied())
+            .chain([6524, 15284, 20549, 20600, 15237, 12654, 9634, 768, 15473])
             .chain(survivors_core::RuneKind::ALL.map(|kind| kind.definition().spell_id))
         {
             if let Some(stages) = spell_table.get(id).and_then(|s| visuals.stages(s.visual)) {
@@ -284,6 +297,9 @@ impl WowAudio {
                 spells.insert(
                     id,
                     SpellSounds {
+                        channeled: spell_table
+                            .get(id)
+                            .is_some_and(|spell| spell.tooltip_channeled()),
                         precast: sound(stages.precast),
                         cast: sound(stages.cast),
                         impact: sound(stages.impact),
@@ -294,6 +310,29 @@ impl WowAudio {
                     },
                 );
             }
+        }
+        let items = bf::load_item_display_catalog(&mut chain)?;
+        let mut auto_shot_weapons = HashMap::new();
+        for quality in 0..6 {
+            let Some(weapon) = myth_wow_assets::class_weapon(3, 0, quality) else {
+                continue;
+            };
+            let Some(stages) = items
+                .get(weapon.display_id)
+                .and_then(|item| visuals.stages(item.spell_visual))
+            else {
+                continue;
+            };
+            let sound = |kit| visuals.kit(kit).and_then(|k| k.sound);
+            auto_shot_weapons.insert(
+                weapon.display_id,
+                SpellSounds {
+                    cast: sound(stages.cast),
+                    impact: sound(stages.impact),
+                    missile: stages.missile_sound,
+                    ..Default::default()
+                },
+            );
         }
         let creatures = creature_bindings(manifest, &voice_table);
         let area_id = manifest_area(manifest);
@@ -310,7 +349,7 @@ impl WowAudio {
         let melee = melee::Melee::new(&mut chain)?;
         let mut out = Self {
             engine,
-            music: music::MusicController::new(data)?,
+            music: music::MusicController::new_with_source(data, source.supplemental_snapshot())?,
             footsteps: footsteps::Footsteps::new(data, manifest)?,
             source,
             chain,
@@ -318,6 +357,7 @@ impl WowAudio {
             kits,
             areas: zones,
             spells,
+            auto_shot_weapons,
             creatures,
             clips: HashMap::new(),
             failures: BTreeMap::new(),
@@ -331,7 +371,9 @@ impl WowAudio {
             loops: HashMap::new(),
             channels: Vec::new(),
             visual_flights: HashMap::new(),
+            summon_flights: HashMap::new(),
             seen_missiles: HashMap::new(),
+            hazard_lifecycle: Default::default(),
             choice_ack: None,
             choice_sound_pending: false,
             ambience,
@@ -343,7 +385,7 @@ impl WowAudio {
         };
         // Decode the finite gameplay vocabulary at startup, never on a spell hit.
         let mut ids = HashSet::new();
-        for s in out.spells.values() {
+        for s in out.spells.values().chain(out.auto_shot_weapons.values()) {
             ids.extend(
                 [
                     s.precast, s.cast, s.impact, s.state, s.channel, s.missile, s.area,
@@ -695,6 +737,12 @@ impl WowAudio {
             return;
         }
         let hero = &snapshot.hero;
+        if !self
+            .footsteps
+            .set_form(crate::class_presentation::form_display(hero.form_spell_id))
+        {
+            return;
+        }
         let cues = self.footsteps.sample(
             snapshot.run_id,
             clip,
@@ -752,6 +800,14 @@ impl WowAudio {
         listener: [f32; 3],
         orientation: [f32; 4],
     ) {
+        if snapshot.class_id == survivors_core::ClassId::Hunter {
+            if let Some(sound) = crate::class_presentation::primary_weapon(snapshot)
+                .and_then(|weapon| self.auto_shot_weapons.get(&weapon.display_id))
+                .copied()
+            {
+                self.spells.insert(75, sound);
+            }
+        }
         let entering_world =
             self.run.is_some() && self.phase == Phase::Menu && snapshot.phase != Phase::Menu;
         if self.run != Some(snapshot.run_id) {
@@ -765,12 +821,15 @@ impl WowAudio {
             self.loops.clear();
             self.channels.clear();
             self.visual_flights.clear();
+            self.summon_flights.clear();
             self.seen_missiles.clear();
+            self.hazard_lifecycle.clear();
             self.choice_ack = None;
             self.choice_sound_pending = false;
             self.run = Some(snapshot.run_id);
         }
         self.now = snapshot.elapsed;
+        self.hazard_lifecycle.retain(snapshot);
         self.melee.ingest(snapshot, events, &self.creatures);
         self.listener = listener;
         self.engine.set_listener(listener, orientation);
@@ -780,7 +839,9 @@ impl WowAudio {
             self.engine.stop_bus(Bus::Ambience);
             self.loops.clear();
             self.visual_flights.clear();
+            self.summon_flights.clear();
             self.seen_missiles.clear();
+            self.hazard_lifecycle.clear();
         }
         self.phase = snapshot.phase;
         self.world_running = snapshot.phase == Phase::Playing && !snapshot.waiting_for_movement;
@@ -791,18 +852,20 @@ impl WowAudio {
             !ended && (snapshot.phase != Phase::Playing || snapshot.waiting_for_movement),
         );
         self.engine.update(dt.max(0.));
-        let area = self.footsteps.zone_area([
+        self.summon_flights.retain(|_, times| {
+            times.retain(|time| *time > self.now);
+            !times.is_empty()
+        });
+        let location = self.footsteps.audio_location([
             snapshot.hero.position.x,
             snapshot.hero.ground_y,
             snapshot.hero.position.z,
         ]);
-        if let Some(area) = area {
-            let ambience = self
-                .areas
-                .resolve(area)
-                .and_then(|zone| zone.ambience)
-                .map_or(0, |row| row.kits[0]);
-            self.area_id = area;
+        {
+            let ambience = rooms::resolve(&self.areas, location, 0).ambience;
+            if let Some(area) = location.area {
+                self.area_id = area;
+            }
             if ambience != self.ambience {
                 if let Some(voice) = self.loops.remove(&LoopKey::Ambience) {
                     self.engine.stop_voice(voice.voice);
@@ -818,7 +881,8 @@ impl WowAudio {
         self.music.update(
             &mut self.engine,
             snapshot.run_id,
-            area,
+            location.area,
+            location.interior,
             720,
             snapshot.phase != Phase::Menu,
             dt,
@@ -849,16 +913,16 @@ impl WowAudio {
                     duration,
                 } = *event
                 {
-                    if skill == SkillId::ArcaneMissiles
-                        && self
-                            .seen_missiles
-                            .insert(id, self.now + duration + 3.)
-                            .is_none()
+                    if self
+                        .seen_missiles
+                        .insert(id, self.now + duration + 3.)
+                        .is_none()
                     {
                         self.visual_flights.insert(
                             id,
                             MissileFlight {
-                                skill,
+                                spell_id: skill.definition().spell_id,
+                                impact_on_arrival: skill == SkillId::ArcaneMissiles,
                                 position: origin,
                                 target,
                                 target_position,
@@ -891,17 +955,20 @@ impl WowAudio {
                         .set_position(voice.voice, point(flight.position));
                 }
                 if flight.remaining <= 0. {
-                    arrivals.push((id, flight.skill, flight.target_position));
+                    arrivals.push((
+                        id,
+                        flight.spell_id,
+                        flight.target_position,
+                        flight.impact_on_arrival,
+                    ));
                 }
             }
-            for (id, skill, position) in arrivals {
+            for (id, spell, position, impact) in arrivals {
                 self.visual_flights.remove(&id);
                 self.stop_loop(LoopKey::Missile(id));
-                self.once(
-                    self.spell(skill.definition().spell_id).impact,
-                    point(position),
-                    None,
-                );
+                if impact {
+                    self.once(self.spell(spell).impact, point(position), None);
+                }
             }
             desired.insert(LoopKey::Ambience);
             self.start_loop(
@@ -911,6 +978,57 @@ impl WowAudio {
                 f32::INFINITY,
                 None,
             );
+            for spell in snapshot
+                .class_buffs
+                .iter()
+                .filter(|buff| buff.remaining > 0.)
+                .map(|buff| buff.skill.definition().spell_id)
+                .chain(snapshot.hero.form_spell_id)
+            {
+                desired.insert(LoopKey::Buff(spell));
+                self.start_loop(
+                    LoopKey::Buff(spell),
+                    self.spell(spell).state,
+                    Some(hero),
+                    f32::INFINITY,
+                    Some(HERO_OWNER),
+                );
+            }
+            for dot in &snapshot.dot_effects {
+                if let Some(enemy) = snapshot
+                    .enemies
+                    .iter()
+                    .find(|enemy| enemy.id == dot.target && enemy.hp > 0. && dot.remaining > 0.)
+                {
+                    let spell = dot.skill.definition().spell_id;
+                    let key = LoopKey::EnemyBuff(dot.target, spell);
+                    desired.insert(key);
+                    self.start_loop(
+                        key,
+                        self.spell(spell).state,
+                        Some(point(enemy.position)),
+                        f32::INFINITY,
+                        Some(dot.target),
+                    );
+                }
+            }
+            for aura in &snapshot.enemy_auras {
+                if let Some(enemy) = snapshot
+                    .enemies
+                    .iter()
+                    .find(|e| e.id == aura.owner && e.hp > 0. && aura.remaining > 0.)
+                {
+                    let key = LoopKey::EnemyBuff(aura.owner, aura.spell_id);
+                    desired.insert(key);
+                    self.start_loop(
+                        key,
+                        self.spell(aura.spell_id).state,
+                        Some(point(enemy.position)),
+                        f32::INFINITY,
+                        Some(aura.owner),
+                    );
+                }
+            }
             if snapshot.class_id == survivors_core::ClassId::Mage && snapshot.hero.shield > 0. {
                 desired.insert(LoopKey::Barrier);
                 self.start_loop(
@@ -953,14 +1071,20 @@ impl WowAudio {
                 }
             }
         }
+        if !ended && !snapshot.waiting_for_movement {
+            self.sync_hazard_audio(snapshot, &mut desired);
+        }
         let stop: Vec<_> = self
             .loops
             .iter()
             .filter_map(|(key, voice)| {
                 let stale = match key {
-                    LoopKey::Area(_) | LoopKey::Barrier | LoopKey::Ambience => {
-                        !desired.contains(key)
-                    }
+                    LoopKey::Area(_)
+                    | LoopKey::Hazard(_, _)
+                    | LoopKey::Barrier
+                    | LoopKey::Ambience
+                    | LoopKey::Buff(_)
+                    | LoopKey::EnemyBuff(_, _) => !desired.contains(key),
                     LoopKey::Missile(_) => voice.until <= self.now,
                     LoopKey::Cast(owner, spell) => {
                         voice.until <= self.now || !cast_active(snapshot, *owner, *spell)
@@ -987,6 +1111,74 @@ impl WowAudio {
         }
         for event in events {
             match *event {
+                Event::SummonMissile {
+                    id,
+                    summon,
+                    spell_id,
+                    origin,
+                    target,
+                    target_position,
+                    duration,
+                } if !ended => {
+                    self.summon_flights
+                        .entry((summon, spell_id, target))
+                        .or_default()
+                        .push(self.now + duration + 3.);
+                    let sounds = self.spell(spell_id);
+                    self.once(sounds.cast, point(origin), Some(summon));
+                    self.visual_flights.insert(
+                        id,
+                        MissileFlight {
+                            spell_id,
+                            impact_on_arrival: false,
+                            position: origin,
+                            target,
+                            target_position,
+                            remaining: duration,
+                        },
+                    );
+                    self.start_loop(
+                        LoopKey::Missile(id),
+                        sounds.missile,
+                        Some(point(origin)),
+                        self.now + duration,
+                        None,
+                    );
+                }
+                Event::SummonHit {
+                    summon,
+                    spell_id,
+                    target,
+                    position,
+                    ..
+                } if spell_id > 0 && snapshot.phase != Phase::Menu => {
+                    if self
+                        .summon_flights
+                        .get_mut(&(summon, spell_id, target))
+                        .is_some_and(|times| times.pop().is_some())
+                    {
+                        self.once(self.spell(spell_id).impact, point(position), None);
+                    }
+                }
+                Event::SourceSpellVisual {
+                    spell_id,
+                    origin,
+                    target,
+                    ..
+                } if !ended => {
+                    let sounds = self.spell(spell_id);
+                    self.once(sounds.cast, point(origin), None);
+                    self.once(sounds.impact, point(target), None);
+                }
+                Event::DotApplied {
+                    skill, position, ..
+                } if snapshot.phase != Phase::Menu => {
+                    self.once(
+                        self.spell(skill.definition().spell_id).impact,
+                        point(position),
+                        None,
+                    );
+                }
                 Event::Cast { skill, origin, .. } if !ended => {
                     let sounds = self.spell(skill.definition().spell_id);
                     // Auto-spells have already been released; don't invent a
@@ -1027,6 +1219,13 @@ impl WowAudio {
                 Event::AmuletHit {
                     spell_id, position, ..
                 } if !ended => self.once(self.spell(spell_id).impact, point(position), None),
+                Event::EnemyHazardHit {
+                    spell_id, position, ..
+                } if snapshot.phase != Phase::Menu => {
+                    // Resolved environmental damage uses its source spell kit.
+                    // Keep the one-shot alive if the same batch kills its owner/target.
+                    self.once(self.spell(spell_id).impact, point(position), None);
+                }
                 Event::AmuletBurst {
                     spell_id, position, ..
                 } if !ended => self.once(self.spell(spell_id).cast, point(position), None),
@@ -1046,6 +1245,7 @@ impl WowAudio {
                 } if !ended => {
                     let sounds = self.spell(spell_id);
                     let key = LoopKey::Cast(id, spell_id);
+                    self.hazard_lifecycle.begin(id, spell_id, cast_time);
                     self.stop_loop(key);
                     if cast_time > 0. {
                         if let Some(kit) = sounds.precast {
@@ -1070,16 +1270,22 @@ impl WowAudio {
                     }
                 }
                 Event::EnemyHazardTriggered {
+                    id,
                     owner,
                     spell_id,
                     position,
+                    shape,
+                    active_remaining,
                     ..
                 } if !ended => {
-                    self.stop_loop(LoopKey::Cast(owner, spell_id));
-                    self.once(
-                        self.spell(spell_id).impact.or(self.spell(spell_id).cast),
-                        point(position),
-                        Some(owner),
+                    self.hazard_trigger_audio(
+                        snapshot,
+                        id,
+                        owner,
+                        spell_id,
+                        position,
+                        shape,
+                        active_remaining,
                     );
                 }
                 Event::GuardianAwakened {
@@ -1415,22 +1621,20 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     let mut sfx_pcm = Vec::new();
     let mut routes = Vec::new();
     let mut spell_passed = true;
-    for skill in [
-        SkillId::Fireball,
-        SkillId::Frostbolt,
-        SkillId::ArcaneMissiles,
-        SkillId::FrostNova,
-        SkillId::Blizzard,
-    ] {
+    // Exercise the shared source route for every selectable spell and internal
+    // Penance, with its actual owning class (including the Hunter weapon fallback).
+    // These are explicitly synthetic audio events, not gameplay damage tests.
+    for skill in SkillId::RUNTIME {
         audio.engine.stop_all();
         audio.loops.clear();
         audio.channels.clear();
         audio.engine.render_offline_frames(2400)?;
         let mut fixture = snapshot.clone();
+        fixture.class_id = skill.class_id();
         fixture.projectiles.clear();
         fixture.areas.clear();
         fixture.hero.shield = 0.;
-        if skill == SkillId::Blizzard {
+        if skill.definition().behavior == survivors_core::SpellBehavior::GroundArea {
             fixture.areas.push(survivors_core::AreaSnapshot {
                 id: 99001,
                 skill,
@@ -1471,15 +1675,15 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         let sounds = audio.spell(skill.definition().spell_id);
         let expected = sounds.cast.is_some()
             || sounds.impact.is_some()
-            || (skill == SkillId::Blizzard && sounds.area.is_some());
+            || (!fixture.areas.is_empty() && sounds.area.is_some());
         spell_passed &= !expected || peak(&pcm) > 0.0001;
         routes.push(
-            json!({"spell":skill.definition().key,"source_has_sound":expected,"peak":peak(&pcm),
+            json!({"spell":skill.definition().key,"class":skill.class_id().key(),"source_has_sound":expected,"peak":peak(&pcm),
             "cast_kit":sounds.cast,"impact_kit":sounds.impact,"area_kit":sounds.area}),
         );
         sfx_pcm.extend(pcm);
     }
-    write_wav(&output.join("mage-spells.wav"), &sfx_pcm)?;
+    write_wav(&output.join("class-spells.wav"), &sfx_pcm)?;
     anyhow::ensure!(snapshot == immutable, "audio changed the supplied snapshot");
     audio.engine.stop_all();
     audio.loops.clear();
@@ -1690,7 +1894,8 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         && terminal_death_peak > 0.0001
         && terminal_finished;
     let report = json!({"supported_routes_passed":supported_routes_passed,
-        "region_id":region.key(),"fixture_class":"mage",
+        "region_id":region.key(),"fixture_class":"per-spell source owning class",
+        "spell_route_scope":"104 synthetic Cast/Hit routes plus ground-area audio; not every talent proc, actual rule execution or human listening",
         "source_behavior":source_behavior,"rune_audio":rune_audio,"missing_path_audit":source_file_audit,
         "full_source_coverage":full_source_coverage,"source_coverage_scope":"original archives plus exact pinned supplemental dependencies","missing_source_files":missing_source_files,
         "read_or_decode_failures":read_or_decode_failures,
@@ -2017,6 +2222,9 @@ fn verify_source_behavior(
         .push(survivors_core::ProjectileSnapshot {
             id: 99103,
             skill,
+            target: 99203,
+            origin: Vec2::ZERO,
+            total: 0.3,
             position: Vec2::ZERO,
             target_position: Vec2::new(3., -3.),
             remaining: 0.3,
@@ -2038,6 +2246,35 @@ fn verify_source_behavior(
     let no_late_replay = before_late == audio.engine.stats().played
         && !audio.loops.contains_key(&LoopKey::Missile(99103));
     fixture.projectiles.clear();
+    reset(audio, &mut fixture)?;
+    // A resolved environmental hit is emitted even if its victim and caster
+    // are gone by the presentation snapshot, including the final winning hit.
+    // The source SpellVisual impact kit must survive owner cleanup as a one-shot.
+    let hazard_impact_kit = audio
+        .spell(133)
+        .impact
+        .context("original boss Fireball impact kit missing")?;
+    let hazard_impact_key = hazard_impact_kit.to_string();
+    let before_hazard_impact = audio.plays.get(&hazard_impact_key).copied().unwrap_or(0);
+    fixture.phase = Phase::Won;
+    audio.sync(
+        &fixture,
+        &[Event::EnemyHazardHit {
+            owner: 99300,
+            target: 99301,
+            spell_id: 133,
+            position: fixture.hero.position,
+            damage: 17.,
+        }],
+        0.,
+        [0.; 3],
+        [0., 0., 0., 1.],
+    );
+    let hazard_impact_count =
+        audio.plays.get(&hazard_impact_key).copied().unwrap_or(0) - before_hazard_impact;
+    let hazard_pcm = audio.engine.render_offline_frames(48_000)?;
+    write_wav(&output.join("environment-resolved-impact.wav"), &hazard_pcm)?;
+    fixture.phase = Phase::Playing;
     reset(audio, &mut fixture)?;
     let step_kit = audio.footsteps.kit_ids().into_iter().find(|id| {
         audio.kits.get(*id).is_some_and(|kit| {
@@ -2069,6 +2306,8 @@ fn verify_source_behavior(
         && impact_count == 4
         && peak(&impact_pcm) > 0.0001
         && no_late_replay
+        && hazard_impact_count == 1
+        && peak(&hazard_pcm) > 0.0001
         && peak(&step_pcm) > 0.0001;
     let report = json!({"passed":passed,"cache_case_slash_normalized":normalized_cache,
         "play_sound_file_two_slots":file_two_slot_gate,"ordinary_kit_voices":ordinary_kit_voices,
@@ -2080,6 +2319,9 @@ fn verify_source_behavior(
         "arcane_arrival_pcm_peak":peak(&impact_pcm),"arcane_late_damage_no_replay":no_late_replay,
         "arcane_full_scale_samples":impact_pcm.iter().flatten().filter(|s| s.abs() >= 1.).count(),
         "arcane_total_channel_samples":impact_pcm.len() * 2,
+        "environment_resolved_impact_kit":hazard_impact_kit,
+        "environment_resolved_impact_count":hazard_impact_count,
+        "environment_resolved_impact_pcm_peak":peak(&hazard_pcm),
         "footstep_kit":step_kit,"footstep_pcm_peak":peak(&step_pcm)});
     std::fs::write(
         output.join("sfx-source-behavior.json"),
@@ -2135,15 +2377,12 @@ mod tests {
             let snapshot = sim.snapshot();
             assert_eq!(snapshot.region_id, region);
             assert!(!snapshot.guardians.lairs.is_empty());
-            let range = match region {
-                RegionId::Elwynn => 609..=611,
-                RegionId::Duskwood => 709..=711,
-            };
+            let entries = region.guardian_entries();
             assert!(snapshot
                 .guardians
                 .lairs
                 .iter()
-                .all(|lair| range.contains(&lair.archetype_id)));
+                .all(|lair| entries.contains(&lair.archetype_id)));
         }
         assert!(verification_region(&json!({"region":{"region_id":"unavailable"}})).is_err());
         assert!(verification_region(&json!({"region":{}})).is_err());
@@ -2311,7 +2550,8 @@ mod tests {
     #[test]
     fn visual_flight_tracks_moving_target_and_arrives_without_damage_delay() {
         let mut flight = MissileFlight {
-            skill: SkillId::ArcaneMissiles,
+            spell_id: SkillId::ArcaneMissiles.definition().spell_id,
+            impact_on_arrival: true,
             position: Vec2::ZERO,
             target: 17,
             target_position: Vec2::new(3., 0.),

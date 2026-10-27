@@ -15,6 +15,8 @@ pub struct BenillaView {
     pass: WowEffectPass,
     telegraph_texture_base: usize,
     selection_texture_base: usize,
+    hud_textures: Vec<crate::wow_effect_pass::FxTexture>,
+    telegraph_texture_count: usize,
     attachments: AttachmentLibrary,
     pub ui: WowUi,
     pub combat_text: crate::combat_text::CombatText,
@@ -27,25 +29,32 @@ impl BenillaView {
         package: &WowPackage,
         size: (u32, u32),
     ) -> Result<Self, Box<dyn Error>> {
-        let effects = BenillaEffects::load(data)?;
+        let mut effects = if package.region_ready() {
+            BenillaEffects::load_with_source(data, &package.source)?
+        } else {
+            BenillaEffects::empty()
+        };
+        effects.load_region_doodads(&package.source, &package.manifest)?;
         let mut textures = effects.textures().to_vec();
         let telegraph_texture_base = textures.len();
-        textures.extend(WowWorld::telegraph_textures());
+        let mut hud_textures = WowWorld::telegraph_textures();
+        let telegraph_texture_count = hud_textures.len();
+        textures.extend(hud_textures.iter().cloned());
         let selection_texture_base = textures.len();
-        textures.extend(WowWorld::selection_textures(data)?);
+        let selection = WowWorld::selection_textures(data)?;
+        textures.extend(selection.iter().cloned());
+        hud_textures.extend(selection);
         let pass = WowEffectPass::new(textures);
         let attachments = AttachmentLibrary::load(&package.source, &package.manifest)?;
         let mut ui = WowUi::new(data, size)?;
-        let center = &package.manifest["region"]["center_wow"];
-        ui.set_map_origin(
-            center[0].as_f64().unwrap_or(0.) as f32,
-            center[1].as_f64().unwrap_or(0.) as f32,
-        );
+        ui.set_map_region(&package.manifest["region"]);
         Ok(Self {
             effects,
             pass,
             telegraph_texture_base,
             selection_texture_base,
+            hud_textures,
+            telegraph_texture_count,
             attachments,
             ui,
             combat_text: Default::default(),
@@ -59,14 +68,19 @@ impl BenillaView {
         self.pending.clear();
         self.ui.select_target(None);
     }
+    pub fn replace_effects(&mut self, effects: BenillaEffects) -> BenillaEffects {
+        self.pending.clear();
+        let mut textures = effects.textures().to_vec();
+        self.telegraph_texture_base = textures.len();
+        self.selection_texture_base = textures.len() + self.telegraph_texture_count;
+        textures.extend(self.hud_textures.iter().cloned());
+        self.pass = WowEffectPass::new(textures);
+        std::mem::replace(&mut self.effects, effects)
+    }
     pub fn install_region(&mut self, package: &WowPackage, attachments: AttachmentLibrary) {
         self.clear_run();
         self.attachments = attachments;
-        let center = &package.manifest["region"]["center_wow"];
-        self.ui.set_map_origin(
-            center[0].as_f64().unwrap_or(0.) as f32,
-            center[1].as_f64().unwrap_or(0.) as f32,
-        );
+        self.ui.set_map_region(&package.manifest["region"]);
     }
     pub fn rebind_region(
         &mut self,
@@ -87,6 +101,8 @@ impl BenillaView {
     pub fn after_animation(&mut self, engine: &Engine, world: &WowWorld) {
         let (eye, target, vp) = world.view_frame(engine);
         self.effects.set_view(eye, target);
+        self.effects
+            .set_missile_release_frame(world.hero_missile_release_frame(engine));
         for (snapshot, events, dt) in self.pending.drain(..) {
             self.combat_text.sync(
                 &snapshot,

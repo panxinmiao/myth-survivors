@@ -1,7 +1,4 @@
 // Extracted fixed-client records; see scripts/extract_original_boss_hordes.py.
-pub const BOSS_VISUAL_SPELLS: &[u32] = &[
-    100, 339, 1680, 1856, 5740, 6304, 6432, 6917, 8599, 13812, 15284, 18499, 20549,
-];
 fn original_abilities(id: BossId) -> Vec<Ability> {
     match id {
         BossId::Hogger => vec![

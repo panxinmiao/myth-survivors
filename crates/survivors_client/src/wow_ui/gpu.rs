@@ -26,6 +26,11 @@ pub(super) struct Gpu {
     texture_layout: wgpu::BindGroupLayout,
     sample_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    map_sampler: wgpu::Sampler,
+    map_groups: HashMap<usize, wgpu::BindGroup>,
+    minimap: Option<GpuTexture>,
+    minimap_view: Option<wgpu::TextureView>,
+    minimap_pipeline: Option<wgpu::RenderPipeline>,
     textures: Vec<GpuTexture>,
     character_group: Option<wgpu::BindGroup>,
     target_group: Option<wgpu::BindGroup>,
@@ -51,6 +56,7 @@ pub(super) struct RenderData {
     player_portrait: Option<wgpu::TextureView>,
     player_portrait_dirty: bool,
     draws: Vec<Draw>,
+    minimap_draws: Vec<Draw>,
     size: (u32, u32),
     submitted: u64,
 }
@@ -108,6 +114,7 @@ impl WowUi {
         let render = &mut self.render;
         render.size = (out.size.width, out.size.height);
         render.draws.clone_from(&self.draws);
+        render.minimap_draws.clone_from(&self.minimap_draws);
         for tex in self.textures.iter().skip(render.textures.len()) {
             render.textures.push(TexturePixels {
                 width: tex.width,
@@ -265,13 +272,56 @@ impl<'a> PassNode<'a> for WowUiNode<'a> {
                 group,
             });
         }
-        let mut vertices = Vec::with_capacity(self.pass.draws.len() * 6);
-        for d in &self.pass.draws {
+        let mini_active = self
+            .pass
+            .draws
+            .iter()
+            .any(|draw| draw.texture == super::MINIMAP_COMPOSITE_TEXTURE);
+        if mini_active && gpu.minimap.is_none() {
+            let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Original WMO minimap 256-square composite"),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let group = map_group(ctx.device, gpu, &view);
+            gpu.minimap = Some(GpuTexture {
+                _texture: texture,
+                group,
+            });
+            gpu.minimap_view = Some(view);
+            gpu.minimap_pipeline = Some(quad_pipeline(
+                ctx.device,
+                gpu,
+                BlendMode::AlphaKey,
+                wgpu::TextureFormat::Rgba16Float,
+                "fs_minimap_tile",
+            ));
+        }
+        let mut vertices =
+            Vec::with_capacity((self.pass.draws.len() + self.pass.minimap_draws.len()) * 6);
+        for (d, size) in self
+            .pass
+            .minimap_draws
+            .iter()
+            .map(|d| (d, (256, 256)))
+            .chain(self.pass.draws.iter().map(|d| (d, self.pass.size)))
+        {
             for i in [0, 1, 2, 0, 2, 3] {
                 vertices.push(Vertex {
                     position: [
-                        d.corners[i][0] / self.pass.size.0 as f32 * 2. - 1.,
-                        1. - d.corners[i][1] / self.pass.size.1 as f32 * 2.,
+                        d.corners[i][0] / size.0 as f32 * 2. - 1.,
+                        1. - d.corners[i][1] / size.1 as f32 * 2.,
                     ],
                     uv: d.uv[i],
                     color: d.colors[i],
@@ -281,12 +331,29 @@ impl<'a> PassNode<'a> for WowUiNode<'a> {
                             (d.corners[i][1] - r[1]) / (r[3] - r[1]),
                         ]
                     }),
-                    flags: [u8::from(d.circular) as f32, u8::from(d.desaturated) as f32],
+                    flags: [
+                        u8::from(d.circular) as f32,
+                        if d.texture == super::MINIMAP_COMPOSITE_TEXTURE {
+                            2.
+                        } else {
+                            u8::from(d.desaturated) as f32
+                        },
+                    ],
                 });
             }
             if !gpu.pipelines.contains_key(&d.blend) {
                 gpu.pipelines
                     .insert(d.blend, ui_pipeline(ctx.device, gpu, d.blend));
+            }
+            if (d.circle_rect.is_some() || size == (256, 256))
+                && d.texture < gpu.textures.len()
+                && !gpu.map_groups.contains_key(&d.texture)
+            {
+                let view = gpu.textures[d.texture]
+                    ._texture
+                    .create_view(&Default::default());
+                let group = map_group(ctx.device, gpu, &view);
+                gpu.map_groups.insert(d.texture, group);
             }
         }
         let bytes = bytemuck::cast_slice(&vertices);
@@ -343,6 +410,29 @@ impl<'a> PassNode<'a> for WowUiNode<'a> {
     }
     fn execute(&self, ctx: &ExecuteContext, encoder: &mut wgpu::CommandEncoder) {
         let gpu = self.pass.gpu.as_ref().unwrap();
+        if self
+            .pass
+            .draws
+            .iter()
+            .any(|d| d.texture == super::MINIMAP_COMPOSITE_TEXTURE)
+        {
+            let mut target = attachment(gpu.minimap_view.as_ref().unwrap());
+            target.ops.load = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Original WMO minimap group composite"),
+                color_attachments: &[Some(target)],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(gpu.minimap_pipeline.as_ref().unwrap());
+            pass.set_vertex_buffer(0, gpu.vertices.slice(..));
+            for (i, draw) in self.pass.minimap_draws.iter().enumerate() {
+                pass.set_bind_group(0, &gpu.map_groups[&draw.texture], &[]);
+                pass.draw((i * 6) as u32..(i * 6 + 6) as u32, 0..1);
+            }
+        }
         {
             let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("WoW UI original gamma arithmetic"),
@@ -366,7 +456,9 @@ impl<'a> PassNode<'a> for WowUiNode<'a> {
                 }
                 p.set_scissor_rect(x, y, right - x, bottom - y);
                 p.set_pipeline(&gpu.pipelines[&d.blend]);
-                let group = if d.texture == super::CHARACTER_PREVIEW_TEXTURE {
+                let group = if d.texture == super::MINIMAP_COMPOSITE_TEXTURE {
+                    &gpu.minimap.as_ref().unwrap().group
+                } else if d.texture == super::CHARACTER_PREVIEW_TEXTURE {
                     let Some(group) = gpu.character_group.as_ref() else {
                         continue;
                     };
@@ -382,10 +474,17 @@ impl<'a> PassNode<'a> for WowUiNode<'a> {
                     };
                     group
                 } else {
-                    &gpu.textures[d.texture].group
+                    if d.circle_rect.is_some() {
+                        gpu.map_groups
+                            .get(&d.texture)
+                            .unwrap_or(&gpu.textures[d.texture].group)
+                    } else {
+                        &gpu.textures[d.texture].group
+                    }
                 };
                 p.set_bind_group(0, group, &[]);
-                p.draw((i * 6) as u32..(i * 6 + 6) as u32, 0..1);
+                let offset = (i + self.pass.minimap_draws.len()) * 6;
+                p.draw(offset as u32..(offset + 6) as u32, 0..1);
             }
         }
         {
@@ -469,6 +568,14 @@ impl Gpu {
             address_mode_v: wgpu::AddressMode::Repeat,
             ..Default::default()
         });
+        let map_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("WoW minimap clamp linear mip-zero sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
         let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("WoW UI vertices"),
             size: 4096,
@@ -483,6 +590,11 @@ impl Gpu {
             texture_layout,
             sample_layout,
             sampler,
+            map_sampler,
+            map_groups: HashMap::new(),
+            minimap: None,
+            minimap_view: None,
+            minimap_pipeline: None,
             textures: Vec::new(),
             character_group: None,
             target_group: None,
@@ -499,6 +611,41 @@ impl Gpu {
     }
 }
 fn ui_pipeline(device: &wgpu::Device, gpu: &Gpu, blend: BlendMode) -> wgpu::RenderPipeline {
+    quad_pipeline(
+        device,
+        gpu,
+        blend,
+        wgpu::TextureFormat::Rgba8Unorm,
+        if blend == BlendMode::AlphaKey {
+            "fs_key"
+        } else {
+            "fs_quad"
+        },
+    )
+}
+fn map_group(device: &wgpu::Device, gpu: &Gpu, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Original minimap tile"),
+        layout: &gpu.texture_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&gpu.map_sampler),
+            },
+        ],
+    })
+}
+fn quad_pipeline(
+    device: &wgpu::Device,
+    gpu: &Gpu,
+    blend: BlendMode,
+    format: wgpu::TextureFormat,
+    fragment: &str,
+) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("WoW UI quad layout"),
         bind_group_layouts: &[Some(&gpu.texture_layout)],
@@ -529,8 +676,8 @@ fn ui_pipeline(device: &wgpu::Device, gpu: &Gpu, blend: BlendMode) -> wgpu::Rend
             buffers:&[wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<Vertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,
                 attributes:&wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Float32x4,3=>Float32x2,4=>Float32x2]}]},
         primitive:Default::default(),depth_stencil:None,multisample:Default::default(),
-        fragment:Some(wgpu::FragmentState{module:&gpu.shader,entry_point:Some(if blend==BlendMode::AlphaKey{"fs_key"}else{"fs_quad"}),compilation_options:Default::default(),
-            targets:&[Some(wgpu::ColorTargetState{format:wgpu::TextureFormat::Rgba8Unorm,blend:blend_state,write_mask:wgpu::ColorWrites::ALL})]}),
+        fragment:Some(wgpu::FragmentState{module:&gpu.shader,entry_point:Some(fragment),compilation_options:Default::default(),
+            targets:&[Some(wgpu::ColorTargetState{format,blend:blend_state,write_mask:wgpu::ColorWrites::ALL})]}),
         multiview_mask:None,cache:None})
 }
 fn fullscreen_pipeline(
