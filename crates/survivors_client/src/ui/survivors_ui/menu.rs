@@ -46,6 +46,29 @@ impl MenuLayout {
 }
 
 impl SurvivorsUi {
+    /// An opaque, non-interactive base for the menu and its options modal.
+    /// Paint outside an Area so its first sizing pass cannot expose the staging
+    /// actor, and do not redraw menu buttons beneath the modal's input.
+    pub(super) fn menu_backdrop(&self, ctx: &egui::Context, screen: Rect) {
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("azeroth_backdrop"),
+        ));
+        p.rect_filled(screen, 0., Color32::BLACK);
+        if let Some(texture) = self.menu_art.image(menu_catalog::BACKGROUND) {
+            let uv = cover_uv(self.menu_art.size(menu_catalog::BACKGROUND), screen.size());
+            // Keep the source logo above the visible crop, as on the menu.
+            let uv = uv.translate(Vec2::new(0., 1. - uv.max.y));
+            p.image(texture, screen, uv, Color32::from_gray(126));
+        }
+        gradient(
+            &p,
+            screen,
+            Color32::from_rgba_unmultiplied(0, 14, 23, 145),
+            Color32::from_rgba_unmultiplied(0, 3, 5, 227),
+        );
+    }
+
     pub(super) fn menu(
         &mut self,
         ui: &mut egui::Ui,
@@ -57,20 +80,6 @@ impl SurvivorsUi {
         let layout = MenuLayout::new(screen);
         let s = layout.scale;
         let p = ui.painter().clone();
-        // Reuse source loading artwork without loading a map behind the menu.
-        if let Some(texture) = self.menu_art.image(menu_catalog::BACKGROUND) {
-            let uv = cover_uv(self.menu_art.size(menu_catalog::BACKGROUND), screen.size());
-            // Bottom-align the crop so the source loading-screen logo does not
-            // compete with the game's own title at the top of the screen.
-            let uv = uv.translate(Vec2::new(0., 1. - uv.max.y));
-            p.image(texture, screen, uv, Color32::from_gray(126));
-        }
-        gradient(
-            &p,
-            screen,
-            Color32::from_rgba_unmultiplied(0, 14, 23, 145),
-            Color32::from_rgba_unmultiplied(0, 3, 5, 227),
-        );
         title(
             &p,
             layout.origin + Vec2::new(800., 53.) * s,

@@ -11,6 +11,43 @@ use survivors_core::Command;
 const INK: Color32 = Color32::from_rgb(17, 28, 40);
 const PAPER: Color32 = Color32::from_rgb(233, 239, 244);
 
+/// Fullscreen pages already know their rectangle. Complete egui's initial
+/// invisible sizing pass before presenting, and leave transitions to the page
+/// itself rather than fading the entire canvas over the staging 3D scene.
+pub(crate) fn fullscreen_area(ctx: &egui::Context, id: egui::Id, screen: egui::Rect) -> egui::Area {
+    if egui::AreaState::load(ctx, id).is_none_or(|state| state.size.is_none()) {
+        ctx.request_discard("measure fullscreen page before presenting");
+    }
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .default_size(screen.size())
+        .fade_in(false)
+}
+
+/// Shared native/headless composition for the options modal. The hidden page
+/// contributes only its artwork, so no underlying button or keyboard shortcut
+/// can emit gameplay/navigation intents while the modal owns the screen.
+pub(crate) fn draw_overlay(
+    root: &mut egui::Ui,
+    state: &survivors_core::Snapshot,
+    game_ui: &mut survivors_ui::SurvivorsUi,
+    settings: &mut crate::settings::SettingsUi,
+) -> (Intent, crate::settings::SettingsIntent) {
+    if settings.is_open() {
+        game_ui.draw_settings_background(root.ctx(), state);
+        (
+            Intent {
+                pointer_regions: vec![root.ctx().content_rect()],
+                ..Default::default()
+            },
+            settings.draw(root.ctx()),
+        )
+    } else {
+        (game_ui.draw(root, state), Default::default())
+    }
+}
+
 #[derive(Default)]
 pub struct Intent {
     pub command: Option<Command>,

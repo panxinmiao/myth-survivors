@@ -681,20 +681,12 @@ impl AppHandler for Box<Game> {
             input.run(|root| {
                 self.benilla
                     .draw_combat_text(root.ctx(), engine, &self.world);
-                let (mut intent, settings_intent) = if self.settings_ui.is_open() {
-                    (
-                        ui::Intent {
-                            pointer_regions: vec![root.ctx().content_rect()],
-                            ..Default::default()
-                        },
-                        self.settings_ui.draw(root.ctx()),
-                    )
-                } else {
-                    (
-                        self.survivors_ui.draw(root, &snapshot),
-                        settings::SettingsIntent::default(),
-                    )
-                };
+                let (mut intent, settings_intent) = ui::draw_overlay(
+                    root,
+                    &snapshot,
+                    &mut self.survivors_ui,
+                    &mut self.settings_ui,
+                );
                 if let Some(error) = self
                     .appearance
                     .error()

@@ -576,7 +576,10 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             benilla.after_animation(&engine, &world);
         }
         preview_state = Some(state);
-    } else if !matches!(options.capture_ui.as_deref(), Some("menu" | "loading")) {
+    } else if !matches!(
+        options.capture_ui.as_deref(),
+        Some("menu" | "loading" | "options")
+    ) {
         simulation.command(Command::Start)?;
         let mut sequence_records = Vec::new();
         for frame in 0..(options.capture_seconds * 60.0 + 2000.0) as usize {
@@ -697,6 +700,11 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     }
     let mut ui_interaction = serde_json::Value::Null;
     let mut ui_sequence = Vec::new();
+    let mut options_preview = (options.capture_ui.as_deref() == Some("options")).then(|| {
+        let mut panel = settings::SettingsUi::default();
+        panel.open(&settings::ClientSettings::default());
+        panel
+    });
     let ui_frames = if capture_ui.is_some() {
         (options.capture_ui_time * 60.).round() as usize + 1
     } else {
@@ -857,6 +865,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 if let Some((loading_ui, progress)) = &loading_preview {
                     loading_ui.draw(root.ctx(), progress);
                     return Default::default();
+                }
+                if let Some(panel) = &mut options_preview {
+                    return ui::draw_overlay(root, &state, game_ui, panel).0;
                 }
                 if let Some(view) = &mut benilla {
                     view.draw_combat_text(root.ctx(), &engine, &world);

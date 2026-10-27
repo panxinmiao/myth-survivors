@@ -123,9 +123,14 @@ impl SettingsUi {
             egui::Id::new("settings-dim"),
         ));
         layer.rect_filled(screen, 0., Color32::from_black_alpha(155));
-        egui::Area::new(egui::Id::new("client-options"))
+        let area_id = egui::Id::new("client-options");
+        if egui::AreaState::load(ctx, area_id).is_none_or(|state| state.size.is_none()) {
+            ctx.request_discard("measure options modal before presenting");
+        }
+        egui::Area::new(area_id)
             .order(egui::Order::Foreground)
             .fixed_pos(origin)
+            .fade_in(false)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(15, 12, 7, 249))

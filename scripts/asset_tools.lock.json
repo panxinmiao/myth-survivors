@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "stormlib_dll_sha256": "93321f6f030be5d7d79eb4cbf433d6ef7e83ce20d47d8963717f207d54afbe16",
+  "stormlib_file_version": "9.26.0.3",
+  "upstream": "https://github.com/ladislav-zezula/StormLib",
+  "note": "Pinned existing local x64 DLL. Its containing directory is named StormLib-9.40, but the file version is 9.26.0.3. DLL is a local build prerequisite and is not committed or shipped with the game."
+}

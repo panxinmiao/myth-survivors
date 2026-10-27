@@ -12,7 +12,7 @@ fn main() -> Result<()> {
         .unwrap_or("Data");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let source: Value = serde_json::from_slice(&std::fs::read(
-        root.join("crates/survivors_core/src/classes-source.json"),
+        root.join("crates/survivors_core/src/content/classes-source.json"),
     )?)?;
     let mut chain = Chain::open(Path::new(data))?;
     let displays = load_item_display_catalog(&mut chain)?;
@@ -70,8 +70,9 @@ fn main() -> Result<()> {
         );
     }
     // Read the *current client's* tree list instead of maintaining a second test catalog.
-    let presentation =
-        std::fs::read_to_string(root.join("crates/survivors_client/src/class_presentation.rs"))?;
+    let presentation = std::fs::read_to_string(
+        root.join("crates/survivors_client/src/presentation/class_presentation.rs"),
+    )?;
     let section = presentation
         .split("pub fn trees(")
         .nth(1)

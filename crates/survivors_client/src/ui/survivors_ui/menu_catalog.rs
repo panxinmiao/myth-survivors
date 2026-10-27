@@ -166,6 +166,20 @@ pub struct MenuArt {
     textures: BTreeMap<String, egui::TextureHandle>,
 }
 impl MenuArt {
+    #[cfg(test)]
+    pub(super) fn test_background(ctx: &egui::Context) -> Self {
+        let mut textures = BTreeMap::new();
+        textures.insert(
+            BACKGROUND.into(),
+            ctx.load_texture(
+                "menu-background-fixture",
+                egui::ColorImage::filled([4, 2], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            ),
+        );
+        Self { textures }
+    }
+
     pub fn new(ctx: &egui::Context, data: &Path) -> Result<Self, Box<dyn Error>> {
         let chain = Chain::open(data)?;
         let mut out = Self::default();

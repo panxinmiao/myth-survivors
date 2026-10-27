@@ -7,7 +7,7 @@ fn queued_cleave_and_nested_free_whirlwinds_keep_separate_attack_contacts() {
     let victim = target(&mut s, Vec2::new(2., 0.));
     let survivor = target(&mut s, Vec2::new(3., 0.));
     let mut queued = Vec::new();
-    s.cast_warrior(SkillId::Cleave, &mut queued); // attack 1, outer queue
+    s.cast_class_skill(SkillId::Cleave, &mut queued); // attack 1, outer queue
     s.warrior_free_cast(SkillId::Whirlwind); // attack 2, local queue first
     assert!(s.melee.attack_outcomes[&1].1.is_empty());
     assert_eq!(s.melee.attack_outcomes[&2].1.len(), 2);
@@ -50,7 +50,7 @@ fn melee_presentation_retains_direct_killing_contacts_without_including_procs() 
     s.enemies[0].hp = 1.;
     let source_id = s.enemies[0].archetype_id;
     let mut hits = Vec::new();
-    assert!(s.cast_warrior(SkillId::Cleave, &mut hits));
+    assert!(s.cast_class_skill(SkillId::Cleave, &mut hits));
     let direct = hits.len();
     let start = s
         .events
@@ -91,7 +91,7 @@ fn periodic_warrior_hits_do_not_start_or_resolve_an_animation_attack() {
     let mut s = fixture(SkillId::Rend);
     target(&mut s, Vec2::new(2., 0.));
     let mut hits = Vec::new();
-    s.cast_warrior(SkillId::Rend, &mut hits);
+    s.cast_class_skill(SkillId::Rend, &mut hits);
     s.ticks += 1;
     s.tick_warrior(&mut hits);
     s.apply_queued_hits(hits);
@@ -114,9 +114,9 @@ fn rend_uses_source_level_layer_cap_and_snapshot_aura() {
     let target = target(&mut s, Vec2::new(2., 0.));
     s.level = 30;
     for _ in 0..3 {
-        assert!(s.cast_warrior(SkillId::Rend, &mut vec![]));
+        assert!(s.cast_class_skill(SkillId::Rend, &mut vec![]));
     }
-    assert!(!s.cast_warrior(SkillId::Rend, &mut vec![]));
+    assert!(!s.cast_class_skill(SkillId::Rend, &mut vec![]));
     assert_eq!(s.warrior.bleeds.len(), 3);
     let rows = s.snapshot().dot_effects;
     assert_eq!(rows.len(), 1);

@@ -14,6 +14,8 @@ mod battlefield_hud;
 pub(crate) mod choice_motion;
 mod menu;
 mod menu_catalog;
+#[cfg(test)]
+mod menu_modal_tests;
 pub(crate) mod native_cards;
 pub(crate) mod texts;
 use choice_motion::{Action as ChoiceAction, ChoiceMotion};
@@ -86,6 +88,11 @@ impl SurvivorsUi {
     }
     pub fn preview_rotation(&self) -> f32 {
         self.equipment.armory.rotation
+    }
+    pub fn draw_settings_background(&self, ctx: &egui::Context, state: &Snapshot) {
+        if state.phase == Phase::Menu {
+            self.menu_backdrop(ctx, ctx.content_rect());
+        }
     }
     pub fn open_armory(&mut self, tab: usize) {
         self.equipment.armory.open_tab(tab);
@@ -203,27 +210,31 @@ impl SurvivorsUi {
             }
             self.input_frame = ctx.cumulative_frame_nr();
         }
-        backdrop(
-            &ctx,
-            screen,
-            state.phase == Phase::LevelUp,
-            state.phase == Phase::Menu,
-        );
+        if state.phase == Phase::Menu {
+            self.menu_backdrop(&ctx, screen);
+        } else {
+            backdrop(&ctx, screen, state.phase == Phase::LevelUp, false);
+        }
         intent.pointer_regions.push(screen);
-        egui::Area::new(egui::Id::new("azeroth_modal_canvas"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(&ctx, |ui| {
-                ui.set_min_size(screen.size());
-                ui.set_clip_rect(screen);
-                if state.phase == Phase::LevelUp {
-                    self.upgrade(ui, state, screen, scale, &mut intent);
-                } else if state.phase == Phase::Menu {
-                    self.menu(ui, state, screen, scale, &mut intent);
-                } else {
-                    self.modal(ui, state, screen, scale, &mut intent);
-                }
-            });
+        let canvas_id = egui::Id::new("azeroth_modal_canvas");
+        let canvas = if state.phase == Phase::Menu {
+            crate::ui::fullscreen_area(&ctx, canvas_id, screen)
+        } else {
+            egui::Area::new(canvas_id)
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+        };
+        canvas.show(&ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.set_clip_rect(screen);
+            if state.phase == Phase::LevelUp {
+                self.upgrade(ui, state, screen, scale, &mut intent);
+            } else if state.phase == Phase::Menu {
+                self.menu(ui, state, screen, scale, &mut intent);
+            } else {
+                self.modal(ui, state, screen, scale, &mut intent);
+            }
+        });
         if state.phase == Phase::Menu && self.equipment.armory_open() {
             let equipment = self.equipment.draw(root, state);
             if equipment.command.is_some() {
@@ -1692,6 +1703,58 @@ mod tests {
             character_rect: None,
             control_hint: slice("controls.movement").into(),
         }
+    }
+
+    #[test]
+    fn menu_options_keep_an_opaque_source_backdrop_without_menu_interaction() {
+        let ctx = egui::Context::default();
+        crate::ui::configure(&ctx);
+        let mut game_ui = test_ui(&ctx);
+        game_ui.menu_art = menu_catalog::MenuArt::test_background(&ctx);
+        let sim = survivors_core::Simulation::new(42);
+        for size in [Vec2::new(1600., 900.), Vec2::new(960., 640.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    // Even an input at an underlying menu button cannot draw
+                    // or mutate that page while the options modal owns input.
+                    events: vec![egui::Event::PointerMoved(screen.center())],
+                    ..Default::default()
+                },
+                |root| game_ui.draw_settings_background(root.ctx(), &sim.snapshot()),
+            );
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == Color32::BLACK)));
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Mesh(mesh) if mesh.texture_id == game_ui.menu_art.image(menu_catalog::BACKGROUND).unwrap())));
+            assert!(output
+                .shapes
+                .iter()
+                .all(|shape| !matches!(&shape.shape, egui::Shape::Text(_))));
+            assert!(!game_ui.equipment.armory_open());
+            assert_eq!(sim.snapshot().phase, Phase::Menu);
+        }
+    }
+
+    #[test]
+    fn menu_canvas_is_fully_visible_in_its_first_presented_frame() {
+        let ctx = egui::Context::default();
+        crate::ui::configure(&ctx);
+        let mut game_ui = test_ui(&ctx);
+        let state = survivors_core::Simulation::new(42).snapshot();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.))),
+                time: Some(0.),
+                ..Default::default()
+            },
+            |root| {
+                game_ui.draw(root, &state);
+            },
+        );
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text == slice("game.title") && text.opacity_factor == 1.)));
     }
     fn key_frame(
         ctx: &egui::Context,

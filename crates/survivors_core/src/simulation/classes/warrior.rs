@@ -71,6 +71,78 @@ impl WarriorRuntime {
     }
 }
 impl Simulation {
+    pub(super) fn warrior_rend_layers(&self, target: EntityId) -> usize {
+        self.warrior
+            .bleeds
+            .iter()
+            .filter(|b| b.target == target && !b.deep && b.remaining > 0)
+            .count()
+    }
+    pub(super) fn warrior_begin_shout(&mut self, s: &SkillSnapshot) {
+        self.warrior.shout_until = self.ticks + seconds_to_ticks(s.duration);
+        self.warrior.shout_strength = s.status_amount;
+    }
+    pub(super) fn warrior_cast_started(&mut self, id: SkillId, target: EntityId) {
+        if id == SkillId::ShieldSlam && self.talents.warrior_rank(31) > 0 {
+            self.warrior.shockwave_target = Some(target);
+        }
+    }
+    pub(super) fn warrior_apply_rend(&mut self, id: SkillId, target: EntityId, s: &SkillSnapshot) {
+        self.warrior.bleeds.push(Bleed {
+            target,
+            skill: id,
+            damage: s.damage,
+            next: self.ticks + 1,
+            interval: seconds_to_ticks(s.tick_interval).max(1),
+            remaining: s.periodic_ticks,
+            deep: false,
+        });
+        if let Some(enemy) = self.enemies.iter().find(|e| e.id == target) {
+            self.events.push(Event::DotApplied {
+                skill: id,
+                target,
+                position: enemy.position,
+            });
+        }
+    }
+    pub(super) fn warrior_cast_contact(
+        &mut self,
+        id: SkillId,
+        target: EntityId,
+        s: &SkillSnapshot,
+    ) {
+        if id == SkillId::DemoralizingShout {
+            self.warrior.shouts.retain(|v| v.target != target);
+            self.warrior.shouts.push(Shout {
+                target,
+                until: self.ticks + seconds_to_ticks(s.status_duration),
+                reduction: s.status_amount.min(0.9),
+                vulnerability: 0.05 * f32::from(self.talents.warrior_rank(32)),
+            });
+        }
+    }
+    pub(super) fn warrior_cast_finished(&mut self, id: SkillId) {
+        if id != SkillId::ShieldSlam {
+            return;
+        }
+        // Distinct source Effect18 grants remain in the same evaluation order.
+        for (fraction, cap) in [
+            (0.04 * f32::from(self.talents.warrior_rank(35)), 0.42),
+            (
+                if self.talents.warrior_rank(36) > 0 {
+                    0.1
+                } else {
+                    0.
+                },
+                0.3,
+            ),
+        ] {
+            let limit = self.max_hp() * cap;
+            if self.hero_shield < limit {
+                self.hero_shield = (self.hero_shield + self.max_hp() * fraction).min(limit);
+            }
+        }
+    }
     pub(in crate::simulation) fn warrior_has_rend(&self, id: EntityId) -> bool {
         self.warrior
             .bleeds
@@ -158,201 +230,7 @@ impl Simulation {
             .find(|s| s.target == target && s.until > self.ticks)
             .map_or(1., |s| 1. - s.reduction)
     }
-    fn warrior_targets(&self, id: SkillId, range: f32, area: bool, count: u32) -> Vec<EntityId> {
-        let mut candidates: Vec<_> = self
-            .enemies
-            .iter()
-            .filter(|e| {
-                e.hp > 0.
-                    && self.guardian_status(e.id) != Some(GuardianStatus::Dormant)
-                    && e.position.distance(self.position)
-                        <= range + if area { e.radius } else { 0. }
-                    && (id != SkillId::Rend
-                        || self
-                            .warrior
-                            .bleeds
-                            .iter()
-                            .filter(|b| b.target == e.id && !b.deep && b.remaining > 0)
-                            .count()
-                            < self.dot_stack_limit() as usize)
-            })
-            .collect();
-        candidates.sort_by(|a, b| {
-            let p = |e: &Enemy| {
-                e.boss || self.guardian_status(e.id) == Some(GuardianStatus::Awake) || e.elite
-            };
-            p(b).cmp(&p(a))
-                .then_with(|| {
-                    if id == SkillId::Execute {
-                        let below_a = a.hp < a.max_hp * 0.3;
-                        let below_b = b.hp < b.max_hp * 0.3;
-                        below_b.cmp(&below_a).then_with(|| {
-                            if below_a && below_b {
-                                (a.hp / a.max_hp).total_cmp(&(b.hp / b.max_hp))
-                            } else {
-                                a.position
-                                    .distance(self.position)
-                                    .total_cmp(&b.position.distance(self.position))
-                            }
-                        })
-                    } else if id == SkillId::Rend {
-                        let layers = |target| {
-                            self.warrior
-                                .bleeds
-                                .iter()
-                                .filter(|dot| {
-                                    dot.target == target && !dot.deep && dot.remaining > 0
-                                })
-                                .count()
-                        };
-                        layers(a.id).cmp(&layers(b.id)).then_with(|| {
-                            a.position
-                                .distance(self.position)
-                                .total_cmp(&b.position.distance(self.position))
-                        })
-                    } else {
-                        a.position
-                            .distance(self.position)
-                            .total_cmp(&b.position.distance(self.position))
-                    }
-                })
-                .then(a.id.cmp(&b.id))
-        });
-        if !area {
-            candidates.truncate(count as usize);
-        }
-        candidates.into_iter().map(|e| e.id).collect()
-    }
-    pub(in crate::simulation) fn cast_warrior(&mut self, id: SkillId, hits: &mut Vec<Hit>) -> bool {
-        let s = self.skill(id);
-        if id == SkillId::BattleShout {
-            self.warrior.shout_until = self.ticks + seconds_to_ticks(s.duration);
-            self.warrior.shout_strength = s.status_amount;
-            self.events.push(Event::Cast {
-                skill: id,
-                origin: self.position,
-                target: self.position,
-                radius: 0.,
-                duration: s.duration,
-            });
-            return true;
-        }
-        let area = matches!(
-            id,
-            SkillId::Whirlwind
-                | SkillId::ThunderClap
-                | SkillId::DemoralizingShout
-                | SkillId::Bloodrage
-        );
-        let targets = self.warrior_targets(
-            id,
-            if area { s.radius } else { s.range },
-            area,
-            s.target_count,
-        );
-        if targets.is_empty() {
-            return false;
-        }
-        self.amulet_first_hit(id, targets[0]);
-        let point = self
-            .enemies
-            .iter()
-            .find(|e| e.id == targets[0])
-            .unwrap()
-            .position;
-        let attack_id = matches!(
-            id,
-            SkillId::Cleave
-                | SkillId::Whirlwind
-                | SkillId::MortalStrike
-                | SkillId::Execute
-                | SkillId::Bloodthirst
-                | SkillId::ShieldSlam
-        )
-        .then(|| {
-            self.melee.next_attack += 1;
-            let attack_id = self.melee.next_attack;
-            self.melee
-                .attack_outcomes
-                .insert(attack_id, (id, Vec::new()));
-            self.events.push(Event::MeleeAttackStarted {
-                attack_id,
-                skill: id,
-            });
-            attack_id
-        });
-        self.events.push(Event::Cast {
-            skill: id,
-            origin: self.position,
-            target: if area { self.position } else { point },
-            radius: s.radius,
-            duration: if id == SkillId::Rend { s.duration } else { 0.5 },
-        });
-        if id == SkillId::ShieldSlam && self.talents.warrior_rank(31) > 0 {
-            self.warrior.shockwave_target = Some(targets[0]);
-        }
-        for target in targets {
-            if id == SkillId::Rend {
-                // Original generic TargetDoT preserves independent layers;
-                // source stat cap increases at levels 15, 30 and 45.
-                self.warrior.bleeds.push(Bleed {
-                    target,
-                    skill: id,
-                    damage: s.damage,
-                    next: self.ticks + 1,
-                    interval: seconds_to_ticks(s.tick_interval).max(1),
-                    remaining: s.periodic_ticks,
-                    deep: false,
-                });
-                if let Some(enemy) = self.enemies.iter().find(|e| e.id == target) {
-                    self.events.push(Event::DotApplied {
-                        skill: id,
-                        target,
-                        position: enemy.position,
-                    });
-                }
-            } else {
-                let (damage, critical) = self.roll_damage(s.damage);
-                hits.push(Hit {
-                    attack_id,
-                    target,
-                    skill: id,
-                    damage,
-                    critical,
-                });
-            }
-            if id == SkillId::DemoralizingShout {
-                self.warrior.shouts.retain(|v| v.target != target);
-                self.warrior.shouts.push(Shout {
-                    target,
-                    until: self.ticks + seconds_to_ticks(s.status_duration),
-                    reduction: s.status_amount.min(0.9),
-                    vulnerability: 0.05 * f32::from(self.talents.warrior_rank(32)),
-                });
-            }
-        }
-        if id == SkillId::ShieldSlam {
-            // Two distinct Effect18 grants, in source talent order. A grant
-            // below its cap cannot shrink an existing larger shield.
-            for (fraction, cap) in [
-                (0.04 * f32::from(self.talents.warrior_rank(35)), 0.42),
-                (
-                    if self.talents.warrior_rank(36) > 0 {
-                        0.1
-                    } else {
-                        0.
-                    },
-                    0.3,
-                ),
-            ] {
-                let limit = self.max_hp() * cap;
-                if self.hero_shield < limit {
-                    self.hero_shield = (self.hero_shield + self.max_hp() * fraction).min(limit);
-                }
-            }
-        }
-        true
-    }
+
     fn warrior_secondary(&mut self, hits: Vec<Hit>) {
         let old = self.warrior.proc_guard;
         self.warrior.proc_guard = true;
@@ -365,7 +243,7 @@ impl Simulation {
         let old = self.skill_levels[id.index()];
         self.skill_levels[id.index()] = old.max(1);
         let mut hits = vec![];
-        self.cast_warrior(id, &mut hits);
+        self.cast_class_skill(id, &mut hits);
         self.warrior_secondary(hits);
         self.skill_levels[id.index()] = old;
     }
@@ -409,7 +287,7 @@ impl Simulation {
             }
             if self.warrior.rage >= 100. && self.cooldowns[SkillId::Bloodrage.index()] <= 0. {
                 let mut hits = vec![];
-                if self.cast_warrior(SkillId::Bloodrage, &mut hits) {
+                if self.cast_class_skill(SkillId::Bloodrage, &mut hits) {
                     self.warrior.rage = 0.;
                     self.cooldowns[SkillId::Bloodrage.index()] =
                         self.skill(SkillId::Bloodrage).cooldown;

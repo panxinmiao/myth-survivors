@@ -8,7 +8,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         assets: PathBuf::from("cache/native-wow"),
         data: std::env::var_os("WOW_DATA")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"Data")),
+            .unwrap_or_else(|| {
+                let bundle = PathBuf::from("assets/packs/myth-survivors.mpq");
+                if bundle.is_file() {
+                    bundle
+                } else {
+                    PathBuf::from(r"Data")
+                }
+            }),
         camera_yaw: camera::DEFAULT_YAW_DEGREES,
         camera_pitch: camera::DEFAULT_PITCH_DEGREES,
         camera_distance: camera::DEFAULT_DISTANCE,
@@ -26,7 +33,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if argument == "--help" {
             println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
             println!(
-                "Myth Survivors — one current client\n  --data WOW_DATA_DIR (native MPQ resources, no import step)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --locale zh-CN|en-US (session override; settings also persist language)\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
+                "Myth Survivors — one current client\n  --data BUNDLE.mpq|WOW_DATA_DIR (built bundle preferred; native MPQ resources)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --locale zh-CN|en-US (session override; settings also persist language)\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|options|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
             );
             return Ok(());
         }
@@ -160,6 +167,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 options.capture_ui.as_deref(),
                 Some(
                     "menu"
+                        | "options"
                         | "loading"
                         | "armory-profile"
                         | "ready"
@@ -188,7 +196,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ))
     {
         return Err(
-            "--capture-ui menu|loading|ready|upgrade|reroll|equipment|markers|decals|armory|armory-profile|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause requires --capture".into(),
+            "--capture-ui menu|options|loading|ready|upgrade|reroll|equipment|markers|decals|armory|armory-profile|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause requires --capture".into(),
         );
     }
     if !options.capture_ui_time.is_finite() || !(0.0..=10.0).contains(&options.capture_ui_time) {
@@ -244,7 +252,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let eager = (options.capture.is_some()
         && !matches!(
             options.capture_ui.as_deref(),
-            Some("menu" | "loading" | "armory-profile")
+            Some("menu" | "options" | "loading" | "armory-profile")
         ))
         || options.verify_level.is_some()
         || options.verify_audio.is_some()

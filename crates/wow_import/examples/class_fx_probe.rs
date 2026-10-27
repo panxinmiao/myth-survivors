@@ -21,7 +21,7 @@ fn main() -> Result<()> {
     let mut chain = bf::Chain::open(Path::new("Data"))?;
     let supplement = bf::Chain::open(Path::new("WoW-1.12.1/Data"))?;
     let source: Value = serde_json::from_slice(&std::fs::read(
-        root.join("crates/survivors_core/src/classes-source.json"),
+        root.join("crates/survivors_core/src/content/classes-source.json"),
     )?)?;
     let mut spells = BTreeSet::<u32>::new();
     for c in source["classes"].as_array().unwrap() {
@@ -33,7 +33,7 @@ fn main() -> Result<()> {
         spells.insert(s["spell_id"].as_u64().unwrap() as u32);
     }
     for (file, constant) in [
-        ("class_effects.rs", "SOURCE_VISUAL_SPELLS"),
+        ("content/effects.rs", "SOURCE_VISUAL_SPELLS"),
         (
             "simulation/all_region_actions_data.rs",
             "BOSS_VISUAL_SPELLS",

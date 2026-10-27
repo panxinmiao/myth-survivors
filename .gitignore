@@ -2,6 +2,7 @@
 /artifacts/
 /runs/
 /cache/
+/assets/packs/
 __pycache__/
 *.py[cod]
 

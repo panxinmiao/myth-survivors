@@ -13,6 +13,30 @@ fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::epaint::TextShape> 
     out
 }
 
+#[test]
+fn options_modal_is_visible_in_its_first_presented_frame() {
+    let ctx = egui::Context::default();
+    crate::ui::configure(&ctx);
+    let mut options = SettingsUi::default();
+    options.open(&ClientSettings::default());
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1600., 900.),
+            )),
+            time: Some(0.),
+            ..Default::default()
+        },
+        |root| {
+            options.draw(root.ctx());
+        },
+    );
+    assert!(texts(&output.shapes).iter().any(|text| {
+        text.galley.job.text == i18n::text("settings.title") && text.opacity_factor == 1.
+    }));
+}
+
 /// Drive the real options page through all label/button hover positions. Hover
 /// may change color, but never text anchors, wraps, glyph geometry or panel size.
 #[test]

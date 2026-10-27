@@ -1,6 +1,9 @@
 //! Unified class dispatch and shared source-effect runtime. All damage, timers,
 //! targets, summons and talent triggers remain under Simulation authority.
 use super::*;
+mod behavior;
+#[cfg(test)]
+mod behavior_tests;
 mod casting;
 mod effects;
 mod mage;
@@ -8,6 +11,7 @@ mod periodic;
 mod procs;
 mod reactive;
 mod summons;
+mod targeting;
 
 pub(super) mod warrior;
 use crate::class_effects::{active_effects, SourceEffect};

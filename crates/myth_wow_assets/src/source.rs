@@ -60,6 +60,7 @@ impl WowSource {
         let data = std::fs::canonicalize(data)
             .with_context(|| format!("opening MPQ source {}", data.display()))?;
         let chain = Chain::open(&data)?;
+        let bundle = wow_import::asset_bundle::descriptor(&chain)?;
         let supplemental = match base_override {
             Some(path) => wow_import::SupplementalSource::from_path(&chain, path.as_deref())?,
             None => wow_import::SupplementalSource::from_environment(&chain)?,
@@ -77,6 +78,9 @@ impl WowSource {
         let mut archives = Vec::new();
         let mut digest = Sha256::new();
         digest.update(b"myth-native-v1;benilla-7a403d0506fc4958f9aedb1f358d8032e3720240");
+        if let Some(bundle) = &bundle {
+            digest.update(serde_json::to_vec(bundle)?);
+        }
         for path in paths {
             let meta = std::fs::metadata(&path)?;
             let modified = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos();
@@ -120,6 +124,8 @@ impl WowSource {
         }
         let fingerprint = format!("{:x}", digest.finalize());
         let provenance = json!({"format":"myth-native-v1","source_snapshot":fingerprint,"fingerprint_policy":"SHA256 of archive path/size/mtime snapshot plus appearance DBC contents and immutable exact supplemental dependency bytes; not full MPQ checksums","archives":archives,"supplemental_base":base_path,"supplemental_policy":"Primary paths and delete markers always win; exact allowlist only. Supplemental models/textures use the compatible MPQ chain; legacy supplemental audio uses only sound.MPQ; regional, class and active creature audio additions use audited file hashes from exactly sound.MPQ or patch.MPQ, never local patch-3/4 re-encodes. Missing optional audio does not discard model recovery.","supplemental_dependencies":supplemental_provenance,"cache":"in-memory only; source reopened every process","benilla_commit":"7a403d0506fc4958f9aedb1f358d8032e3720240"});
+        let mut provenance = provenance;
+        provenance["asset_bundle"] = bundle.into();
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,

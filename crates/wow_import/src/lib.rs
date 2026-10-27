@@ -1,5 +1,6 @@
 //! Read-only source-asset conversion callable by background application workers.
 //! The library has no renderer, window or dependency on the gameplay authority.
+pub mod asset_bundle;
 mod model;
 mod wardrobe;
 // The offline CLI/probes and background wardrobe share one compiled converter.

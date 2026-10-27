@@ -220,13 +220,18 @@ impl ArmoryUi {
         intent.pointer_regions.push(screen);
         let s = (screen.width() / 1600.).min(screen.height() / 900.);
         let origin = screen.center() - Vec2::new(800., 450.) * s;
-        egui::Area::new(egui::Id::new((
-            "source-armory",
-            state.class_id.raw(),
-            state.region_id.raw(),
-        )))
-        .fixed_pos(screen.min)
-        .order(egui::Order::Foreground)
+        // This base survives Area's sizing pass even on a host with one layout
+        // pass. The whole page must never fade in over the staging actor.
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("armory-backdrop"),
+        ))
+        .rect_filled(screen, 0., Color32::from_rgb(6, 5, 3));
+        crate::ui::fullscreen_area(
+            &ctx,
+            egui::Id::new(("source-armory", state.class_id.raw(), state.region_id.raw())),
+            screen,
+        )
         .show(&ctx, |ui| {
             ui.set_min_size(screen.size());
             let p = ui.painter().clone();
@@ -277,7 +282,7 @@ impl ArmoryUi {
                 199,
             )
             .clicked()
-                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                || (ui.is_visible() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
             {
                 self.open = false;
                 if self.resume_on_close && state.phase == survivors_core::Phase::Paused {
@@ -2118,6 +2123,26 @@ mod tests {
         talents.total_xp = 10_000;
         sim.restore_talents(talents).unwrap();
         sim
+    }
+
+    #[test]
+    fn armory_pages_present_without_a_transparent_first_frame_or_reopen_fade() {
+        let ctx = egui::Context::default();
+        crate::ui::configure(&ctx);
+        let mut ui = ArmoryUi::empty();
+        let sim = warrior_sim();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.));
+        for (index, time) in [(0, 0.), (4, 0.01), (0, 0.02), (4, 0.03)] {
+            ui.open_tab(index);
+            let (_, output) = frame_output_at(&ctx, &mut ui, &sim, vec![], Some(time));
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.rect == screen && rect.fill == Color32::from_rgb(6, 5, 3))));
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == "军械库" && text.opacity_factor == 1.)));
+            // Actually omit the page for a frame, as returning to the menu does.
+            ui.open = false;
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        }
     }
     fn class_talent_position(class: ClassId, index: usize) -> Pos2 {
         ArmoryUi::talent_node_bounds_for_class(
