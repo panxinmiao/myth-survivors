@@ -16,6 +16,8 @@ mod ground;
 pub(crate) mod hazards;
 #[path = "benilla_effects/pose.rs"]
 mod pose;
+mod worker;
+pub(crate) use worker::{WorkerPart as EffectWorkerPart, WorkerReceiver as EffectWorkerReceiver};
 #[path = "benilla_effects/world_objects.rs"]
 mod world_objects;
 
@@ -335,7 +337,7 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
     (snapshot, events)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Stage {
     Precast,
     Cast,
@@ -346,34 +348,39 @@ enum Stage {
     Area,
     Shard,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Binding {
     stage: Stage,
     model: usize,
     attachment: u16,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Spell {
+    #[serde(with = "worker::json")]
     source: Value,
     bindings: Vec<Binding>,
     shard: Option<(usize, f32)>,
     source_radius: f32,
     channeled: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Mesh {
     source: RenderSubmesh,
     texture: usize,
     ground_corners: Option<[usize; 4]>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Emitter {
     source: ParticleEmitterDef,
     texture: usize,
     geometry: Option<geometry::Geometry>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ribbon {
     source: RibbonEmitterDef,
     texture: usize,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Model {
     path: String,
     meshes: Vec<Mesh>,
@@ -795,6 +802,10 @@ impl BenillaEffects {
         Ok(out)
     }
     fn load_texture(&mut self, chain: &mut Chain, path: Option<&str>) -> Result<usize> {
+        anyhow::ensure!(
+            self.textures.len() == self.texture_paths.len(),
+            "effect textures are already owned by the GPU pass"
+        );
         let Some(path) = path else { return Ok(0) };
         if let Some(i) = self
             .texture_paths
@@ -908,8 +919,10 @@ impl BenillaEffects {
         self.model_cache.insert(cache_key, i);
         Ok(i)
     }
-    pub fn textures(&self) -> &[FxTexture] {
-        &self.textures
+    /// Cold textures have one owner after publication: the rendering pass.
+    /// Runtime models refer only to stable indices and texture_paths.
+    pub(crate) fn take_textures(&mut self) -> Vec<FxTexture> {
+        std::mem::take(&mut self.textures)
     }
     /// Publish this frame's camera before sync: ribbon heads and emitter billboards are
     /// sampled there, while mesh billboards are sampled later in frame().

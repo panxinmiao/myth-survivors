@@ -28,6 +28,10 @@ const COPY = {
 const language = new URLSearchParams(location.search).get('locale') === 'en-US' ? 'en-US' : 'zh-CN';
 const copy = COPY[language];
 document.documentElement.lang = language;
+import { installAudioBridge } from './audio-bridge.js';
+import { installAssetWorkers } from './asset-bridge.js';
+installAudioBridge();
+
 const element = (id) => document.getElementById(id);
 const canvas = element('myth-survivors');
 const overlay = element('boot-overlay');
@@ -286,6 +290,10 @@ async function boot() {
   element('boot-stage').textContent = copy.starting;
   element('boot-detail').textContent = copy.readyToStart;
   await bindings.default({ module_or_path: module });
+  // Structured-clone the compiled module into isolated Workers; each Worker
+  // gets its own memory without downloading or compiling the client again.
+  window.__myth_wasm_module = module;
+  installAssetWorkers(module);
   if (uiFont) bindings.install_ui_font(uiFont);
   bindings.start_web('./data');
 }

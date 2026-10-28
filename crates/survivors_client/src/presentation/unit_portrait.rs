@@ -94,16 +94,21 @@ fn source_model(
 }
 impl UnitPortrait {
     pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
-        let renderer = engine.renderer.create_offscreen_view(128, 128)?;
-        let mut models = BTreeMap::new();
-        for (role, model) in package.manifest["models"]
+        let mut portrait = Self::empty(engine)?;
+        for role in package.manifest["models"]
             .as_object()
             .ok_or("portrait models")?
+            .keys()
         {
-            if let Some(model) = source_model(engine, package, model)? {
-                models.insert(role.clone(), model);
-            }
+            portrait.prepare_model(engine, package, role)?;
         }
+        Ok(portrait)
+    }
+
+    /// A Web map transaction fills this catalog a model at a time before it
+    /// replaces the visible portrait. Each model retains its own asset lease.
+    pub(crate) fn empty(engine: &Engine) -> Result<Self, Box<dyn Error>> {
+        let renderer = engine.renderer.create_offscreen_view(128, 128)?;
         let mut scene = Scene::new();
         scene
             .background
@@ -118,7 +123,7 @@ impl UnitPortrait {
             renderer,
             scene,
             view: ViewInstance::new(),
-            models,
+            models: BTreeMap::new(),
             requested: None,
             loaded: None,
             root: None,
@@ -127,6 +132,18 @@ impl UnitPortrait {
             pending_appearance: None,
             frame: 0,
         })
+    }
+
+    pub(crate) fn prepare_model(
+        &mut self,
+        engine: &Engine,
+        package: &WowPackage,
+        role: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Some(model) = source_model(engine, package, &package.manifest["models"][role])? {
+            self.models.insert(role.to_owned(), model);
+        }
+        Ok(())
     }
     /// The fast menu package omits combat actors. Prepare both original Druid
     /// displays from the completed map package before changing the live catalog.

@@ -6,8 +6,6 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-#[cfg(all(feature = "device", target_arch = "wasm32"))]
-mod browser;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Settings {
@@ -16,12 +14,10 @@ pub(crate) struct Settings {
 }
 
 pub(crate) struct Output {
-    #[cfg(feature = "device")]
+    #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
     pending: Option<(cpal::Device, cpal::SupportedStreamConfig)>,
-    #[cfg(feature = "device")]
+    #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
     stream: Option<cpal::Stream>,
-    #[cfg(all(feature = "device", target_arch = "wasm32"))]
-    browser_unlock: Option<browser::Unlock>,
     renderer: Option<Renderer>,
     pub sample_rate: u32,
     pub device_name: Option<String>,
@@ -37,12 +33,10 @@ impl Backend for Output {
     fn setup(settings: Settings, block_frames: usize) -> Result<(Self, u32), AudioError> {
         #[allow(unused_mut)]
         let mut result = Self {
-            #[cfg(feature = "device")]
+            #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
             pending: None,
-            #[cfg(feature = "device")]
+            #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
             stream: None,
-            #[cfg(all(feature = "device", target_arch = "wasm32"))]
-            browser_unlock: None,
             renderer: None,
             sample_rate: settings.sample_rate,
             device_name: None,
@@ -51,7 +45,7 @@ impl Backend for Output {
             block_frames,
         };
         if settings.device {
-            #[cfg(feature = "device")]
+            #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
             {
                 use cpal::traits::{DeviceTrait, HostTrait};
                 let device = cpal::default_host()
@@ -69,15 +63,17 @@ impl Backend for Output {
                 );
                 result.pending = Some((device, config));
             }
-            #[cfg(not(feature = "device"))]
-            return Err(AudioError::Device("device feature is disabled".into()));
+            #[cfg(any(not(feature = "device"), target_arch = "wasm32"))]
+            return Err(AudioError::Device(
+                "CPAL device output is native-only; browser output uses the audio Worker".into(),
+            ));
         }
         let sample_rate = result.sample_rate;
         Ok((result, sample_rate))
     }
 
     fn start(&mut self, renderer: Renderer) -> Result<(), AudioError> {
-        #[cfg(feature = "device")]
+        #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
         if let Some((device, supported)) = self.pending.take() {
             use cpal::{traits::StreamTrait, SampleFormat};
             let config = supported.config();
@@ -97,10 +93,6 @@ impl Backend for Output {
             stream
                 .play()
                 .map_err(|e| AudioError::Device(e.to_string()))?;
-            #[cfg(target_arch = "wasm32")]
-            {
-                self.browser_unlock = Some(browser::Unlock::new(&stream, self.errors.clone())?);
-            }
             self.stream = Some(stream);
             return Ok(());
         }
@@ -111,32 +103,17 @@ impl Backend for Output {
 
 impl Output {
     pub fn device_active(&self) -> bool {
-        #[cfg(all(feature = "device", target_arch = "wasm32"))]
-        return self
-            .browser_unlock
-            .as_ref()
-            .is_some_and(browser::Unlock::running);
         #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
         return self.stream.is_some();
-        #[cfg(not(feature = "device"))]
+        #[cfg(any(not(feature = "device"), target_arch = "wasm32"))]
         false
     }
 
     pub fn needs_user_gesture(&self) -> bool {
-        #[cfg(all(feature = "device", target_arch = "wasm32"))]
-        return self
-            .browser_unlock
-            .as_ref()
-            .is_some_and(browser::Unlock::suspended);
-        #[cfg(not(all(feature = "device", target_arch = "wasm32")))]
         false
     }
 
     pub fn resume_from_user_gesture(&self) -> Result<(), AudioError> {
-        #[cfg(all(feature = "device", target_arch = "wasm32"))]
-        if let Some(unlock) = &self.browser_unlock {
-            unlock.resume()?;
-        }
         Ok(())
     }
 
@@ -169,7 +146,7 @@ impl Output {
     }
 }
 
-#[cfg(feature = "device")]
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,

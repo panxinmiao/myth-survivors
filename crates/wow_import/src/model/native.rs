@@ -6,14 +6,14 @@ use benilla_formats::BlpMipChain;
 mod equipment;
 pub(super) use equipment::preserve_equipment_palettes;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DecodedTexture {
     pub width: u32,
     pub height: u32,
     /// Tightly packed RGBA8 levels in source order. Never encoded as PNG/glTF.
     pub mips: Vec<Vec<u8>>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DecodedBone {
     pub name: String,
     pub parent: Option<usize>,
@@ -25,13 +25,13 @@ pub struct DecodedBone {
     /// This can be present even when the skeleton has no billboard bones.
     pub parent_arm: Option<benilla_formats::ParentArm>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DecodedBoneTrack {
     pub translations: Vec<Vec3>,
     pub rotations: Vec<Quat>,
     pub scales: Vec<Vec3>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DecodedClip {
     pub name: String,
     pub times: Vec<f32>,
@@ -40,13 +40,14 @@ pub struct DecodedClip {
     /// remain stable when publishing the generic Myth animation timeline.
     pub events: Vec<benilla_formats::AnimEvent>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DecodedModel {
     /// Positions/normals already in Myth coordinates; original render state retained.
     pub meshes: Vec<RenderSubmesh>,
     pub textures: HashMap<String, DecodedTexture>,
     pub bones: Vec<DecodedBone>,
     pub clips: Vec<DecodedClip>,
+    #[serde(with = "crate::wire_json")]
     pub metadata: Value,
 }
 impl DecodedModel {

@@ -24,7 +24,7 @@ try {
     New-Item -ItemType Directory -Force -Path $taskDist | Out-Null
     & $BindgenPath --target web --out-name myth_survivors --out-dir $taskDist $taskWasm
     if ($LASTEXITCODE -ne 0) { throw 'wasm-bindgen generation failed.' }
-    foreach ($taskName in @('index.html', 'boot.js')) {
+    foreach ($taskName in @('index.html', 'boot.js', 'audio-bridge.js', 'audio-worker.js', 'audio-decode-worker.js', 'audio-worklet.js', 'asset-worker.js', 'asset-bridge.js')) {
         Copy-Item -LiteralPath (Join-Path $taskRoot "web\$taskName") -Destination (Join-Path $taskDist $taskName) -Force
     }
     # Keep the optional browser CJK fallback and its license next to the client.

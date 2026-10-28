@@ -25,7 +25,7 @@ pub struct FxVertex {
     pub color: [f32; 4],
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FxTexture {
     pub width: u32,
     pub height: u32,
@@ -55,6 +55,33 @@ impl FxTexture {
         }
         true
     }
+}
+
+/// Always advances by one complete image, even when that image is larger
+/// than the byte budget. Mips belong to the same publication transaction.
+#[cfg(any(target_arch = "wasm32", test))]
+fn texture_upload_end(
+    textures: &[FxTexture],
+    submitted: usize,
+    byte_budget: usize,
+    count_budget: usize,
+) -> usize {
+    let mut end = submitted.min(textures.len());
+    let mut bytes = 0usize;
+    for texture in textures.iter().skip(end) {
+        let size = texture
+            .mipmaps
+            .iter()
+            .fold(texture.rgba.len(), |sum, mip| sum.saturating_add(mip.len()));
+        if end > submitted
+            && (end - submitted >= count_budget.max(1) || bytes.saturating_add(size) > byte_budget)
+        {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        end += 1;
+    }
+    end
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -172,6 +199,10 @@ pub struct WowEffectPass {
 }
 
 impl WowEffectPass {
+    pub(crate) fn textures_ready(&self) -> bool {
+        self.uploaded_textures == self.textures.len()
+    }
+
     pub fn new(textures: Vec<FxTexture>) -> Self {
         Self {
             textures,
@@ -243,7 +274,10 @@ impl WowEffectPass {
         let Some(source) = blackboard.scene_color else {
             return (blackboard, None);
         };
-        if self.draws.is_empty() {
+        // Loading keeps gameplay in Menu, so no spell draws exist yet. The
+        // pass must still publish its texture batches before the ready gate
+        // can start the run; waiting for the first spell would deadlock it.
+        if self.draws.is_empty() && self.textures_ready() {
             return (blackboard, None);
         }
         let out_desc = graph.texture_desc(blackboard.surface_out);
@@ -449,6 +483,11 @@ impl<'a> PassNode<'a> for EffectNode<'a> {
             pass.set_vertex_buffer(0, gpu.vertex_buffer.slice(..));
             pass.set_index_buffer(gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             for draw in &self.pass.draws {
+                // Browser uploads are spread across frames. Never sample an
+                // uninitialized texture while the loading screen is active.
+                if draw.texture >= gpu.textures.len() {
+                    continue;
+                }
                 pass.set_pipeline(&gpu.pipelines[&draw.key]);
                 pass.set_bind_group(0, &gpu.view_group, &[]);
                 pass.set_bind_group(
@@ -484,7 +523,7 @@ impl<'a> PassNode<'a> for EffectNode<'a> {
     }
 
     fn after_submit(&mut self) {
-        self.pass.uploaded_textures = self.pass.textures.len();
+        self.pass.uploaded_textures = self.pass.gpu.as_ref().map_or(0, |gpu| gpu.textures.len());
         self.pass.frames_submitted += 1;
     }
 }
@@ -598,7 +637,11 @@ impl GpuState {
     }
 
     fn upload_textures(&mut self, ctx: &PrepareContext, textures: &[FxTexture], submitted: usize) {
-        for (index, source) in textures.iter().enumerate().skip(submitted) {
+        #[cfg(target_arch = "wasm32")]
+        let end = texture_upload_end(textures, submitted, 4 * 1024 * 1024, 8);
+        #[cfg(not(target_arch = "wasm32"))]
+        let end = textures.len();
+        for (index, source) in textures.iter().enumerate().take(end).skip(submitted) {
             assert!(
                 source.valid_mips(),
                 "invalid raw effect texture or mip chain"
@@ -888,6 +931,29 @@ fn output_pipeline(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_texture_batches_include_mips_and_never_starve_a_large_image() {
+        let small = super::FxTexture {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+            mipmaps: vec![vec![255; 4]],
+        };
+        let large = super::FxTexture {
+            width: 4,
+            height: 4,
+            rgba: vec![255; 64],
+            mipmaps: vec![],
+        };
+        let textures = vec![small.clone(), small.clone(), large, small];
+        assert_eq!(super::texture_upload_end(&textures, 0, 39, 8), 1);
+        assert_eq!(super::texture_upload_end(&textures, 0, 40, 8), 2);
+        assert_eq!(super::texture_upload_end(&textures, 0, 1024, 1), 1);
+        assert_eq!(super::texture_upload_end(&textures, 2, 40, 8), 3);
+        assert_eq!(super::texture_upload_end(&textures, 3, 40, 8), 4);
+        assert_eq!(super::texture_upload_end(&textures, 4, 40, 8), 4);
+    }
+
     use super::*;
 
     #[test]
@@ -945,6 +1011,48 @@ mod tests {
         );
         assert!(pass.draws.is_empty());
         assert_eq!(pass.rejected_batches, 1);
+    }
+
+    /// A loading Menu has no spell draws. Texture publication must progress
+    /// anyway, or the ready gate can never enter Playing and create them.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn gpu_empty_loading_frame_publishes_textures_before_first_spell() {
+        use myth::prelude::*;
+        use myth::renderer::graph::core::HookStage;
+        let mut pass = WowEffectPass::new(vec![FxTexture {
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+            mipmaps: Vec::new(),
+        }]);
+        assert!(!pass.textures_ready());
+        assert!(pass.draws.is_empty());
+        let mut engine = Engine::new(RendererInitConfig::default(), RendererSettings::default());
+        pollster::block_on(engine.init_headless(32, 32, None)).expect("headless GPU");
+        let scene = engine.scene_manager.create_active();
+        scene.background.set_mode(BackgroundMode::color(0., 0., 0.));
+        let camera = scene.add_camera(Camera::new_perspective(50., 1., 0.1));
+        scene.active_camera = Some(camera);
+        engine.update(0.);
+        engine
+            .compose_frame()
+            .expect("test scene camera")
+            .add_custom_pass(HookStage::AfterPostProcess, |graph, bb| {
+                pass.wire(graph, bb).0
+            })
+            .render();
+        assert!(pass.textures_ready());
+        assert_eq!(pass.frames_submitted, 1);
+        // Once uploads are done, an empty pass can skip work again.
+        engine
+            .compose_frame()
+            .expect("test scene camera")
+            .add_custom_pass(HookStage::AfterPostProcess, |graph, bb| {
+                pass.wire(graph, bb).0
+            })
+            .render();
+        assert_eq!(pass.frames_submitted, 1);
     }
 
     /// Uses the live graph node, including RDG uploads and after_submit,

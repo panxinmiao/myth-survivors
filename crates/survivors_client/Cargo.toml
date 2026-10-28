@@ -22,6 +22,7 @@ winit.workspace = true
 pollster.workspace = true
 image.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 env_logger.workspace = true
 benilla-formats.workspace = true
 benilla-m2.workspace = true

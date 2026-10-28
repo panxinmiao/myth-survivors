@@ -46,8 +46,10 @@ pub struct ActorPoseSource {
     source: String,
     skeleton: Skeleton,
     globals: Vec<GlobalSeqBone>,
-    clips: BTreeMap<String, ModelAnimation>,
-    animations: Vec<ModelAnimation>,
+    clips: BTreeMap<String, Arc<ModelAnimation>>,
+    // Full source sequences are immutable and much larger than the active
+    // clip mapping. Changing equipment or entering a map must not clone them.
+    animations: Arc<Vec<Arc<ModelAnimation>>>,
     upper_root: Option<usize>,
     upper_mask: Vec<bool>,
 }
@@ -76,7 +78,10 @@ impl ActorPoseSource {
             .context("mage source M2 missing")?;
         let bytes = Chain::open(data)?.read(source)?;
         let skeleton = parse_m2_skeleton(&bytes)?;
-        let all = parse_m2_animations(&bytes);
+        let all: Vec<_> = parse_m2_animations(&bytes)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
         ensure!(!skeleton.bones.is_empty(), "empty source actor skeleton");
         for (i, bone) in skeleton.bones.iter().enumerate() {
             ensure!(
@@ -126,7 +131,7 @@ impl ActorPoseSource {
             skeleton,
             globals: parse_m2_global_sequence_bones(&bytes),
             clips,
-            animations: all,
+            animations: Arc::new(all),
             upper_root,
             upper_mask,
         }))

@@ -4,6 +4,8 @@ mod capture;
 #[cfg(not(target_arch = "wasm32"))]
 mod launch;
 mod map_lifecycle;
+#[cfg(target_arch = "wasm32")]
+mod map_publication;
 mod runtime;
 #[cfg(not(target_arch = "wasm32"))]
 pub use launch::run;
@@ -123,11 +125,26 @@ impl SceneView {
         state: &survivors_core::Snapshot,
         options: &Options,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_with_pose(engine, state, options, None)
+    }
+
+    fn new_with_pose(
+        engine: &mut Engine,
+        state: &survivors_core::Snapshot,
+        options: &Options,
+        pose: Option<Arc<crate::presentation::wow_actor_pose::ActorPoseSource>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let package = options
             .package
             .as_ref()
             .ok_or("asset package was not loaded")?;
-        let mut world = wow_world::WowWorld::new(engine, state, package.clone(), &options.data)?;
+        let mut world = wow_world::WowWorld::new_with_pose(
+            engine,
+            state,
+            package.clone(),
+            &options.data,
+            pose,
+        )?;
         world.set_camera_orbit(
             options.camera_yaw,
             options.camera_pitch,
@@ -231,12 +248,14 @@ struct Game {
     menu_drawn: bool,
     menu_frame_logged: bool,
     map_fallback: Option<MapFallback>,
+    #[cfg(target_arch = "wasm32")]
+    map_publication: Option<map_publication::MapPublication>,
 }
 
 struct MapFallback {
     target_portrait: unit_portrait::UnitPortrait,
     audio: Option<wow_audio::PreparedRegionAudio>,
-    effects: benilla_effects::BenillaEffects,
+    effects: benilla_view::RetainedEffects,
     world: SceneView,
     scene: myth::assets::SceneHandle,
     simulation: Simulation,

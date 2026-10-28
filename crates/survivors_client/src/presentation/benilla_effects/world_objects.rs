@@ -12,20 +12,22 @@ pub(super) enum Key {
     Scene(u64),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct Clock {
     pub slot: Option<usize>,
     pub frozen: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct ObjectModel {
     model: usize,
     clock: Clock,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct WorldObjects {
     models: BTreeMap<u32, ObjectModel>,
+    #[serde(with = "super::worker::json")]
     source: Vec<Value>,
     doodads: Vec<(usize, Mat4, Clock, [f32; 4], bool)>,
 }

@@ -24,7 +24,7 @@ const ADVECT_KEEP: f32 = 0.75;
 const PERP_EPSILON: f32 = 0.001;
 const CHAIN_ATTACH_FALLBACK: u16 = 34;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Binding {
     effect: ChainEffect,
     proc: ChainProc,
@@ -54,13 +54,18 @@ struct Beam {
 }
 
 /// Presentation-only runtime. This owns neither combat state nor gameplay RNG.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ChainBeams {
     binding: Option<Binding>,
+    #[serde(skip)]
     beams: Vec<Beam>,
+    #[serde(skip)]
     run_id: Option<u64>,
+    #[serde(skip)]
     age: f32,
+    #[serde(skip)]
     step: u64,
+    #[serde(skip)]
     scratch: Vec<Vec3>,
 }
 

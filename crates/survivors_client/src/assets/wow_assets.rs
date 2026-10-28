@@ -5,7 +5,7 @@
 use anyhow::Result;
 use myth::{
     assets::{AssetStorage, SharedPrefab},
-    prelude::{AssetServer, PrefabHandle},
+    prelude::{AssetServer, PrefabHandle, Vec3},
 };
 pub use myth_wow_assets::region::RegionLoadProgress;
 use myth_wow_assets::{publish_model_scoped, DecodedModel, PublishedModel, WowSource};
@@ -21,10 +21,17 @@ use web_time::Instant;
 #[cfg(test)]
 #[path = "wow_assets/all_content_tests.rs"]
 mod all_content_tests;
+#[cfg(any(target_arch = "wasm32", test))]
+mod worker;
+#[cfg(target_arch = "wasm32")]
+pub(super) use worker::{PackagePart, PackageReceiver};
 
 pub struct WowPackage {
     pub manifest: Value,
     pub collision: Value,
+    // Worker packages carry the exact validated triangles without duplicating
+    // the source collision JSON and parsing it again on the browser UI thread.
+    camera_solids: Option<Arc<Vec<[Vec3; 3]>>>,
     pub source: Arc<WowSource>,
     pub models: BTreeMap<String, Arc<DecodedModel>>,
     pub ground: Ground,
@@ -99,6 +106,7 @@ impl WowPackage {
         Ok(Self {
             manifest,
             collision: json!({"schema":1,"ground":{"positions":[],"indices":[]},"static_meshes":[],"projected_blockers":[]}),
+            camera_solids: None,
             source,
             models,
             ground: Ground::empty(),
@@ -117,6 +125,13 @@ impl WowPackage {
 
     pub fn region_ready(&self) -> bool {
         self.region_ready
+    }
+
+    pub fn camera_solids(&self) -> Result<Arc<Vec<[Vec3; 3]>>> {
+        if let Some(solids) = &self.camera_solids {
+            return Ok(solids.clone());
+        }
+        Ok(Arc::new(camera_triangles(&self.collision)?))
     }
 
     /// CPU-only work for a loading worker. Caller retains the completed Arc for
@@ -453,6 +468,7 @@ impl WowPackage {
         Ok(Self {
             manifest,
             collision,
+            camera_solids: None,
             source,
             models,
             ground,
@@ -511,6 +527,49 @@ impl WowPackage {
     }
 }
 
+// Preserve the full M2/WMO camera hull, including overhangs and vertical faces.
+// On Web this conversion runs once in the Worker, before bounded binary transfer.
+fn camera_triangles(collision: &Value) -> Result<Vec<[Vec3; 3]>> {
+    let meshes = array(
+        &collision["static_meshes"],
+        "camera collision static meshes",
+    )?;
+    let mut triangles = Vec::new();
+    for mesh in meshes {
+        let positions = array(&mesh["positions"], "camera collision positions")?;
+        let points = positions
+            .iter()
+            .map(|value| {
+                let p = Vec3::new(
+                    finite(&value[0], "camera collision x")?,
+                    finite(&value[1], "camera collision y")?,
+                    finite(&value[2], "camera collision z")?,
+                );
+                Ok(p)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let indices = array(&mesh["indices"], "camera collision indices")?;
+        require(
+            indices.len().is_multiple_of(3),
+            "camera collision indices not triangles",
+        )?;
+        for tri in indices.as_chunks::<3>().0 {
+            let mut p = [Vec3::ZERO; 3];
+            for i in 0..3 {
+                let index = tri[i]
+                    .as_u64()
+                    .ok_or_else(|| invalid("camera collision index invalid"))?
+                    as usize;
+                p[i] = *points
+                    .get(index)
+                    .ok_or_else(|| invalid("camera collision index out of range"))?;
+            }
+            triangles.push(p);
+        }
+    }
+    Ok(triangles)
+}
+
 fn native_model<'a>(
     models: &'a BTreeMap<String, Arc<DecodedModel>>,
     key: &str,
@@ -522,20 +581,47 @@ fn native_model<'a>(
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    any(target_arch = "wasm32", test),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 struct Triangle {
     p: [[f32; 3]; 3],
     denominator: f32,
 }
 
 /// Original MPQ ADT fan triangles, indexed by four-yard spatial bins.
+#[cfg_attr(
+    any(target_arch = "wasm32", test),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Ground {
     triangles: Vec<Triangle>,
     bins: Vec<Vec<usize>>,
+    #[cfg_attr(any(target_arch = "wasm32", test), serde(with = "worker_vec2"))]
     min: CoreVec2,
+    #[cfg_attr(any(target_arch = "wasm32", test), serde(with = "worker_vec2"))]
     max: CoreVec2,
     columns: usize,
     rows: usize,
     cell: f32,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod worker_vec2 {
+    use serde::{Deserialize, Serialize};
+    pub fn serialize<S: serde::Serializer>(
+        v: &survivors_core::Vec2,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        [v.x, v.z].serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<survivors_core::Vec2, D::Error> {
+        let v = <[f32; 2]>::deserialize(d)?;
+        Ok(survivors_core::Vec2::new(v[0], v[1]))
+    }
 }
 
 impl Ground {

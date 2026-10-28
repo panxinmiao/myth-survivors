@@ -6,6 +6,8 @@
 //! never submits commands or modifies snapshots. Source audio tables, M2 step
 //! events and area music scheduling stay separate from the neutral mixer.
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
 mod footsteps;
 mod hazards;
 mod melee;
@@ -59,7 +61,7 @@ struct SpellSounds {
     area: Option<u32>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct CreatureSounds {
     aggro: u32,
     death: u32,
@@ -126,11 +128,22 @@ struct ChoiceAck {
 
 /// Map query data prepared by the loading worker. This contains no output
 /// device or music transport: installing a map must not restart the login song.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct PreparedRegionAudio {
     footsteps: footsteps::Footsteps,
     creatures: HashMap<u32, CreatureSounds>,
     area_id: u32,
     ambience: u32,
+}
+
+impl PreparedRegionAudio {
+    pub(crate) fn encode_worker(&self) -> Result<Vec<u8>> {
+        myth_wow_assets::wire::encode(self)
+    }
+
+    pub(crate) fn decode_worker(bytes: &[u8]) -> Result<Self> {
+        myth_wow_assets::wire::decode(bytes)
+    }
 }
 
 fn creature_bindings(
@@ -180,6 +193,8 @@ pub(crate) struct WowAudio {
     auto_shot_weapons: HashMap<u32, SpellSounds>,
     creatures: HashMap<u32, CreatureSounds>,
     clips: HashMap<String, ClipId>,
+    #[cfg(target_arch = "wasm32")]
+    browser_clips: browser::PendingClips,
     failures: BTreeMap<String, String>,
     pools: HashMap<u32, Vec<u32>>,
     rng: u64,
@@ -360,6 +375,8 @@ impl WowAudio {
             auto_shot_weapons,
             creatures,
             clips: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            browser_clips: browser::PendingClips::default(),
             failures: BTreeMap::new(),
             pools: HashMap::new(),
             rng: 0x4d59_5448_4155_4449,
@@ -383,7 +400,14 @@ impl WowAudio {
             stopped_on_reset: 0,
             region_installs: 0,
         };
-        // Decode the finite gameplay vocabulary at startup, never on a spell hit.
+        #[cfg(target_arch = "wasm32")]
+        for name in UI_NAMES {
+            if let Some(kit) = out.kits.interface_sound(name) {
+                out.preload_kit(kit.id);
+            }
+        }
+        // Prepare the finite gameplay vocabulary at startup, never on a spell hit.
+        // Web uses asynchronous file reads and a dedicated decoder Worker.
         let mut ids = HashSet::new();
         for s in out.spells.values().chain(out.auto_shot_weapons.values()) {
             ids.extend(
@@ -414,6 +438,49 @@ impl WowAudio {
     }
 
     fn clip(&mut self, path: &str) -> Option<ClipId> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.clip_native(path)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let key = sound_path_key(path);
+            if let Some(&clip) = self.clips.get(&key) {
+                return Some(clip);
+            }
+            if self.failures.contains_key(&key) {
+                return None;
+            }
+            if let Some(url) = self.chain.url_for_name(path) {
+                self.browser_clips.request(key, url);
+            } else {
+                self.failures.insert(
+                    key,
+                    format!("sound is not in the independent asset index: {path}"),
+                );
+            }
+            None
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn admit_browser_clips(&mut self) {
+        for (key, result) in self.browser_clips.drain() {
+            let result =
+                result.and_then(|bytes| self.engine.load_clip(&bytes).map_err(|e| e.to_string()));
+            match result {
+                Ok(clip) => {
+                    self.clips.insert(key, clip);
+                }
+                Err(error) => {
+                    self.failures.insert(key, error);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clip_native(&mut self, path: &str) -> Option<ClipId> {
         let key = sound_path_key(path);
         if let Some(&clip) = self.clips.get(&key) {
             return Some(clip);
@@ -853,6 +920,8 @@ impl WowAudio {
         self.engine.pause_world(
             !ended && (snapshot.phase != Phase::Playing || snapshot.waiting_for_movement),
         );
+        #[cfg(target_arch = "wasm32")]
+        self.admit_browser_clips();
         self.engine.update(dt.max(0.));
         self.summon_flights.retain(|_, times| {
             times.retain(|time| *time > self.now);

@@ -1,6 +1,10 @@
 //! Small game-independent audio runtime. Gameplay supplies bytes and committed
 //! events; this crate never opens game archives or consumes a gameplay RNG.
 mod output;
+#[cfg(target_arch = "wasm32")]
+mod web_remote;
+#[cfg(target_arch = "wasm32")]
+pub mod web_worker;
 
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::{
@@ -30,15 +34,17 @@ pub struct ClipId(u64);
 pub struct VoiceId(u64);
 
 /// A prepared long sound. Native builds retain a decoder and decode PCM on its
-/// worker during playback. Single-threaded WebAssembly prepares bounded PCM,
-/// since Kira's streaming scheduler requires an OS thread. Prepare during loading
-/// or outside an interactive frame when archive I/O or decoding can be expensive.
+/// worker during playback. Browsers prepare only bounded encoded bytes and header
+/// metadata here; a separate decoder Worker prepares PCM without blocking either
+/// the page or the independent Kira mixer Worker.
 /// No archive or backend type leaks into hosts.
 pub struct PreparedStream {
     #[cfg(not(target_arch = "wasm32"))]
     data: StreamingSoundData<FromFileError>,
     #[cfg(target_arch = "wasm32")]
-    data: StaticSoundData,
+    bytes: Arc<[u8]>,
+    #[cfg(target_arch = "wasm32")]
+    info: ClipInfo,
     encoded_bytes: usize,
 }
 impl PreparedStream {
@@ -48,58 +54,40 @@ impl PreparedStream {
         let data = StreamingSoundData::from_cursor(Cursor::new(bytes))
             .map_err(|error| AudioError::Decode(error.to_string()))?;
         #[cfg(target_arch = "wasm32")]
-        let data = {
-            const MAX_PREPARED_PCM: usize = 128 * 1024 * 1024;
-            // Kira's streaming module is native-only. Probe the same Symphonia
-            // registry directly before allocating the bounded browser PCM.
-            let media = symphonia::core::io::MediaSourceStream::new(
-                Box::new(Cursor::new(bytes.clone())),
-                Default::default(),
-            );
-            let probe = symphonia::default::get_probe()
-                .probe(
-                    &Default::default(),
-                    media,
-                    Default::default(),
-                    Default::default(),
-                )
-                .map_err(|error| AudioError::Decode(error.to_string()))?;
-            let frames = probe
-                .default_track(symphonia::core::formats::TrackType::Audio)
-                .and_then(|track| track.num_frames)
-                .ok_or_else(|| AudioError::Decode("long audio frame count unavailable".into()))?;
-            if frames > (MAX_PREPARED_PCM / std::mem::size_of::<Frame>()) as u64 {
-                return Err(AudioError::DecodedBudget);
-            }
-            drop(probe);
-            let data = StaticSoundData::from_cursor(Cursor::new(bytes))
-                .map_err(|error| AudioError::Decode(error.to_string()))?;
-            if std::mem::size_of_val(data.frames.as_ref()) > MAX_PREPARED_PCM {
-                return Err(AudioError::DecodedBudget);
-            }
-            data
-        };
+        let info = web_remote::probe_audio(bytes.clone())?;
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
             data,
+            #[cfg(target_arch = "wasm32")]
+            bytes,
+            #[cfg(target_arch = "wasm32")]
+            info,
             encoded_bytes,
         })
     }
     pub fn duration_seconds(&self) -> f64 {
-        self.data.duration().as_secs_f64()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.data.duration().as_secs_f64()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.info.duration_seconds
+        }
     }
     pub fn encoded_bytes(&self) -> usize {
         self.encoded_bytes
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ClipInfo {
     pub sample_rate: u32,
     pub duration_seconds: f64,
     pub frames: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(usize)]
 pub enum Bus {
     Ui,
@@ -111,7 +99,7 @@ impl Bus {
     const ALL: [Self; 4] = [Self::Ui, Self::Sfx, Self::Ambience, Self::Music];
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AudioConfig {
     pub max_voices: usize,
     pub max_clips: usize,
@@ -134,7 +122,7 @@ impl Default for AudioConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Playback {
     pub bus: Bus,
     pub owner: Option<u64>,
@@ -181,7 +169,7 @@ impl fmt::Display for AudioError {
 }
 impl std::error::Error for AudioError {}
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AudioStatus {
     pub device_active: bool,
     pub device_name: Option<String>,
@@ -190,7 +178,7 @@ pub struct AudioStatus {
     pub stream_errors: u64,
     pub output_frames: u64,
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct AudioStats {
     pub active_voices: usize,
     pub loaded_clips: usize,
@@ -260,6 +248,8 @@ struct Voice {
 }
 
 pub struct AudioEngine {
+    #[cfg(target_arch = "wasm32")]
+    remote: Option<web_remote::Remote>,
     manager: AudioManager<output::Output>,
     listener: ListenerHandle,
     buses: Vec<TrackHandle>,
@@ -304,7 +294,16 @@ impl AudioEngine {
     /// Try the default output device. Call `default_or_silent` for non-fatal
     /// startup; explicit `new` preserves the device error for acceptance tools.
     pub fn new(config: AudioConfig) -> Result<Self, AudioError> {
-        Self::create(config, true)
+        {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut engine = Self::create(config.clone(), false)?;
+                engine.remote = Some(web_remote::Remote::new(config)?);
+                return Ok(engine);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::create(config, true)
+        }
     }
 
     pub fn silent(config: AudioConfig) -> Self {
@@ -381,6 +380,8 @@ impl AudioEngine {
             output_frames: 0,
         };
         Ok(Self {
+            #[cfg(target_arch = "wasm32")]
+            remote: None,
             manager,
             listener,
             buses,
@@ -398,6 +399,10 @@ impl AudioEngine {
     /// Decode a short sound once. Encoded resource lookup and cache keys belong
     /// to the host; the returned clip can be shared by independent voices.
     pub fn load_clip(&mut self, bytes: &[u8]) -> Result<ClipId, AudioError> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            return remote.load_clip(bytes);
+        }
         if self.clips.len() >= self.config.max_clips {
             return Err(AudioError::ClipLimit);
         }
@@ -411,6 +416,10 @@ impl AudioEngine {
         frames: &[[f32; 2]],
         sample_rate: u32,
     ) -> Result<ClipId, AudioError> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            return remote.load_pcm(frames, sample_rate);
+        }
         if !(8000..=192000).contains(&sample_rate)
             || frames.iter().flatten().any(|n| !n.is_finite())
         {
@@ -448,11 +457,19 @@ impl AudioEngine {
     }
 
     pub fn clip_duration(&self, clip: ClipId) -> Option<f64> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_ref() {
+            return remote.clip_info(clip).map(|i| i.duration_seconds);
+        }
         self.clips
             .get(&clip)
             .map(|data| data.duration().as_secs_f64())
     }
     pub fn clip_info(&self, clip: ClipId) -> Option<ClipInfo> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_ref() {
+            return remote.clip_info(clip);
+        }
         self.clips.get(&clip).map(|data| ClipInfo {
             sample_rate: data.sample_rate,
             duration_seconds: data.duration().as_secs_f64(),
@@ -461,6 +478,10 @@ impl AudioEngine {
     }
 
     pub fn unload_clip(&mut self, clip: ClipId) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            return remote.unload_clip(clip);
+        }
         self.reap();
         if self.voices.values().any(|voice| voice.clip == Some(clip)) {
             return false;
@@ -475,6 +496,10 @@ impl AudioEngine {
     }
 
     pub fn play(&mut self, clip: ClipId, playback: Playback) -> Result<VoiceId, AudioError> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            return remote.play(clip, playback);
+        }
         let result = self.play_inner(clip, playback);
         if result.is_err() {
             self.stats.rejected += 1;
@@ -563,6 +588,10 @@ impl AudioEngine {
         stream: PreparedStream,
         p: Playback,
     ) -> Result<VoiceId, AudioError> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            return remote.play_stream(stream, p);
+        }
         let result = self.play_stream_inner(stream, p);
         if result.is_err() {
             self.stats.rejected += 1;
@@ -603,12 +632,16 @@ impl AudioEngine {
         #[cfg(not(target_arch = "wasm32"))]
         let decoded_bytes = 0;
         #[cfg(target_arch = "wasm32")]
-        let decoded_bytes = std::mem::size_of_val(stream.data.frames.as_ref());
+        let stream_data = StaticSoundData::from_cursor(Cursor::new(stream.bytes))
+            .map_err(|error| AudioError::Decode(error.to_string()))?;
+        #[cfg(target_arch = "wasm32")]
+        let decoded_bytes = std::mem::size_of_val(stream_data.frames.as_ref());
         if self.stats.decoded_bytes.saturating_add(decoded_bytes) > self.config.max_decoded_bytes {
             return Err(AudioError::DecodedBudget);
         }
-        let mut data = stream
-            .data
+        #[cfg(not(target_arch = "wasm32"))]
+        let stream_data = stream.data;
+        let mut data = stream_data
             .volume(gain(p.volume))
             .playback_rate(p.playback_rate as f64);
         if p.looped {
@@ -673,6 +706,11 @@ impl AudioEngine {
     /// Stop over an explicit duration, e.g. a source-authored music crossfade.
     /// A later shorter stop (return to menu/restart) can shorten an existing fade.
     pub fn stop_voice_fade(&mut self, id: VoiceId, duration: Duration) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.stop_voice(id, duration);
+            return;
+        }
         if let Some(v) = self.voices.get_mut(&id) {
             let duration = duration.min(Duration::from_secs(60));
             // Repeated lifecycle commands must not keep restarting a fade.
@@ -691,6 +729,11 @@ impl AudioEngine {
         }
     }
     pub fn stop_owner(&mut self, owner: u64) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.stop_owner(owner);
+            return;
+        }
         let ids: Vec<_> = self
             .voices
             .iter()
@@ -702,6 +745,11 @@ impl AudioEngine {
         }
     }
     pub fn stop_bus(&mut self, bus: Bus) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.stop_bus(bus);
+            return;
+        }
         let ids: Vec<_> = self
             .voices
             .iter()
@@ -713,18 +761,32 @@ impl AudioEngine {
         }
     }
     pub fn stop_all(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.stop_all();
+            return;
+        }
         let ids: Vec<_> = self.voices.keys().copied().collect();
         for id in ids {
             self.stop_voice(id);
         }
     }
     pub fn is_playing(&self, id: VoiceId) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_ref() {
+            return remote.is_playing(id);
+        }
         self.voices
             .get(&id)
             .is_some_and(|v| !v.stopping && v.handle.state() != PlaybackState::Stopped)
     }
 
     pub fn set_position(&mut self, id: VoiceId, position: [f32; 3]) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.set_position(id, position);
+            return;
+        }
         if position.iter().any(|n| !n.is_finite()) {
             return;
         }
@@ -733,6 +795,11 @@ impl AudioEngine {
         }
     }
     pub fn set_listener(&mut self, position: [f32; 3], orientation_xyzw: [f32; 4]) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.set_listener(position, orientation_xyzw);
+            return;
+        }
         if position
             .iter()
             .chain(orientation_xyzw.iter())
@@ -758,11 +825,21 @@ impl AudioEngine {
         );
     }
     pub fn set_bus_volume(&mut self, bus: Bus, volume: f32) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.set_bus_volume(bus, volume);
+            return;
+        }
         if volume.is_finite() {
             self.buses[bus as usize].set_volume(gain(volume.clamp(0.0, 1.0)), ramp());
         }
     }
     pub fn set_master_volume(&mut self, volume: f32) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.set_master_volume(volume);
+            return;
+        }
         if volume.is_finite() {
             self.manager
                 .main_track()
@@ -770,6 +847,11 @@ impl AudioEngine {
         }
     }
     pub fn pause_world(&mut self, paused: bool) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.pause_world(paused);
+            return;
+        }
         if self.world_paused == paused {
             return;
         }
@@ -789,6 +871,11 @@ impl AudioEngine {
         }
     }
     pub fn update(&mut self, delta_seconds: f32) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            remote.update();
+            return;
+        }
         if self.manager.backend_mut().offline() && delta_seconds.is_finite() && delta_seconds > 0.0
         {
             let frames = f64::from(delta_seconds.min(1.0)) * f64::from(self.status.sample_rate)
@@ -820,6 +907,10 @@ impl AudioEngine {
         self.stats.stream_encoded_bytes = self.voices.values().map(|v| v.encoded_bytes).sum();
     }
     pub fn render_offline_frames(&mut self, frames: usize) -> Result<Vec<[f32; 2]>, AudioError> {
+        #[cfg(target_arch = "wasm32")]
+        if self.remote.is_some() {
+            return Err(AudioError::NotOffline);
+        }
         if frames > self.status.sample_rate as usize * 60 {
             return Err(AudioError::InvalidInput(
                 "offline capture exceeds 60 seconds",
@@ -831,9 +922,17 @@ impl AudioEngine {
         Ok(pcm.as_chunks::<2>().0.to_vec())
     }
     pub fn status(&self) -> AudioStatus {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_ref() {
+            return remote.status();
+        }
         self.status.clone()
     }
     pub fn stats(&self) -> AudioStats {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_ref() {
+            return remote.stats();
+        }
         self.stats
     }
 
@@ -841,11 +940,19 @@ impl AudioEngine {
     /// Desktop/offline outputs are already ready, so this is a no-op there.
     /// The browser also installs direct DOM listeners for subsequent gestures.
     pub fn resume_from_user_gesture(&mut self) -> Result<(), AudioError> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            return remote.resume();
+        }
         self.manager.backend_mut().resume_from_user_gesture()
     }
 
     /// True while browser autoplay policy is keeping the AudioContext suspended.
     pub fn needs_user_gesture(&mut self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(remote) = self.remote.as_mut() {
+            return remote.needs_user_gesture();
+        }
         self.manager.backend_mut().needs_user_gesture()
     }
 }

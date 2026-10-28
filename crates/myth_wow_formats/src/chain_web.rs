@@ -4,7 +4,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use benilla_mpq::Archive;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -32,6 +32,59 @@ pub struct Chain {
 
 type IndexCache = Mutex<HashMap<String, Arc<WebIndex>>>;
 static INDICES: OnceLock<IndexCache> = OnceLock::new();
+
+// An isolated Worker captures the exact source bytes it needed. Installation
+// seeds this bounded cache, so source attachments/portraits never re-fetch the
+// same M2 synchronously on the Window thread after region decoding completes.
+const RAW_CACHE_LIMIT: usize = 128 * 1024 * 1024;
+#[derive(Default)]
+struct RawCache {
+    bytes: usize,
+    files: HashMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+}
+static RAW: OnceLock<Mutex<RawCache>> = OnceLock::new();
+
+fn cache_read(url: &str) -> Option<Vec<u8>> {
+    RAW.get_or_init(Mutex::default)
+        .lock()
+        .ok()?
+        .files
+        .get(url)
+        .cloned()
+}
+pub fn install_cached_file(url: String, bytes: Vec<u8>) {
+    if bytes.len() > RAW_CACHE_LIMIT {
+        return;
+    }
+    if let Ok(mut cache) = RAW.get_or_init(Mutex::default).lock() {
+        if let Some(old) = cache.files.remove(&url) {
+            cache.bytes -= old.len();
+        }
+        cache.order.retain(|key| key != &url);
+        while cache.bytes + bytes.len() > RAW_CACHE_LIMIT {
+            let Some(old) = cache.order.pop_front() else {
+                break;
+            };
+            if let Some(bytes) = cache.files.remove(&old) {
+                cache.bytes -= bytes.len();
+            }
+        }
+        cache.bytes += bytes.len();
+        cache.order.push_back(url.clone());
+        cache.files.insert(url, bytes);
+    }
+}
+pub fn take_cached_files() -> Vec<(String, Vec<u8>)> {
+    RAW.get_or_init(Mutex::default)
+        .lock()
+        .map(|mut cache| {
+            cache.bytes = 0;
+            cache.order.clear();
+            cache.files.drain().collect()
+        })
+        .unwrap_or_default()
+}
 
 fn index_key(name: &str) -> String {
     name.replace('/', "\\").to_ascii_lowercase()
@@ -144,7 +197,13 @@ impl Chain {
         let url = self
             .url_for_name(name)
             .ok_or_else(|| anyhow!("file not in patch chain: {name}"))?;
-        crate::web::fetch_sync(&url).with_context(|| format!("read web asset {name} from {url}"))
+        if let Some(bytes) = cache_read(&url) {
+            return Ok(bytes);
+        }
+        let bytes = crate::web::fetch_sync(&url)
+            .with_context(|| format!("read web asset {name} from {url}"))?;
+        install_cached_file(url, bytes.clone());
+        Ok(bytes)
     }
 
     pub fn read_file(&mut self, name: &str) -> Result<Vec<u8>> {

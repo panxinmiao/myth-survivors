@@ -1,13 +1,8 @@
-//! Serial source decoding; browsers dispatch finite work without blocking recv.
+//! Serial source decoding; browsers use isolated, cancellable asset Workers.
 use myth_wow_assets::{MageAppearanceRequest, NativeAppearance, WowSource};
 use std::sync::{
     mpsc::{self, Receiver, Sender},
     Arc,
-};
-#[cfg(target_arch = "wasm32")]
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
 };
 use survivors_core::{ClassId, GearId};
 
@@ -46,9 +41,9 @@ pub struct AppearanceRuntime {
 #[cfg(target_arch = "wasm32")]
 struct BrowserWorker {
     source: Arc<WowSource>,
-    work: Rc<RefCell<Receiver<Look>>>,
+    work: Receiver<Look>,
     done: Sender<Reply>,
-    pending: Rc<Cell<bool>>,
+    current: Option<(Look, super::web_worker::AppearanceJob)>,
 }
 
 fn decode_appearance(source: &WowSource, look: Look) -> Result<AppearanceReady, String> {
@@ -114,9 +109,9 @@ impl AppearanceRuntime {
             #[cfg(target_arch = "wasm32")]
             browser: BrowserWorker {
                 source,
-                work: Rc::new(RefCell::new(work)),
+                work,
                 done,
-                pending: Rc::new(Cell::new(false)),
+                current: None,
             },
         }
     }
@@ -154,34 +149,50 @@ impl AppearanceRuntime {
 
     #[cfg(target_arch = "wasm32")]
     fn dispatch_browser(&mut self) {
-        if self.browser.pending.replace(true) {
+        let Ok(mut look) = self.browser.work.try_recv() else {
             return;
+        };
+        while let Ok(newer) = self.browser.work.try_recv() {
+            look = newer;
         }
-        let work = self.browser.work.clone();
-        let source = self.browser.source.clone();
-        let done = self.browser.done.clone();
-        let pending = self.browser.pending.clone();
-        if let Err(error) = crate::platform::spawn_cpu("myth-wardrobe", move || {
-            pending.set(false);
-            let Ok(mut look) = work.borrow().try_recv() else {
-                return;
-            };
-            while let Ok(newer) = work.borrow().try_recv() {
-                look = newer;
+        // A newer loadout invalidates and terminates the previous decoder. Its
+        // transferred payloads can never publish after this selection change.
+        self.browser.current = None;
+        match super::web_worker::AppearanceJob::start(
+            &self.browser.source,
+            look.class_id,
+            look.display_ids,
+            look.show_helmet,
+        ) {
+            Ok(job) => self.browser.current = Some((look, job)),
+            Err(error) => {
+                let _ = self.browser.done.send(Reply {
+                    look,
+                    result: Err(format!("{error:#}")),
+                });
             }
-            let result = decode_appearance(&source, look);
-            let _ = done.send(Reply { look, result });
-        }) {
-            self.browser.pending.set(false);
-            self.error = Some(crate::ui::messages::format(
-                "client.load.start_failed",
-                &[("error", error.to_string())],
-            ));
         }
     }
     /// The caller queues both returned prefabs and retains old actors until
     /// their asset handles resolve. Superseded requests never reach the view.
     pub fn poll(&mut self) -> Option<AppearanceReady> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some((look, job)) = &mut self.browser.current {
+            if let Some(result) = job.poll() {
+                let look = *look;
+                let result = result
+                    .map(|(world, preview)| AppearanceReady {
+                        class_id: look.class_id,
+                        display_ids: look.display_ids,
+                        show_helmet: look.show_helmet,
+                        world,
+                        preview,
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                let _ = self.browser.done.send(Reply { look, result });
+                self.browser.current = None;
+            }
+        }
         let mut ready = None;
         while let Ok(reply) = self.replies.try_recv() {
             if self.desired != Some(reply.look) {

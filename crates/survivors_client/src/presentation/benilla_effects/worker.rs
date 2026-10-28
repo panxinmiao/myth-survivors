@@ -1,0 +1,281 @@
+//! Cold effect resources cross the loading Worker in bounded individual parts.
+//! Live particles, clocks and gameplay state are never transferred.
+use super::*;
+use myth_wow_assets::wire;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    chains: chains::ChainBeams,
+    world_objects: world_objects::WorldObjects,
+    texture_paths: Vec<String>,
+    model_count: usize,
+    model_cache: BTreeMap<String, usize>,
+    auto_shot_weapons: BTreeMap<u32, Spell>,
+    spells: Vec<Spell>,
+    boss_spells: BTreeMap<u32, Spell>,
+    #[serde(with = "json")]
+    model_report: Value,
+}
+
+enum PartData {
+    Header(Header),
+    Texture(usize, FxTexture),
+    Model(usize, Model),
+}
+pub(crate) struct WorkerPart {
+    key: String,
+    data: PartData,
+}
+impl WorkerPart {
+    pub(crate) fn encode(self) -> Result<(&'static str, String, Vec<u8>)> {
+        let (kind, bytes) = match self.data {
+            PartData::Header(header) => ("effects_header", wire::encode(&header)?),
+            PartData::Texture(index, texture) => {
+                ("effects_texture", wire::encode(&(index, texture))?)
+            }
+            PartData::Model(index, model) => ("effects_model", wire::encode(&(index, model))?),
+        };
+        Ok((kind, self.key, bytes))
+    }
+}
+
+impl BenillaEffects {
+    pub(crate) fn into_worker_parts(self) -> Result<Vec<WorkerPart>> {
+        anyhow::ensure!(
+            self.instances.is_empty(),
+            "Only cold effect assets can cross the loading Worker"
+        );
+        anyhow::ensure!(
+            self.textures.len() == self.texture_paths.len(),
+            "Effect texture table mismatch"
+        );
+        let mut parts = Vec::with_capacity(1 + self.textures.len() + self.models.len());
+        let texture_names = self.texture_paths.clone();
+        parts.push(WorkerPart {
+            key: String::new(),
+            data: PartData::Header(Header {
+                chains: self.chains,
+                world_objects: self.world_objects,
+                texture_paths: self.texture_paths,
+                model_count: self.models.len(),
+                model_cache: self.model_cache,
+                auto_shot_weapons: self.auto_shot_weapons,
+                spells: self.spells.into_iter().collect(),
+                boss_spells: self.boss_spells,
+                model_report: self.model_report,
+            }),
+        });
+        parts.extend(
+            self.textures
+                .into_iter()
+                .enumerate()
+                .map(|(index, texture)| WorkerPart {
+                    key: texture_names[index].clone(),
+                    data: PartData::Texture(index, texture),
+                }),
+        );
+        parts.extend(
+            self.models
+                .into_iter()
+                .enumerate()
+                .map(|(index, model)| WorkerPart {
+                    key: model.path.clone(),
+                    data: PartData::Model(index, model),
+                }),
+        );
+        Ok(parts)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerReceiver {
+    header: Option<Header>,
+    textures: Vec<FxTexture>,
+    models: Vec<Model>,
+}
+impl WorkerReceiver {
+    pub(crate) fn receive(&mut self, kind: &str, bytes: &[u8]) -> Result<()> {
+        match kind {
+            "effects_header" => {
+                anyhow::ensure!(self.header.is_none(), "Duplicate Worker effect header");
+                let header: Header = wire::decode(bytes)?;
+                anyhow::ensure!(
+                    header.spells.len() == SkillId::RUNTIME.len(),
+                    "Effect payload spell schema mismatch"
+                );
+                anyhow::ensure!(
+                    header.texture_paths.len() <= 32768 && header.model_count <= 32768,
+                    "Worker effect catalog too large"
+                );
+                self.textures.reserve(header.texture_paths.len());
+                self.models.reserve(header.model_count);
+                self.header = Some(header);
+            }
+            "effects_texture" => {
+                let header = self
+                    .header
+                    .as_ref()
+                    .context("Worker effect header missing")?;
+                let (index, texture): (usize, FxTexture) = wire::decode(bytes)?;
+                anyhow::ensure!(
+                    index == self.textures.len() && index < header.texture_paths.len(),
+                    "Worker effect texture order/count mismatch"
+                );
+                let expected = u64::from(texture.width) * u64::from(texture.height) * 4;
+                anyhow::ensure!(
+                    expected > 0 && expected == texture.rgba.len() as u64,
+                    "Invalid Worker effect texture"
+                );
+                let (mut width, mut height) = (texture.width, texture.height);
+                for mip in &texture.mipmaps {
+                    anyhow::ensure!(
+                        width > 1 || height > 1,
+                        "Worker effect texture has extra mip levels"
+                    );
+                    width = (width / 2).max(1);
+                    height = (height / 2).max(1);
+                    anyhow::ensure!(
+                        u64::from(width) * u64::from(height) * 4 == mip.len() as u64,
+                        "Invalid Worker effect texture mip size"
+                    );
+                }
+                self.textures.push(texture);
+            }
+            "effects_model" => {
+                let header = self
+                    .header
+                    .as_ref()
+                    .context("Worker effect header missing")?;
+                let (index, model): (usize, Model) = wire::decode(bytes)?;
+                anyhow::ensure!(
+                    index == self.models.len() && index < header.model_count,
+                    "Worker effect model order/count mismatch"
+                );
+                anyhow::ensure!(
+                    model
+                        .meshes
+                        .iter()
+                        .all(|mesh| mesh.texture < header.texture_paths.len())
+                        && model
+                            .emitters
+                            .iter()
+                            .all(|emitter| emitter.texture < header.texture_paths.len())
+                        && model
+                            .ribbons
+                            .iter()
+                            .all(|ribbon| ribbon.texture < header.texture_paths.len()),
+                    "Worker effect model texture index invalid"
+                );
+                self.models.push(model);
+            }
+            _ => anyhow::bail!("Unknown Worker effect payload kind"),
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(self) -> Result<BenillaEffects> {
+        let header = self.header.context("Worker effect catalog missing")?;
+        anyhow::ensure!(
+            self.textures.len() == header.texture_paths.len()
+                && self.models.len() == header.model_count,
+            "Worker effect catalog incomplete"
+        );
+        anyhow::ensure!(
+            header.model_cache.values().all(|&i| i < self.models.len()),
+            "Invalid Worker model index"
+        );
+        let valid_spell = |spell: &Spell| {
+            spell
+                .bindings
+                .iter()
+                .all(|binding| binding.model < self.models.len())
+                && spell
+                    .shard
+                    .is_none_or(|(model, _)| model < self.models.len())
+        };
+        anyhow::ensure!(
+            header.spells.iter().all(valid_spell)
+                && header.boss_spells.values().all(valid_spell)
+                && header.auto_shot_weapons.values().all(valid_spell),
+            "Invalid Worker effect spell binding"
+        );
+        let mut out = BenillaEffects::empty();
+        out.chains = header.chains;
+        out.world_objects = header.world_objects;
+        out.textures = self.textures;
+        out.texture_paths = header.texture_paths;
+        out.models = self.models;
+        out.model_cache = header.model_cache;
+        out.auto_shot_weapons = header.auto_shot_weapons;
+        out.spells = header
+            .spells
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Effect schema mismatch"))?;
+        out.boss_spells = header.boss_spells;
+        out.model_report = header.model_report;
+        Ok(out)
+    }
+}
+
+pub(super) mod json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<T: Serialize, S: Serializer>(value: &T, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&serde_json::to_string(value).map_err(serde::ser::Error::custom)?)
+    }
+    pub fn deserialize<'de, T: serde::de::DeserializeOwned, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<T, D::Error> {
+        serde_json::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cold_effect_parts_round_trip_without_runtime_state() {
+        let mut original = BenillaEffects::empty();
+        original.spells[0].source = serde_json::json!({"id":133,"name":"火球术"});
+        original.model_report = serde_json::json!({"models":[],"source":"owned MPQ"});
+        let mut receiver = WorkerReceiver::default();
+        for part in original.into_worker_parts().unwrap() {
+            let (kind, _, bytes) = part.encode().unwrap();
+            receiver.receive(kind, &bytes).unwrap();
+        }
+        let decoded = receiver.finish().unwrap();
+        assert_eq!(
+            decoded.spells[0].source,
+            serde_json::json!({"id":133,"name":"火球术"})
+        );
+        assert_eq!(
+            decoded.model_report,
+            serde_json::json!({"models":[],"source":"owned MPQ"})
+        );
+        assert_eq!(decoded.textures[0].rgba, [255; 4]);
+        assert!(decoded.instances.is_empty());
+        assert_eq!(decoded.run_id, u64::MAX);
+    }
+    #[test]
+    fn incomplete_duplicate_and_invalid_texture_parts_are_rejected() {
+        let mut parts = BenillaEffects::empty()
+            .into_worker_parts()
+            .unwrap()
+            .into_iter();
+        let (kind, _, header) = parts.next().unwrap().encode().unwrap();
+        let mut receiver = WorkerReceiver::default();
+        receiver.receive(kind, &header).unwrap();
+        assert!(receiver.receive(kind, &header).is_err());
+        let invalid = wire::encode(&(
+            0usize,
+            FxTexture {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 4],
+                mipmaps: Vec::new(),
+            },
+        ))
+        .unwrap();
+        assert!(receiver.receive("effects_texture", &invalid).is_err());
+        assert!(receiver.finish().is_err());
+    }
+}

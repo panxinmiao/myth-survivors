@@ -6,6 +6,7 @@ pub(crate) mod camera;
 pub(crate) mod character_preview;
 pub(crate) mod class_presentation;
 pub(crate) mod combat_text;
+pub(crate) mod loading_metrics;
 pub(crate) mod unit_portrait;
 pub(crate) mod wow_actor_pose;
 pub(crate) mod wow_attachments;

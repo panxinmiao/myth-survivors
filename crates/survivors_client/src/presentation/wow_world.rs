@@ -400,7 +400,7 @@ pub struct WowWorld {
     camera_eye: Vec3,
     camera_fov_y: f32,
     camera_rig: CameraRig,
-    camera_solids: Vec<[Vec3; 3]>,
+    camera_solids: Arc<Vec<[Vec3; 3]>>,
     camera_collision_limited: bool,
     mage_asset: ModelAsset,
     pending_mage_appearance: Option<PendingMageAppearance>,
@@ -445,6 +445,40 @@ impl WowWorld {
         package: Arc<WowPackage>,
         data: &Path,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::new_with_pose(engine, snapshot, package, data, None)
+    }
+
+    /// Menu and world use the same source body. Keep its immutable decoded
+    /// animation bank when all identities match; otherwise load normally.
+    pub(crate) fn reusable_pose(
+        &self,
+        package: &WowPackage,
+        class_id: survivors_core::ClassId,
+    ) -> Option<Arc<ActorPoseSource>> {
+        (self.class_id == class_id
+            && self.package.source.fingerprint == package.source.fingerprint
+            && self.package.manifest["models"]["mage"]["source_m2"]
+                == package.manifest["models"]["mage"]["source_m2"])
+            // Menu imports a smaller clip selection than combat. Rebind the
+            // destination names against the same complete source sequences;
+            // each sequence is validated by for_appearance before reuse.
+            .then(|| {
+                self.motion_source
+                    .for_appearance(&package.manifest["models"]["mage"], class_id)
+                    .ok()
+            })
+            .flatten()
+    }
+
+    pub(crate) fn new_with_pose(
+        engine: &mut Engine,
+        snapshot: &Snapshot,
+        package: Arc<WowPackage>,
+        data: &Path,
+        prepared_pose: Option<Arc<ActorPoseSource>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let _models_timing =
+            crate::presentation::loading_metrics::Stage::new("scene_actor_handles", "");
         let mut mage_asset = load_model(engine, &package, "mage", 1.0)?;
         configure_class_pose(&mut mage_asset, snapshot.class_id);
         let monster_asset = load_model(engine, &package, "monster", 0.58)?;
@@ -475,8 +509,24 @@ impl WowWorld {
                 return Err(invalid(&format!("current asset cache missing {name}")).into());
             }
         }
-        let motion_source =
-            ActorPoseSource::load_for_class(data, &package.manifest, snapshot.class_id)?;
+        drop(_models_timing);
+        let _motion_timing = crate::presentation::loading_metrics::Stage::new(
+            "scene_actor_pose",
+            if prepared_pose.is_some() {
+                "reused"
+            } else if package.region_ready() {
+                "map_decode"
+            } else {
+                "menu_decode"
+            },
+        );
+        let motion_source = match prepared_pose {
+            Some(source) => source,
+            None => ActorPoseSource::load_for_class(data, &package.manifest, snapshot.class_id)?,
+        };
+        drop(_motion_timing);
+        let _static_timing =
+            crate::presentation::loading_metrics::Stage::new("scene_static_handles", "");
         let region = &package.manifest["region"];
         let mut statics = Vec::new();
         if package.region_ready() {
@@ -544,7 +594,12 @@ impl WowWorld {
                 });
             }
         }
+        drop(_static_timing);
+        let _collision_timing =
+            crate::presentation::loading_metrics::Stage::new("scene_camera_collision", "");
         let camera_solids = load_camera_solids(&package)?;
+        drop(_collision_timing);
+        let _gpu_timing = crate::presentation::loading_metrics::Stage::new("scene_views", "");
         let region_lighting = lighting::RegionLighting::from_region(&package.manifest["region"]);
         let haze = haze::create(engine, region_lighting);
         let chest = &package.manifest["pickups"]["cache"];
@@ -608,8 +663,12 @@ impl WowWorld {
             .assets
             .materials
             .add(UnlitMaterial::new(Vec4::new(0.12, 0.92, 0.68, 1.)));
+        drop(_gpu_timing);
+        let _interaction_timing =
+            crate::presentation::loading_metrics::Stage::new("scene_interaction", "");
         let interaction =
             interaction::InteractionFeedback::load(&package.source, &package.manifest)?;
+        drop(_interaction_timing);
         let mut world = Self {
             package,
             camera,
@@ -659,6 +718,8 @@ impl WowWorld {
             inspection_role: None,
             pose_readback: Value::Null,
         };
+        let _sync_timing =
+            crate::presentation::loading_metrics::Stage::new("scene_initial_sync", "");
         world.sync(engine, snapshot, &[], 0.);
         Ok(world)
     }
@@ -817,9 +878,17 @@ impl WowWorld {
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
         };
+        #[cfg(target_arch = "wasm32")]
+        let static_started = web_time::Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        let mut static_installed = 0;
         for prop in &mut self.statics {
             if prop.node.is_none() {
                 if let Some(prefab) = assets.prefabs.get(prop.prefab) {
+                    let _timing = crate::presentation::loading_metrics::Stage::new(
+                        "static_instance",
+                        &prop.source,
+                    );
                     let root = scene.instantiate(prefab.as_ref());
                     if let Err(error) =
                         crate::presentation::wow_billboards::attach(scene, root, self.camera)
@@ -838,6 +907,17 @@ impl WowWorld {
                             .extend(cutaway_canopy(scene, &assets, root));
                     }
                     prop.node = Some(root);
+                    // A map can contain hundreds of tree/building instances.
+                    // Keep their initial graph/GPU discovery out of one frame;
+                    // ready() still requires every requested instance.
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        static_installed += 1;
+                        if static_installed >= 16 || static_started.elapsed().as_secs_f64() >= 0.004
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2229,49 +2309,8 @@ fn segment_intersects_box(start: Vec3, end: Vec3, min: Vec3, max: Vec3) -> bool 
     hi >= 0.0 && lo <= 1.0
 }
 
-fn load_camera_solids(package: &WowPackage) -> Result<Vec<[Vec3; 3]>, Box<dyn Error>> {
-    let source = &package.collision;
-    let meshes = source["static_meshes"]
-        .as_array()
-        .ok_or_else(|| invalid("camera collision static meshes missing"))?;
-    let mut triangles = Vec::new();
-    for mesh in meshes {
-        let positions = mesh["positions"]
-            .as_array()
-            .ok_or_else(|| invalid("camera collision positions missing"))?;
-        let points: Vec<_> = positions
-            .iter()
-            .map(|v| {
-                let p = array3(v)
-                    .map(Vec3::from)
-                    .ok_or_else(|| invalid("camera collision position invalid"))?;
-                if !p.is_finite() {
-                    return Err(invalid("camera collision position not finite"));
-                }
-                Ok(p)
-            })
-            .collect::<Result<_, _>>()?;
-        let indices = mesh["indices"]
-            .as_array()
-            .ok_or_else(|| invalid("camera collision indices missing"))?;
-        if !indices.len().is_multiple_of(3) {
-            return Err(invalid("camera collision indices not triangles").into());
-        }
-        for tri in indices.as_chunks::<3>().0 {
-            let mut p = [Vec3::ZERO; 3];
-            for i in 0..3 {
-                let index = tri[i]
-                    .as_u64()
-                    .ok_or_else(|| invalid("camera collision index invalid"))?
-                    as usize;
-                p[i] = *points
-                    .get(index)
-                    .ok_or_else(|| invalid("camera collision index out of range"))?;
-            }
-            triangles.push(p);
-        }
-    }
-    Ok(triangles)
+fn load_camera_solids(package: &WowPackage) -> Result<Arc<Vec<[Vec3; 3]>>, Box<dyn Error>> {
+    package.camera_solids().map_err(Into::into)
 }
 
 /// Two-sided Moller-Trumbore intersection, returning segment fraction.

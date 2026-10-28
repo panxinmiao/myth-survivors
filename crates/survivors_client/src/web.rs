@@ -60,3 +60,46 @@ pub fn start_web(data_url: String) -> Result<(), JsValue> {
     notify("loading", "");
     crate::app::run_browser(&data_url).map_err(|error| JsValue::from_str(&error.to_string()))
 }
+
+// These entry points instantiate in isolated Workers. They never start winit,
+// touch the profile, or create another gameplay simulation.
+#[wasm_bindgen]
+pub fn audio_worker_init(config_json: String) -> Result<(), JsValue> {
+    myth_audio::web_worker::audio_worker_init(config_json)
+}
+#[wasm_bindgen]
+pub fn audio_worker_command(command_json: String) -> Result<(), JsValue> {
+    myth_audio::web_worker::audio_worker_command(command_json)
+}
+#[wasm_bindgen]
+pub fn audio_worker_pcm(id: u32, pcm: Vec<f32>, sample_rate: u32) -> Result<(), JsValue> {
+    myth_audio::web_worker::audio_worker_pcm(id, pcm, sample_rate)
+}
+#[wasm_bindgen]
+pub fn audio_worker_pcm_begin(id: u32, frames: u32, sample_rate: u32) -> Result<(), JsValue> {
+    myth_audio::web_worker::audio_worker_pcm_begin(id, frames, sample_rate)
+}
+#[wasm_bindgen]
+pub fn audio_worker_pcm_append(id: u32, pcm: Vec<f32>) -> Result<(), JsValue> {
+    myth_audio::web_worker::audio_worker_pcm_append(id, pcm)
+}
+#[wasm_bindgen]
+pub fn audio_worker_pcm_end(id: u32) -> Result<(), JsValue> {
+    myth_audio::web_worker::audio_worker_pcm_end(id)
+}
+#[wasm_bindgen]
+pub fn audio_worker_render(frames: u32) -> Result<Vec<f32>, JsValue> {
+    myth_audio::web_worker::audio_worker_render(frames)
+}
+#[wasm_bindgen]
+pub fn audio_worker_status() -> String {
+    myth_audio::web_worker::audio_worker_status()
+}
+#[wasm_bindgen]
+pub fn audio_decode(bytes: Vec<u8>) -> Result<Vec<f32>, JsValue> {
+    myth_audio::web_worker::audio_decode(bytes)
+}
+#[wasm_bindgen]
+pub fn audio_decode_sample_rate() -> u32 {
+    myth_audio::web_worker::audio_decode_sample_rate()
+}

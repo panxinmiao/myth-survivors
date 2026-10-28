@@ -3,6 +3,7 @@
 mod builder;
 pub mod region;
 mod source;
+pub mod wire;
 pub use builder::{publish_appearance, publish_model, publish_model_scoped, PublishedModel};
 pub use region::{decode_region, NativeRegion};
 pub use source::{NativeAppearance, WowSource};

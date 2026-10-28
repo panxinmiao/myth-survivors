@@ -73,6 +73,12 @@ impl AppHandler for Box<Game> {
         world.resize(engine, width as f32 / height.max(1) as f32);
         let gpu = engine.renderer.wgpu_ctx().expect("Myth GPU");
         let mut ui = UiPass::new(&gpu.device, gpu.surface_view_format, native(window));
+        // Browser canvas focus may arrive before the async engine creates its
+        // UI. Seed the actual focus state; another focus event is not guaranteed.
+        ui.handle_input(
+            native(window),
+            &winit::event::WindowEvent::Focused(native(window).has_focus()),
+        );
         resize_ui(&mut ui, engine, window);
         ui::configure(ui.context());
         let mut survivors_ui = survivors_ui::SurvivorsUi::new(ui.context(), &options.data)
@@ -218,6 +224,8 @@ impl AppHandler for Box<Game> {
             menu_drawn: false,
             menu_frame_logged: false,
             map_fallback: None,
+            #[cfg(target_arch = "wasm32")]
+            map_publication: None,
         })
     }
 

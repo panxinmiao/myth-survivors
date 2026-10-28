@@ -16,11 +16,13 @@ mod chain;
 #[cfg(target_arch = "wasm32")]
 #[path = "chain_web.rs"]
 mod chain;
+#[cfg(target_arch = "wasm32")]
+pub use chain::{install_cached_file, take_cached_files};
 pub use chain::{Chain, ChainEntry};
-/// Browser transport helpers; the native Chain continues to read MPQ files unchanged.
-pub mod web;
 /// Loose `.tga` art, as addon folders ship it.
 mod tga;
+/// Browser transport helpers; the native Chain continues to read MPQ files unchanged.
+pub mod web;
 pub use tga::{tga_texture_size, tga_to_rgba, TGA_GATE_PREFIX};
 /// Where the WoW install is; [`Chain`] opens it.
 mod install;

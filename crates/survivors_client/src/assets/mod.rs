@@ -2,4 +2,6 @@
 pub(crate) mod appearance_runtime;
 pub(crate) mod content_selection;
 pub(crate) mod map_loading;
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod web_worker;
 pub(crate) mod wow_assets;

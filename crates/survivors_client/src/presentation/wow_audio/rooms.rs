@@ -80,10 +80,12 @@ pub(super) fn resolve(
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Bounds {
     min: [f32; 3],
     max: [f32; 3],
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Room {
     wmo_id: u32,
     name_set: u32,
@@ -93,6 +95,7 @@ struct Room {
     floor_triangles: Vec<[[f32; 3]; 3]>,
     coordinate_space: String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Rooms {
     rooms: Vec<Room>,
     catalog: WmoAreaCatalog,

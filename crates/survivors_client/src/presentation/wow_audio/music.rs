@@ -115,12 +115,12 @@ struct OpenWorker {
 #[cfg(target_arch = "wasm32")]
 struct BrowserOpenWorker {
     chain: Arc<Chain>,
-    supplemental: myth_wow_assets::SupplementalSource,
     requests: Rc<RefCell<Receiver<OpenRequest>>>,
     results: SyncSender<OpenResult>,
     busy: Rc<Cell<bool>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prepare_stream(
     chain: &Chain,
     supplemental: &myth_wow_assets::SupplementalSource,
@@ -142,6 +142,8 @@ fn prepare_stream(
 }
 impl OpenWorker {
     fn new(chain: Arc<Chain>, supplemental: myth_wow_assets::SupplementalSource) -> Result<Self> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = supplemental;
         let (send, requests) = mpsc::sync_channel::<OpenRequest>(1);
         let (results, receive) = mpsc::sync_channel(1);
         #[cfg(not(target_arch = "wasm32"))]
@@ -163,7 +165,6 @@ impl OpenWorker {
             #[cfg(target_arch = "wasm32")]
             browser: BrowserOpenWorker {
                 chain,
-                supplemental,
                 requests: Rc::new(RefCell::new(requests)),
                 results,
                 busy: Rc::new(Cell::new(false)),
@@ -202,22 +203,66 @@ impl OpenWorker {
                 return Ok(());
             }
         };
-        let chain = self.browser.chain.clone();
-        let supplemental = self.browser.supplemental.clone();
+        let url = self.browser.chain.url_for_name(&request.path);
         let results = self.browser.results.clone();
         let busy = self.browser.busy.clone();
-        crate::platform::spawn_cpu("myth-music-open", move || {
-            let result = prepare_stream(&chain, &supplemental, request);
-            // Only one task runs until its result is consumed by try_recv.
-            // A dropped host disconnects the sender instead of blocking JS.
-            if results.try_send(result).is_err() {
+        wasm_bindgen_futures::spawn_local(async move {
+            let stream = match url {
+                Some(url) => fetch_browser_audio(&url, MAX_ENCODED)
+                    .await
+                    .and_then(|bytes| {
+                        PreparedStream::from_bytes(Arc::from(bytes)).map_err(|e| e.to_string())
+                    }),
+                None => Err(format!(
+                    "music is not in the independent asset index: {}",
+                    request.path
+                )),
+            };
+            // Serial validation in land() still rejects stale area/run/Lua results.
+            if results
+                .try_send(OpenResult {
+                    serial: request.serial,
+                    stream,
+                })
+                .is_err()
+            {
                 busy.set(false);
             }
-        })
-        .map_err(|_| {
-            self.browser.busy.set(false);
-        })
+        });
+        Ok(())
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn fetch_browser_audio(
+    url: &str,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    use wasm_bindgen::{JsCast, JsValue};
+    let window = web_sys::window().ok_or("browser audio needs Window")?;
+    let fetch = js_sys::Reflect::get(&window, &JsValue::from_str("__myth_audio_fetch"))
+        .map_err(|e| format!("audio fetch bridge: {e:?}"))?
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| "audio fetch bridge is unavailable")?;
+    let request = fetch
+        .call2(
+            &JsValue::NULL,
+            &JsValue::from_str(url),
+            &JsValue::from_f64(max_bytes as f64),
+        )
+        .map_err(|e| format!("audio fetch: {e:?}"))?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(|_| "audio fetch did not return a Promise")?;
+    let result = wasm_bindgen_futures::JsFuture::from(request)
+        .await
+        .map_err(|e| format!("audio fetch: {e:?}"))?;
+    let bytes = result
+        .dyn_into::<js_sys::Uint8Array>()
+        .map_err(|_| "audio response is not binary")?;
+    if bytes.length() as usize > max_bytes {
+        return Err("audio response exceeds encoded budget".into());
+    }
+    Ok(bytes.to_vec())
 }
 
 pub(super) struct MusicController {
@@ -622,7 +667,8 @@ impl MusicController {
             "glue_volume": GLUE_VOLUME, "glue_fade_out_ms": GLUE_FADE.as_millis(),
             "played": self.played, "failures": self.failures,
             "streaming": cfg!(not(target_arch = "wasm32")),
-            "browser_pcm_prepared": cfg!(target_arch = "wasm32"),
+            "browser_worker_decode": cfg!(target_arch = "wasm32"),
+            "browser_async_fetch": cfg!(target_arch = "wasm32"),
             "fade_out_ms": 4000, "fade_in_ms": 0,
         })
     }

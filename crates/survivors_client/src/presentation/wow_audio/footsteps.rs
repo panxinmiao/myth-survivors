@@ -10,12 +10,13 @@ use benilla_formats::{self as bf, Chain, ChunkMesh, FootstepCatalog};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Key {
     time: f32,
     bone: u16,
     offset: [f32; 3],
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Clip {
     duration: f32,
     keys: Vec<Key>,
@@ -51,6 +52,7 @@ pub(super) struct StepCue {
     pub position: [f32; 3],
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Footsteps {
     clips: BTreeMap<String, Clip>,
     other_actors: BTreeMap<u32, (BTreeMap<String, Clip>, u32)>,
@@ -60,6 +62,7 @@ pub(super) struct Footsteps {
     catalog: FootstepCatalog,
     class: u32,
     center: [f32; 3],
+    #[serde(skip)]
     cursor: Cursor,
     emitted: u64,
     unknown_surface: u64,

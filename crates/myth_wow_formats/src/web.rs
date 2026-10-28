@@ -50,13 +50,23 @@ mod wasm {
     /// Resolve a data-service URL relative to the page, including its subpath.
     /// Callers pass a URL or URL-relative path, never a native filesystem path.
     pub fn data_base(path: &Path) -> Result<String> {
-        let window = web_sys::window().context("browser window is unavailable")?;
-        let page = window
-            .document()
-            .context("browser document is unavailable")?
-            .base_uri()
-            .map_err(js_err)?
-            .context("document.baseURI is unavailable")?;
+        let page = if let Some(window) = web_sys::window() {
+            window
+                .document()
+                .context("browser document is unavailable")?
+                .base_uri()
+                .map_err(js_err)?
+                .context("document.baseURI is unavailable")?
+        } else {
+            // Dedicated workers have no Window/Document. The request uses an
+            // absolute data URL, while location remains a valid URL fallback.
+            let location = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("location"))
+                .map_err(js_err)?;
+            js_sys::Reflect::get(&location, &JsValue::from_str("href"))
+                .map_err(js_err)?
+                .as_string()
+                .context("worker location.href is unavailable")?
+        };
         let requested = path.to_str().context("asset data URL must be UTF-8")?;
         let requested = if requested.is_empty() || requested == "." {
             "./data/"
@@ -85,10 +95,19 @@ mod wasm {
     pub fn fetch_sync(url: &str) -> std::io::Result<Vec<u8>> {
         let xhr = XmlHttpRequest::new().map_err(js_err)?;
         xhr.open_with_async("GET", url, false).map_err(js_err)?;
-        xhr.override_mime_type("text/plain; charset=x-user-defined")
-            .map_err(js_err)?;
+        let worker = web_sys::window().is_none();
+        if worker {
+            // Dedicated Workers support binary synchronous responses. Avoid
+            // building and iterating a UTF-16 string for every texture/model.
+            xhr.set_response_type(web_sys::XmlHttpRequestResponseType::Arraybuffer);
+            xhr.set_timeout(30_000);
+        } else {
+            xhr.override_mime_type("text/plain; charset=x-user-defined")
+                .map_err(js_err)?;
+        }
         xhr.send().map_err(js_err)?;
         match xhr.status().map_err(js_err)? {
+            200 if worker => Ok(js_sys::Uint8Array::new(&xhr.response().map_err(js_err)?).to_vec()),
             200 => {
                 let text = xhr.response_text().map_err(js_err)?.unwrap_or_default();
                 Ok(text

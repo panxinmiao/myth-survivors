@@ -17,6 +17,7 @@ use benilla_dbc::{FieldType, Schema, SchemaField};
 use crate::dbc::{parse, str_at, u32_at};
 
 /// The joined footstep tables, resolvable from `(footstep class, ground effect id)`.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct FootstepCatalog {
     /// `GroundEffectTexture` id → `TerrainType` id (every row, including doodad-less ones).
     effect_terrain: HashMap<u32, u32>,

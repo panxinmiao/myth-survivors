@@ -51,15 +51,15 @@ fn source_fixture() -> (Arc<ActorPoseSource>, DecodedModel) {
         skeleton,
         globals: vec![],
         clips: BTreeMap::new(),
-        animations: vec![clip.clone()],
+        animations: Arc::new(vec![Arc::new(clip.clone())]),
         upper_root: Some(1),
         upper_mask: vec![false, true, true],
     };
-    source.clips.insert("run".into(), clip.clone());
+    source.clips.insert("run".into(), Arc::new(clip.clone()));
     let mut cast = clip;
     cast.anim_id = 52;
     cast.seq_index = 1;
-    source.clips.insert("cast".into(), cast);
+    source.clips.insert("cast".into(), Arc::new(cast));
     let mut model = DecodedModel::static_mesh(
         "pose_contract",
         vec![[0., 0., 0.], [1., 0., 0.], [0., 2., 0.]],
@@ -139,6 +139,22 @@ fn assert_scene_pose(
         );
     }
     assert!(scene.behavior_diagnostics().is_empty());
+}
+
+#[test]
+fn appearance_clip_rebind_reuses_source_keys_and_rejects_unknown_sequences() {
+    let (source, _) = source_fixture();
+    let metadata = json!({"validation":{"animations":[{"name":"walk", "sequence_index":0}]}});
+    let rebound = source
+        .for_appearance(&metadata, survivors_core::ClassId::Mage)
+        .unwrap();
+    assert!(Arc::ptr_eq(&source.animations, &rebound.animations));
+    assert!(Arc::ptr_eq(&source.animations[0], &rebound.clips["walk"]));
+    assert_eq!(rebound.clips["walk"].anim_id, source.clips["run"].anim_id);
+    let invalid = json!({"validation":{"animations":[{"name":"walk", "sequence_index":9999}]}});
+    assert!(source
+        .for_appearance(&invalid, survivors_core::ClassId::Mage)
+        .is_err());
 }
 
 #[test]

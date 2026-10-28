@@ -24,6 +24,15 @@ pub struct BenillaView {
     pending: Vec<(Snapshot, Vec<Event>, f32)>,
 }
 
+/// A map transaction retains the original GPU pass alongside its runtime.
+/// Rollback neither copies all pixels nor uploads the same atlas again.
+pub(crate) struct RetainedEffects {
+    effects: BenillaEffects,
+    pass: WowEffectPass,
+    telegraph_texture_base: usize,
+    selection_texture_base: usize,
+}
+
 impl BenillaView {
     pub fn new(
         data: &Path,
@@ -36,7 +45,7 @@ impl BenillaView {
             BenillaEffects::empty()
         };
         effects.load_region_doodads(&package.source, &package.manifest)?;
-        let mut textures = effects.textures().to_vec();
+        let mut textures = effects.take_textures();
         let telegraph_texture_base = textures.len();
         let mut hud_textures = WowWorld::telegraph_textures();
         let telegraph_texture_count = hud_textures.len();
@@ -69,14 +78,34 @@ impl BenillaView {
         self.pending.clear();
         self.ui.select_target(None);
     }
-    pub fn replace_effects(&mut self, effects: BenillaEffects) -> BenillaEffects {
+    pub(crate) fn textures_ready(&self) -> bool {
+        self.pass.textures_ready()
+    }
+    pub(crate) fn replace_effects(&mut self, mut effects: BenillaEffects) -> RetainedEffects {
         self.pending.clear();
-        let mut textures = effects.textures().to_vec();
-        self.telegraph_texture_base = textures.len();
-        self.selection_texture_base = textures.len() + self.telegraph_texture_count;
+        let mut textures = effects.take_textures();
+        let telegraph_texture_base = textures.len();
+        let selection_texture_base = textures.len() + self.telegraph_texture_count;
         textures.extend(self.hud_textures.iter().cloned());
-        self.pass = WowEffectPass::new(textures);
-        std::mem::replace(&mut self.effects, effects)
+        RetainedEffects {
+            effects: std::mem::replace(&mut self.effects, effects),
+            pass: std::mem::replace(&mut self.pass, WowEffectPass::new(textures)),
+            telegraph_texture_base: std::mem::replace(
+                &mut self.telegraph_texture_base,
+                telegraph_texture_base,
+            ),
+            selection_texture_base: std::mem::replace(
+                &mut self.selection_texture_base,
+                selection_texture_base,
+            ),
+        }
+    }
+    pub(crate) fn restore_effects(&mut self, previous: RetainedEffects) {
+        self.pending.clear();
+        self.effects = previous.effects;
+        self.pass = previous.pass;
+        self.telegraph_texture_base = previous.telegraph_texture_base;
+        self.selection_texture_base = previous.selection_texture_base;
     }
     pub fn install_region(&mut self, package: &WowPackage, attachments: AttachmentLibrary) {
         self.clear_run();

@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) struct PreparedMapViews {
+    pub portrait: unit_portrait::UnitPortrait,
+    pub attachments: wow_attachments::AttachmentLibrary,
+    pub forms: unit_portrait::PlayerFormModels,
+}
+
 impl Game {
     pub(super) fn sync_appearance(&mut self, engine: &mut Engine) {
         self.appearance.request_for_class(
@@ -205,10 +211,14 @@ impl Game {
         &mut self,
         engine: &mut Engine,
         prepared: &mut map_loading::PreparedMap,
+        views: Option<PreparedMapViews>,
     ) -> Result<(), String> {
+        let _install_timing = crate::presentation::loading_metrics::Stage::new("install_map", "");
         if prepared.effects.is_none() {
             return Err(text("client.load.fx_not_ready").into());
         }
+        let _simulation_timing =
+            crate::presentation::loading_metrics::Stage::new("simulation_config", "");
         let current = self.simulation.snapshot();
         let mut simulation = Simulation::with_config(
             self.options.seed,
@@ -220,20 +230,35 @@ impl Game {
         simulation
             .restore_talents(current.talents.profile)
             .map_err(|e| format!("{e:?}"))?;
+        drop(_simulation_timing);
         let mut options = self.options.clone();
         options.package = Some(prepared.package.clone());
-        let attachments = wow_attachments::AttachmentLibrary::load(
-            &prepared.package.source,
-            &prepared.package.manifest,
-        )
-        .map_err(|e| e.to_string())?;
-        let target_portrait = unit_portrait::UnitPortrait::new(engine, &prepared.package)
-            .map_err(|e| e.to_string())?;
-        let player_form_portraits =
-            unit_portrait::UnitPortrait::prepare_player_forms(engine, &prepared.package)
-                .map_err(|e| e.to_string())?;
+        let PreparedMapViews {
+            portrait: target_portrait,
+            attachments,
+            forms: player_form_portraits,
+        } = if let Some(views) = views {
+            views
+        } else {
+            PreparedMapViews {
+                attachments: wow_attachments::AttachmentLibrary::load(
+                    &prepared.package.source,
+                    &prepared.package.manifest,
+                )
+                .map_err(|e| e.to_string())?,
+                portrait: unit_portrait::UnitPortrait::new(engine, &prepared.package)
+                    .map_err(|e| e.to_string())?,
+                forms: unit_portrait::UnitPortrait::prepare_player_forms(engine, &prepared.package)
+                    .map_err(|e| e.to_string())?,
+            }
+        };
         let previous_scene = engine.scene_manager.active_handle();
-        let result = SceneView::new(engine, &simulation.snapshot(), &options);
+        let _world_timing = crate::presentation::loading_metrics::Stage::new("scene_new", "");
+        let pose = self
+            .world
+            .reusable_pose(&prepared.package, options.selection.class_id);
+        let result = SceneView::new_with_pose(engine, &simulation.snapshot(), &options, pose);
+        drop(_world_timing);
         let mut world = match result {
             Ok(world) => world,
             Err(error) => {
@@ -253,6 +278,7 @@ impl Game {
         let (width, height) = engine.size();
         world.resize(engine, width as f32 / height.max(1) as f32);
         if let Some(appearance) = &self.world_appearance {
+            let _timing = crate::presentation::loading_metrics::Stage::new("queue_appearance", "");
             if let Err(error) = world.queue_mage_appearance(engine, appearance) {
                 if let Some(new) = engine
                     .scene_manager
@@ -267,12 +293,19 @@ impl Game {
                 return Err(error.to_string());
             }
         }
+        let _timing = crate::presentation::loading_metrics::Stage::new("install_presentation", "");
         self.player_portrait
             .install_player_forms(player_form_portraits);
+        let _region_timing =
+            crate::presentation::loading_metrics::Stage::new("install_region_ui", "");
         self.benilla.install_region(&prepared.package, attachments);
+        drop(_region_timing);
+        let _effects_timing =
+            crate::presentation::loading_metrics::Stage::new("install_effects", "");
         let previous_effects = self
             .benilla
             .replace_effects(prepared.effects.take().expect("checked prepared effects"));
+        drop(_effects_timing);
         self.benilla
             .ui
             .set_target_portrait(target_portrait.texture_view());
@@ -285,12 +318,14 @@ impl Game {
             .remember(self.options.package.as_ref().unwrap().clone());
         // Keep the actual menu scene until the new world has rendered ready.
         // Cancellation and failed GPU preparation can therefore return safely.
+        let _audio_timing = crate::presentation::loading_metrics::Stage::new("install_audio", "");
         let previous_audio =
             if let (Some(audio), Some(region)) = (&mut self.audio, prepared.audio.take()) {
                 Some(audio.install_region(region))
             } else {
                 None
             };
+        drop(_audio_timing);
         self.map_fallback = Some(MapFallback {
             target_portrait: previous_target_portrait,
             audio: previous_audio,
@@ -300,6 +335,7 @@ impl Game {
             simulation: std::mem::replace(&mut self.simulation, simulation),
             package: self.options.package.as_ref().unwrap().clone(),
         });
+        drop(_timing);
         self.options = options;
         self.map_loading.installing = true;
         self.map_ready_frames = 0;
@@ -321,7 +357,7 @@ impl Game {
                 engine.scene_manager.remove_scene(scene);
             }
             self.target_portrait = fallback.target_portrait;
-            self.benilla.replace_effects(fallback.effects);
+            self.benilla.restore_effects(fallback.effects);
             self.benilla
                 .ui
                 .set_target_portrait(self.target_portrait.texture_view());
@@ -352,12 +388,16 @@ impl Game {
         if !self.map_loading.active {
             return false;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(mut prepared) = self.map_loading.take_prepared() {
-            if let Err(error) = self.install_map(engine, &mut prepared) {
+            if let Err(error) = self.install_map(engine, &mut prepared, None) {
                 self.map_loading.retain_prepared(prepared);
                 self.map_loading.fail(error);
             }
-        } else if self.map_loading.installing {
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.advance_map_publication(engine);
+        if self.map_loading.installing {
             let snapshot = self.simulation.snapshot();
             self.world.sync(engine, &snapshot, &[], 0.);
             if let Some(error) = self
@@ -369,6 +409,7 @@ impl Game {
                 self.restore_menu_scene(engine);
                 self.map_loading.fail(error);
             } else if self.world.ready(engine)
+                && self.benilla.textures_ready()
                 && self.world_appearance.as_ref().is_some_and(|appearance| {
                     self.world.mage_appearance_key() == Some(appearance.key.as_str())
                 })
@@ -398,6 +439,12 @@ impl Game {
         self.ui.end_frame(native(window), output);
         self.wow_cursor.finish_frame(window);
         if intent.cancel {
+            #[cfg(target_arch = "wasm32")]
+            if let Some(publication) = self.map_publication.take() {
+                // No new scene is active yet. Keep decoded assets for an
+                // explicit retry, but drop unpublished portrait view leases.
+                self.map_loading.retain_prepared(publication.prepared);
+            }
             self.restore_menu_scene(engine);
             self.map_loading.cancel();
             self.camera_controls.cancel();
@@ -428,6 +475,41 @@ impl Game {
             self.submit(Command::Start);
         }
         true
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn advance_map_publication(&mut self, engine: &mut Engine) {
+        if self.map_publication.is_none() {
+            if let Some(prepared) = self.map_loading.take_prepared() {
+                self.map_publication = Some(map_publication::MapPublication::new(prepared));
+                // Let the first publication label paint before copying model
+                // buffers into Myth's resource storages.
+                self.map_loading.progress = self.map_publication.as_ref().map(|p| p.progress());
+                return;
+            }
+        }
+        let Some(mut publication) = self.map_publication.take() else {
+            return;
+        };
+        match publication.advance(engine) {
+            Ok(false) => {
+                self.map_loading.progress = Some(publication.progress());
+                self.map_publication = Some(publication);
+            }
+            Ok(true) => {
+                self.map_loading.progress = Some(publication.progress());
+                let views = publication.take_views();
+                if let Err(error) = self.install_map(engine, &mut publication.prepared, Some(views))
+                {
+                    self.map_loading.retain_prepared(publication.prepared);
+                    self.map_loading.fail(error);
+                }
+            }
+            Err(error) => {
+                self.map_loading.retain_prepared(publication.prepared);
+                self.map_loading.fail(error);
+            }
+        }
     }
 
     pub(super) fn capture_scene(&mut self, engine: &mut Engine, label: &str) {

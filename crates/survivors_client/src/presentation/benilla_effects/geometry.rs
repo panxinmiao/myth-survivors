@@ -9,6 +9,7 @@ use myth::prelude::{Mat4, Quat, Vec3};
 // Pinned benilla model.rs: simulated excess particles do not acquire model instances.
 pub(super) const MAX_DRAW_PARTICLES: usize = 128;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Geometry {
     pub path: String,
     pub meshes: Vec<Mesh>,

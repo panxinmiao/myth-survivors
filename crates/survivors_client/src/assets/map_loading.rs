@@ -22,7 +22,7 @@ pub struct PreparedMap {
     pub audio: Option<PreparedRegionAudio>,
     pub effects: Option<crate::presentation::benilla_effects::BenillaEffects>,
 }
-enum Message {
+pub(super) enum Message {
     Progress(RegionLoadProgress),
     Ready(Box<Result<PreparedMap, String>>),
 }
@@ -30,6 +30,8 @@ enum Message {
 #[derive(Default)]
 pub struct MapLoading {
     job: Option<Receiver<Message>>,
+    #[cfg(target_arch = "wasm32")]
+    browser_job: Option<super::web_worker::MapJob>,
     job_region: Option<RegionId>,
     requested: Option<RegionId>,
     queued: Option<(Arc<WowPackage>, PathBuf, bool, RegionId)>,
@@ -114,6 +116,10 @@ impl MapLoading {
             self.touch_cache(region.raw());
         }
         let (send, receive) = mpsc::channel();
+        #[cfg(target_arch = "wasm32")]
+        let worker = super::web_worker::MapJob::start(package.source.clone(), audio, region, send)
+            .map(|job| self.browser_job = Some(job));
+        #[cfg(not(target_arch = "wasm32"))]
         let worker = crate::platform::spawn_cpu("myth-map-loader", move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let package = if let Some(cached) = cached {
@@ -181,6 +187,10 @@ impl MapLoading {
         }
     }
     pub fn poll(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(worker) = &mut self.browser_job {
+            worker.poll();
+        }
         while let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(Message::Progress(p)) => {
@@ -190,6 +200,10 @@ impl MapLoading {
                 }
                 Ok(Message::Ready(result)) => {
                     self.job = None;
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.browser_job = None;
+                    }
                     let completed_region = self.job_region.take();
                     match *result {
                         Ok(p) => {
@@ -233,6 +247,12 @@ impl MapLoading {
         .flatten()
     }
     pub fn cancel(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.browser_job = None;
+            self.job = None;
+            self.job_region = None;
+        }
         self.queued = None;
         self.active = false;
     }
@@ -282,6 +302,17 @@ fn stage_fraction(progress: Option<&RegionLoadProgress>, installing: bool) -> (f
     let Some(p) = progress else {
         return (0., tr("client.load.battlefield").into());
     };
+    if p.stage == "region_publish" {
+        let fraction = if p.total == 0 {
+            0.
+        } else {
+            (p.completed as f32 / p.total as f32).clamp(0., 1.)
+        };
+        return (
+            0.94 + 0.02 * fraction,
+            format!("{}  {}/{}", tr("client.load.display"), p.completed, p.total),
+        );
+    }
     // Indoor WDT/WMO maps use the same progress slots as the corresponding
     // outdoor work, without presenting ADT labels or jumping back to zero.
     let (stage, custom_label) = match p.stage {
