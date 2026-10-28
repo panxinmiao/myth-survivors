@@ -8,7 +8,6 @@ impl AppHandler for Box<Game> {
     }
 
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
-        crate::platform::log_application_icon_readback(window, "renderer-ready");
         native(window).set_min_inner_size(Some(winit::dpi::LogicalSize::new(960.0, 640.0)));
         let options = OPTIONS.get().expect("startup options").clone();
         if options.input_lab {

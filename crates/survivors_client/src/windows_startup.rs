@@ -60,11 +60,6 @@ impl Startup {
                 }
             }
         }
-        println!(
-            "windows_startup={}",
-            serde_json::json!({"subsystem":"windows-gui", "console_attached":!unsafe {GetConsoleWindow()}.is_null(),
-                "diagnostic":diagnostic,"log":startup.log.as_ref().map(|(_,path,_,_)|path)})
-        );
         startup
     }
 
