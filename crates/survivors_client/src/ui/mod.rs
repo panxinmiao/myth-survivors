@@ -87,6 +87,19 @@ impl Intent {
 
 pub fn configure(context: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    #[cfg(target_arch = "wasm32")]
+    if let Some(bytes) = crate::web::UI_FONT.get() {
+        fonts.font_data.insert(
+            "asset-cjk".into(),
+            egui::FontData::from_owned(bytes.clone()).into(),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "asset-cjk".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     for path in [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"] {
         if let Ok(bytes) = std::fs::read(path) {
             fonts

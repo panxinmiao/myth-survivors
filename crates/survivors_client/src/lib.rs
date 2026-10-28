@@ -9,5 +9,8 @@ mod profile;
 mod settings;
 mod ui;
 mod validation;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use app::run;

@@ -1,2 +1,11 @@
 # Source catalog hashes and read-only extraction checks use canonical bytes.
 crates/survivors_i18n/locales/*.json text eol=lf
+
+# Owned adapters retain canonical upstream text and provenance hashes.
+crates/myth_wow_formats/** text eol=lf
+crates/myth_wow_ui/** text eol=lf
+crates/myth_wow_lua/** text eol=lf
+crates/myth_wow_mlua/** text eol=lf
+# Empty final TSV columns and original license bytes are intentional.
+crates/myth_wow_ui/reference/*.tsv -whitespace
+web/fonts/OFL.txt text eol=lf -whitespace

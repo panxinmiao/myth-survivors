@@ -1,8 +1,9 @@
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 use survivors_i18n::{self as i18n, Locale};
@@ -459,6 +460,7 @@ pub(super) fn format_text(key: &str, values: &[(&str, String)]) -> String {
 pub struct SettingsStore {
     path: PathBuf,
 }
+#[cfg(not(target_arch = "wasm32"))]
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 impl SettingsStore {
     pub fn new(profile_dir: &Path) -> Self {
@@ -475,28 +477,52 @@ impl SettingsStore {
     }
     pub fn save(&self, settings: &ClientSettings) -> Result<(), String> {
         settings.validate()?;
+        #[cfg(target_arch = "wasm32")]
+        let _writer = crate::profile::browser_storage::writer(&self.path)
+            .map_err(|error| error.to_string())?;
         // Recheck on every save: a future-version/corrupt user file is never silently overwritten.
+        #[cfg(not(target_arch = "wasm32"))]
         if read(&self.path)?.is_some() {
             let bytes = fs::read(&self.path).map_err(|e| e.to_string())?;
             atomic_write(&self.path.with_extension("json.bak"), &bytes)?;
         }
-        atomic_write(
-            &self.path,
-            &serde_json::to_vec_pretty(&settings.to_json()).map_err(|e| e.to_string())?,
-        )
+        #[cfg(target_arch = "wasm32")]
+        read(&self.path)?;
+        let bytes = serde_json::to_vec_pretty(&settings.to_json()).map_err(|e| e.to_string())?;
+        #[cfg(not(target_arch = "wasm32"))]
+        return atomic_write(&self.path, &bytes);
+        #[cfg(target_arch = "wasm32")]
+        crate::profile::browser_storage::replace(&self.path, &bytes)
+            .map_err(|error| error.to_string())
     }
 }
 fn read(path: &Path) -> Result<Option<ClientSettings>, String> {
-    match fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-        Ok(meta) if meta.len() > 65536 => return Err(i18n::text("settings.error.too_large").into()),
-        _ => {}
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = {
+        match fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+            Ok(meta) if meta.len() > 65536 => {
+                return Err(i18n::text("settings.error.too_large").into())
+            }
+            _ => {}
+        }
+        fs::read(path).map_err(|e| e.to_string())?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let bytes =
+        match crate::profile::browser_storage::read(path).map_err(|error| error.to_string())? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+    if bytes.len() > 65536 {
+        return Err(i18n::text("settings.error.too_large").into());
     }
-    let value = serde_json::from_slice::<Value>(&fs::read(path).map_err(|e| e.to_string())?)
+    let value = serde_json::from_slice::<Value>(&bytes)
         .map_err(|e| format_text("settings.error.read", &[("error", e.to_string())]))?;
     ClientSettings::from_json(&value).map(Some)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
@@ -640,6 +666,7 @@ mod tests {
             assert!(ClientSettings::from_json(&legacy).is_err());
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn saves_are_isolated_backed_up_and_refuse_future_or_corrupt_files() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))

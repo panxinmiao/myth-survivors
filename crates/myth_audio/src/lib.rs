@@ -2,12 +2,16 @@
 //! events; this crate never opens game archives or consumes a gameplay RNG.
 mod output;
 
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::{
+    streaming::{StreamingSoundData, StreamingSoundHandle},
+    FromFileError,
+};
 use kira::{
     listener::ListenerHandle,
     sound::{
         static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings},
-        streaming::{StreamingSoundData, StreamingSoundHandle},
-        FromFileError, PlaybackState,
+        PlaybackState,
     },
     track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle},
     AudioManager, AudioManagerSettings, Capacities, Decibels, Frame, Tween,
@@ -25,18 +29,56 @@ pub struct ClipId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VoiceId(u64);
 
-/// A ready decoder, not a fully decoded long sound. Build it off the frame thread
-/// when archive I/O or header parsing may block; Kira decodes the remaining PCM
-/// on its worker during playback. No archive or backend type leaks into hosts.
+/// A prepared long sound. Native builds retain a decoder and decode PCM on its
+/// worker during playback. Single-threaded WebAssembly prepares bounded PCM,
+/// since Kira's streaming scheduler requires an OS thread. Prepare during loading
+/// or outside an interactive frame when archive I/O or decoding can be expensive.
+/// No archive or backend type leaks into hosts.
 pub struct PreparedStream {
+    #[cfg(not(target_arch = "wasm32"))]
     data: StreamingSoundData<FromFileError>,
+    #[cfg(target_arch = "wasm32")]
+    data: StaticSoundData,
     encoded_bytes: usize,
 }
 impl PreparedStream {
     pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self, AudioError> {
         let encoded_bytes = bytes.len();
+        #[cfg(not(target_arch = "wasm32"))]
         let data = StreamingSoundData::from_cursor(Cursor::new(bytes))
             .map_err(|error| AudioError::Decode(error.to_string()))?;
+        #[cfg(target_arch = "wasm32")]
+        let data = {
+            const MAX_PREPARED_PCM: usize = 128 * 1024 * 1024;
+            // Kira's streaming module is native-only. Probe the same Symphonia
+            // registry directly before allocating the bounded browser PCM.
+            let media = symphonia::core::io::MediaSourceStream::new(
+                Box::new(Cursor::new(bytes.clone())),
+                Default::default(),
+            );
+            let probe = symphonia::default::get_probe()
+                .probe(
+                    &Default::default(),
+                    media,
+                    Default::default(),
+                    Default::default(),
+                )
+                .map_err(|error| AudioError::Decode(error.to_string()))?;
+            let frames = probe
+                .default_track(symphonia::core::formats::TrackType::Audio)
+                .and_then(|track| track.num_frames)
+                .ok_or_else(|| AudioError::Decode("long audio frame count unavailable".into()))?;
+            if frames > (MAX_PREPARED_PCM / std::mem::size_of::<Frame>()) as u64 {
+                return Err(AudioError::DecodedBudget);
+            }
+            drop(probe);
+            let data = StaticSoundData::from_cursor(Cursor::new(bytes))
+                .map_err(|error| AudioError::Decode(error.to_string()))?;
+            if std::mem::size_of_val(data.frames.as_ref()) > MAX_PREPARED_PCM {
+                return Err(AudioError::DecodedBudget);
+            }
+            data
+        };
         Ok(Self {
             data,
             encoded_bytes,
@@ -164,36 +206,42 @@ pub struct AudioStats {
 
 enum VoiceHandle {
     Static(StaticSoundHandle),
+    #[cfg(not(target_arch = "wasm32"))]
     Stream(StreamingSoundHandle<FromFileError>),
 }
 impl VoiceHandle {
     fn state(&self) -> PlaybackState {
         match self {
             Self::Static(h) => h.state(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Stream(h) => h.state(),
         }
     }
     fn stop(&mut self, tween: Tween) {
         match self {
             Self::Static(h) => h.stop(tween),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Stream(h) => h.stop(tween),
         }
     }
     fn pause(&mut self, tween: Tween) {
         match self {
             Self::Static(h) => h.pause(tween),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Stream(h) => h.pause(tween),
         }
     }
     fn resume(&mut self, tween: Tween) {
         match self {
             Self::Static(h) => h.resume(tween),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Stream(h) => h.resume(tween),
         }
     }
     fn decode_failed(&mut self) -> bool {
         match self {
             Self::Static(_) => false,
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Stream(h) => h.pop_error().is_some(),
         }
     }
@@ -202,6 +250,8 @@ struct Voice {
     clip: Option<ClipId>,
     handle: VoiceHandle,
     encoded_bytes: usize,
+    /// Browser music retains PCM rather than an OS-thread streaming decoder.
+    decoded_bytes: usize,
     spatial: Option<SpatialTrackHandle>,
     bus: Bus,
     owner: Option<u64>,
@@ -323,7 +373,7 @@ impl AudioEngine {
         }
         let backend = manager.backend_mut();
         let status = AudioStatus {
-            device_active: device,
+            device_active: backend.device_active(),
             device_name: backend.device_name.clone(),
             fallback_reason: None,
             sample_rate: backend.sample_rate,
@@ -492,6 +542,7 @@ impl AudioEngine {
                 clip: Some(clip),
                 handle: VoiceHandle::Static(handle),
                 encoded_bytes: 0,
+                decoded_bytes: 0,
                 spatial,
                 bus: p.bus,
                 owner: p.owner,
@@ -504,9 +555,9 @@ impl AudioEngine {
         Ok(id)
     }
 
-    /// Play a long sound without retaining its entire decoded PCM. Streams use
-    /// the same voice budget, buses, listener and ownership as short sounds.
-    /// They start at full volume; an authored fade-out is explicit.
+    /// Play long audio with the same voice, bus, listener and ownership rules.
+    /// Native streams decode on a worker; browser tracks use the prepared PCM
+    /// and count it against the decoded-memory budget. Authored fades are explicit.
     pub fn play_stream(
         &mut self,
         stream: PreparedStream,
@@ -549,6 +600,13 @@ impl AudioEngine {
             return Err(AudioError::StreamBudget);
         }
         let encoded_bytes = stream.encoded_bytes;
+        #[cfg(not(target_arch = "wasm32"))]
+        let decoded_bytes = 0;
+        #[cfg(target_arch = "wasm32")]
+        let decoded_bytes = std::mem::size_of_val(stream.data.frames.as_ref());
+        if self.stats.decoded_bytes.saturating_add(decoded_bytes) > self.config.max_decoded_bytes {
+            return Err(AudioError::DecodedBudget);
+        }
         let mut data = stream
             .data
             .volume(gain(p.volume))
@@ -588,8 +646,12 @@ impl AudioEngine {
             id,
             Voice {
                 clip: None,
+                #[cfg(not(target_arch = "wasm32"))]
                 handle: VoiceHandle::Stream(handle),
+                #[cfg(target_arch = "wasm32")]
+                handle: VoiceHandle::Static(handle),
                 encoded_bytes,
+                decoded_bytes,
                 spatial,
                 bus: p.bus,
                 owner: p.owner,
@@ -601,6 +663,7 @@ impl AudioEngine {
         self.stats.active_voices = self.voices.len();
         self.stats.active_streams += 1;
         self.stats.stream_encoded_bytes += encoded_bytes;
+        self.stats.decoded_bytes += decoded_bytes;
         Ok(id)
     }
 
@@ -735,11 +798,13 @@ impl AudioEngine {
         }
         self.reap();
         let backend = self.manager.backend_mut();
+        self.status.device_active = backend.device_active();
         self.status.stream_errors = backend.errors.load(Ordering::Relaxed);
         self.status.output_frames = backend.frames.load(Ordering::Relaxed);
     }
     fn reap(&mut self) {
         let previous = self.voices.len();
+        let previous_pcm: usize = self.voices.values().map(|voice| voice.decoded_bytes).sum();
         for voice in self.voices.values_mut() {
             if voice.handle.decode_failed() {
                 self.stats.stream_decode_errors += 1;
@@ -747,6 +812,8 @@ impl AudioEngine {
         }
         self.voices
             .retain(|_, v| v.handle.state() != PlaybackState::Stopped);
+        let retained_pcm: usize = self.voices.values().map(|voice| voice.decoded_bytes).sum();
+        self.stats.decoded_bytes -= previous_pcm - retained_pcm;
         self.stats.finished += (previous - self.voices.len()) as u64;
         self.stats.active_voices = self.voices.len();
         self.stats.active_streams = self.voices.values().filter(|v| v.clip.is_none()).count();
@@ -768,6 +835,18 @@ impl AudioEngine {
     }
     pub fn stats(&self) -> AudioStats {
         self.stats
+    }
+
+    /// Resume a browser-suspended output from a trusted pointer/key event.
+    /// Desktop/offline outputs are already ready, so this is a no-op there.
+    /// The browser also installs direct DOM listeners for subsequent gestures.
+    pub fn resume_from_user_gesture(&mut self) -> Result<(), AudioError> {
+        self.manager.backend_mut().resume_from_user_gesture()
+    }
+
+    /// True while browser autoplay policy is keeping the AudioContext suspended.
+    pub fn needs_user_gesture(&mut self) -> bool {
+        self.manager.backend_mut().needs_user_gesture()
     }
 }
 

@@ -12,8 +12,8 @@ use std::{
         mpsc::{self, Receiver, TryRecvError},
         Arc,
     },
-    time::Instant,
 };
+use web_time::Instant;
 
 use survivors_core::RegionId;
 
@@ -114,60 +114,58 @@ impl MapLoading {
             self.touch_cache(region.raw());
         }
         let (send, receive) = mpsc::channel();
-        let worker = std::thread::Builder::new()
-            .name("myth-map-loader".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let package = if let Some(cached) = cached {
-                        cached
-                    } else {
-                        Arc::new(package.load_region_for(region, |p| {
-                            let _ = send.send(Message::Progress(p));
-                        })?)
-                    };
-                    let _ = send.send(Message::Progress(RegionLoadProgress {
-                        stage: "region_audio",
-                        completed: 0,
-                        total: 1,
-                    }));
-                    let audio = if audio {
-                        Some(WowAudio::prepare_region(&data, &package.manifest)?)
-                    } else {
-                        None
-                    };
-                    let _ = send.send(Message::Progress(RegionLoadProgress {
-                        stage: "region_audio",
-                        completed: 1,
-                        total: 1,
-                    }));
-                    let _ = send.send(Message::Progress(RegionLoadProgress {
-                        stage: "region_fx",
-                        completed: 0,
-                        total: 1,
-                    }));
-                    let mut effects =
-                        crate::presentation::benilla_effects::BenillaEffects::load_with_source(
-                            &data,
-                            &package.source,
-                        )?;
-                    effects.load_region_doodads(&package.source, &package.manifest)?;
-                    let _ = send.send(Message::Progress(RegionLoadProgress {
-                        stage: "region_fx",
-                        completed: 1,
-                        total: 1,
-                    }));
-                    Ok::<_, anyhow::Error>(PreparedMap {
-                        package,
-                        audio,
-                        effects: Some(effects),
-                    })
-                }));
-                let result = match result {
-                    Ok(result) => result.map_err(|e| format!("{e:#}")),
-                    Err(_) => Err(tr("client.load.thread_ended").into()),
+        let worker = crate::platform::spawn_cpu("myth-map-loader", move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let package = if let Some(cached) = cached {
+                    cached
+                } else {
+                    Arc::new(package.load_region_for(region, |p| {
+                        let _ = send.send(Message::Progress(p));
+                    })?)
                 };
-                let _ = send.send(Message::Ready(Box::new(result)));
-            });
+                let _ = send.send(Message::Progress(RegionLoadProgress {
+                    stage: "region_audio",
+                    completed: 0,
+                    total: 1,
+                }));
+                let audio = if audio {
+                    Some(WowAudio::prepare_region(&data, &package.manifest)?)
+                } else {
+                    None
+                };
+                let _ = send.send(Message::Progress(RegionLoadProgress {
+                    stage: "region_audio",
+                    completed: 1,
+                    total: 1,
+                }));
+                let _ = send.send(Message::Progress(RegionLoadProgress {
+                    stage: "region_fx",
+                    completed: 0,
+                    total: 1,
+                }));
+                let mut effects =
+                    crate::presentation::benilla_effects::BenillaEffects::load_with_source(
+                        &data,
+                        &package.source,
+                    )?;
+                effects.load_region_doodads(&package.source, &package.manifest)?;
+                let _ = send.send(Message::Progress(RegionLoadProgress {
+                    stage: "region_fx",
+                    completed: 1,
+                    total: 1,
+                }));
+                Ok::<_, anyhow::Error>(PreparedMap {
+                    package,
+                    audio,
+                    effects: Some(effects),
+                })
+            }));
+            let result = match result {
+                Ok(result) => result.map_err(|e| format!("{e:#}")),
+                Err(_) => Err(tr("client.load.thread_ended").into()),
+            };
+            let _ = send.send(Message::Ready(Box::new(result)));
+        });
         match worker {
             Ok(_) => {
                 self.job = Some(receive);

@@ -3,10 +3,11 @@
 //! their exact bytes before replacing them with a class-keyed v4 account.
 //! v3's nine-slot class records are padded in memory for the optional offhand.
 use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 use survivors_core::{
@@ -17,7 +18,17 @@ use survivors_core::{
 const VERSION: u64 = 4;
 const FORMAT: &str = "myth-survivors-equipment";
 const MAX_PROFILE_BYTES: usize = 256 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 static SAVE_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod browser_storage;
+
+/// The Web bootstrap calls this only while holding its exclusive profile Web Lock.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn authorize_browser_session() {
+    browser_storage::authorize_session();
+}
 
 /// Freeze the original positional v1/v2 Mage layout here. New saves use the
 /// original talent keys; reordering a runtime catalog cannot remap old points.
@@ -161,6 +172,9 @@ fn invalid(message: impl Into<String>) -> ProfileError {
 
 impl ProfileStore {
     pub fn project_default() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        return Self::in_directory(Path::new("browser/default"));
+        #[cfg(not(target_arch = "wasm32"))]
         Self {
             path: Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../artifacts/profile/equipment-v1.json"),
@@ -191,7 +205,7 @@ impl ProfileStore {
                 return Err(ProfileError::UnsupportedVersion(v));
             }
             Err(ProfileError::Io(e))
-                if e.kind() == std::io::ErrorKind::NotFound && !self.backup().exists() =>
+                if e.kind() == std::io::ErrorKind::NotFound && !storage_exists(&self.backup())? =>
             {
                 (AccountProfile::default(), false)
             }
@@ -306,18 +320,21 @@ impl ProfileStore {
     ) -> Result<(), ProfileError> {
         validate_gear(class_id, snapshot)?;
         validate_talents(class_id, talents)?;
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| invalid("profile has no parent"))?;
-        fs::create_dir_all(parent)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let parent = self
+                .path
+                .parent()
+                .ok_or_else(|| invalid("profile has no parent"))?;
+            fs::create_dir_all(parent)?;
+        }
         // Hold an OS-exclusive writer lock across read/merge/replace. The stable
         // lock file is never unlinked: exiting or crashing releases its handle,
         // while an active writer remains protected across process boundaries.
         let _lock = WriteLock::acquire(self.path.with_extension("json.lock"))?;
-        let mut account = if self.path.exists() {
+        let mut account = if storage_exists(&self.path)? {
             read_account(&self.path)? // never overwrite an invalid/newer primary
-        } else if self.backup().exists() {
+        } else if storage_exists(&self.backup())? {
             return Err(invalid(
                 "primary is missing; restore the verified backup before saving",
             ));
@@ -396,9 +413,11 @@ fn merge_record_fields(target: &mut Value, update: Value) {
         .extend(update.as_object().unwrap().clone());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct WriteLock {
     _file: fs::File,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl WriteLock {
     fn acquire(path: PathBuf) -> Result<Self, ProfileError> {
         let mut file = OpenOptions::new()
@@ -415,6 +434,21 @@ impl WriteLock {
         Ok(Self { _file: file })
     }
 }
+#[cfg(target_arch = "wasm32")]
+struct WriteLock {
+    _guard: browser_storage::WriterGuard,
+}
+#[cfg(target_arch = "wasm32")]
+impl WriteLock {
+    fn acquire(path: PathBuf) -> Result<Self, ProfileError> {
+        // The stable browser account lease belongs to the whole game session;
+        // this guard also rejects synchronous reentrant writers in that session.
+        Ok(Self {
+            _guard: browser_storage::writer(&path)?,
+        })
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
 fn write_synced_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, ProfileError> {
     let serial = SAVE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), serial));
@@ -426,6 +460,7 @@ fn write_synced_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, ProfileError>
     }
     Ok(tmp)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn write_replacement(path: &Path, backup: &Path, bytes: &[u8]) -> Result<(), ProfileError> {
     let tmp = write_synced_temp(path, bytes)?;
     let result = (|| -> Result<(), ProfileError> {
@@ -445,8 +480,28 @@ fn write_replacement(path: &Path, backup: &Path, bytes: &[u8]) -> Result<(), Pro
     result
 }
 
+#[cfg(target_arch = "wasm32")]
+fn write_replacement(path: &Path, _backup: &Path, bytes: &[u8]) -> Result<(), ProfileError> {
+    browser_storage::replace(path, bytes).map_err(Into::into)
+}
+
+fn storage_exists(path: &Path) -> Result<bool, ProfileError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Ok(path.exists());
+    #[cfg(target_arch = "wasm32")]
+    Ok(browser_storage::read(path)?.is_some())
+}
+
 fn read_account(path: &Path) -> Result<AccountProfile, ProfileError> {
+    #[cfg(not(target_arch = "wasm32"))]
     let bytes = fs::read(path)?;
+    #[cfg(target_arch = "wasm32")]
+    let bytes = browser_storage::read(path)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "browser account profile not found",
+        )
+    })?;
     if bytes.len() > MAX_PROFILE_BYTES {
         return Err(invalid("oversized profile"));
     }
@@ -746,7 +801,7 @@ fn validate_appearance(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "tests.rs"]
 mod tests;
 

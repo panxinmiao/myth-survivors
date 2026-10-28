@@ -15,9 +15,9 @@ use std::{
     io,
     path::Path,
     sync::{Arc, Mutex, Weak},
-    time::Instant,
 };
 use survivors_core::{ClassId, Config, Obstacle, RegionId, Vec2 as CoreVec2};
+use web_time::Instant;
 #[cfg(test)]
 #[path = "wow_assets/all_content_tests.rs"]
 mod all_content_tests;

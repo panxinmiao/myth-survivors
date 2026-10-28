@@ -5,10 +5,10 @@ use super::{texts::original as tr, GOLD, MUTED, PAPER};
 use myth::egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use std::{
     collections::VecDeque,
-    fs,
-    io::Write,
     path::{Path, PathBuf},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs, io::Write};
 use survivors_core::{Event, GearId, Phase, Snapshot};
 
 const TOAST_SECONDS: f32 = 6.;
@@ -81,19 +81,26 @@ impl BattlefieldHud {
         let Some(position) = self.position else {
             return Ok(());
         };
+        #[cfg(target_arch = "wasm32")]
+        let _writer =
+            crate::profile::browser_storage::writer(path).map_err(|error| error.to_string())?;
         // A corrupt/future-version file is preserved even if it changed after startup.
         read_position(path)?;
         let bytes = serde_json::to_vec_pretty(&serde_json::json!({
             "format":"myth-survivors-hud-layout", "version":1, "tally":position.0
         }))
         .map_err(|e| e.to_string())?;
+        #[cfg(not(target_arch = "wasm32"))]
         if path.exists() {
             atomic_write(
                 &path.with_extension("json.bak"),
                 &fs::read(path).map_err(|e| e.to_string())?,
             )?;
         }
-        atomic_write(path, &bytes)
+        #[cfg(not(target_arch = "wasm32"))]
+        return atomic_write(path, &bytes);
+        #[cfg(target_arch = "wasm32")]
+        crate::profile::browser_storage::replace(path, &bytes).map_err(|error| error.to_string())
     }
 
     /// This is an event consumer, not a reward/collection authority. Core event
@@ -371,17 +378,28 @@ fn gear_color(quality: u8) -> Color32 {
 }
 
 fn read_position(path: &Path) -> Result<Option<Position>, String> {
-    match fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-        Ok(metadata) if metadata.len() > 4096 => {
-            return Err("HUD 布局文件过大；原文件已保留。".into())
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = {
+        match fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+            Ok(metadata) if metadata.len() > 4096 => {
+                return Err("HUD 布局文件过大；原文件已保留。".into())
+            }
+            _ => {}
         }
-        _ => {}
+        fs::read(path).map_err(|error| error.to_string())?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let bytes =
+        match crate::profile::browser_storage::read(path).map_err(|error| error.to_string())? {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+    if bytes.len() > 4096 {
+        return Err("HUD 布局文件过大；原文件已保留。".into());
     }
-    let value: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if value["format"] != "myth-survivors-hud-layout" || value["version"] != 1 {
         return Err("未知 HUD 布局版本；原文件已保留。".into());
     }
@@ -399,6 +417,7 @@ fn read_position(path: &Path) -> Result<Option<Position>, String> {
     Ok(Some(Position(position)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -540,6 +559,7 @@ mod tests {
             "idle repaint cannot schedule another disk write"
         );
     }
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hud_layout_persistence_preserves_corruption() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -564,6 +584,7 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn native_batched_press_move_release_commits_final_position_and_persists() {
         let ctx = egui::Context::default();

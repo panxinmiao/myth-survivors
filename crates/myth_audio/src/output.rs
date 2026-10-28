@@ -6,6 +6,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
+#[cfg(all(feature = "device", target_arch = "wasm32"))]
+mod browser;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Settings {
@@ -18,6 +20,8 @@ pub(crate) struct Output {
     pending: Option<(cpal::Device, cpal::SupportedStreamConfig)>,
     #[cfg(feature = "device")]
     stream: Option<cpal::Stream>,
+    #[cfg(all(feature = "device", target_arch = "wasm32"))]
+    browser_unlock: Option<browser::Unlock>,
     renderer: Option<Renderer>,
     pub sample_rate: u32,
     pub device_name: Option<String>,
@@ -37,6 +41,8 @@ impl Backend for Output {
             pending: None,
             #[cfg(feature = "device")]
             stream: None,
+            #[cfg(all(feature = "device", target_arch = "wasm32"))]
+            browser_unlock: None,
             renderer: None,
             sample_rate: settings.sample_rate,
             device_name: None,
@@ -91,6 +97,10 @@ impl Backend for Output {
             stream
                 .play()
                 .map_err(|e| AudioError::Device(e.to_string()))?;
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.browser_unlock = Some(browser::Unlock::new(&stream, self.errors.clone())?);
+            }
             self.stream = Some(stream);
             return Ok(());
         }
@@ -100,6 +110,36 @@ impl Backend for Output {
 }
 
 impl Output {
+    pub fn device_active(&self) -> bool {
+        #[cfg(all(feature = "device", target_arch = "wasm32"))]
+        return self
+            .browser_unlock
+            .as_ref()
+            .is_some_and(browser::Unlock::running);
+        #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+        return self.stream.is_some();
+        #[cfg(not(feature = "device"))]
+        false
+    }
+
+    pub fn needs_user_gesture(&self) -> bool {
+        #[cfg(all(feature = "device", target_arch = "wasm32"))]
+        return self
+            .browser_unlock
+            .as_ref()
+            .is_some_and(browser::Unlock::suspended);
+        #[cfg(not(all(feature = "device", target_arch = "wasm32")))]
+        false
+    }
+
+    pub fn resume_from_user_gesture(&self) -> Result<(), AudioError> {
+        #[cfg(all(feature = "device", target_arch = "wasm32"))]
+        if let Some(unlock) = &self.browser_unlock {
+            unlock.resume()?;
+        }
+        Ok(())
+    }
+
     pub fn offline(&self) -> bool {
         self.renderer.is_some()
     }

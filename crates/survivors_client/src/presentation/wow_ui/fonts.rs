@@ -1,6 +1,7 @@
 //! Shared glyph selection for synchronous FrameXML metrics and GPU rasterization.
 //! Keep the client's font for supported glyphs; read a local system CJK font
-//! only for missing glyphs. No font files are copied into the game distribution.
+//! only for missing glyphs. Browser builds use the shared, preloaded CJK font;
+//! their separate redistributable OFL fallback never depends on OS font paths.
 
 use benilla_formats::Chain;
 use fontdue::{Font, FontSettings};
@@ -20,6 +21,7 @@ pub(super) struct FontBook {
 
 impl FontBook {
     pub fn new(data: &Path) -> super::UiResult<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
         let fallback = [r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"]
             .into_iter()
             .find_map(|path| {
@@ -27,6 +29,18 @@ impl FontBook {
                     Font::from_bytes(std::fs::read(path).ok()?, FontSettings::default()).ok()?;
                 Some((path, font))
             });
+        #[cfg(target_arch = "wasm32")]
+        let fallback = Some((
+            "browser shared CJK UI font (package or separate OFL fallback)",
+            Font::from_bytes(
+                crate::web::UI_FONT
+                    .get()
+                    .ok_or("Browser UI font has not been installed")?
+                    .as_slice(),
+                FontSettings::default(),
+            )
+            .map_err(|error| format!("Invalid preloaded browser CJK font: {error}"))?,
+        ));
         Ok(Self {
             chain: Chain::open(data)?,
             fonts: HashMap::new(),
@@ -62,12 +76,12 @@ impl FontBook {
 
     pub fn stats(&self) -> Value {
         json!({
-            "selection":"original font when glyph exists; otherwise local system CJK font",
+            "selection":"original font when glyph exists; otherwise shared platform CJK fallback",
             "shared_measure_and_raster":true,
             "fallback_source":self.fallback.as_ref().map(|(path,_)|path),
             "fallback_glyphs":self.fallback_glyphs.iter().collect::<String>(),
             "missing_glyphs":self.missing_glyphs.iter().collect::<String>(),
-            "redistributed_fonts":false
+            "redistributed_fonts":cfg!(target_arch = "wasm32")
         })
     }
 }

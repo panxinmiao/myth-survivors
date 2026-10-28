@@ -1,0 +1,32 @@
+{
+  "repository": "https://github.com/samwhosung/benilla",
+  "commit": "7a403d0506fc4958f9aedb1f358d8032e3720240",
+  "source": "crates/benilla-lua/src",
+  "license": "MIT OR Apache-2.0",
+  "source_file_count": 19,
+  "original_sha256": {
+    "api.rs": "11b7dda7bf877fdc0b4c500efab63db175def4676aa24c89d3614bb7f75ee087",
+    "cfmt.rs": "cedb8949ab4ba73ce8d78f89c7ef4613f74ea2983bcc471e97f6b87fbf965d77",
+    "compile.rs": "9e7574cc2a4a73c7459d98c5841a720aaab6577e7d9bef32d6b4f9ff17d1089a",
+    "heap.rs": "48c5ede64021eeeb6bcc805b8766530b150ef97ce2cfa8d2fd28fca7e6113edf",
+    "lex.rs": "10fe62e92df2280b2f7df119fc4f9b599c832843ee88d8a313d867795e6fd33a",
+    "lib.rs": "62e74f0b70a5850656133cb4079c666157f37762df294de8916c52025e76257f",
+    "lib_base.rs": "8ec3b609e78cd25926df8dc821eca6dd41175a84ddfc2fa4930b9aa99783afce",
+    "lib_math.rs": "d87ed5f6b8fc89ea810603b903d414449c61248852d1bc42f8c1880c04dc4db0",
+    "lib_string.rs": "4ca51fe3402e74f6de503ae435672a7a8c886aaaf70a4d87fe5c0e5d1033a093",
+    "lib_table.rs": "ff7db8ee65fffb5eaeb85342d31e033c934cf0e070aa8bcd07adf821524d391b",
+    "number.rs": "0a2c331eb31735651bf1318e597843840d45db3db050567d2ef085f507f29de7",
+    "parse.rs": "d833a672ab8d40c7b8613c9307a8c47bacea8455c8a343c103583760525c76f5",
+    "pools.rs": "a77d6a0f85ef0aaa84529452ecdd542b988ff7f6a0f592c65f31f09b90bad9ee",
+    "proto.rs": "0657f27e933e183d29d1e73ddfc3aad45c7d479647539f7c822460b714160f8a",
+    "reload.rs": "13d604e6d36ed202e94877e77c9ba01d3f091aaca1978faee3e9cffa2531d422",
+    "table.rs": "8d85d4b95bc8ccfb2ec83d96edcf90e56386ab3eff00d87fc0173b047a30ec8c",
+    "value.rs": "4c2038c74e3ce7376fa90f97a6da5463b6aac71923f126d46cbe387058d3a378",
+    "vm.rs": "a9c06e94d06c0a8443daedef1faa9c5b03f92cd50e6434e235fbc76fb035574e",
+    "cfmt/i10.rs": "85ba16457e0b7adaeb2cdcce083ef4ad6bc7899dc4e89c1c067f6e29c1d2b2e5"
+  },
+  "local_changes": [
+    "lib_math.rs",
+    "vm.rs"
+  ]
+}

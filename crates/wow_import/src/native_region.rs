@@ -6,11 +6,13 @@
 //! This adapter deliberately retains both exact source triangles and the narrower
 //! walk-height projection needed by the current two-dimensional survivors rules.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{mpsc, Arc},
-    time::Instant,
+    sync::Arc,
 };
+use web_time::Instant;
 
 use crate::DecodedModel;
 use anyhow::{ensure, Context, Result};
@@ -1461,11 +1463,15 @@ fn bake_atlas(
         completed: 0,
         total: size,
     });
+    #[cfg(not(target_arch = "wasm32"))]
     let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
     // Leave a logical CPU for the responsive loading window; bounded on large hosts.
+    #[cfg(not(target_arch = "wasm32"))]
     let workers = parallelism.saturating_sub(1).clamp(1, 8).min(size);
+    #[cfg(not(target_arch = "wasm32"))]
     let rows_per_worker = size.div_ceil(workers);
     let row_bytes = size * 4;
+    #[cfg(not(target_arch = "wasm32"))]
     let uncovered_pixels = std::thread::scope(|scope| -> Result<usize> {
         let (send, receive) = mpsc::channel::<usize>();
         let mut jobs = Vec::new();
@@ -1506,6 +1512,25 @@ fn bake_atlas(
         );
         Ok(uncovered)
     })?;
+    #[cfg(target_arch = "wasm32")]
+    let uncovered_pixels = {
+        // Browser builds share the exact per-row compositor, but cannot spawn
+        // OS threads. Blocks preserve the same monotonic completed-row reports.
+        let mut uncovered = 0;
+        let mut completed = 0;
+        for (block, pixels) in rgba.chunks_mut(32 * row_bytes).enumerate() {
+            let rows = pixels.len() / row_bytes;
+            uncovered += prepared.bake_rows(pixels, block * 32, size, half);
+            completed += rows;
+            progress(RegionLoadProgress {
+                stage,
+                completed,
+                total: size,
+            });
+        }
+        ensure!(completed == size, "terrain atlas did not finish every row");
+        uncovered
+    };
     // Sparse battleground WDTs legitimately have no ADT outside their authored map.
     // Those texels are never used by geometry; retain the count for validation.
     Ok((rgba, uncovered_pixels))

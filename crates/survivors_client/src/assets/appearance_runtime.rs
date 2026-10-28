@@ -1,8 +1,13 @@
-//! One serial native source-decode worker. Core owns equipment; no GLB is written.
+//! Serial source decoding; browsers dispatch finite work without blocking recv.
 use myth_wow_assets::{MageAppearanceRequest, NativeAppearance, WowSource};
 use std::sync::{
     mpsc::{self, Receiver, Sender},
     Arc,
+};
+#[cfg(target_arch = "wasm32")]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
 };
 use survivors_core::{ClassId, GearId};
 
@@ -34,12 +39,54 @@ pub struct AppearanceRuntime {
     requested: u64,
     completed: u64,
     discarded: u64,
+    #[cfg(target_arch = "wasm32")]
+    browser: BrowserWorker,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct BrowserWorker {
+    source: Arc<WowSource>,
+    work: Rc<RefCell<Receiver<Look>>>,
+    done: Sender<Reply>,
+    pending: Rc<Cell<bool>>,
+}
+
+fn decode_appearance(source: &WowSource, look: Look) -> Result<AppearanceReady, String> {
+    (|| -> anyhow::Result<AppearanceReady> {
+        let world = source.character_appearance(
+            look.class_id.raw(),
+            MageAppearanceRequest {
+                display_ids: look.display_ids,
+                weapon_sheathed: crate::presentation::class_presentation::weapon_sheathed(
+                    look.class_id,
+                ),
+                show_helmet: look.show_helmet,
+            },
+        )?;
+        let preview = source.character_appearance(
+            look.class_id.raw(),
+            MageAppearanceRequest {
+                display_ids: look.display_ids,
+                weapon_sheathed: false,
+                show_helmet: look.show_helmet,
+            },
+        )?;
+        Ok(AppearanceReady {
+            class_id: look.class_id,
+            display_ids: look.display_ids,
+            show_helmet: look.show_helmet,
+            world,
+            preview,
+        })
+    })()
+    .map_err(|error| format!("Equipped character appearance: {error:#}"))
 }
 
 impl AppearanceRuntime {
     pub fn new(source: Arc<WowSource>) -> Self {
         let (requests, work) = mpsc::channel::<Look>();
         let (done, replies) = mpsc::channel::<Reply>();
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("myth-wardrobe".into())
             .spawn(move || {
@@ -49,35 +96,7 @@ impl AppearanceRuntime {
                     while let Ok(newer) = work.try_recv() {
                         look = newer;
                     }
-                    let result = (|| -> anyhow::Result<AppearanceReady> {
-                        let world = source.character_appearance(
-                            look.class_id.raw(),
-                            MageAppearanceRequest {
-                                display_ids: look.display_ids,
-                                weapon_sheathed:
-                                    crate::presentation::class_presentation::weapon_sheathed(
-                                        look.class_id,
-                                    ),
-                                show_helmet: look.show_helmet,
-                            },
-                        )?;
-                        let preview = source.character_appearance(
-                            look.class_id.raw(),
-                            MageAppearanceRequest {
-                                display_ids: look.display_ids,
-                                weapon_sheathed: false,
-                                show_helmet: look.show_helmet,
-                            },
-                        )?;
-                        Ok(AppearanceReady {
-                            class_id: look.class_id,
-                            display_ids: look.display_ids,
-                            show_helmet: look.show_helmet,
-                            world,
-                            preview,
-                        })
-                    })()
-                    .map_err(|error| format!("Equipped character appearance: {error:#}"));
+                    let result = decode_appearance(&source, look);
                     if done.send(Reply { look, result }).is_err() {
                         break;
                     }
@@ -92,6 +111,13 @@ impl AppearanceRuntime {
             requested: 0,
             completed: 0,
             discarded: 0,
+            #[cfg(target_arch = "wasm32")]
+            browser: BrowserWorker {
+                source,
+                work: Rc::new(RefCell::new(work)),
+                done,
+                pending: Rc::new(Cell::new(false)),
+            },
         }
     }
     /// Safe to call every frame. A failed request is not retried until equipment
@@ -121,6 +147,36 @@ impl AppearanceRuntime {
         if self.requests.send(look).is_err() {
             self.error = Some("Character appearance worker stopped".into());
             eprintln!("{}", self.error.as_deref().unwrap());
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.dispatch_browser();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn dispatch_browser(&mut self) {
+        if self.browser.pending.replace(true) {
+            return;
+        }
+        let work = self.browser.work.clone();
+        let source = self.browser.source.clone();
+        let done = self.browser.done.clone();
+        let pending = self.browser.pending.clone();
+        if let Err(error) = crate::platform::spawn_cpu("myth-wardrobe", move || {
+            pending.set(false);
+            let Ok(mut look) = work.borrow().try_recv() else {
+                return;
+            };
+            while let Ok(newer) = work.borrow().try_recv() {
+                look = newer;
+            }
+            let result = decode_appearance(&source, look);
+            let _ = done.send(Reply { look, result });
+        }) {
+            self.browser.pending.set(false);
+            self.error = Some(crate::ui::messages::format(
+                "client.load.start_failed",
+                &[("error", error.to_string())],
+            ));
         }
     }
     /// The caller queues both returned prefabs and retains old actors until
@@ -169,7 +225,7 @@ impl AppearanceRuntime {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

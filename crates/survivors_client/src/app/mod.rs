@@ -1,9 +1,16 @@
 //! Application composition and lifecycle; no gameplay authority.
+#[cfg(not(target_arch = "wasm32"))]
 mod capture;
+#[cfg(not(target_arch = "wasm32"))]
 mod launch;
 mod map_lifecycle;
 mod runtime;
+#[cfg(not(target_arch = "wasm32"))]
 pub use launch::run;
+#[cfg(target_arch = "wasm32")]
+mod web_launch;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_launch::run_browser;
 
 use crate::platform::native_window as native;
 use crate::ui::messages::{format as message, text};
@@ -25,8 +32,8 @@ use std::{
         atomic::{AtomicU8, Ordering},
         Arc, OnceLock,
     },
-    time::Instant,
 };
+use web_time::Instant;
 
 use myth::{
     egui::{UiPass, UiPassNode},

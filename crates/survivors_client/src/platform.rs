@@ -3,6 +3,33 @@ use myth::app::Window;
 #[cfg(target_os = "windows")]
 mod windows_icon;
 
+/// Native workers and single-thread browser jobs share request/result contracts.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn spawn_cpu(name: &str, task: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(task)
+        .map(|_| ())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn spawn_cpu(_name: &str, task: impl FnOnce() + 'static) -> std::io::Result<()> {
+    wasm_bindgen_futures::spawn_local(async move {
+        // Let the loading overlay reach the compositor before synchronous decode.
+        for _ in 0..2 {
+            let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+                web_sys::window()
+                    .expect("browser window")
+                    .request_animation_frame(&resolve)
+                    .expect("request animation frame");
+            });
+            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+        }
+        task();
+    });
+    Ok(())
+}
+
 pub(crate) fn native_window(window: &dyn Window) -> &winit::window::Window {
     window.as_any().downcast_ref().expect("Myth winit window")
 }
@@ -48,7 +75,7 @@ pub(crate) fn initialize_window_metadata(window: &dyn Window) {
 }
 
 /// Other native platforms continue using the portable embedded PNG.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 pub(crate) fn configure_application_window(app: myth::App) -> myth::App {
     use winit::window::Icon;
 

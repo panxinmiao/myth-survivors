@@ -1008,10 +1008,16 @@ impl AppHandler for Box<Game> {
         if self.menu_drawn && !self.menu_frame_logged {
             println!("menu_first_frame_ms={}", self.options.launch_elapsed_ms());
             self.menu_frame_logged = true;
+            #[cfg(target_arch = "wasm32")]
+            crate::web::notify("ready", "");
         }
     }
 
     fn should_exit(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if self.exit {
+            crate::web::notify("stopped", "");
+        }
         self.exit
     }
 }

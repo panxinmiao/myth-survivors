@@ -616,7 +616,7 @@ mod tests {
             .unwrap_or_else(|| r"Data".into());
         let source = WowSource::open(&data).unwrap();
         let assets = AssetServer::new();
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let actors = source.actors().unwrap();
         assert_eq!(actors.len(), 22);
         for (name, model) in &actors {

@@ -8,6 +8,11 @@ use benilla_formats::{self as bf, AreaSoundCatalog, Chain, SoundKitCatalog, Zone
 use benilla_ui::script::MusicRequest;
 use myth_audio::{AudioEngine, Bus, Playback, PreparedStream, VoiceId};
 use serde_json::{json, Value};
+#[cfg(target_arch = "wasm32")]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
@@ -103,36 +108,115 @@ struct OpenResult {
 struct OpenWorker {
     send: SyncSender<OpenRequest>,
     receive: Receiver<OpenResult>,
+    #[cfg(target_arch = "wasm32")]
+    browser: BrowserOpenWorker,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct BrowserOpenWorker {
+    chain: Arc<Chain>,
+    supplemental: myth_wow_assets::SupplementalSource,
+    requests: Rc<RefCell<Receiver<OpenRequest>>>,
+    results: SyncSender<OpenResult>,
+    busy: Rc<Cell<bool>>,
+}
+
+fn prepare_stream(
+    chain: &Chain,
+    supplemental: &myth_wow_assets::SupplementalSource,
+    request: OpenRequest,
+) -> OpenResult {
+    let stream = supplemental
+        .read(chain, &request.path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| {
+            if bytes.len() > MAX_ENCODED {
+                return Err("encoded music exceeds 16 MiB adapter budget".into());
+            }
+            PreparedStream::from_bytes(Arc::from(bytes)).map_err(|e| e.to_string())
+        });
+    OpenResult {
+        serial: request.serial,
+        stream,
+    }
 }
 impl OpenWorker {
     fn new(chain: Arc<Chain>, supplemental: myth_wow_assets::SupplementalSource) -> Result<Self> {
         let (send, requests) = mpsc::sync_channel::<OpenRequest>(1);
         let (results, receive) = mpsc::sync_channel(1);
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("myth-music-open".into())
             .spawn(move || {
                 while let Ok(request) = requests.recv() {
-                    let stream = supplemental
-                        .read(&chain, &request.path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|bytes| {
-                            if bytes.len() > MAX_ENCODED {
-                                return Err("encoded music exceeds 16 MiB adapter budget".into());
-                            }
-                            PreparedStream::from_bytes(Arc::from(bytes)).map_err(|e| e.to_string())
-                        });
                     if results
-                        .send(OpenResult {
-                            serial: request.serial,
-                            stream,
-                        })
+                        .send(prepare_stream(&chain, &supplemental, request))
                         .is_err()
                     {
                         break;
                     }
                 }
             })?;
-        Ok(Self { send, receive })
+        Ok(Self {
+            send,
+            receive,
+            #[cfg(target_arch = "wasm32")]
+            browser: BrowserOpenWorker {
+                chain,
+                supplemental,
+                requests: Rc::new(RefCell::new(requests)),
+                results,
+                busy: Rc::new(Cell::new(false)),
+            },
+        })
+    }
+
+    fn try_send(&mut self, request: OpenRequest) -> Result<(), ()> {
+        self.send.try_send(request).map_err(|_| ())?;
+        #[cfg(target_arch = "wasm32")]
+        self.dispatch_browser()?;
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Result<OpenResult, mpsc::TryRecvError> {
+        let result = self.receive.try_recv();
+        #[cfg(target_arch = "wasm32")]
+        if result.is_ok() {
+            // Keep busy through result consumption, so the bounded response
+            // channel can never block the browser's single main thread.
+            self.browser.busy.set(false);
+            let _ = self.dispatch_browser();
+        }
+        result
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn dispatch_browser(&mut self) -> Result<(), ()> {
+        if self.browser.busy.replace(true) {
+            return Ok(());
+        }
+        let request = match self.browser.requests.borrow().try_recv() {
+            Ok(request) => request,
+            Err(_) => {
+                self.browser.busy.set(false);
+                return Ok(());
+            }
+        };
+        let chain = self.browser.chain.clone();
+        let supplemental = self.browser.supplemental.clone();
+        let results = self.browser.results.clone();
+        let busy = self.browser.busy.clone();
+        crate::platform::spawn_cpu("myth-music-open", move || {
+            let result = prepare_stream(&chain, &supplemental, request);
+            // Only one task runs until its result is consumed by try_recv.
+            // A dropped host disconnects the sender instead of blocking JS.
+            if results.try_send(result).is_err() {
+                busy.set(false);
+            }
+        })
+        .map_err(|_| {
+            self.browser.busy.set(false);
+        })
     }
 }
 
@@ -407,7 +491,6 @@ impl MusicController {
         self.serial += 1;
         if self
             .worker
-            .send
             .try_send(OpenRequest {
                 serial: self.serial,
                 path: path.clone(),
@@ -428,7 +511,7 @@ impl MusicController {
     }
 
     fn land(&mut self, engine: &mut AudioEngine) {
-        while let Ok(result) = self.worker.receive.try_recv() {
+        while let Ok(result) = self.worker.try_recv() {
             let Some(index) = self.opening.iter().position(|p| p.serial == result.serial) else {
                 self.stale_opens += 1;
                 continue;
@@ -538,12 +621,14 @@ impl MusicController {
             "glue_retry_at": self.glue_retry_at,
             "glue_volume": GLUE_VOLUME, "glue_fade_out_ms": GLUE_FADE.as_millis(),
             "played": self.played, "failures": self.failures,
-            "streaming": true, "fade_out_ms": 4000, "fade_in_ms": 0,
+            "streaming": cfg!(not(target_arch = "wasm32")),
+            "browser_pcm_prepared": cfg!(target_arch = "wasm32"),
+            "fade_out_ms": 4000, "fade_in_ms": 0,
         })
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     #[test]

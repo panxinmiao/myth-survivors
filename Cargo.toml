@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/survivors_core", "crates/survivors_client", "crates/survivors_i18n", "crates/wow_import", "crates/myth_audio", "crates/myth_ui_native", "crates/myth_wow_assets"]
+members = ["crates/survivors_core", "crates/survivors_client", "crates/survivors_i18n", "crates/wow_import", "crates/myth_audio", "crates/myth_ui_native", "crates/myth_wow_assets", "crates/myth_wow_formats", "crates/myth_wow_ui", "crates/myth_wow_lua", "crates/myth_wow_mlua", "crates/survivors_web_host"]
 resolver = "2"
 
 [workspace.package]
@@ -21,17 +21,19 @@ serde_json = "1.0"
 env_logger = "0.11"
 anyhow = "1.0.102"
 glam = "0.32.1"
-# Read-only upstream checkout pinned by BENILLA.lock.json and survivors_client/build.rs.
-benilla-formats = { path = "../benilla-myth-reference/crates/benilla-formats", default-features = false }
+# Platform adapters keep their upstream provenance in each crate's UPSTREAM.json.
+# Raw parsers use the read-only checkout pinned by BENILLA.lock.json/build.rs.
+benilla-formats = { package = "myth_wow_formats", path = "crates/myth_wow_formats", default-features = false }
 benilla-m2 = { path = "../benilla-myth-reference/crates/benilla-m2" }
 benilla-blp = { path = "../benilla-myth-reference/crates/benilla-blp" }
 benilla-adt = { path = "../benilla-myth-reference/crates/benilla-adt" }
 benilla-wmo = { path = "../benilla-myth-reference/crates/benilla-wmo" }
 benilla-dbc = { path = "../benilla-myth-reference/crates/benilla-dbc" }
-benilla-ui = { path = "../benilla-myth-reference/crates/benilla-ui" }
+benilla-ui = { package = "myth_wow_ui", path = "crates/myth_wow_ui" }
 wgpu = "29.0.4"
 bytemuck = { version = "1", features = ["derive"] }
 fontdue = "0.9"
+web-time = "1.1"
 
 [profile.dev]
 debug = 0

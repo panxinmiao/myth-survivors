@@ -1,0 +1,62 @@
+//! Browser entry into the same Game, simulation and presentation as desktop.
+use std::sync::OnceLock;
+use wasm_bindgen::prelude::*;
+
+pub(crate) static UI_FONT: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// Both the native FrameXML rasterizer and egui consume these exact bytes.
+/// Reject incomplete/malformed fonts before the first UI frame, rather than
+/// silently accepting the Latin-only FRIZQT font as a Chinese fallback.
+pub(crate) fn validate_ui_font(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+        return Err("Browser UI font is empty or exceeds the 32 MiB limit".into());
+    }
+    let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+        .map_err(|error| format!("Invalid browser UI font: {error}"))?;
+    if "艾泽拉斯幸存者法术天赋装备等级地图经验金币开始设置"
+        .chars()
+        .any(|ch| font.lookup_glyph_index(ch) == 0)
+    {
+        return Err("Browser UI font does not contain the required Chinese glyphs".into());
+    }
+    Ok(())
+}
+
+/// Called by the bootstrap only if the asset index contains no package CJK
+/// font. This separate OFL font is not embedded in the WASM or written to MPQ.
+#[wasm_bindgen]
+pub fn install_ui_font(bytes: Vec<u8>) -> Result<(), JsValue> {
+    validate_ui_font(&bytes).map_err(|error| JsValue::from_str(&error))?;
+    UI_FONT
+        .set(bytes)
+        .map_err(|_| JsValue::from_str("The browser UI font is already installed"))
+}
+
+pub(crate) fn notify(stage: &str, detail: &str) {
+    if let Some(window) = web_sys::window() {
+        if let Ok(callback) =
+            js_sys::Reflect::get(&window, &JsValue::from_str("__myth_survivors_boot"))
+        {
+            if let Some(function) = callback.dyn_ref::<js_sys::Function>() {
+                let _ = function.call2(
+                    &JsValue::NULL,
+                    &JsValue::from_str(stage),
+                    &JsValue::from_str(detail),
+                );
+            }
+        }
+    }
+}
+
+/// The page holds its exclusive profile Web Lock for the running session.
+#[wasm_bindgen]
+pub fn start_web(data_url: String) -> Result<(), JsValue> {
+    std::panic::set_hook(Box::new(|info| {
+        console_error_panic_hook::hook(info);
+        notify("error", &info.to_string());
+    }));
+    let _ = console_log::init_with_level(log::Level::Warn);
+    crate::profile::authorize_browser_session();
+    notify("loading", "");
+    crate::app::run_browser(&data_url).map_err(|error| JsValue::from_str(&error.to_string()))
+}

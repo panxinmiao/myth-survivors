@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#080f18">
+  <title>Myth Survivors</title>
+  <link rel="icon" type="image/png" href="./favicon.png">
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, "Microsoft YaHei", sans-serif; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #080f18; }
+    #myth-survivors { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+    #boot-overlay { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center;
+      padding: 24px; background: radial-gradient(ellipse at 50% 32%, #142535, #080d13 70%); }
+    #boot-overlay[hidden] { display: none; }
+    .boot-panel { width: min(520px, 100%); padding: 32px; border: 1px solid #70603a;
+      border-radius: 12px; background: #090d12e8; box-shadow: 0 24px 80px #0008; }
+    .brand { display: flex; align-items: center; gap: 14px; margin-bottom: 24px; }
+    .brand img { width: 48px; height: 48px; }
+    h1 { font-size: 26px; color: #f4d991; margin: 0; font-weight: 600; }
+    #boot-stage { color: #eee5d0; margin: 0 0 20px; line-height: 1.5; }
+    .progress-row { margin: 18px 0; }
+    .progress-row label { display: block; margin-bottom: 7px; color: #c3bdac; font-size: 13px; }
+    progress { width: 100%; height: 9px; accent-color: #b89c51; }
+    #boot-detail { color: #a7b3bd; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+    #boot-error { white-space: pre-wrap; overflow-wrap: anywhere; color: #f3b4a3; line-height: 1.6;
+      max-height: 38vh; overflow: auto; font-size: 13px; }
+    button { border: 1px solid #8b713d; border-radius: 5px; background: #20190f;
+      color: #f1d28a; padding: 8px 16px; font: inherit; cursor: pointer; }
+    button:hover, button:focus-visible { background: #3a2d19; outline: 2px solid #b79950; outline-offset: 2px; }
+    #boot-reload { margin-top: 14px; }
+    #web-controls { position: fixed; right: 12px; bottom: 12px; z-index: 5; opacity: 0;
+      transition: opacity .2s; pointer-events: none; }
+    #web-controls:hover, #web-controls:focus-within, #web-controls.revealed { opacity: 1; }
+    #web-controls button { pointer-events: auto; font-size: 12px; background: #111a20df; }
+    #web-controls[hidden] { display: none; }
+    @media (prefers-reduced-motion: reduce) { #web-controls { transition: none; } }
+  </style>
+</head>
+<body>
+  <canvas id="myth-survivors" tabindex="0" aria-label="Myth Survivors"></canvas>
+  <main id="boot-overlay" aria-live="polite">
+    <section class="boot-panel">
+      <div class="brand"><img src="./favicon.png" alt=""><h1>Myth Survivors</h1></div>
+      <p id="boot-stage">正在准备游戏…</p>
+      <div id="wasm-row" class="progress-row">
+        <label id="wasm-label" for="wasm-progress">客户端</label>
+        <progress id="wasm-progress"></progress>
+      </div>
+      <div id="asset-row" class="progress-row">
+        <label id="asset-label" for="asset-progress">启动资源</label>
+        <progress id="asset-progress"></progress>
+      </div>
+      <p id="boot-detail"></p>
+      <pre id="boot-error" hidden></pre>
+      <button id="boot-reload" type="button" hidden>重新加载</button>
+    </section>
+  </main>
+  <aside id="web-controls" hidden><button id="web-fullscreen" type="button">全屏</button></aside>
+  <script type="module" src="./boot.js"></script>
+</body>
+</html>

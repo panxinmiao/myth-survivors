@@ -1,0 +1,15 @@
+[package]
+name = "survivors_web_host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "survivors-web-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+benilla-formats.workspace = true
+serde_json.workspace = true
+sha2 = "0.10.9"

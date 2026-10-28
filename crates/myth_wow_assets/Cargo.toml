@@ -19,3 +19,4 @@ benilla-wmo.workspace = true
 benilla-dbc.workspace = true
 wow_import = { path = "../wow_import" }
 sha2 = "0.10.9"
+web-time.workspace = true

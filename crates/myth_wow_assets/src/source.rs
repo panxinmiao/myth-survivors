@@ -3,11 +3,12 @@ use anyhow::{anyhow, Context, Result};
 use benilla_formats::Chain;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::UNIX_EPOCH;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::UNIX_EPOCH,
 };
 use wow_import::{DecodedModel, MageAppearanceRequest};
 
@@ -56,6 +57,33 @@ impl WowSource {
     fn open_with_supplemental(data: &Path, base_path: Option<PathBuf>) -> Result<Self> {
         Self::open_with_policy(data, Some(base_path))
     }
+    #[cfg(target_arch = "wasm32")]
+    fn open_with_policy(data: &Path, _base_override: Option<Option<PathBuf>>) -> Result<Self> {
+        let chain = Chain::open(data)?;
+        let bundle = wow_import::asset_bundle::descriptor(&chain)?
+            .context("Web assets must come from an independent Myth bundle")?;
+        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&bundle)?));
+        let supplemental = wow_import::SupplementalSource::from_path(&chain, None)?;
+        let provenance = json!({"format":"myth-http-assets-v1","source_snapshot":fingerprint,
+            "archives":[{"transport":"HTTP","base":data}],"asset_bundle":bundle,
+            "supplemental_base":null,"cache":"browser HTTP cache and bounded decoded model cache",
+            "benilla_commit":"7a403d0506fc4958f9aedb1f358d8032e3720240"});
+        Ok(Self {
+            state: Mutex::new(SourceState {
+                chain,
+                actors: BTreeMap::new(),
+                actor_order: VecDeque::new(),
+                statics: BTreeMap::new(),
+                pickups: None,
+                appearances: VecDeque::new(),
+            }),
+            data: data.to_owned(),
+            fingerprint,
+            provenance,
+            supplemental,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_with_policy(data: &Path, base_override: Option<Option<PathBuf>>) -> Result<Self> {
         let data = std::fs::canonicalize(data)
             .with_context(|| format!("opening MPQ source {}", data.display()))?;

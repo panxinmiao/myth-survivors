@@ -1,0 +1,12 @@
+[package]
+name = "myth_wow_mlua"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pinned mlua-compatible API over the game-owned pure-Rust WoW Lua dialect"
+
+[lib]
+name = "benilla_mlua"
+
+[dependencies]
+benilla-lua = { package = "myth_wow_lua", path = "../myth_wow_lua" }
