@@ -1,5 +1,7 @@
 //! Native window access shared by application, input and preference adapters.
 use myth::app::Window;
+#[cfg(target_os = "windows")]
+mod windows_icon;
 
 pub(crate) fn native_window(window: &dyn Window) -> &winit::window::Window {
     window.as_any().downcast_ref().expect("Myth winit window")
@@ -47,67 +49,22 @@ pub(crate) fn configure_application_window(app: myth::App) -> myth::App {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn log_application_icon_readback(window: &dyn Window) {
-    use windows_sys::Win32::{
-        Foundation::HWND,
-        Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP},
-        UI::WindowsAndMessaging::{
-            GetIconInfo, SendMessageW, HICON, ICONINFO, ICON_BIG, ICON_SMALL, WM_GETICON,
-        },
-    };
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+pub(crate) fn initialize_window_metadata(window: &dyn Window) {
+    windows_icon::initialize(native_window(window)).expect("initialize native icon fallbacks");
+}
 
-    let window = native_window(window);
-    let Ok(handle) = window.window_handle() else {
-        println!("application_window_icon={{\"installed\":false,\"error\":\"window handle unavailable\"}}");
-        return;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = handle.hwnd.get() as HWND;
-    let inspect = |kind: u32| {
-        // SAFETY: this is the application's own HWND, on its window thread.
-        // winit installed both icons during creation, before initial visibility.
-        let icon = unsafe { SendMessageW(hwnd, WM_GETICON, kind as usize, 0) } as HICON;
-        let mut info = ICONINFO::default();
-        let mut bitmap = BITMAP::default();
-        let mut dimensions = None;
-        if !icon.is_null() && unsafe { GetIconInfo(icon, &mut info) } != 0 {
-            // GetIconInfo returns owned bitmap copies; the HICON remains owned by winit.
-            let copied = unsafe {
-                GetObjectW(
-                    info.hbmColor,
-                    std::mem::size_of::<BITMAP>() as i32,
-                    (&mut bitmap as *mut BITMAP).cast(),
-                )
-            };
-            if copied != 0 {
-                dimensions = Some([bitmap.bmWidth, bitmap.bmHeight]);
-            }
-            unsafe {
-                if !info.hbmMask.is_null() {
-                    DeleteObject(info.hbmMask);
-                }
-                if !info.hbmColor.is_null() {
-                    DeleteObject(info.hbmColor);
-                }
-            }
-        }
-        (icon as usize, dimensions)
-    };
-    let (small, small_size) = inspect(ICON_SMALL);
-    let (big, big_size) = inspect(ICON_BIG);
-    println!(
-        "application_window_icon={}",
-        serde_json::json!({
-            "source":"exe-resource-group-1",
-            "configured_at":"window-creation",
-            "hwnd":format!("{:#x}",hwnd as usize),
-            "small":{"handle":format!("{small:#x}"),"size":small_size},
-            "big":{"handle":format!("{big:#x}"),"size":big_size},
-            "installed":small_size==Some([32,32]) && big_size==Some([256,256])
-        })
+#[cfg(target_os = "windows")]
+pub(crate) fn log_application_icon_readback(window: &dyn Window, phase: &str) {
+    windows_icon::record(native_window(window), phase);
+}
+
+pub(crate) fn verify_window_icon(directory: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    return windows_icon::verify(directory);
+    #[cfg(not(target_os = "windows"))]
+    anyhow::bail!(
+        "Hidden Win32 icon verification is only available on Windows: {}",
+        directory.display()
     );
 }
 
@@ -133,4 +90,7 @@ pub(crate) fn configure_application_window(app: myth::App) -> myth::App {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn log_application_icon_readback(_window: &dyn Window) {}
+pub(crate) fn log_application_icon_readback(_window: &dyn Window, _phase: &str) {}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn initialize_window_metadata(_window: &dyn Window) {}

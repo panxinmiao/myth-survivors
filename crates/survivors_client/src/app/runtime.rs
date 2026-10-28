@@ -3,8 +3,12 @@ use super::*;
 // Keep the content-rich client on the heap across the platform event loop and
 // handler initialization; Windows' main thread has only a 1 MiB default stack.
 impl AppHandler for Box<Game> {
+    fn on_window_created(window: &dyn Window) {
+        crate::platform::initialize_window_metadata(window);
+    }
+
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
-        crate::platform::log_application_icon_readback(window);
+        crate::platform::log_application_icon_readback(window, "renderer-ready");
         native(window).set_min_inner_size(Some(winit::dpi::LogicalSize::new(960.0, 640.0)));
         let options = OPTIONS.get().expect("startup options").clone();
         if options.input_lab {

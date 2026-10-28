@@ -22,10 +22,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     let mut explicit_data = None;
+    let mut verify_window_icon = None;
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
+            println!("Windows icon diagnostic: --verify-window-icon DIR (hidden HWND, no assets/GPU/profile)");
             println!(
                 "Myth Survivors — one current client\n  --data BUNDLE.mpq|WOW_DATA_DIR (explicit override; default bundle is located from the EXE, WOW_DATA env ignored)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --locale zh-CN|en-US (session override; settings also persist language)\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|options|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
             );
@@ -79,6 +81,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--verify-content" => options.verify_content = Some(value.into()),
             "--verify-level" => options.verify_level = Some(value.into()),
             "--verify-audio" => options.verify_audio = Some(value.into()),
+            "--verify-window-icon" => verify_window_icon = Some(PathBuf::from(value)),
             "--audio" => options.audio_enabled = value.parse()?,
             "--capture" => options.capture = Some(value.into()),
             "--capture-seconds" => options.capture_seconds = value.parse()?,
@@ -214,6 +217,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         && !options.fall_lab
     {
         return Err("fall captures require explicit --fall-lab true geometry fixture".into());
+    }
+    if let Some(directory) = verify_window_icon {
+        return crate::platform::verify_window_icon(&directory).map_err(Into::into);
     }
     let stored_locale = if options.capture.is_some() && options.profile_directory.is_none() {
         survivors_i18n::Locale::default()

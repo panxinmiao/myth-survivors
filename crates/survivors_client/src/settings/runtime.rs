@@ -43,13 +43,15 @@ pub(crate) fn apply_video(engine: &mut Engine, window: &dyn Window, settings: &V
             };
         }
     }
-    let window = crate::platform::native_window(window);
-    if window.fullscreen().is_some() != settings.fullscreen {
-        window.set_fullscreen(
+    let native = crate::platform::native_window(window);
+    if native.fullscreen().is_some() != settings.fullscreen {
+        crate::platform::log_application_icon_readback(window, "before-fullscreen-change");
+        native.set_fullscreen(
             settings
                 .fullscreen
-                .then(|| winit::window::Fullscreen::Borderless(window.current_monitor())),
+                .then(|| winit::window::Fullscreen::Borderless(native.current_monitor())),
         );
+        crate::platform::log_application_icon_readback(window, "after-fullscreen-change");
     }
 }
 
