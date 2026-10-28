@@ -349,6 +349,7 @@ impl Simulation {
         );
         simulation.ground_y = simulation.floor(simulation.position).unwrap_or(0.0);
         simulation.feet_y = simulation.ground_y;
+        simulation.hp = simulation.max_hp();
         simulation
     }
 
@@ -781,6 +782,7 @@ impl Simulation {
 
     fn tick(&mut self) {
         self.ticks += 1;
+        self.expire_racial();
         let regen = 0.8 + 0.08 * self.level.saturating_sub(1) as f32 + self.bonuses().regeneration;
         if self.hp > 0.0 {
             self.hp = (self.hp + regen * FIXED_DT).min(self.max_hp());

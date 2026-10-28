@@ -6,6 +6,8 @@
   "client.load.display": "准备场景显示…",
   "client.load.fx_not_ready": "地图特效尚未完成准备",
   "client.load.retry": "重试",
+  "client.load.source_changed": "资源包来源已更改，请返回菜单后重新加载。",
+  "client.load.stage.region_prefetch": "预取战场资源",
   "client.load.stage.region_audio": "准备区域声音",
   "client.load.stage.region_fx": "准备法术与场景特效",
   "client.load.stage.region_validation": "检查场景完整性",

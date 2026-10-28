@@ -1,7 +1,9 @@
 //! Actual ItemDisplayInfo wardrobe, independent of core state and Bevy.
 //! Body composition/geosets and item paths follow pinned benilla. Item models
 //! are sampled at their own idle time zero, then ride the body's live bones.
-use super::{Dressed, RACE, SEX};
+use super::Dressed;
+#[cfg(test)]
+use super::{RACE, SEX};
 use anyhow::{ensure, Context, Result};
 use benilla_formats::{
     forearm_dressed, load_item_display_catalog, load_m2_mesh_skinned, parse_m2_animations,
@@ -16,12 +18,22 @@ use std::collections::{BTreeSet, HashMap};
 pub(in crate::model) fn dress_loadout(
     chain: &mut Chain,
     body_bytes: &[u8],
-    display_ids: [u32; 10],
-    sheathed: bool,
-    show_helmet: bool,
+    request: crate::CharacterAppearanceRequest,
     class_id: u8,
     meshes: &mut Vec<RenderSubmesh>,
 ) -> Result<Dressed> {
+    let crate::CharacterAppearanceRequest {
+        race_id: race,
+        sex,
+        skin,
+        face,
+        hair_style,
+        hair_color,
+        facial_hair,
+        display_ids,
+        weapon_sheathed: sheathed,
+        show_helmet,
+    } = request;
     ensure!(
         matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
         "Unsupported character class {class_id}"
@@ -75,18 +87,35 @@ pub(in crate::model) fn dress_loadout(
         .unwrap_or((None, None));
     let body = format!("composite://class-{class_id}-loadout/body");
     let plan = sections
-        .composite_plan(RACE, SEX, 0, 0, 0, 0, 0, worn, None, false)
-        .context("Human female wardrobe composite plan is missing")?;
+        .composite_plan(
+            race,
+            sex,
+            skin,
+            face,
+            facial_hair,
+            hair_style,
+            hair_color,
+            worn,
+            None,
+            false,
+        )
+        .context("Character wardrobe composite plan is missing")?;
     let mut sources = BTreeSet::new();
+    let mut unavailable_candidates = BTreeSet::new();
     let atlas = plan.run(|path| {
-        sources.insert(path.to_owned());
-        read_texture_mip_chain(chain, path)
+        let result = read_texture_mip_chain(chain, path);
+        if result.is_ok() {
+            sources.insert(path.to_owned());
+        } else {
+            unavailable_candidates.insert(path.to_owned());
+        }
+        result
     })?;
     let visible = geosets.visible_geosets(
-        RACE,
-        SEX,
-        0,
-        0,
+        race,
+        sex,
+        hair_style,
+        facial_hair,
         &EquipGeosets {
             bodyslots: worn.map(|d| d.map(|d| d.geoset_groups)),
             forearm_dressed: forearm_dressed(&worn),
@@ -105,13 +134,13 @@ pub(in crate::model) fn dress_loadout(
             Some(CharSkinSlot::Body) => Some(body.clone()),
             Some(CharSkinSlot::Hair) => Some(
                 sections
-                    .hair_mesh_texture(RACE, SEX, 0, 0)
+                    .hair_mesh_texture(race, sex, hair_style, hair_color)
                     .context("Hair texture missing")?
                     .into(),
             ),
             Some(CharSkinSlot::SkinExtra) => Some(
                 sections
-                    .skin_extra_texture(RACE, SEX, 0)
+                    .skin_extra_texture(race, sex, skin)
                     .context("Skin extra texture missing")?
                     .into(),
             ),
@@ -179,6 +208,8 @@ pub(in crate::model) fn dress_loadout(
             directory,
             attach,
             helmet,
+            race,
+            sex,
             &attachments,
             skeleton.bones.len(),
             meshes,
@@ -191,16 +222,16 @@ pub(in crate::model) fn dress_loadout(
         textures: HashMap::from([(body, atlas)]),
         provenance: json!({
             "source":"Equipped core display IDs -> ItemDisplayInfo + CharSections + helmet masks + source M2 attachment lookup",
-            "race":RACE,"sex":SEX,"class":class_id,"skin":0,"face":0,"hair_style":0,"hair_color":0,"facial_hair":0,
+            "race":race,"sex":sex,"class":class_id,"skin":skin,"face":face,"hair_style":hair_style,"hair_color":hair_color,"facial_hair":facial_hair,
             "display_ids":display_ids,"weapon_sheathed":sheathed,"body_texture_sources":sources,
+            "unavailable_body_texture_candidates":unavailable_candidates,
             "effective_display_ids":effective_displays,"starter_body":starter_body,
             "ranged_weapon_visual":ranged_weapon_visual,
             "starter_weapon_source":"SHA-bound source class_outfits.rs; missing owned slots use cosmetic tier-zero art",
             "show_helmet":show_helmet,"source_helmet_vis":source_helmet_vis,"helmet_vis":helmet_vis,
             "helmet_visibility_repair":helmet_visibility_repair,"hair_visible":hair_visible,
         "visible_geosets":body_geosets,"body_bind_min_y":body_bind_min_y,"attachments":attached,
-            "limits":["Human female customization remains fixed at source option zero.",
-                "Attached item internal animation is baked at idle time zero; body bone animation remains live.",
+            "limits":["Attached item internal animation is baked at idle time zero; body bone animation remains live.",
                 "Weapon intrinsic ItemVisuals glow and attachment particles are not yet exported."]
         }),
     })
@@ -252,6 +283,21 @@ fn resolved_helmet_vis(
     (authored, None)
 }
 
+/// Pinned benilla equipment/mod.rs ensure_item_model, including its authored
+/// vanilla race/sex suffixes. Reject unsupported identities rather than clamping
+/// them to a different race as a rendering fallback.
+fn helmet_model(model: &str, race: u8, sex: u8) -> Result<String> {
+    const PREFIX: [&str; 8] = ["Hu", "Or", "Dw", "Ni", "Sc", "Ta", "Gn", "Tr"];
+    ensure!(
+        (1..=8).contains(&race) && sex <= 1,
+        "Invalid helmet race/sex {race}/{sex}"
+    );
+    let stem = model.strip_suffix(".m2").unwrap_or(model);
+    let prefix = PREFIX[usize::from(race - 1)];
+    let letter = if sex == 1 { 'F' } else { 'M' };
+    Ok(format!("{stem}_{prefix}{letter}.m2"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_item(
     chain: &mut Chain,
@@ -261,6 +307,8 @@ fn append_item(
     dir: &str,
     attach: u16,
     helmet: bool,
+    race: u8,
+    sex: u8,
     points: &[benilla_formats::M2Attachment],
     bone_count: usize,
     body_meshes: &mut Vec<RenderSubmesh>,
@@ -272,7 +320,7 @@ fn append_item(
         return Ok(None);
     };
     let model = if helmet {
-        format!("{}_HuF.m2", model.strip_suffix(".m2").unwrap_or(model))
+        helmet_model(model, race, sex)?
     } else {
         model.clone()
     };
@@ -280,7 +328,9 @@ fn append_item(
     let point = points
         .iter()
         .find(|point| point.id == attach)
-        .with_context(|| format!("Human body lacks source attachment {attach}"))?;
+        .with_context(|| {
+            format!("Character race {race} sex {sex} lacks source attachment {attach}")
+        })?;
     ensure!(
         usize::from(point.bone) < bone_count,
         "Attachment bone out of range"
@@ -373,6 +423,21 @@ fn append_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helmet_geometry_identity_uses_all_pinned_race_and_sex_suffixes() {
+        for (race, prefix) in (1..=8).zip(["Hu", "Or", "Dw", "Ni", "Sc", "Ta", "Gn", "Tr"]) {
+            for (sex, letter) in [(0, 'M'), (1, 'F')] {
+                assert_eq!(
+                    helmet_model("helm_cloth_a_01.m2", race, sex).unwrap(),
+                    format!("helm_cloth_a_01_{prefix}{letter}.m2")
+                );
+            }
+        }
+        assert!(helmet_model("helm_cloth_a_01.m2", 0, 1).is_err());
+        assert!(helmet_model("helm_cloth_a_01.m2", 9, 1).is_err());
+        assert!(helmet_model("helm_cloth_a_01.m2", 1, 2).is_err());
+    }
 
     #[test]
     fn hood_visibility_repair_requires_verified_missing_mask_and_identical_art() {

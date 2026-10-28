@@ -5,22 +5,13 @@
 //! WMO physical floor claims also supply the region's room audio identity.
 //! WMO footstep surface materials and swimming are not yet mapped: uncertain
 //! floors/wet cells stay silent rather than playing the buried outdoor grass.
+use crate::presentation::wow_actor_pose::{
+    PreparedFootstepClip as Clip, PreparedFootstepKey as Key, PreparedFootsteps,
+};
 use anyhow::{Context, Result};
 use benilla_formats::{self as bf, Chain, ChunkMesh, FootstepCatalog};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct Key {
-    time: f32,
-    bone: u16,
-    offset: [f32; 3],
-}
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Clip {
-    duration: f32,
-    keys: Vec<Key>,
-}
 
 #[derive(Default)]
 struct Cursor {
@@ -67,8 +58,22 @@ pub(super) struct Footsteps {
     emitted: u64,
     unknown_surface: u64,
     missing_tiles: Vec<String>,
+    body_source: String,
 }
 impl Footsteps {
+    /// Prepared by the appearance worker. A wardrobe update during a Druid
+    /// form changes the stored humanoid bank, not the active animal cadence.
+    pub(super) fn install_body(&mut self, body: &PreparedFootsteps) {
+        self.body_source = body.source_m2.clone();
+        if self.active_display == 0 {
+            self.clips = body.clips.clone();
+            self.class = body.class;
+            self.reset_cursor();
+        } else {
+            self.other_actors
+                .insert(0, (body.clips.clone(), body.class));
+        }
+    }
     pub(super) fn reset_cursor(&mut self) {
         self.cursor = Cursor::default();
     }
@@ -129,6 +134,7 @@ impl Footsteps {
             emitted: 0,
             unknown_surface: 0,
             missing_tiles,
+            body_source: model["source_m2"].as_str().unwrap_or_default().into(),
         })
     }
 
@@ -258,7 +264,7 @@ impl Footsteps {
 
     pub(super) fn evidence(&self) -> Value {
         json!({"source":"M2 $FSD / GroundEffectTexture / TerrainType / FootstepTerrainLookup",
-            "clock":"post-animation Myth base action", "footstep_class":self.class,"active_form_display":self.active_display,
+            "clock":"post-animation Myth base action", "footstep_class":self.class,"active_form_display":self.active_display,"body_source":self.body_source,
             "chunks":self.chunks.len(), "preloaded_kits":self.kit_ids(),
             "clips":self.clips.iter().map(|(name,c)| (name, json!({"duration":c.duration,
                 "keys":c.keys.iter().map(|k|k.time).collect::<Vec<_>>()}))).collect::<BTreeMap<_,_>>(),
@@ -344,6 +350,55 @@ fn wet_at(chunk: &ChunkMesh, wow: [f32; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn body_swap_updates_source_events_without_overwriting_active_form_or_cursor() {
+        let mut steps: Footsteps = serde_json::from_value(json!({
+            "clips":{},"other_actors":{},"active_display":0,"chunks":[],
+            "rooms":{"rooms":[],"catalog":{"groups":{},"defaults":{}}},
+            "catalog":{"effect_terrain":{},"terrain_sound":{},"terrain_flags":{},"lookup":{}},
+            "class":0,"center":[0.,0.,0.],"emitted":0,"unknown_surface":0,"missing_tiles":[],"body_source":"old"
+        })).unwrap();
+        let body = |name: &str, class: u32, bone: u16, time: f32| PreparedFootsteps {
+            source_m2: name.into(),
+            class,
+            clips: BTreeMap::from([(
+                "run".into(),
+                Clip {
+                    duration: 1.,
+                    keys: vec![Key {
+                        time,
+                        bone,
+                        offset: [1., 2., 3.],
+                    }],
+                },
+            )]),
+        };
+        let first = body("small-body", 7, 11, 0.2);
+        steps.install_body(&first);
+        steps.cursor.interval(1, "run", 0.1);
+        steps
+            .other_actors
+            .insert(2281, (body("cat", 3, 4, 0.4).clips, 3));
+        assert!(steps.set_form(Some(2281)));
+        steps.cursor.interval(1, "run", 0.6);
+        let current = steps.cursor.last.clone();
+        let second = body("large-body", 8, 52, 0.7);
+        steps.install_body(&second);
+        assert_eq!(steps.class, 3);
+        assert_eq!(steps.clips["run"].keys[0].bone, 4);
+        assert_eq!(steps.cursor.last, current);
+        assert!(steps.set_form(None));
+        assert_eq!(steps.class, 8);
+        assert_eq!(steps.clips["run"].keys[0].bone, 52);
+        assert_eq!(steps.clips["run"].keys[0].time, 0.7);
+        assert_eq!(steps.body_source, "large-body");
+        assert!(steps.cursor.last.is_none());
+        steps.cursor.interval(1, "run", 0.8);
+        steps.install_body(&first);
+        assert_eq!(steps.clips["run"].keys[0].bone, 11);
+        assert!(steps.cursor.last.is_none());
+    }
+
     #[test]
     fn source_arm_head_wrap_and_no_duplicate() {
         let mut c = Cursor::default();

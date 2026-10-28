@@ -1,4 +1,5 @@
 //! Authored rule catalogs and progression. No presentation or asset ownership.
+pub mod account_growth;
 pub mod classes;
 pub mod effects;
 pub mod encounter;
@@ -7,6 +8,7 @@ pub mod gear;
 mod identity;
 pub mod pets;
 pub mod progression;
+pub mod races;
 pub mod racial;
 pub mod runes;
 pub mod spells;
@@ -21,6 +23,9 @@ pub use gear::*;
 pub use identity::*;
 pub use pets::{SourcePetDefinition, SOURCE_PETS};
 pub use progression::*;
+pub use races::{
+    allowed_races_for_class, default_race_for_class, race_after_class_change, RaceFaction, RaceId,
+};
 pub use racial::*;
 pub use runes::*;
 pub use spells::{SpellBehavior, SpellDefinition};

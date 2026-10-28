@@ -1,19 +1,21 @@
 //! Local WebGPU host: immutable owned MPQ reads and exact static-file serving.
 mod http;
+mod release;
 mod routing;
 
 use anyhow::{ensure, Context, Result};
 use benilla_formats::Chain;
 use http::{Body, Request, Response};
+use release::StaticRelease;
 use routing::{Route, RouteError};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs,
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 const MARKER: &str = r"Myth\AssetBundle.json";
@@ -31,6 +33,10 @@ struct Host {
     root: PathBuf,
     index: Arc<[u8]>,
     etag: String,
+    asset_version: String,
+    release: StaticRelease,
+    release_json: Arc<[u8]>,
+    release_etag: String,
 }
 
 impl Host {
@@ -49,6 +55,7 @@ impl Host {
             )
         })?;
         ensure!(root.is_dir(), "--www must be a directory");
+        let release = StaticRelease::open(&root)?;
         let chain = Chain::open(&data)?;
         let marker_bytes = chain
             .read(MARKER)
@@ -88,17 +95,19 @@ impl Host {
                 .collect::<Vec<_>>(),
         )?;
         let metadata = fs::metadata(&data)?;
-        let mut digest = Sha256::new();
-        digest.update(&marker_bytes);
-        digest.update(metadata.len().to_le_bytes());
-        digest.update(
-            metadata
-                .modified()?
-                .duration_since(UNIX_EPOCH)?
-                .as_nanos()
-                .to_le_bytes(),
-        );
-        let etag = format!("W/\"{:x}\"", digest.finalize());
+        // Match WowSource's browser fingerprint exactly. The marker includes
+        // the inventory hash, so timestamps and deployment paths are irrelevant.
+        let asset_version = format!("{:x}", Sha256::digest(serde_json::to_vec(&marker)?));
+        let etag = format!("\"{asset_version}\"");
+        let release_json = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "release": release.id,
+            "static_base": format!("releases/{}/", release.id),
+            "data_base": format!("packs/{asset_version}/data"),
+            "assets": { "version": asset_version, "inventory_sha256": inventory_hash },
+            "files": release.files,
+        }))?;
+        let release_etag = format!("\"{:x}\"", Sha256::digest(&release_json));
         println!(
             "Serving standalone bundle {} ({} bytes); external source recovery disabled",
             data.display(),
@@ -109,6 +118,10 @@ impl Host {
             root,
             index: index.into(),
             etag,
+            asset_version,
+            release,
+            release_json: release_json.into(),
+            release_etag,
         })
     }
 
@@ -116,44 +129,43 @@ impl Host {
         match routing::route(&request.target) {
             Err(RouteError::Malformed) => Response::error(400),
             Err(RouteError::Forbidden) => Response::error(403),
-            Ok(Route::Index) => {
-                let mut response =
-                    Response::bytes(200, "application/json; charset=utf-8", self.index.clone());
-                response.etag = Some(self.etag.clone());
+            Ok(Route::Release) => {
+                let mut response = Response::bytes(
+                    200,
+                    "application/json; charset=utf-8",
+                    self.release_json.clone(),
+                );
+                response.etag = Some(self.release_etag.clone());
                 conditional(response, request)
             }
-            Ok(Route::Asset(name)) => self.asset(&name, request),
-            Ok(Route::Static(relative)) => {
-                let file = match routing::static_file(&self.root, &relative) {
-                    Ok(file) => file,
-                    Err(error) => {
-                        return Response::error(if error.kind() == std::io::ErrorKind::NotFound {
-                            404
-                        } else {
-                            403
-                        })
-                    }
-                };
-                let file = match File::open(&file) {
-                    Ok(file) => file,
-                    Err(_) => return Response::error(500),
-                };
-                let metadata = match file.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(_) => return Response::error(500),
-                };
-                Response {
-                    status: 200,
-                    content_type: routing::mime(&relative),
-                    length: metadata.len(),
-                    body: Body::File(file),
-                    etag: None,
-                }
+            Ok(Route::Index) => self.index(request, false),
+            Ok(Route::Asset(name)) => self.asset(&name, request, false),
+            Ok(Route::Static(relative)) => self.release.response(&relative, request, false),
+            Ok(Route::VersionedStatic(version, relative)) => {
+                versioned(&self.release.id, &version, || {
+                    self.release.response(&relative, request, true)
+                })
+            }
+            Ok(Route::VersionedIndex(version)) => {
+                versioned(&self.asset_version, &version, || self.index(request, true))
+            }
+            Ok(Route::VersionedAsset(version, name)) => {
+                versioned(&self.asset_version, &version, || {
+                    self.asset(&name, request, true)
+                })
             }
         }
     }
 
-    fn asset(&self, name: &str, request: &Request) -> Response {
+    fn index(&self, request: &Request, immutable: bool) -> Response {
+        let mut response =
+            Response::bytes(200, "application/json; charset=utf-8", self.index.clone());
+        response.etag = Some(self.etag.clone());
+        response.cache_control = cache_control(immutable);
+        conditional(response, request)
+    }
+
+    fn asset(&self, name: &str, request: &Request, immutable: bool) -> Response {
         let archive = match self.chain.archive_for(name) {
             Ok(archive) => archive,
             Err(_) => return Response::error(404),
@@ -167,6 +179,7 @@ impl Host {
             length: u64::from(size),
             body: Body::Empty,
             etag: Some(self.etag.clone()),
+            cache_control: cache_control(immutable),
         };
         let mut response = conditional(response, request);
         if request.head || response.status == 304 {
@@ -186,13 +199,27 @@ impl Host {
     }
 }
 
+fn cache_control(immutable: bool) -> &'static str {
+    if immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
+fn versioned(current: &str, requested: &str, make_response: impl FnOnce() -> Response) -> Response {
+    if current != requested {
+        return Response::error(409);
+    }
+    make_response()
+}
+
 fn conditional(mut response: Response, request: &Request) -> Response {
     if let (Some(current), Some(received)) = (&response.etag, &request.if_none_match) {
-        if received
-            .split(',')
-            .map(str::trim)
-            .any(|etag| etag == current || etag == "*")
-        {
+        if received.split(',').map(str::trim).any(|etag| {
+            etag.strip_prefix("W/").unwrap_or(etag) == current.strip_prefix("W/").unwrap_or(current)
+                || etag == "*"
+        }) {
             response.status = 304;
             response.body = Body::Empty;
             // 304 is bodyless. Content-Length, if sent, still describes the
@@ -273,5 +300,17 @@ mod tests {
         assert!(matches!(response.body, Body::Empty));
         assert_eq!(response.content_type, "application/octet-stream");
         assert_eq!(response.etag.as_deref(), Some("W/\"snapshot\""));
+    }
+    #[test]
+    fn old_versions_never_return_new_bytes_or_cache_the_mismatch() {
+        let response = versioned("current", "previous", || {
+            panic!("must not read the new representation")
+        });
+        assert_eq!(response.status, 409);
+        assert_eq!(response.cache_control, "no-store");
+        let response = versioned("current", "current", || {
+            Response::bytes(200, "application/wasm", b"current".as_slice())
+        });
+        assert_eq!(response.status, 200);
     }
 }

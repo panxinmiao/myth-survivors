@@ -19,7 +19,7 @@ use benilla_ui::{
     widget::{ModelFileFacts, SequenceFacts},
 };
 use myth::egui::egui;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -164,6 +164,8 @@ pub struct WowUi {
     errors: Vec<String>,
     last_status: Option<PlayerStatusKey>,
     last_region: Option<survivors_core::RegionId>,
+    last_racial: Option<survivors_core::RaceId>,
+    player_sex: u8,
     last_spells: Vec<String>,
     active_phase: Phase,
     action_uses: u64,
@@ -171,6 +173,9 @@ pub struct WowUi {
 }
 
 impl WowUi {
+    pub fn set_player_sex(&mut self, sex: u8) {
+        self.player_sex = sex.min(1);
+    }
     pub fn take_sounds(&mut self) -> Vec<benilla_ui::script::SoundRequest> {
         self.script.take_sounds()
     }
@@ -352,6 +357,8 @@ impl WowUi {
             errors,
             last_status: None,
             last_region: None,
+            last_racial: None,
+            player_sex: 1,
             last_spells: Vec::new(),
             active_phase: Phase::Menu,
             action_uses: 0,
@@ -580,12 +587,16 @@ impl WowUi {
                 self.map_origin[1] - s.hero.position.x,
             )));
             script.set_minimap_player_facing(self.facing);
-            script.set_unit("player", Some(player_state(Some(s))));
+            let mut player = player_state(Some(s));
+            player.sex = self.player_sex + 2;
+            script.set_unit("player", Some(player));
             script.set_player_xp(s.hero.xp as u32, s.hero.xp_to_next as u32);
             if self.last_region != Some(s.region_id) {
                 let name = s.region_id.name_zh();
                 script.set_zone_texts(benilla_ui::script::ZoneTexts {
-                    zone: name.into(), real_zone: name.into(), minimap: name.into(),
+                    zone: name.into(),
+                    real_zone: name.into(),
+                    minimap: name.into(),
                     ..Default::default()
                 });
                 script.fire_event("MINIMAP_ZONE_CHANGED", vec![]);
@@ -593,18 +604,56 @@ impl WowUi {
                 self.last_region = Some(s.region_id);
             }
             let now = script.now();
-            let racial=s.racial;
-            script.set_action_state(8,Some(ActionState {
-                usable:true,spell:Some(racial.definition.spell_id),
-                cooldown:Some((((now-f64::from(racial.cooldown-racial.cooldown_remaining))*1000.) as i64,
-                    (racial.cooldown*1000.) as u32,racial.cast_sequence>0 && racial.cooldown_remaining>0.)),
-                ..Default::default()
-            }));
-            let description=format!("自动触发 · 冷却 {:.1}秒 · 持续 {:.1}秒\n附近有敌人时提高伤害15%。{}\n人类精魂：经验值 +10%\n外交：金币 +20%",
-                racial.cooldown,racial.duration,
-                if racial.active_remaining>0. {format!("\n当前生效 +{:.1}% · 剩余 {:.1}秒",racial.damage_bonus*100.,racial.active_remaining)} else {String::new()});
-            if let Err(error)=script.run(&format!("MythSurvivorsSetRacialSlot({},{}); ActionButton8:SetChecked({})",
-                serde_json::to_string(racial.definition.name_zh).unwrap(),serde_json::to_string(&description).unwrap(),racial.active_remaining>0.)) {self.errors.push(error.to_string());}
+            let racial = s.racial;
+            if self.last_racial != Some(s.race_id) {
+                script.set_action(
+                    8,
+                    Some(ActionSlot {
+                        texture: Some(format!("Interface\\Icons\\{}", racial.definition.icon)),
+                        action: racial.definition.spell_id,
+                        ..Default::default()
+                    }),
+                );
+                script.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(8)]);
+                self.last_racial = Some(s.race_id);
+            }
+            script.set_action_state(
+                8,
+                Some(ActionState {
+                    usable: true,
+                    spell: Some(racial.definition.spell_id),
+                    cooldown: Some((
+                        ((now - f64::from(racial.cooldown - racial.cooldown_remaining)) * 1000.)
+                            as i64,
+                        (racial.cooldown * 1000.) as u32,
+                        racial.cast_sequence > 0 && racial.cooldown_remaining > 0.,
+                    )),
+                    ..Default::default()
+                }),
+            );
+            let description = crate::ui::messages::format(
+                "appearance.racial_tooltip",
+                &[
+                    ("cooldown", format!("{:.1}", racial.cooldown)),
+                    ("duration", format!("{:.1}", racial.duration)),
+                    (
+                        "description",
+                        crate::ui::content_text::race_description(s.race_id),
+                    ),
+                ],
+            );
+            if let Err(error) = script.run(&format!(
+                "MythSurvivorsSetRacialSlot({},{}); ActionButton8:SetChecked({})",
+                serde_json::to_string(survivors_i18n::text(&format!(
+                    "ability.{}.name",
+                    racial.definition.key
+                )))
+                .unwrap(),
+                serde_json::to_string(&description).unwrap(),
+                racial.active_remaining > 0.
+            )) {
+                self.errors.push(error.to_string());
+            }
             for (index, skill) in s.skills.iter().enumerate() {
                 let start = now - f64::from(skill.cooldown - skill.cooldown_remaining);
                 script.set_action_state(
@@ -979,7 +1028,12 @@ impl WowUi {
                     // consequently remain above the live model.
                     self.quad(
                         preview,
-                        FULL_UV,
+                        [
+                            [crate::presentation::character_preview::PORTRAIT_U_MIN, 0.],
+                            [crate::presentation::character_preview::PORTRAIT_U_MAX, 0.],
+                            [crate::presentation::character_preview::PORTRAIT_U_MAX, 1.],
+                            [crate::presentation::character_preview::PORTRAIT_U_MIN, 1.],
+                        ],
                         [[1., 1., 1., q.alpha]; 4],
                         CHARACTER_PREVIEW_TEXTURE,
                         BlendMode::Blend,
@@ -1381,23 +1435,52 @@ fn player_state(s: Option<&Snapshot>) -> UnitState {
             })
             .into(),
         ),
-        race: Some("人类".into()),
-        race_file: Some("Human".into()),
+        race: Some(
+            crate::ui::content_text::race_name(
+                s.map_or(survivors_core::RaceId::Human, |s| s.race_id),
+            )
+            .into(),
+        ),
+        race_file: Some(
+            match s.map_or(survivors_core::RaceId::Human, |s| s.race_id) {
+                survivors_core::RaceId::Human => "Human",
+                survivors_core::RaceId::Orc => "Orc",
+                survivors_core::RaceId::Dwarf => "Dwarf",
+                survivors_core::RaceId::NightElf => "NightElf",
+                survivors_core::RaceId::Undead => "Scourge",
+                survivors_core::RaceId::Tauren => "Tauren",
+                survivors_core::RaceId::Gnome => "Gnome",
+                survivors_core::RaceId::Troll => "Troll",
+            }
+            .into(),
+        ),
         sex: 3,
         guid: 1,
         dead: s.is_some_and(|s| s.hero.hp <= 0.),
-        faction_group: Some("Alliance".into()),
-        faction_group_localized: Some("联盟".into()),
+        faction_group: Some(
+            if s.is_some_and(|s| s.race_id.faction() == survivors_core::RaceFaction::Horde) {
+                "Horde"
+            } else {
+                "Alliance"
+            }
+            .into(),
+        ),
+        faction_group_localized: Some(
+            survivors_i18n::text(
+                if s.is_some_and(|s| s.race_id.faction() == survivors_core::RaceFaction::Horde) {
+                    "appearance.faction.horde"
+                } else {
+                    "menu.faction.alliance"
+                },
+            )
+            .into(),
+        ),
         ..Default::default()
     }
 }
 fn display_health(hp: f32) -> u32 {
     // Core health is fractional; reserve the stock integer zero for death.
-    if hp > 0. {
-        hp.ceil().max(1.) as u32
-    } else {
-        0
-    }
+    if hp > 0. { hp.ceil().max(1.) as u32 } else { 0 }
 }
 /// Contain the 512x640 live render above the stock paper-doll stat area.
 fn character_preview_rect(pane: [f32; 4]) -> [f32; 4] {
@@ -1463,8 +1546,8 @@ mod target_tests {
     #[ignore = "reads installed original FrameXML and local fonts"]
     fn source_hud_keeps_living_health_and_core_resource_labels_across_all_classes_and_forms() {
         use survivors_core::{
-            talents_for_class, ClassId, Command, Config, RegionId, Simulation, TalentProfile,
-            TalentProfileSnapshot,
+            ClassId, Command, Config, RegionId, Simulation, TalentProfile, TalentProfileSnapshot,
+            talents_for_class,
         };
         fn entered(class: ClassId, form: Option<&str>) -> Snapshot {
             let mut simulation =
@@ -1648,47 +1731,50 @@ mod target_tests {
         let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
         let mage = Simulation::new(42).snapshot();
         ui.update(&mage, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>(
-                r#"
+        assert!(
+            ui.script
+                .eval::<bool>(
+                    r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             return UnitPowerType('player')==0 and b>r
               and MinimapZoneText:GetText()=='艾尔文森林'
               and PlayerFrameManaBarText:GetText()==string.format('%s 100 / 100',MANA)
         "#
-            )
-            .unwrap());
+                )
+                .unwrap()
+        );
         let mut warrior = Simulation::with_config(
             42,
             Config::for_content(ClassId::Warrior, RegionId::Duskwood),
         )
         .snapshot();
         ui.update(&warrior, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>(
-                r#"
+        assert!(
+            ui.script
+                .eval::<bool>(
+                    r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             local _,class=UnitClass('player')
             return UnitPowerType('player')==1 and class=='WARRIOR' and r>b
               and GetZoneText()=='暮色森林' and MinimapZoneText:GetText()=='暮色森林'
               and PlayerFrameManaBarText:GetText()==string.format('%s 0 / 100',RAGE)
         "#
-            )
-            .unwrap());
+                )
+                .unwrap()
+        );
         // No health, XP or level change: rage alone must invalidate the bars.
         warrior.hero.power = 37.;
         ui.update(&warrior, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>(
-                r#"
+        assert!(
+            ui.script
+                .eval::<bool>(
+                    r#"
             return UnitMana('player')==37 and PlayerFrameManaBar:GetValue()==37
               and PlayerFrameManaBarText:GetText()==string.format('%s 37 / 100',RAGE)
         "#
-            )
-            .unwrap());
+                )
+                .unwrap()
+        );
         for slot in [0, 2, 8] {
             let id =
                 survivors_core::GearId::from_parts_for_class(ClassId::Warrior, slot, 0).unwrap();
@@ -1698,16 +1784,17 @@ mod target_tests {
             );
         }
         ui.update(&mage, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>(
-                r#"
+        assert!(
+            ui.script
+                .eval::<bool>(
+                    r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             return UnitPowerType('player')==0 and b>r
               and MinimapZoneText:GetText()=='艾尔文森林'
         "#
-            )
-            .unwrap());
+                )
+                .unwrap()
+        );
         assert!(ui.errors.is_empty(), "{:?}", ui.errors);
     }
 
@@ -1731,10 +1818,11 @@ mod target_tests {
         ui.update(&state, 0., (1600, 900));
         ui.select_target(Some(id));
         ui.update(&state, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
-            .unwrap());
+        assert!(
+            ui.script
+                .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
+                .unwrap()
+        );
         assert_eq!(
             ui.script
                 .eval::<String>("return UnitClassification('target')")
@@ -1757,10 +1845,11 @@ mod target_tests {
         );
         state.enemies.clear();
         ui.update(&state, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>("return not TargetFrame:IsShown()")
-            .unwrap());
+        assert!(
+            ui.script
+                .eval::<bool>("return not TargetFrame:IsShown()")
+                .unwrap()
+        );
         assert!(ui.errors.is_empty(), "{:?}", ui.errors);
     }
 }

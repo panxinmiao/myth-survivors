@@ -68,6 +68,20 @@ pub fn class_name_in(locale: Locale, id: ClassId) -> &'static str {
 pub fn class_name(id: ClassId) -> &'static str {
     class_name_in(current_locale(), id)
 }
+pub fn race_name(id: survivors_core::RaceId) -> &'static str {
+    survivors_i18n::text(&format!("race.{}.name", id.key()))
+}
+
+pub fn race_description(id: survivors_core::RaceId) -> String {
+    (1..=3)
+        .filter_map(|line| {
+            let key = format!("race.{}.line{line}", id.key());
+            let text = survivors_i18n::lookup_in(current_locale(), &key);
+            (text.origin != survivors_i18n::TextOrigin::Missing).then(|| format!("• {}", text.text))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 pub fn region_name_in(locale: Locale, id: RegionId) -> &'static str {
     label_in(locale, ContentKind::Region, id.key(), id.name_zh())
 }

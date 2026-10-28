@@ -162,10 +162,21 @@ impl Simulation {
             return true;
         }
         if matches!(id, SkillId::IceBarrier | SkillId::PowerWordShield) {
-            if self.hero_shield > 0. {
+            let same_shield_active = if self.config.race_id == RaceId::Dwarf {
+                self.classes
+                    .buffs
+                    .iter()
+                    .any(|buff| buff.skill == id && buff.until > self.ticks)
+                    || (contract == CastContract::AbsorbOnly && self.racial_class_shield_active())
+            } else {
+                self.hero_shield > 0.
+            };
+            if same_shield_active {
                 return false;
             }
-            self.hero_shield = s.absorb;
+            if !self.racial_replace_class_shield(s.absorb) {
+                self.hero_shield = s.absorb;
+            }
             self.amulet_shield_created(s.absorb);
             if contract == CastContract::AbsorbOnly {
                 self.emit_behavior_cast(id, self.position, 0., s.duration);

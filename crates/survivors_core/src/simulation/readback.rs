@@ -6,8 +6,10 @@ impl Simulation {
         Snapshot {
             summons: self.class_summons(),
             class_buffs: self.class_buffs(),
+            class_marks: self.class_marks(),
             dot_effects: self.dot_effects(),
             class_id: self.config.class_id,
+            race_id: self.config.race_id,
             region_id: self.config.region_id,
             phase: self.phase,
             hero: HeroSnapshot {
@@ -59,7 +61,7 @@ impl Simulation {
                             })
                         })
                     }),
-                    root_remaining: e.root,
+                    root_remaining: e.root.max(self.racial_control_remaining(e.id)),
                     slow_remaining: e.slow,
                     polymorph_remaining: e.polymorph_until.saturating_sub(self.ticks) as f32 / 60.0,
                 })

@@ -45,5 +45,22 @@
   "menu.gear_slot.6": "Wrist",
   "menu.gear_slot.7": "Hands",
   "menu.gear_slot.8": "Main Hand",
-  "menu.gear_slot.9": "Off Hand"
+  "menu.gear_slot.9": "Off Hand",
+  "appearance.invalid_race": "Invalid race. Choose a race in the Armory.",
+  "appearance.class_unavailable": "This race cannot use the current class. Choose an available race in the Armory.",
+  "appearance.catalog_unavailable": "The appearance catalog is not loaded.",
+  "appearance.menu_only": "Return to character selection to change race and appearance.",
+  "appearance.sex.male": "Male",
+  "appearance.faction.horde": "Horde",
+  "appearance.identity": "{sex} {race} {class}",
+  "appearance.features": "Features",
+  "appearance.skin": "Skin",
+  "appearance.face": "Face",
+  "appearance.hair_style": "Hair style",
+  "appearance.hair_color": "Hair color",
+  "appearance.facial_hair": "Facial features",
+  "appearance.customize_hint": "Use the arrows to customize your appearance. Select equipment on the left to inspect or change collected items.",
+  "appearance.save_failed": "Appearance was not saved: {error}",
+  "appearance.not_ready": "Preparing your character. Please wait.",
+  "appearance.racial_tooltip": "Automatic · Cooldown {cooldown}s · Duration {duration}s\n{description}"
 }

@@ -63,6 +63,14 @@ pub enum Event {
         position: Vec2,
         healed: f32,
     },
+    /// Confirmed racial contact, with source spell identity (never a fake class skill).
+    RacialHit {
+        spell_id: u32,
+        target: EntityId,
+        position: Vec2,
+        damage: f32,
+        critical: bool,
+    },
     RacialActivated {
         spell_id: u32,
         position: Vec2,

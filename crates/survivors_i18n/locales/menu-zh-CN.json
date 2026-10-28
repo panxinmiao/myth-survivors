@@ -45,5 +45,22 @@
   "menu.gear_slot.6": "腕部",
   "menu.gear_slot.7": "手部",
   "menu.gear_slot.8": "主手",
-  "menu.gear_slot.9": "副手"
+  "menu.gear_slot.9": "副手",
+  "appearance.invalid_race": "种族数据无效。请在军械库选择种族。",
+  "appearance.class_unavailable": "此种族不能选择当前职业。请在军械库选择合法种族。",
+  "appearance.catalog_unavailable": "外观目录尚未加载。",
+  "appearance.menu_only": "请返回开始界面后调整种族和外观。",
+  "appearance.sex.male": "男性",
+  "appearance.faction.horde": "部落",
+  "appearance.identity": "{sex} {race} {class}",
+  "appearance.features": "特征",
+  "appearance.skin": "肤色",
+  "appearance.face": "脸型",
+  "appearance.hair_style": "发型",
+  "appearance.hair_color": "发色",
+  "appearance.facial_hair": "面部装饰",
+  "appearance.customize_hint": "调整箭头更换外观。选择左侧装备，可查看或更换已收藏的物品。",
+  "appearance.save_failed": "外观未保存：{error}",
+  "appearance.not_ready": "正在准备角色外观，请稍候。",
+  "appearance.racial_tooltip": "自动触发 · 冷却 {cooldown} 秒 · 持续 {duration} 秒\n{description}"
 }

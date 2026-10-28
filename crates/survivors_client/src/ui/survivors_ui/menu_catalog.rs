@@ -191,12 +191,10 @@ impl MenuArt {
                 &format!(r"Interface\Icons\{}.blp", entry.icon),
             )?;
         }
-        out.load(
-            ctx,
-            &chain,
-            "Spell_Nature_Sleep",
-            r"Interface\Icons\Spell_Nature_Sleep.blp",
-        )?;
+        for race in survivors_core::RaceId::ALL {
+            let icon = race.racial().icon;
+            out.load(ctx, &chain, icon, &format!(r"Interface\Icons\{icon}.blp"))?;
+        }
         for entry in REGIONS {
             out.load(ctx, &chain, entry.art, entry.art)?;
         }
@@ -238,6 +236,23 @@ impl MenuArt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires independent MPQ bundle; CPU texture decode only, no GPU/player saves"]
+    fn installed_menu_has_decoded_art_for_every_selected_race() {
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set independent bundle path");
+        let context = egui::Context::default();
+        let art = MenuArt::new(&context, Path::new(&data)).unwrap();
+        for race in survivors_core::RaceId::ALL {
+            // menu_hero resolves the icon through MenuArt, not ArmoryUi's
+            // separate texture map. Exercise that actual lookup with MPQ art.
+            let icon = race.racial().icon;
+            assert!(art.image(icon).is_some(), "missing menu art for {race:?}");
+            let size = art.size(icon);
+            assert!(size.x > 1. && size.y > 1., "undecoded icon for {race:?}");
+        }
+    }
+
     #[test]
     fn catalog_matches_original_records_and_only_core_content_is_available() {
         let source: serde_json::Value =

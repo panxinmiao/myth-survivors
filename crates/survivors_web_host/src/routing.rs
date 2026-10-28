@@ -2,9 +2,13 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Route {
+    Release,
     Index,
     Asset(String),
     Static(PathBuf),
+    VersionedIndex(String),
+    VersionedAsset(String, String),
+    VersionedStatic(String, PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,23 +57,67 @@ pub(crate) fn route(target: &str) -> Result<Route, RouteError> {
         return Err(RouteError::Malformed);
     }
     let path = percent_decode(target.split('?').next().unwrap_or(target))?;
+    if path == "/release.json" {
+        return Ok(Route::Release);
+    }
+    if let Some(versioned) = path.strip_prefix("/releases/") {
+        let (version, rest) = versioned.split_once('/').ok_or(RouteError::Malformed)?;
+        validate_version(version)?;
+        return Ok(Route::VersionedStatic(
+            version.to_owned(),
+            static_path(rest)?,
+        ));
+    }
+    if let Some(versioned) = path.strip_prefix("/packs/") {
+        let (version, rest) = versioned.split_once('/').ok_or(RouteError::Malformed)?;
+        validate_version(version)?;
+        if rest == "data/__index" {
+            return Ok(Route::VersionedIndex(version.to_owned()));
+        }
+        let name = rest.strip_prefix("data/").ok_or(RouteError::Forbidden)?;
+        return Ok(Route::VersionedAsset(version.to_owned(), asset_name(name)?));
+    }
     if path == "/data/__index" {
         return Ok(Route::Index);
     }
     if let Some(name) = path.strip_prefix("/data/") {
-        let name = name.replace('/', "\\");
-        if name.is_empty()
-            || name.contains(':')
-            || name.split('\\').any(|part| matches!(part, "" | "." | ".."))
-        {
-            return Err(RouteError::Forbidden);
-        }
-        return Ok(Route::Asset(name));
+        return Ok(Route::Asset(asset_name(name)?));
     }
     if path == "/data" || path.contains(['\\', ':']) {
         return Err(RouteError::Forbidden);
     }
-    let relative = path.strip_prefix('/').ok_or(RouteError::Malformed)?;
+    Ok(Route::Static(static_path(
+        path.strip_prefix('/').ok_or(RouteError::Malformed)?,
+    )?))
+}
+
+fn validate_version(version: &str) -> Result<(), RouteError> {
+    if version.len() == 64
+        && version
+            .bytes()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    {
+        Ok(())
+    } else {
+        Err(RouteError::Malformed)
+    }
+}
+
+fn asset_name(name: &str) -> Result<String, RouteError> {
+    let name = name.replace('/', "\\");
+    if name.is_empty()
+        || name.contains(':')
+        || name.split('\\').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(RouteError::Forbidden);
+    }
+    Ok(name)
+}
+
+fn static_path(relative: &str) -> Result<PathBuf, RouteError> {
+    if relative.contains(['\\', ':']) {
+        return Err(RouteError::Forbidden);
+    }
     let relative = if relative.is_empty() {
         "index.html"
     } else {
@@ -82,7 +130,7 @@ pub(crate) fn route(target: &str) -> Result<Route, RouteError> {
         }
         file.push(part);
     }
-    Ok(Route::Static(file))
+    Ok(file)
 }
 
 /// The root has already been canonicalized at startup. Canonicalizing the
@@ -215,5 +263,37 @@ mod tests {
         ] {
             assert_eq!(mime(Path::new(name)), expected);
         }
+    }
+
+    #[test]
+    fn versioned_routes_preserve_resource_identity_and_reject_traversal() {
+        let id = "a".repeat(64);
+        assert_eq!(
+            route(&format!("/releases/{id}/snippets/test/inline0.js")),
+            Ok(Route::VersionedStatic(
+                id.clone(),
+                "snippets/test/inline0.js".into()
+            ))
+        );
+        assert_eq!(
+            route(&format!("/packs/{id}/data/World%5CMaps%5CAzeroth.wdt")),
+            Ok(Route::VersionedAsset(
+                id.clone(),
+                r"World\Maps\Azeroth.wdt".into()
+            ))
+        );
+        assert_eq!(
+            route(&format!("/packs/{id}/data/__index")),
+            Ok(Route::VersionedIndex(id.clone()))
+        );
+        assert_eq!(route("/release.json"), Ok(Route::Release));
+        for path in [
+            format!("/releases/{id}/%2e%2e/secret"),
+            format!("/packs/{id}/data/a%5C..%5Cb"),
+            format!("/releases/{id}/C%3A/secret"),
+        ] {
+            assert_eq!(route(&path), Err(RouteError::Forbidden));
+        }
+        assert_eq!(route("/releases/stale/boot.js"), Err(RouteError::Malformed));
     }
 }

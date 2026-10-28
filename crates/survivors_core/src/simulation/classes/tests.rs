@@ -42,6 +42,137 @@ fn hit(skill: SkillId, target: EntityId, damage: f32) -> Hit {
         attack_id: None,
     }
 }
+
+#[test]
+fn faerie_fire_fixed_steps_mark_and_arc_without_a_fake_cast_cooldown() {
+    let mut s = sim(ClassId::Druid);
+    s.position = Vec2::ZERO;
+    learn(&mut s, SkillId::FaerieFire);
+    let marked = enemy(&mut s, Vec2::new(0., -8.), 10000.);
+    let neighbour = enemy(&mut s, Vec2::new(2., -8.), 10000.);
+    let unused_timer = s.cooldowns[SkillId::FaerieFire.index()];
+    for _ in 0..120 {
+        s.step(FIXED_DT);
+        assert_eq!(s.skill(SkillId::FaerieFire).cooldown_remaining, 0.);
+    }
+    assert_eq!(s.cooldowns[SkillId::FaerieFire.index()], unused_timer);
+    assert_eq!(
+        s.snapshot().class_marks,
+        vec![ClassMarkSnapshot {
+            skill: SkillId::FaerieFire,
+            target: marked,
+        }]
+    );
+    assert!(
+        s.events.iter().any(|event| matches!(event,
+            Event::Hit { skill: SkillId::FaerieFire, target, damage, .. }
+                if *target == neighbour && *damage > 0.
+        )),
+        "ordinary Wrath hits must drive real neighbouring damage"
+    );
+    assert!(
+        s.events
+            .iter()
+            .any(|event| matches!(event, Event::SourceSpellVisual { spell_id: 8921, .. })),
+        "source 1459514bf uses Moonfire art for the arc hit"
+    );
+    assert!(
+        !s.events.iter().any(|event| matches!(
+            event,
+            Event::Cast {
+                skill: SkillId::FaerieFire,
+                ..
+            }
+        )),
+        "reactive marks are not a repeating direct cast"
+    );
+    assert!(s.enemies.iter().find(|e| e.id == neighbour).unwrap().hp < 10000.);
+    s.command(Command::Restart).unwrap();
+    assert!(s.snapshot().class_marks.is_empty());
+}
+
+#[test]
+fn faerie_fire_preserves_equal_marks_but_preempts_them_for_elites_and_bosses() {
+    let mut s = sim(ClassId::Druid);
+    s.position = Vec2::ZERO;
+    learn(&mut s, SkillId::FaerieFire);
+    let ordinary = enemy(&mut s, Vec2::new(0., -8.), 10000.);
+    s.tick_class_reactives(&mut vec![]);
+    let closer = enemy(&mut s, Vec2::new(0., -3.), 10000.);
+    s.tick_class_reactives(&mut vec![]);
+    assert_eq!(s.snapshot().class_marks[0].target, ordinary);
+    s.enemies.iter_mut().find(|e| e.id == closer).unwrap().elite = true;
+    s.tick_class_reactives(&mut vec![]);
+    assert_eq!(s.snapshot().class_marks[0].target, closer);
+    let boss = enemy(&mut s, Vec2::new(0., -12.), 10000.);
+    s.enemies.iter_mut().find(|e| e.id == boss).unwrap().boss = true;
+    s.tick_class_reactives(&mut vec![]);
+    assert_eq!(s.snapshot().class_marks[0].target, boss);
+    // The readback must stop the State kit even in the tick before mark cleanup.
+    s.enemies.iter_mut().find(|e| e.id == boss).unwrap().hp = 0.;
+    assert!(s.snapshot().class_marks.is_empty());
+    s.tick_class_reactives(&mut vec![]);
+    assert_eq!(s.snapshot().class_marks[0].target, closer);
+}
+
+#[test]
+fn faerie_fire_retargets_awakened_guardians_and_releases_distant_marks() {
+    let mut s = sim(ClassId::Druid);
+    s.config.max_enemies = 32;
+    learn(&mut s, SkillId::FaerieFire);
+    s.ticks = seconds_to_ticks(20.);
+    s.tick_guardians();
+    let lair = s.guardian_snapshot().lairs[0].clone();
+    let guardian = lair.entity_id.unwrap();
+    s.position = lair.position + Vec2::new(25., 0.);
+    let nearby = s.position + Vec2::new(0., -3.);
+    let ordinary = enemy(&mut s, nearby, 10000.);
+    s.tick_class_reactives(&mut vec![]);
+    assert_eq!(s.snapshot().class_marks[0].target, ordinary);
+    s.position = lair.position + Vec2::new(19., 0.);
+    s.tick_guardians();
+    assert_eq!(s.guardian_status(guardian), Some(GuardianStatus::Awake));
+    s.tick_class_reactives(&mut vec![]);
+    assert_eq!(s.snapshot().class_marks[0].target, guardian);
+
+    // A mark has the source 1.5x retention radius, not the ordinary acquisition radius.
+    let range = s.skill(SkillId::FaerieFire).range;
+    s.enemies
+        .iter_mut()
+        .find(|e| e.id == guardian)
+        .unwrap()
+        .position = s.position + Vec2::new(range * 1.4, 0.);
+    s.tick_class_reactives(&mut vec![]);
+    assert_eq!(s.snapshot().class_marks[0].target, guardian);
+    s.enemies
+        .iter_mut()
+        .find(|e| e.id == guardian)
+        .unwrap()
+        .position = s.position + Vec2::new(range * 1.5 + 0.01, 0.);
+    s.tick_class_reactives(&mut vec![]);
+    assert_eq!(s.snapshot().class_marks[0].target, ordinary);
+}
+
+#[test]
+fn reactive_hud_reads_real_trigger_timers_and_freezes_during_pause() {
+    let mut s = sim(ClassId::Shaman);
+    learn(&mut s, SkillId::CallOfFlame);
+    assert_eq!(s.skill(SkillId::CallOfFlame).cooldown_remaining, 0.);
+    let p = s.position + Vec2::new(2., 0.);
+    enemy(&mut s, p, 10000.);
+    s.class_totem_expired(s.position, &mut vec![]);
+    let cooldown = s.skill(SkillId::CallOfFlame).cooldown;
+    assert!((s.skill(SkillId::CallOfFlame).cooldown_remaining - cooldown).abs() <= FIXED_DT);
+    s.step(FIXED_DT);
+    let remaining = s.skill(SkillId::CallOfFlame).cooldown_remaining;
+    assert!(remaining < cooldown && remaining > 0.2);
+    s.phase = Phase::Paused;
+    s.step(1.);
+    assert_eq!(s.skill(SkillId::CallOfFlame).cooldown_remaining, remaining);
+    s.phase = Phase::Playing;
+    s.ticks += seconds_to_ticks(cooldown);
+    assert_eq!(s.skill(SkillId::CallOfFlame).cooldown_remaining, 0.);
+}
 #[test]
 fn mind_flay_uses_source_immediate_cone_and_center_range() {
     let mut s = sim(ClassId::Priest);
@@ -108,11 +239,12 @@ fn source_dot_layers_preserve_old_ticks_and_fill_only_eligible_targets() {
     // apply removes only the least remaining layer when the payload arrives.
     s.class_dot(SkillId::Corruption, a, 100., 5., 1., false);
     assert_eq!(s.classes.dots.iter().filter(|d| d.target == a).count(), 3);
-    assert!(!s
-        .classes
-        .dots
-        .iter()
-        .any(|d| d.target == a && d.remaining == 2));
+    assert!(
+        !s.classes
+            .dots
+            .iter()
+            .any(|d| d.target == a && d.remaining == 2)
+    );
     let skill = s.skill(SkillId::Corruption);
     let original = SkillId::Corruption.definition();
     let expected = original.damage * 1.4 * 1.4 * (1. + 0.03 * 29. + s.bonuses().damage);
@@ -148,10 +280,11 @@ fn serpent_sting_applies_at_missile_arrival_and_pending_state_restarts_cleanly()
     assert!(s.cast_class_skill(SkillId::SerpentSting, &mut vec![]));
     assert!(s.classes.dots.is_empty());
     assert_eq!(s.classes.pending_dots.len(), 1);
-    assert!(!s
-        .events
-        .iter()
-        .any(|e| matches!(e, Event::DotApplied { .. })));
+    assert!(
+        !s.events
+            .iter()
+            .any(|e| matches!(e, Event::DotApplied { .. }))
+    );
     assert!(s.events.iter().any(|e| matches!(e, Event::MissileVisual {
         skill: SkillId::SerpentSting, target: t, duration, ..
     } if *t == target && (*duration - 0.5).abs() < 0.0001)));
@@ -169,10 +302,11 @@ fn serpent_sting_applies_at_missile_arrival_and_pending_state_restarts_cleanly()
     let mut hits = vec![];
     s.events.clear();
     s.tick_classes(&mut hits);
-    assert!(!s
-        .events
-        .iter()
-        .any(|e| matches!(e, Event::DotApplied { .. })));
+    assert!(
+        !s.events
+            .iter()
+            .any(|e| matches!(e, Event::DotApplied { .. }))
+    );
     assert!(s.events.iter().any(|e| matches!(
         e,
         Event::PeriodicHit {
@@ -216,14 +350,16 @@ fn chain_lightning_damage_uses_source_eighty_millisecond_hops() {
         s.ticks = due - 1;
         let mut hits = vec![];
         s.tick_classes(&mut hits);
-        assert!(hits
-            .iter()
-            .all(|h| h.target != target || h.skill != SkillId::ChainLightning));
+        assert!(
+            hits.iter()
+                .all(|h| h.target != target || h.skill != SkillId::ChainLightning)
+        );
         s.ticks = due;
         s.tick_classes(&mut hits);
-        assert!(hits
-            .iter()
-            .any(|h| h.target == target && h.skill == SkillId::ChainLightning));
+        assert!(
+            hits.iter()
+                .any(|h| h.target == target && h.skill == SkillId::ChainLightning)
+        );
     }
     assert!(s.classes.pending_hits.is_empty());
 }
@@ -386,9 +522,10 @@ fn marks_modify_real_damage_and_faerie_arcs_are_bounded() {
         );
     }
     assert_eq!(hits.len(), 8);
-    assert!(hits
-        .iter()
-        .all(|h| h.target != target && (h.damage - 80.).abs() < 0.01));
+    assert!(
+        hits.iter()
+            .all(|h| h.target != target && (h.damage - 80.).abs() < 0.01)
+    );
 }
 #[test]
 fn lightwell_is_stationary_pulses_and_supports_multiple_instances() {
@@ -782,10 +919,12 @@ fn pet_traits_forms_totems_and_heal_conversions_execute_from_legal_talents() {
     hunter.ticks = 120;
     hunter.tick_class_summons(&mut vec![]);
     assert!(hunter.enemies.iter().any(|e| e.hp < 100000.));
-    assert!(hunter
-        .events
-        .iter()
-        .any(|e| matches!(e, Event::SummonAttack { spell_id: 0, .. })));
+    assert!(
+        hunter
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::SummonAttack { spell_id: 0, .. }))
+    );
 }
 
 #[test]
@@ -846,10 +985,11 @@ fn pet_missiles_use_source_travel_time_and_distinct_impact_without_hero_procs() 
             })
             .unwrap();
         assert!(duration > 0.5);
-        assert!(!s
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Hit { .. } | Event::SourceSpellVisual { .. })));
+        assert!(
+            !s.events
+                .iter()
+                .any(|e| matches!(e, Event::Hit { .. } | Event::SourceSpellVisual { .. }))
+        );
         let due = s.classes.missiles[0].due;
         s.phase = Phase::Playing;
         s.command(Command::TogglePause).unwrap();
@@ -944,10 +1084,11 @@ fn totem_and_lightwell_pulses_use_source_attack_spells_and_timing() {
     s.tick_class_summons(&mut vec![]);
     assert_eq!(s.enemies[0].hp, 100000.);
     assert!(s.events.iter().any(|e| matches!(e, Event::SummonMissile { spell_id:3606, target:id, duration, .. } if *id==target && (*duration-1.).abs()<0.001)));
-    assert!(!s
-        .events
-        .iter()
-        .any(|e| matches!(e, Event::SourceSpellVisual { spell_id: 3599, .. })));
+    assert!(
+        !s.events
+            .iter()
+            .any(|e| matches!(e, Event::SourceSpellVisual { spell_id: 3599, .. }))
+    );
     s.ticks = s.classes.missiles[0].due;
     s.tick_class_summons(&mut vec![]);
     assert!(s.enemies[0].hp < 100000.);
@@ -978,10 +1119,11 @@ fn totem_and_lightwell_pulses_use_source_attack_spells_and_timing() {
             .count(),
         1
     );
-    assert!(s
-        .events
-        .iter()
-        .any(|e| matches!(e, Event::SummonHit { spell_id: 8187, .. })));
+    assert!(
+        s.events
+            .iter()
+            .any(|e| matches!(e, Event::SummonHit { spell_id: 8187, .. }))
+    );
     let mut priest = sim(ClassId::Priest);
     learn(&mut priest, SkillId::Lightwell);
     enemy(&mut priest, Vec2::new(0., -2.), 100000.);
@@ -1531,11 +1673,12 @@ fn succubus_coil_uses_actual_death_hero_range_random_target_and_pet_origin() {
     let m = s.classes.missiles.last().unwrap();
     assert_eq!(m.hit.target, in_hero_range);
     assert_eq!(m.hit.skill, SkillId::DeathCoil);
-    assert!(!s
-        .classes
-        .missiles
-        .iter()
-        .any(|m| m.hit.target == outside_hero_range));
+    assert!(
+        !s.classes
+            .missiles
+            .iter()
+            .any(|m| m.hit.target == outside_hero_range)
+    );
     assert!(s.events.iter().any(
         |e| matches!(e,Event::SummonMissile{spell_id:6789,origin,duration,..}
         if *origin==summon.snapshot.position && (*duration-40./24.).abs()<0.0001)
@@ -1641,11 +1784,12 @@ fn assert_source_pet_pair_lifecycle(class: ClassId, talent: &str, display: u32) 
         s.command(Command::Restart).unwrap();
         assert_ne!(s.snapshot().run_id, run);
         check(&s);
-        assert!(s
-            .classes
-            .summons
-            .iter()
-            .all(|pet| !old_ids.contains(&pet.snapshot.id)));
+        assert!(
+            s.classes
+                .summons
+                .iter()
+                .all(|pet| !old_ids.contains(&pet.snapshot.id))
+        );
         assert_eq!(s.classes.pet_motion.len(), s.classes.summons.len());
         s.class_begin_pets();
         check(&s);

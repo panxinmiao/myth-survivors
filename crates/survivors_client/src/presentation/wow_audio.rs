@@ -220,6 +220,18 @@ pub(crate) struct WowAudio {
 }
 
 impl WowAudio {
+    /// Installs source event/bone data already decoded by the appearance worker.
+    /// Call again after a region template is installed or restored.
+    pub(crate) fn install_appearance_rig(
+        &mut self,
+        rig: &crate::presentation::wow_actor_pose::PreparedAppearanceRig,
+    ) {
+        self.footsteps.install_body(rig.footsteps());
+        for kit in self.footsteps.kit_ids() {
+            self.preload_kit(kit);
+        }
+    }
+
     /// CPU/archive work only. The host runs this on its map-loading worker and
     /// keeps the core in Menu until both the visual scene and this data are ready.
     pub(crate) fn prepare_region(data: &Path, manifest: &Value) -> Result<PreparedRegionAudio> {
@@ -302,6 +314,11 @@ impl WowAudio {
         for id in SkillId::RUNTIME
             .into_iter()
             .map(|s| s.definition().spell_id)
+            .chain(
+                survivors_core::RaceId::ALL
+                    .into_iter()
+                    .map(|race| race.racial().spell_id),
+            )
             .chain(survivors_core::BOSS_VISUAL_SPELLS.iter().copied())
             .chain(survivors_core::SOURCE_VISUAL_SPELLS.iter().copied())
             .chain([6524, 15284, 20549, 20600, 15237, 12654, 9634, 768, 15473])
@@ -1258,7 +1275,8 @@ impl WowAudio {
                 }
                 Event::Hit {
                     skill, position, ..
-                } if snapshot.phase != Phase::Menu && skill != SkillId::ArcaneMissiles => self
+                } if snapshot.phase != Phase::Menu
+                    && !matches!(skill, SkillId::ArcaneMissiles | SkillId::FaerieFire) => self
                     .once(
                         self.spell(skill.definition().spell_id).impact,
                         point(position),
@@ -1279,6 +1297,9 @@ impl WowAudio {
                 } if !ended => {
                     self.once(self.spell(spell_id).cast, point(position), Some(HERO_OWNER))
                 }
+                Event::RacialHit {
+                    spell_id, position, ..
+                } if !ended => self.once(self.spell(spell_id).impact, point(position), None),
                 Event::RuneCollected { kind, .. } if !ended => {
                     // The original collector emits an immediate self-spell. Resolve
                     // its actual Cast/Impact sound kits; no generic pickup substitute.

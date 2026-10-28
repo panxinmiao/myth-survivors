@@ -28,7 +28,7 @@ use benilla_formats::{
     RibbonEmitterDef, Skeleton,
 };
 use myth::prelude::{Mat4, Quat, Vec3};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -70,6 +70,7 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
     snapshot.projectiles.clear();
     snapshot.areas.clear();
     snapshot.gems.clear();
+    snapshot.class_marks.clear();
     let origin = snapshot.hero.position;
     // Arcane Missiles needs room to show the original four staggered missiles.
     // The previous generic 5 yd / 1 s single shot clustered its twin-ribbon art
@@ -116,7 +117,7 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
     }];
     let mut events = Vec::new();
     let first = time < survivors_core::FIXED_DT * 0.5;
-    if first && skill != SkillId::ArcaneMissiles {
+    if first && !matches!(skill, SkillId::ArcaneMissiles | SkillId::FaerieFire) {
         events.push(Event::Cast {
             skill,
             origin,
@@ -130,6 +131,48 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
         });
     }
     match skill {
+        SkillId::FaerieFire => {
+            // Synthetic mark -> neighbour arc -> priority replacement -> expiry
+            // fixture. Ordinary gameplay gets every mark and hit from the core.
+            let mut neighbour = snapshot.enemies[0].clone();
+            neighbour.id += 1;
+            neighbour.position += Vec2::new(3., -2.);
+            snapshot.enemies.push(neighbour);
+            let frame = (time / survivors_core::FIXED_DT).round() as u32;
+            let marked = usize::from(time >= 2.);
+            if time < 4. {
+                snapshot
+                    .class_marks
+                    .push(survivors_core::ClassMarkSnapshot {
+                        skill,
+                        target: snapshot.enemies[marked].id,
+                    });
+            }
+            if frame == 0 || frame == 120 {
+                events.push(Event::SourceSpellVisual {
+                    spell_id: 770,
+                    origin,
+                    target: snapshot.enemies[marked].position,
+                    duration: 1.,
+                });
+            }
+            if frame == 60 || frame == 180 {
+                let other = &snapshot.enemies[1 - marked];
+                events.push(Event::SourceSpellVisual {
+                    spell_id: 8921,
+                    origin: snapshot.enemies[marked].position,
+                    target: other.position,
+                    duration: 0.3,
+                });
+                events.push(Event::Hit {
+                    target: other.id,
+                    position: other.position,
+                    damage: 80.,
+                    critical: false,
+                    skill,
+                });
+            }
+        }
         SkillId::ArcaneMissiles => {
             let source = skill.definition();
             let flight_seconds = origin.distance(target) / source.speed;
@@ -673,6 +716,11 @@ impl BenillaEffects {
             .into_iter()
             .map(|skill| (Some(skill), skill.definition().spell_id))
             .chain(
+                survivors_core::RaceId::ALL
+                    .into_iter()
+                    .map(|race| (None, race.racial().spell_id)),
+            )
+            .chain(
                 survivors_core::SOURCE_VISUAL_SPELLS
                     .iter()
                     .map(|&id| (None, id)),
@@ -1017,6 +1065,15 @@ impl BenillaEffects {
         let bindings = self
             .boss_spells
             .get(&id)
+            // SourceSpellVisual also carries a class spell ID (for example
+            // Faerie Fire's 770 mark and 8921 neighbour impact). Reuse its
+            // already-loaded DBC kit rather than silently dropping the event.
+            .or_else(|| {
+                SkillId::RUNTIME
+                    .iter()
+                    .find(|skill| skill.definition().spell_id == id)
+                    .map(|skill| &self.spells[index(*skill)])
+            })
             .map(|s| s.bindings.clone())
             .unwrap_or_default();
         for b in bindings.into_iter().filter(|b| b.stage == stage) {
@@ -1092,6 +1149,18 @@ impl BenillaEffects {
         self.sync_world_objects(snapshot, ground);
         self.chains.sync(snapshot, events, dt, ground, attachments);
         self.hazard_lifecycle.retain(snapshot);
+        for mark in &snapshot.class_marks {
+            if let Some(enemy) = snapshot.enemies.iter().find(|enemy| {
+                enemy.id == mark.target && enemy.hp > 0. && snapshot.phase != Phase::Menu
+            }) {
+                self.aura(
+                    mark.skill,
+                    Some(mark.target),
+                    Mat4::from_translation(at(enemy.position, ground)),
+                    true,
+                );
+            }
+        }
         for dot in &snapshot.dot_effects {
             if let Some(enemy) = snapshot
                 .enemies
@@ -1373,7 +1442,9 @@ impl BenillaEffects {
                     position,
                     skill,
                     ..
-                } if *skill != SkillId::ArcaneMissiles => {
+                } if !matches!(skill, SkillId::ArcaneMissiles | SkillId::FaerieFire) => {
+                    // Faerie Fire's hit has a separate source-8921 visual; do
+                    // not also apply the 770 mark impact to its neighbours.
                     let m = Mat4::from_translation(at(*position, ground));
                     self.stage(
                         *skill,
@@ -1459,6 +1530,20 @@ impl BenillaEffects {
                     let frame = Mat4::from_translation(at(*position, ground));
                     self.boss_stage(*spell_id, Stage::Cast, frame, 0., Some(None));
                     self.boss_stage(*spell_id, Stage::State, frame, *duration, Some(None));
+                }
+                Event::RacialHit {
+                    spell_id,
+                    target,
+                    position,
+                    ..
+                } => {
+                    self.boss_stage(
+                        *spell_id,
+                        Stage::Impact,
+                        Mat4::from_translation(at(*position, ground)),
+                        0.,
+                        Some(Some(*target)),
+                    );
                 }
                 Event::RevivalPulse { position, .. } => {
                     let m = Mat4::from_translation(at(*position, ground));
@@ -1682,6 +1767,17 @@ impl BenillaEffects {
                         .enemies
                         .iter()
                         .any(|e| Some(e.id) == actor && e.polymorph_remaining > 0.0),
+                    SkillId::FaerieFire | SkillId::HuntersMark => {
+                        snapshot.phase != Phase::Menu
+                            && snapshot
+                                .class_marks
+                                .iter()
+                                .any(|mark| Some(mark.target) == actor && mark.skill == skill)
+                            && snapshot
+                                .enemies
+                                .iter()
+                                .any(|e| Some(e.id) == actor && e.hp > 0.)
+                    }
                     _ if actor.is_some() => snapshot.dot_effects.iter().any(|dot| {
                         Some(dot.target) == actor && dot.skill == skill && dot.remaining > 0.
                     }),
@@ -2525,6 +2621,117 @@ mod tests {
     use super::*;
 
     #[test]
+    fn faerie_fire_state_tracks_marks_without_restarting_and_reuses_class_spell_kits() {
+        let mut fx = BenillaEffects::empty();
+        fx.models.push(Model {
+            path: "synthetic-mark-fixture".into(),
+            meshes: vec![],
+            skeleton: Skeleton { bones: vec![] },
+            globals: vec![],
+            animations: vec![],
+            emitters: vec![],
+            ribbons: vec![],
+        });
+        fx.spells[index(SkillId::FaerieFire)]
+            .bindings
+            .push(Binding {
+                stage: Stage::State,
+                model: 0,
+                attachment: 15,
+            });
+        fx.spells[index(SkillId::Moonfire)].bindings.push(Binding {
+            stage: Stage::Impact,
+            model: 0,
+            attachment: 15,
+        });
+        let simulation = survivors_core::Simulation::new(42);
+        let before = simulation.state_hash();
+        let (mut snapshot, _) = preview_step(&simulation.snapshot(), SkillId::FaerieFire, 0.);
+        snapshot.enemies.truncate(1);
+        let first = snapshot.enemies[0].id;
+        let mut replacement = snapshot.enemies[0].clone();
+        replacement.id += 1;
+        let second = replacement.id;
+        snapshot.enemies.push(replacement);
+        snapshot.class_marks = vec![survivors_core::ClassMarkSnapshot {
+            skill: SkillId::FaerieFire,
+            target: first,
+        }];
+        let ground = |_: Vec2| 0.;
+        let attachments = |actor: Option<u64>, _: u16| {
+            Some(Mat4::from_translation(Vec3::new(
+                if actor == Some(first) { 1. } else { 2. },
+                1.,
+                -8.,
+            )))
+        };
+        fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments);
+        assert_eq!(fx.instances.len(), 1);
+        assert_eq!(fx.instances[0].attached, Some((Some(first), 15)));
+        let count = fx.spawned_instances;
+        for _ in 0..120 {
+            fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments);
+        }
+        assert_eq!(
+            fx.spawned_instances, count,
+            "persistent aura is not a repeated impact"
+        );
+        assert!(fx.instances[0].decay_age.is_none());
+        let age = fx.instances[0].age;
+        snapshot.phase = Phase::Paused;
+        fx.sync(&snapshot, &[], 1., &ground, &attachments);
+        assert_eq!(fx.instances[0].age, age);
+
+        snapshot.phase = Phase::Playing;
+        snapshot.class_marks[0].target = second;
+        fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments);
+        assert!(
+            fx.instances
+                .iter()
+                .filter(|i| i.aura == Some((SkillId::FaerieFire, Some(first))))
+                .all(|i| i.decay_age.is_some())
+        );
+        assert!(
+            fx.instances
+                .iter()
+                .any(|i| i.aura == Some((SkillId::FaerieFire, Some(second)))
+                    && i.decay_age.is_none()
+                    && i.transform.w_axis.x == 2.)
+        );
+        snapshot.enemies[1].hp = 0.;
+        fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments);
+        assert!(
+            fx.instances
+                .iter()
+                .filter(|i| i.aura.is_some())
+                .all(|i| i.decay_age.is_some())
+        );
+        fx.sync(
+            &snapshot,
+            &[Event::SourceSpellVisual {
+                spell_id: 8921,
+                origin: Vec2::ZERO,
+                target: Vec2::new(3., -4.),
+                duration: 0.3,
+            }],
+            1. / 60.,
+            &ground,
+            &attachments,
+        );
+        assert!(
+            fx.instances
+                .iter()
+                .any(|i| i.stage == Stage::Impact && i.decay_age.is_none()),
+            "8921 must reuse loaded Moonfire art even without a boss catalog entry"
+        );
+        snapshot.run_id += 1;
+        snapshot.class_marks.clear();
+        fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments);
+        assert!(fx.instances.is_empty());
+        assert_eq!(simulation.state_hash(), before);
+    }
+
+    #[test]
     #[ignore = "reads original client MPQ guardian SpellVisual models and textures"]
     fn guardian_cast_routes_original_precast_and_impact_without_advancing_rules() {
         let mut fx = BenillaEffects::load(Path::new(r"Data")).unwrap();
@@ -2558,10 +2765,12 @@ mod tests {
             fx.boss_spells.contains_key(&6524),
             "guardian ground slam is loaded"
         );
-        assert!(fx.boss_spells[&133]
-            .bindings
-            .iter()
-            .any(|b| b.stage == Stage::Precast));
+        assert!(
+            fx.boss_spells[&133]
+                .bindings
+                .iter()
+                .any(|b| b.stage == Stage::Precast)
+        );
         fx.sync(
             &snapshot,
             &[Event::EnemyCastStarted {
@@ -2576,11 +2785,10 @@ mod tests {
             &attachments,
         );
         assert_eq!(fx.boss_casts[&133], 1);
-        assert!(fx
-            .instances
-            .iter()
-            .any(|i| i.stage == Stage::Precast
-                && i.attached.is_some_and(|(id, _)| id == Some(actor))));
+        assert!(
+            fx.instances.iter().any(|i| i.stage == Stage::Precast
+                && i.attached.is_some_and(|(id, _)| id == Some(actor)))
+        );
         let ages = fx.instances.iter().map(|i| i.age).collect::<Vec<_>>();
         snapshot.phase = Phase::Paused;
         fx.sync(&snapshot, &[], 1., &ground, &attachments);
@@ -2604,10 +2812,12 @@ mod tests {
         assert!(fx.instances.iter().any(|i| i.stage == Stage::Impact));
         // Region tag 23 retains the original State binding until the core
         // removes the shield (expiry, crystal mechanic, or owner death).
-        assert!(fx.boss_spells[&642]
-            .bindings
-            .iter()
-            .any(|b| b.stage == Stage::State));
+        assert!(
+            fx.boss_spells[&642]
+                .bindings
+                .iter()
+                .any(|b| b.stage == Stage::State)
+        );
         snapshot
             .enemy_auras
             .push(survivors_core::EnemyAuraSnapshot {
@@ -2616,19 +2826,21 @@ mod tests {
                 remaining: 4.,
             });
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments);
-        assert!(fx
-            .instances
-            .iter()
-            .any(|i| i.enemy_aura == Some((actor, 642))
-                && i.stage == Stage::State
-                && i.decay_age.is_none()));
+        assert!(
+            fx.instances
+                .iter()
+                .any(|i| i.enemy_aura == Some((actor, 642))
+                    && i.stage == Stage::State
+                    && i.decay_age.is_none())
+        );
         snapshot.enemy_auras.clear();
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments);
-        assert!(fx
-            .instances
-            .iter()
-            .filter(|i| i.enemy_aura == Some((actor, 642)))
-            .all(|i| i.decay_age.is_some()));
+        assert!(
+            fx.instances
+                .iter()
+                .filter(|i| i.enemy_aura == Some((actor, 642)))
+                .all(|i| i.decay_age.is_some())
+        );
         // Environmental damage still presents a resolved impact when the
         // target was removed in the same simulation batch. It cannot borrow
         // a dead target's attachment or resurrect a gameplay projectile.
@@ -2653,11 +2865,12 @@ mod tests {
         assert!(fx.instances.iter().any(|i| i.stage == Stage::Impact
             && i.attached.is_none()
             && (i.transform.w_axis.truncate() - at(point, &ground)).length() < 0.001));
-        assert!(fx
-            .instances
-            .iter()
-            .filter(|i| i.stage == Stage::Precast)
-            .all(|i| i.decay_age.is_some()));
+        assert!(
+            fx.instances
+                .iter()
+                .filter(|i| i.stage == Stage::Precast)
+                .all(|i| i.decay_age.is_some())
+        );
         assert_eq!(simulation.state_hash(), before);
     }
 
@@ -2670,21 +2883,27 @@ mod tests {
         let mut base = simulation.snapshot();
         let ground = |_: Vec2| 0.;
         let attachments = |_: Option<u64>, _: u16| Some(Mat4::IDENTITY);
-        assert!(fx.spells[index(SkillId::Fireball)]
-            .bindings
-            .iter()
-            .any(|b| {
-                b.stage == Stage::Missile && fx.models[b.model].path.contains("Fireball")
-            }));
-        assert!(fx.spells[index(SkillId::FireBlast)]
-            .bindings
-            .iter()
-            .any(|b| b.stage == Stage::Impact));
-        assert!(fx.spells[index(SkillId::ArcaneMissiles)]
-            .bindings
-            .iter()
-            .any(|b| b.stage == Stage::Missile
-                && fx.models[b.model].path.contains("Arcane_Missile_Lvl2")));
+        assert!(
+            fx.spells[index(SkillId::Fireball)]
+                .bindings
+                .iter()
+                .any(|b| {
+                    b.stage == Stage::Missile && fx.models[b.model].path.contains("Fireball")
+                })
+        );
+        assert!(
+            fx.spells[index(SkillId::FireBlast)]
+                .bindings
+                .iter()
+                .any(|b| b.stage == Stage::Impact)
+        );
+        assert!(
+            fx.spells[index(SkillId::ArcaneMissiles)]
+                .bindings
+                .iter()
+                .any(|b| b.stage == Stage::Missile
+                    && fx.models[b.model].path.contains("Arcane_Missile_Lvl2"))
+        );
         assert!(!fx.spells[index(SkillId::Flamestrike)].channeled);
         for skill in SkillId::RUNTIME {
             base.run_id += 1;
@@ -2704,9 +2923,11 @@ mod tests {
                         "the original GO dispatches the whole volley immediately"
                     );
                     for missile in missiles {
-                        assert!(fx.models[missile.model]
-                            .path
-                            .contains("Arcane_Missile_Lvl2"));
+                        assert!(
+                            fx.models[missile.model]
+                                .path
+                                .contains("Arcane_Missile_Lvl2")
+                        );
                         assert!(
                             missile.attached.is_none(),
                             "missile must follow its core owner, not a caster hand"
@@ -2724,11 +2945,12 @@ mod tests {
                     }
                 }
                 if skill == SkillId::ArcaneMissiles && frame > 72 {
-                    assert!(fx
-                        .instances
-                        .iter()
-                        .filter(|i| i.stage == Stage::Missile)
-                        .all(|i| i.decay_age.is_some()));
+                    assert!(
+                        fx.instances
+                            .iter()
+                            .filter(|i| i.stage == Stage::Missile)
+                            .all(|i| i.decay_age.is_some())
+                    );
                     assert!(fx.known_projectiles.is_empty());
                     assert!(fx.flights.is_empty());
                 }
@@ -2763,18 +2985,20 @@ mod tests {
                     assert!(!fx.instances.iter().any(|i| i.stage == Stage::Channel));
                 }
                 if frame > 61 && skill == SkillId::Fireball {
-                    assert!(fx
-                        .instances
-                        .iter()
-                        .filter(|i| i.stage == Stage::Missile)
-                        .all(|i| i.decay_age.is_some()));
+                    assert!(
+                        fx.instances
+                            .iter()
+                            .filter(|i| i.stage == Stage::Missile)
+                            .all(|i| i.decay_age.is_some())
+                    );
                 }
                 if frame > 241 && skill == SkillId::Flamestrike {
-                    assert!(fx
-                        .instances
-                        .iter()
-                        .filter(|i| i.stage == Stage::Area)
-                        .all(|i| i.decay_age.is_some()));
+                    assert!(
+                        fx.instances
+                            .iter()
+                            .filter(|i| i.stage == Stage::Area)
+                            .all(|i| i.decay_age.is_some())
+                    );
                 }
             }
             assert!(
@@ -2895,9 +3119,10 @@ mod tests {
         let m = missile_placement(p, target, 0.5, &flight, 1.);
         assert_eq!(m.w_axis.truncate(), Vec3::new(3., 1.5, -4.));
         let direction = Vec3::new(0., -0.5, -4.).normalize();
-        assert!(m
-            .transform_vector3(Vec3::NEG_Z)
-            .abs_diff_eq(direction, 1e-5));
+        assert!(
+            m.transform_vector3(Vec3::NEG_Z)
+                .abs_diff_eq(direction, 1e-5)
+        );
     }
 
     #[test]

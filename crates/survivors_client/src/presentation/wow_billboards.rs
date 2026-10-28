@@ -13,9 +13,28 @@ use myth::scene::{
 mod palette;
 
 #[derive(Clone, Copy)]
-enum CameraFrame {
+pub(crate) enum CameraFrame {
     Node(NodeHandle),
     Fixed(Affine3A),
+}
+
+impl CameraFrame {
+    pub(crate) fn world(self, scene: &Scene) -> Option<Affine3A> {
+        match self {
+            Self::Node(node) => scene.world_transform(node),
+            Self::Fixed(frame) => Some(frame),
+        }
+    }
+}
+
+pub(crate) fn installed_camera(scene: &Scene, root: NodeHandle) -> Option<CameraFrame> {
+    palette::installed_camera(scene, root).or_else(|| {
+        scene
+            .behavior_instances()
+            .find(|b| b.metadata().id == format!("wow-billboards-{root:?}"))
+            .and_then(|b| (b.logic() as &dyn std::any::Any).downcast_ref::<FaceCards>())
+            .map(|face| face.camera)
+    })
 }
 
 struct Card {
@@ -44,7 +63,7 @@ pub(crate) fn attach_fixed(
 /// blending. Transfer this rig's palette ownership instead of applying the
 /// same flags twice. Camera-facing cards remain independently installed.
 pub(crate) fn claim_source_pose_palette(scene: &mut Scene, root: NodeHandle) -> Result<()> {
-    let camera = palette::installed_camera(scene, root);
+    let camera = installed_camera(scene, root);
     scene.remove_behavior(&format!("wow-palette-source-{root:?}"));
     scene.remove_behavior(&format!("wow-palette-facing-{root:?}"));
     // If installed before the torso mixer, reinstall surviving equipment/card
@@ -57,6 +76,9 @@ pub(crate) fn claim_source_pose_palette(scene: &mut Scene, root: NodeHandle) -> 
 }
 
 fn attach_inner(scene: &mut Scene, root: NodeHandle, camera: CameraFrame) -> Result<usize> {
+    // The torso mixer owns body palette writes, including facing. Pass it the
+    // same live camera instead of installing a second writer for those bones.
+    crate::presentation::wow_actor_pose::bind_billboard_camera(scene, root, camera);
     let mut pending = vec![root];
     let mut nodes = Vec::new();
     while let Some(node) = pending.pop() {
@@ -175,7 +197,13 @@ fn local_card(
     ))
 }
 
-fn billboard_basis(kind: BillboardKind, kept: Quat, fwd: Vec3, right: Vec3, up: Vec3) -> Quat {
+pub(crate) fn billboard_basis(
+    kind: BillboardKind,
+    kept: Quat,
+    fwd: Vec3,
+    right: Vec3,
+    up: Vec3,
+) -> Quat {
     let (bx, by, bz) = match kind {
         BillboardKind::Spherical => (-fwd, right, up),
         BillboardKind::LockZ => {

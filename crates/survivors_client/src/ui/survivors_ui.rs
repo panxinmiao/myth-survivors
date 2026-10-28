@@ -45,6 +45,16 @@ pub struct SurvivorsUi {
 }
 
 impl SurvivorsUi {
+    pub fn set_appearance(&mut self, appearance: &crate::profile::AppearanceProfile) {
+        self.equipment.armory.set_appearance(appearance);
+    }
+    pub fn validate_appearance(
+        &self,
+        class: survivors_core::ClassId,
+        appearance: &crate::profile::AppearanceProfile,
+    ) -> Result<(), String> {
+        self.equipment.armory.validate_appearance(class, appearance)
+    }
     pub fn set_class_progress(&mut self, progress: survivors_core::ClassProgressSnapshot) {
         self.menu_progress = Some(progress);
     }
@@ -155,6 +165,7 @@ impl SurvivorsUi {
     pub fn stats(&self) -> serde_json::Value {
         serde_json::json!({"backend":"Azeroth Survivors egui overlay","icons":self.icons.keys().collect::<Vec<_>>(),
             "authority":"survivors_core snapshot; commands returned after layout","portrait_loaded":self.portrait.is_some(),"localization":texts::provenance(),"content_names":content_text::diagnostics(),"layout":self.evidence,"battlefield_hud":self.battlefield_hud.evidence(),
+            "preview_rotation":self.preview_rotation(),
             "talent_preview":self.equipment.armory.talent_preview_index().map(|index|serde_json::json!({"index":index,"name":self.equipment.armory.talent_preview_name().unwrap_or("")}))})
     }
 
@@ -237,6 +248,7 @@ impl SurvivorsUi {
         });
         if state.phase == Phase::Menu && self.equipment.armory_open() {
             let equipment = self.equipment.draw(root, state);
+            intent.select_appearance = equipment.select_appearance;
             if equipment.command.is_some() {
                 intent.command = equipment.command;
             }
@@ -710,7 +722,7 @@ impl SurvivorsUi {
                     tr("{hero} the {race} {class} enters {zone}. Move to begin."),
                     &[
                         ("hero", "Myth".into()),
-                        ("race", tr("race.human.name").into()),
+                        ("race", content_text::race_name(state.race_id).into()),
                         ("class", content_text::class_name(state.class_id).into()),
                         ("zone", content_text::region_name(state.region_id).into()),
                     ],

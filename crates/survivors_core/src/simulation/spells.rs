@@ -80,7 +80,11 @@ impl Simulation {
             dot_stack_cap: self.dot_stack_limit(),
             id,
             level,
-            cooldown_remaining: self.cooldowns[i].max(0.0),
+            cooldown_remaining: if d.behavior == SpellBehavior::Reactive {
+                self.reactive_cooldown_remaining(id)
+            } else {
+                self.cooldowns[i].max(0.0)
+            },
             cooldown: (d.cooldown
                 * 1.4
                 * self.skill_cooldown_mult[i]
@@ -168,6 +172,10 @@ impl Simulation {
         snapshot
     }
     pub(super) fn receive_damage(&mut self, amount: f32, source: EntityId) {
+        // Original status12 filters before shield consumption and hurt procs.
+        if self.racial_immune() {
+            return;
+        }
         let cap = if self.talents.warrior_rank(39) > 0 {
             0.7
         } else {
@@ -181,6 +189,7 @@ impl Simulation {
         let absorbed = self.hero_shield.min(damage);
         let shield_before = self.hero_shield;
         self.hero_shield -= absorbed;
+        self.racial_absorb(absorbed);
         self.amulet_shield_absorbed(shield_before, absorbed);
         self.damage_taken += f64::from((damage - absorbed).min(self.hp));
         self.hp = (self.hp - (damage - absorbed)).max(0.0);
@@ -190,6 +199,7 @@ impl Simulation {
         });
         self.class_received_damage(source, absorbed, shield_before);
         if self.hp == 0.0
+            && !self.racial_prevent_death()
             && !self.class_prevent_death()
             && !self.warrior_prevent_death()
             && !self.amulet_prevent_death()
@@ -240,6 +250,11 @@ impl Simulation {
         for id in SkillId::ALL {
             let i = id.index();
             if self.skill_levels[i] == 0 {
+                continue;
+            }
+            // Reactive spells run from their own hit/death/mark queues. Their
+            // rejected cast must not fabricate a repeating 0.2 s HUD cooldown.
+            if id.definition().behavior == SpellBehavior::Reactive {
                 continue;
             }
             self.cooldowns[i] -= FIXED_DT;

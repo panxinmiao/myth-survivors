@@ -151,8 +151,12 @@ impl Chain {
         let index = match cached {
             Some(index) => index,
             None => {
-                let bytes = crate::web::fetch_sync(&format!("{base}/__index"))
-                    .with_context(|| format!("fetch web asset index from {base}"))?;
+                let url = format!("{base}/__index");
+                let bytes = match cache_read(&url) {
+                    Some(bytes) => bytes,
+                    None => crate::web::fetch_sync(&url)
+                        .with_context(|| format!("fetch web asset index from {base}"))?,
+                };
                 let index = Arc::new(WebIndex::parse(&bytes)?);
                 cache
                     .lock()

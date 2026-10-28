@@ -14,7 +14,10 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
     }
     let level = s.hero.level.min(u8::MAX as u32) as u8;
     let mut auras = Vec::new();
-    if s.hero.shield > 0. {
+    // Stoneform owns part (or all) of the shared absorb pool. Its timed aura
+    // is emitted below; do not also label that absorption as a class spell.
+    let class_shield = (s.hero.shield - s.racial.shield_remaining).max(0.);
+    if class_shield > 0. {
         let mage = s.class_id == survivors_core::ClassId::Mage;
         // Warrior absorption comes from Shield Slam / its talents and amulet.
         // The shared core shield total has no per-source provenance, so do not
@@ -42,10 +45,10 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
             description: if mage {
                 format!(
                     "吸收接下来的 {:.0} 点伤害。护盾破碎后再次施放。",
-                    s.hero.shield
+                    class_shield
                 )
             } else {
-                format!("吸收接下来的 {:.0} 点伤害。", s.hero.shield)
+                format!("吸收接下来的 {:.0} 点伤害。", class_shield)
             },
         });
     }
@@ -72,7 +75,7 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
         });
     }
     for buff in &s.class_buffs {
-        if buff.remaining <= 0. || (buff.skill.definition().status == 7 && s.hero.shield > 0.) {
+        if buff.remaining <= 0. || (buff.skill.definition().status == 7 && class_shield > 0.) {
             continue;
         }
         let def = buff.skill.definition();
@@ -105,7 +108,7 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
                 expiration_time: now + f64::from(racial.active_remaining),
                 ..Default::default()
             },
-            description: format!("造成的伤害提高 {:.0}%。", racial.damage_bonus * 100.),
+            description: crate::ui::content_text::race_description(s.race_id),
         });
     }
     auras
@@ -365,6 +368,23 @@ mod tests {
         assert!(!auras[0].description.contains("再次施放"));
     }
     #[test]
+    fn stoneform_absorption_has_only_its_own_timed_aura() {
+        let mut s = snapshot();
+        s.class_id = survivors_core::ClassId::Priest;
+        s.race_id = survivors_core::RaceId::Dwarf;
+        s.racial.race_id = s.race_id;
+        s.racial.definition = s.race_id.racial();
+        s.racial.duration = 8.;
+        s.racial.active_remaining = 5.;
+        s.hero.shield = 75.;
+        s.racial.shield_remaining = 75.;
+        let auras = player_auras(&s, 20.);
+        assert_eq!(auras.len(), 1);
+        assert_eq!(auras[0].state.spell_id, s.racial.definition.spell_id);
+        assert_eq!(auras[0].state.expiration_time, 25.);
+        assert!(!auras[0].state.until_cancelled);
+    }
+    #[test]
     fn cast_feed_uses_caster_clock_without_extending_it_to_later_hazard_waves() {
         let mut sim = survivors_core::Simulation::new(42);
         sim.command(survivors_core::Command::Start).unwrap();
@@ -458,11 +478,12 @@ mod tests {
             );
         }
         ui.script.run("GameTooltip:SetOwner(BuffButton0, 'ANCHOR_BOTTOMLEFT'); GameTooltip:SetPlayerBuff(0)").unwrap();
-        assert!(ui
-            .script
-            .eval::<String>("return GameTooltipTextLeft2:GetText()")
-            .unwrap()
-            .contains("60"));
+        assert!(
+            ui.script
+                .eval::<String>("return GameTooltipTextLeft2:GetText()")
+                .unwrap()
+                .contains("60")
+        );
         s.phase = Phase::Paused;
         for _ in 0..4 {
             ui.update(&s, 0.25, (1600, 900));
@@ -475,10 +496,11 @@ mod tests {
         );
         s.runes.buffs.remove(0);
         ui.update(&s, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>("return BuffButton0:IsShown() and not BuffButton1:IsShown()")
-            .unwrap());
+        assert!(
+            ui.script
+                .eval::<bool>("return BuffButton0:IsShown() and not BuffButton1:IsShown()")
+                .unwrap()
+        );
         assert_eq!(
             ui.script
                 .eval::<f64>("return GetPlayerBuffTimeLeft(0)")
@@ -487,10 +509,11 @@ mod tests {
         );
         s.runes.buffs.clear();
         ui.update(&s, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>("return not BuffButton0:IsShown()")
-            .unwrap());
+        assert!(
+            ui.script
+                .eval::<bool>("return not BuffButton0:IsShown()")
+                .unwrap()
+        );
         assert!(ui.errors.is_empty(), "{:?}", ui.errors);
     }
     #[test]
@@ -524,12 +547,13 @@ mod tests {
             "GPU buff top was {top}"
         );
         assert!(ui.script.eval::<bool>("return BuffFrame:IsShown() and BuffButton0:IsShown() and BuffButton1:IsShown() and not BuffButton2:IsShown()").unwrap());
-        assert!(ui
-            .script
-            .eval::<bool>(
-                "return not BuffButton0Duration:IsShown() and BuffButton1Duration:IsShown()"
-            )
-            .unwrap());
+        assert!(
+            ui.script
+                .eval::<bool>(
+                    "return not BuffButton0Duration:IsShown() and BuffButton1Duration:IsShown()"
+                )
+                .unwrap()
+        );
         assert_eq!(
             ui.script
                 .eval::<f64>("return GetPlayerBuffTimeLeft(1)")
@@ -549,15 +573,17 @@ mod tests {
             script.run("TemporaryEnchantFrame:ClearAllPoints(); TemporaryEnchantFrame:SetPoint('TOPRIGHT',UIParent,'TOPRIGHT',-175,-13)").unwrap();
         });
         // The source level-10 gate must not hide the cross-run talent entrance.
-        assert!(!ui
-            .script
-            .eval::<bool>("return TalentMicroButton:IsShown()")
-            .unwrap());
+        assert!(
+            !ui.script
+                .eval::<bool>("return TalentMicroButton:IsShown()")
+                .unwrap()
+        );
         ui.update(&s, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>("return TalentMicroButton:IsShown()")
-            .unwrap());
+        assert!(
+            ui.script
+                .eval::<bool>("return TalentMicroButton:IsShown()")
+                .unwrap()
+        );
         assert!(
             (ui.script
                 .eval::<f64>("return BuffButton0:GetTop()")
@@ -567,11 +593,12 @@ mod tests {
                 < 0.01
         );
         ui.script.run("GameTooltip:SetOwner(BuffButton0, 'ANCHOR_BOTTOMLEFT'); GameTooltip:SetPlayerBuff(0)").unwrap();
-        assert!(ui
-            .script
-            .eval::<String>("return GameTooltipTextLeft2:GetText()")
-            .unwrap()
-            .contains("156"));
+        assert!(
+            ui.script
+                .eval::<String>("return GameTooltipTextLeft2:GetText()")
+                .unwrap()
+                .contains("156")
+        );
         s.phase = Phase::Paused;
         for _ in 0..4 {
             ui.update(&s, 0.25, (1600, 900));
@@ -585,10 +612,11 @@ mod tests {
         s.hero.shield = 0.;
         s.racial.active_remaining = 0.;
         ui.update(&s, 0., (1600, 900));
-        assert!(ui
-            .script
-            .eval::<bool>("return not BuffButton0:IsShown() and not BuffButton1:IsShown()")
-            .unwrap());
+        assert!(
+            ui.script
+                .eval::<bool>("return not BuffButton0:IsShown() and not BuffButton1:IsShown()")
+                .unwrap()
+        );
         assert!(ui.errors.is_empty(), "{:?}", ui.errors);
     }
 }

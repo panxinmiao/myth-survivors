@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use wow_import::{DecodedModel, MageAppearanceRequest};
+use wow_import::{CharacterAppearanceRequest, DecodedModel, MageAppearanceRequest};
 
 const APPEARANCE_CAPACITY: usize = 8;
 const ACTOR_CACHE_CAPACITY: usize = 96;
@@ -128,6 +128,8 @@ impl WowSource {
             r"DBFilesClient\ItemDisplayInfo.dbc",
             r"DBFilesClient\ChrRaces.dbc",
             r"DBFilesClient\CharHairGeosets.dbc",
+            r"DBFilesClient\CharSections.dbc",
+            r"DBFilesClient\CharacterFacialHairStyles.dbc",
             r"DBFilesClient\HelmetGeosetVisData.dbc",
         ] {
             digest.update(name.as_bytes());
@@ -314,20 +316,21 @@ impl WowSource {
         class_id: u8,
         request: MageAppearanceRequest,
     ) -> Result<NativeAppearance> {
+        self.character_appearance_with_identity(class_id, request.into())
+    }
+    /// Explicit identity entry point. Legacy callers retain the source-zero
+    /// Human female fixture until their profile/UI contract is migrated.
+    pub fn character_appearance_with_identity(
+        &self,
+        class_id: u8,
+        request: CharacterAppearanceRequest,
+    ) -> Result<NativeAppearance> {
         anyhow::ensure!(
             matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
             "Unsupported character class {class_id}"
         );
-        let mut digest = Sha256::new();
-        digest.update(b"myth-character-appearance-v3-class-starter");
-        digest.update([class_id]);
-        digest.update(self.fingerprint.as_bytes());
-        for id in request.display_ids {
-            digest.update(id.to_le_bytes());
-        }
-        digest.update([u8::from(request.weapon_sheathed)]);
-        digest.update([u8::from(request.show_helmet)]);
-        let key = format!("character-{class_id}-{:x}", digest.finalize());
+        let key = crate::CharacterAppearanceCacheKey::new(&self.fingerprint, class_id, request)
+            .asset_key();
         let mut state = self
             .state
             .lock()
@@ -337,8 +340,12 @@ impl WowSource {
             state.appearances.push_back(result.clone());
             return Ok(result);
         }
-        let mut decoded =
-            wow_import::decode_character_appearance(&mut state.chain, class_id, request)?;
+        let mut decoded = wow_import::decode_character_appearance_with_identity(
+            &mut state.chain,
+            class_id,
+            request,
+        )?;
+        decoded.metadata["appearance_request"] = serde_json::to_value(request)?;
         decoded.metadata["source_snapshot"] = json!(self.fingerprint);
         decoded.metadata["wardrobe_cache_key"] = json!(key);
         decoded.metadata["asset_key"] = json!(key);
@@ -421,24 +428,36 @@ mod tests {
             warrior.model["appearance"]["display_ids"],
             json!(request.display_ids)
         );
+        // Fixed original nine-class outfit table (class_outfits.rs), rather
+        // than the retired two-class leather/weapon-only fixture.
         assert_eq!(
-            warrior.model["appearance"]["effective_display_ids"][8],
-            json!(563)
+            warrior.model["appearance"]["effective_display_ids"],
+            json!([0, 26164, 16183, 3418, 3414, 25828, 4448, 25831, 563, 0])
         );
         let body_sources = warrior.model["appearance"]["body_texture_sources"].to_string();
-        assert!(body_sources.contains("Leather_A_05Yellow"));
+        assert!(body_sources.contains("Plate_A_01Silver"));
         assert!(!body_sources.contains("Robe_A_01Indigo"));
         let attachments = warrior.model["appearance"]["attachments"]
             .as_array()
             .unwrap();
-        assert_eq!(attachments.len(), 1);
-        assert_eq!(attachments[0]["display_id"], json!(563));
-        assert_eq!(attachments[0]["attachment"], json!(1));
+        assert_eq!(attachments.len(), 3);
+        let attachment_ids: Vec<_> = attachments
+            .iter()
+            .map(|item| (item["display_id"].as_u64().unwrap(), item["attachment"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(attachment_ids, [(26164, 6), (26164, 5), (563, 1)]);
         let cached = source.character_appearance(1, request).unwrap();
         assert!(Arc::ptr_eq(&warrior.decoded, &cached.decoded));
         let mage_wrapper = source.mage_appearance(request).unwrap();
         assert!(Arc::ptr_eq(&mage.decoded, &mage_wrapper.decoded));
-        assert!(source.character_appearance(9, request).is_err());
+        let explicit = source
+            .character_appearance_with_identity(8, request.into())
+            .unwrap();
+        assert_eq!(explicit.key, mage.key);
+        assert!(Arc::ptr_eq(&mage.decoded, &explicit.decoded));
+        // Warlock (9) is supported by the nine-class catalog; 6 is not a
+        // playable class ID in the fixed source version.
+        assert!(source.character_appearance(6, request).is_err());
     }
 
     #[test]
@@ -466,5 +485,41 @@ mod tests {
         let restored = source.mage_appearance(request).unwrap();
         assert!(Arc::ptr_eq(&visible.decoded, &restored.decoded));
         assert_eq!(visible.key, restored.key);
+    }
+
+    #[test]
+    #[ignore = "requires independent MPQ bundle (MYTH_WOW_DATA)"]
+    fn full_appearance_identity_is_cached_without_cross_race_or_customization_aliases() {
+        let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
+        let source = WowSource::open(Path::new(&data)).unwrap();
+        assert!(source.provenance["asset_bundle"].is_object());
+        let legacy = MageAppearanceRequest {
+            display_ids: [0; 10],
+            weapon_sheathed: false,
+            show_helmet: true,
+        };
+        let original = source.character_appearance(1, legacy).unwrap();
+        let mut request = CharacterAppearanceRequest::from(legacy);
+        request.sex = 0;
+        let male = source
+            .character_appearance_with_identity(1, request)
+            .unwrap();
+        assert_ne!(original.key, male.key);
+        assert_ne!(original.model["source_m2"], male.model["source_m2"]);
+        request.skin = 1;
+        let skin = source
+            .character_appearance_with_identity(1, request)
+            .unwrap();
+        assert_ne!(male.key, skin.key);
+        assert_eq!(skin.model["appearance"]["skin"], 1);
+        assert!(!Arc::ptr_eq(&male.decoded, &skin.decoded));
+        let repeated = source
+            .character_appearance_with_identity(1, request)
+            .unwrap();
+        assert!(Arc::ptr_eq(&skin.decoded, &repeated.decoded));
+        request.skin = 255;
+        assert!(source
+            .character_appearance_with_identity(1, request)
+            .is_err());
     }
 }

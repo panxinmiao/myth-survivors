@@ -24,7 +24,7 @@ try {
     New-Item -ItemType Directory -Force -Path $taskDist | Out-Null
     & $BindgenPath --target web --out-name myth_survivors --out-dir $taskDist $taskWasm
     if ($LASTEXITCODE -ne 0) { throw 'wasm-bindgen generation failed.' }
-    foreach ($taskName in @('index.html', 'boot.js', 'audio-bridge.js', 'audio-worker.js', 'audio-decode-worker.js', 'audio-worklet.js', 'asset-worker.js', 'asset-bridge.js')) {
+    foreach ($taskName in @('index.html', 'boot.js', 'audio-bridge.js', 'audio-worker.js', 'audio-decode-worker.js', 'audio-worklet.js', 'asset-worker.js', 'asset-bridge.js', 'asset-prefetch.js')) {
         Copy-Item -LiteralPath (Join-Path $taskRoot "web\$taskName") -Destination (Join-Path $taskDist $taskName) -Force
     }
     # Keep the optional browser CJK fallback and its license next to the client.
@@ -39,7 +39,43 @@ try {
         # cannot accidentally survive after the source manifest was removed.
         [IO.File]::WriteAllText((Join-Path $taskDist 'boot-manifest.json'), '[]', [Text.UTF8Encoding]::new($false))
     }
+    # All module-relative imports, Worker URLs and worklet URLs inherit this
+    # virtual release directory. No brittle source rewriting of JS imports is
+    # needed; the host only serves a matching, hash-verified release snapshot.
+    $taskReleaseFiles = [ordered]@{}
+    [string[]]$taskReleasePaths = Get-ChildItem -LiteralPath $taskDist -File -Recurse |
+        ForEach-Object { $_.FullName.Substring($taskDist.Length + 1).Replace('\', '/') } |
+        Where-Object { $_ -ne 'release-manifest.json' }
+    [Array]::Sort($taskReleasePaths, [StringComparer]::Ordinal)
+    $taskReleaseIdentity = [Text.StringBuilder]::new()
+    foreach ($taskRelative in $taskReleasePaths) {
+        $taskReleasePath = Join-Path $taskDist $taskRelative
+        $taskFileHash = (Get-FileHash -LiteralPath $taskReleasePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $taskFileSize = (Get-Item -LiteralPath $taskReleasePath).Length
+        $taskReleaseFiles[$taskRelative] = [ordered]@{ sha256 = $taskFileHash; size = $taskFileSize }
+        # index contains the release URL. Exclude it from the ID to avoid a
+        # recursive hash; its final bytes are still verified by the manifest.
+        if ($taskRelative -ne 'index.html') {
+            [void]$taskReleaseIdentity.Append("$taskRelative`t$taskFileHash`t$taskFileSize`n")
+        }
+    }
+    $taskHasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $taskReleaseId = [BitConverter]::ToString($taskHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($taskReleaseIdentity.ToString()))).Replace('-', '').ToLowerInvariant()
+    } finally { $taskHasher.Dispose() }
+    $taskIndexPath = Join-Path $taskDist 'index.html'
+    $taskIndex = [IO.File]::ReadAllText($taskIndexPath)
+    if (-not $taskIndex.Contains('./boot.js')) { throw 'The HTML entry no longer contains the expected boot.js reference.' }
+    $taskIndex = $taskIndex.Replace('./boot.js', "./releases/$taskReleaseId/boot.js").Replace('./favicon.png', "./releases/$taskReleaseId/favicon.png")
+    [IO.File]::WriteAllText($taskIndexPath, $taskIndex, [Text.UTF8Encoding]::new($false))
+    $taskReleaseFiles['index.html'] = [ordered]@{
+        sha256 = (Get-FileHash -LiteralPath $taskIndexPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        size = (Get-Item -LiteralPath $taskIndexPath).Length
+    }
+    $taskReleaseManifest = [ordered]@{ schema_version = 1; release = $taskReleaseId; files = $taskReleaseFiles }
+    [IO.File]::WriteAllText((Join-Path $taskDist 'release-manifest.json'), ($taskReleaseManifest | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
     Write-Output "Web build ready: $taskDist"
+    Write-Output "Verified static release: $taskReleaseId"
     Write-Output 'Run scripts/Start-Web.ps1 to serve the independently built asset MPQ.'
 }
 finally { Pop-Location }

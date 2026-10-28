@@ -1,6 +1,8 @@
 //! Read-only source-asset conversion callable by background application workers.
 //! The library has no renderer, window or dependency on the gameplay authority.
+mod appearance;
 pub mod asset_bundle;
+pub use appearance::CharacterAppearanceRequest;
 mod model;
 mod wardrobe;
 // The offline CLI/probes and background wardrobe share one compiled converter.
@@ -12,9 +14,9 @@ pub use wardrobe::class_attack_animation;
 pub use wardrobe::{export_mage_appearance, MageAppearanceExport, MageAppearanceRequest};
 
 pub use model::{
-    decode_character_appearance, decode_mage_appearance, decode_pickup_models,
-    decode_selected_models, decode_static_model, DecodedBone, DecodedBoneTrack, DecodedClip,
-    DecodedModel, DecodedTexture,
+    decode_character_appearance, decode_character_appearance_with_identity, decode_mage_appearance,
+    decode_pickup_models, decode_selected_models, decode_static_model, DecodedBone,
+    DecodedBoneTrack, DecodedClip, DecodedModel, DecodedTexture,
 };
 
 pub use model::export_decoded_static_model;

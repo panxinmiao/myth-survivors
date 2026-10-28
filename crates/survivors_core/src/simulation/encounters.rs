@@ -297,7 +297,7 @@ impl Simulation {
             let Some(i) = self.enemies.iter().position(|e| e.id == actor) else {
                 continue;
             };
-            if self.talent_stunned(actor) {
+            if self.talent_stunned(actor) || self.racial_control_remaining(actor) > 0.0 {
                 // Stun suspends both movement and attacking; root only stops
                 // movement. Other timed controls continue to expire during it.
                 let e = &mut self.enemies[i];

@@ -2,6 +2,21 @@
 //! Pinned dispatch: 145965190, 145969400, 145969cf0, 14596b170, 14596b970.
 use super::*;
 impl Simulation {
+    pub(in crate::simulation) fn class_marks(&self) -> Vec<ClassMarkSnapshot> {
+        self.classes
+            .marks
+            .iter()
+            .filter(|(skill, target, _)| {
+                self.class_owns(*skill) && self.enemies.iter().any(|e| e.id == *target && e.hp > 0.)
+            })
+            .map(|&(skill, target, _)| ClassMarkSnapshot { skill, target })
+            .collect()
+    }
+    pub(in crate::simulation) fn reactive_cooldown_remaining(&self, id: SkillId) -> f32 {
+        self.classes.reactive_ready.get(&id).map_or(0., |until| {
+            until.saturating_sub(self.ticks) as f32 * FIXED_DT
+        })
+    }
     pub(in crate::simulation) fn class_buffs(&self) -> Vec<ClassBuffSnapshot> {
         self.classes
             .buffs
@@ -133,7 +148,9 @@ impl Simulation {
                     });
                 }
                 self.events.push(Event::SourceSpellVisual {
-                    spell_id: SkillId::FaerieFire.definition().spell_id,
+                    // Source1459514bf sends 8921 for the neighbouring hit;
+                    // 770 belongs only to the persistent marked enemy.
+                    spell_id: 8921,
                     origin: position,
                     target: point,
                     duration: 0.3,
@@ -299,7 +316,7 @@ impl Simulation {
         }
         self.classes
             .marks
-            .retain(|(_, id, _)| self.enemies.iter().any(|e| e.id == *id));
+            .retain(|(_, id, _)| self.enemies.iter().any(|e| e.id == *id && e.hp > 0.));
         for (_, _, tokens) in &mut self.classes.marks {
             *tokens = (*tokens + FIXED_DT * 4.).min(4.);
         }
@@ -308,6 +325,31 @@ impl Simulation {
                 continue;
             }
             let s = self.skill(id);
+            if id == SkillId::FaerieFire {
+                // Source145964400 retains marks up to 1.5 * acquisition range,
+                // preventing boundary jitter without leaving remote marks stuck.
+                let invalid: Vec<_> = self
+                    .classes
+                    .marks
+                    .iter()
+                    .filter_map(|&(skill, target, _)| {
+                        (skill == id
+                            && self
+                                .enemies
+                                .iter()
+                                .find(|e| e.id == target)
+                                .is_none_or(|e| {
+                                    e.position.distance(self.position) > s.range * 1.5
+                                        || self.guardian_status(target)
+                                            == Some(GuardianStatus::Dormant)
+                                }))
+                        .then_some(target)
+                    })
+                    .collect();
+                self.classes
+                    .marks
+                    .retain(|(skill, target, _)| *skill != id || !invalid.contains(target));
+            }
             let desired = if id == SkillId::HuntersMark {
                 1
             } else {
@@ -328,7 +370,7 @@ impl Simulation {
                 .iter()
                 .filter(|(spell, _, _)| *spell == id)
                 .count();
-            if count >= desired {
+            if count >= desired && id == SkillId::HuntersMark {
                 continue;
             }
             let mut candidates = self.class_targets(self.position, s.range, 0);
@@ -339,17 +381,53 @@ impl Simulation {
                     .iter()
                     .any(|(spell, t, _)| *spell == id && t == target)
             });
+            if id == SkillId::FaerieFire {
+                candidates.retain(|(_, point)| point.distance(self.position) <= s.range);
+            }
             if id == SkillId::HuntersMark {
                 candidates.sort_by(|a, b| {
                     let hp = |id| self.enemies.iter().find(|e| e.id == id).unwrap().max_hp;
                     hp(b.0).total_cmp(&hp(a.0)).then(a.0.cmp(&b.0))
                 });
             }
-            for (target, p) in candidates.into_iter().take(desired - count) {
+            for (target, p) in candidates {
+                let count = self
+                    .classes
+                    .marks
+                    .iter()
+                    .filter(|(spell, _, _)| *spell == id)
+                    .count();
+                if count >= desired {
+                    if id != SkillId::FaerieFire {
+                        break;
+                    }
+                    // Source145966533 replaces only a strictly weaker rank;
+                    // moving nearer does not continually reapply equal marks.
+                    let priority = |target| {
+                        self.enemies.iter().find(|e| e.id == target).map_or(0, |e| {
+                            2 * u8::from(
+                                e.boss || self.guardian_status(e.id) == Some(GuardianStatus::Awake),
+                            ) + u8::from(e.elite)
+                        })
+                    };
+                    let weakest = self
+                        .classes
+                        .marks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (spell, _, _))| *spell == id)
+                        .min_by_key(|(_, (_, target, _))| priority(*target))
+                        .map(|(index, (_, target, _))| (index, priority(*target)));
+                    let Some((index, rank)) = weakest else { break };
+                    if priority(target) <= rank {
+                        break;
+                    }
+                    self.classes.marks.remove(index);
+                }
                 self.classes.marks.push((id, target, 4.));
                 self.events.push(Event::SourceSpellVisual {
                     spell_id: id.definition().spell_id,
-                    origin: p,
+                    origin: self.position,
                     target: p,
                     duration: 1.,
                 });

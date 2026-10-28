@@ -272,12 +272,10 @@ fn localized_menu_templates_and_all_menu_identities_are_available() {
     for locale in Locale::ALL {
         for class in ClassId::ALL {
             for skill in class.skills() {
-                assert!(i18n::try_content_name_in(
-                    locale,
-                    ContentKind::Skill,
-                    skill.definition().key
-                )
-                .is_some());
+                assert!(
+                    i18n::try_content_name_in(locale, ContentKind::Skill, skill.definition().key)
+                        .is_some()
+                );
             }
         }
         for boss in BossId::ALL {

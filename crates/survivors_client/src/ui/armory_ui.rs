@@ -10,8 +10,9 @@ use std::{
     sync::OnceLock,
 };
 use survivors_core::{
-    talents_for_class, ClassId, Command, GearId, RegionId, Snapshot, TalentProfile,
+    ClassId, Command, GearId, RegionId, Snapshot, TalentProfile, talents_for_class,
 };
+mod appearance;
 
 const GOLD: Color32 = Color32::from_rgb(239, 199, 92);
 const DIM: Color32 = Color32::from_rgb(162, 148, 108);
@@ -19,6 +20,8 @@ const GREEN: Color32 = Color32::from_rgb(45, 255, 80);
 const BLUE: Color32 = Color32::from_rgb(111, 208, 241);
 
 pub struct ArmoryUi {
+    pub(crate) appearance: crate::profile::AppearanceProfile,
+    appearance_catalog: Option<benilla_formats::CharCreateCatalog>,
     bound_content: Option<(ClassId, RegionId)>,
     open: bool,
     tab: usize,
@@ -34,6 +37,7 @@ pub struct ArmoryUi {
     gear_icons: BTreeMap<GearId, String>,
     pub preview: Option<egui::TextureId>,
     pub rotation: f32,
+    rotation_input_frame: u64,
 }
 impl ArmoryUi {
     pub fn content_changed(&mut self) {
@@ -49,6 +53,8 @@ impl ArmoryUi {
 
     pub fn empty() -> Self {
         Self {
+            appearance: Default::default(),
+            appearance_catalog: None,
             bound_content: None,
             open: false,
             tab: 0,
@@ -66,12 +72,15 @@ impl ArmoryUi {
             gear_icons: BTreeMap::new(),
             preview: None,
             rotation: 0.4,
+            rotation_input_frame: u64::MAX,
             resume_on_close: false,
         }
     }
     pub fn new(ctx: &egui::Context, data: &Path) -> Result<Self, Box<dyn Error>> {
         let mut out = Self::empty();
         let mut chain = Chain::open(data)?;
+        out.appearance_catalog = Some(benilla_formats::CharCreateCatalog::load(&mut chain)?);
+        out.load(ctx, &chain, appearance::RACE_PORTRAIT_ATLAS)?;
         let displays = benilla_formats::load_item_display_catalog(&mut chain)?;
         for class_id in ClassId::ALL {
             for slot in 0..class_id.gear_slot_count() {
@@ -302,7 +311,14 @@ impl ArmoryUi {
     }
     /// The same equipment rail stays in place throughout the three armory
     /// screens, so collection/drop navigation never changes the player's loadout.
-    fn equipment_rail(&mut self, ui: &mut egui::Ui, state: &Snapshot, o: Pos2, s: f32) {
+    fn equipment_rail(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &Snapshot,
+        o: Pos2,
+        s: f32,
+        intent: &mut crate::ui::Intent,
+    ) {
         let p = ui.painter().clone();
         panel(&p, box_at(o, s, 40., 110., 350., 770.), s);
         section_title(&p, o, s, 215., 135., "外观", 300.);
@@ -322,86 +338,7 @@ impl ArmoryUi {
             Color32::from_rgb(196, 65, 45),
             Align2::CENTER_CENTER,
         );
-        for (i, race) in [
-            "人类",
-            "矮人",
-            "暗夜精灵",
-            "侏儒",
-            "兽人",
-            "亡灵",
-            "牛头人",
-            "巨魔",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let r = box_at(o, s, 54. + i as f32 * 40., 176., 34., 36.);
-            p.rect_filled(r, 3. * s, Color32::from_rgb(12, 12, 10));
-            p.rect_stroke(
-                r,
-                3. * s,
-                Stroke::new(
-                    s,
-                    if i == 0 {
-                        GOLD
-                    } else {
-                        DIM.gamma_multiply(0.3)
-                    },
-                ),
-                egui::StrokeKind::Inside,
-            );
-            if i == 0 {
-                if let Some(preview) = self.preview {
-                    p.image(
-                        preview,
-                        r.shrink(s),
-                        Rect::from_min_max(Pos2::new(0.34, 0.08), Pos2::new(0.67, 0.34)),
-                        Color32::WHITE,
-                    );
-                }
-            } else {
-                label(
-                    &p,
-                    r.center(),
-                    &race.chars().next().unwrap().to_string(),
-                    17. * s,
-                    DIM.gamma_multiply(0.3),
-                    Align2::CENTER_CENTER,
-                );
-            }
-            ui.interact(r, egui::Id::new(("armory-race", i)), Sense::hover())
-                .on_hover_text(if i == 0 {
-                    "人类 · 当前角色"
-                } else {
-                    "此种族尚未开放"
-                });
-        }
-        label(
-            &p,
-            o + Vec2::new(56., 236.) * s,
-            "人类",
-            19. * s,
-            GOLD,
-            Align2::LEFT_CENTER,
-        );
-        button(
-            ui,
-            box_at(o, s, 248., 220., 58., 30.),
-            "男性",
-            s,
-            false,
-            false,
-            280,
-        );
-        button(
-            ui,
-            box_at(o, s, 315., 220., 58., 30.),
-            "女性",
-            s,
-            true,
-            false,
-            281,
-        );
+        self.identity_selector(ui, state, o, s, intent);
         section_title(&p, o, s, 215., 273., "装备", 300.);
         // Source visual order differs from the stable core inventory slot order.
         for (row, slot) in [0, 1, 2, 7, 6, 3, 4, 5, 8, 9]
@@ -479,7 +416,7 @@ impl ArmoryUi {
         s: f32,
         intent: &mut crate::ui::Intent,
     ) {
-        self.equipment_rail(ui, state, o, s);
+        self.equipment_rail(ui, state, o, s, intent);
         let p = ui.painter().clone();
         let center = box_at(o, s, 410., 110., 795., 770.);
         panel(&p, center, s);
@@ -495,12 +432,33 @@ impl ArmoryUi {
         label(
             &p,
             o + Vec2::new(807.5, 178.) * s,
-            &format!("女性 人类 {}", content_text::class_name(state.class_id)),
+            &crate::ui::messages::format(
+                "appearance.identity",
+                &[
+                    (
+                        "sex",
+                        survivors_i18n::text(if self.appearance.sex == 0 {
+                            "appearance.sex.male"
+                        } else {
+                            "menu.sex.female"
+                        })
+                        .into(),
+                    ),
+                    (
+                        "race",
+                        survivors_core::RaceId::from_raw(self.appearance.race_id)
+                            .map(content_text::race_name)
+                            .unwrap_or("")
+                            .into(),
+                    ),
+                    ("class", content_text::class_name(state.class_id).into()),
+                ],
+            ),
             17. * s,
             BLUE,
             Align2::CENTER_CENTER,
         );
-        let preview = box_at(o, s, 573.5, 220., 468., 585.);
+        let preview = box_at(o, s, 427.25, 220., 760.5, 585.);
         if let Some(texture) = self.preview {
             p.image(
                 texture,
@@ -510,12 +468,20 @@ impl ArmoryUi {
             );
         }
         let response = ui.interact(preview, egui::Id::new("armory-rotate"), Sense::drag());
+        let mut rotation_delta = 0.;
         if response.dragged() {
-            self.rotation += response.drag_delta().x * 0.012 / s;
+            rotation_delta += response.drag_delta().x * 0.012 / s;
         }
-        for (x, direction, delta, id) in [(706., "Left", -0.3, 285), (884., "Right", 0.3, 286)] {
+        for (x, direction, delta, id) in [(706., "Left", -0.3f32, 285), (884., "Right", 0.3, 286)] {
             let rect = box_at(o, s, x, 818., 25., 25.);
-            let response = button(ui, rect, "", s, false, true, id);
+            // A click-only response loses pointer capture after egui's maximum
+            // click duration (0.8 s). Rotation is a held gesture, so retain drag
+            // capture until release even when the pointer stays still.
+            let response = ui.interact(
+                rect,
+                ui.id().with(("armory-rotation", id)),
+                Sense::click_and_drag(),
+            );
             let state = if response.is_pointer_button_down_on() {
                 "Down"
             } else {
@@ -527,9 +493,25 @@ impl ArmoryUi {
                 rect,
                 Color32::WHITE,
             );
-            if response.clicked() {
-                self.rotation += delta;
+            if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
+                // Held input uses elapsed time even when the host drives the
+                // next frame without consuming egui's repaint request.
+                let dt = ui.input(|i| i.unstable_dt).clamp(0., 0.1);
+                rotation_delta += delta.signum() * 1.8 * dt;
+                ui.ctx().request_repaint();
+            } else if response.clicked()
+                && (!response.clicked_by(egui::PointerButton::Primary)
+                    || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)))
+            {
+                // Keyboard activation still makes one discrete turn; releasing
+                // a held pointer must not add an extra click-sized jump.
+                rotation_delta += delta;
             }
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        if rotation_delta != 0. && self.rotation_input_frame != frame {
+            self.rotation = (self.rotation + rotation_delta).rem_euclid(std::f32::consts::TAU);
+            self.rotation_input_frame = frame;
         }
         label(
             &p,
@@ -587,52 +569,7 @@ impl ArmoryUi {
                 );
             }
         } else {
-            section_title(&p, o, s, 1392.5, 138., "特征", 285.);
-            for (i, (name, count)) in [
-                ("肤色", 10),
-                ("脸型", 15),
-                ("发型", 19),
-                ("发色", 10),
-                ("穿孔", 7),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let y = 152. + i as f32 * 63.;
-                let r = box_at(o, s, 1242., y, 301., 59.);
-                p.rect_filled(r, 6. * s, Color32::from_rgb(8, 7, 4));
-                p.rect_stroke(
-                    r,
-                    6. * s,
-                    Stroke::new(s, DIM.gamma_multiply(0.25)),
-                    egui::StrokeKind::Inside,
-                );
-                label(
-                    &p,
-                    r.center_top() + Vec2::new(0., 13. * s),
-                    name,
-                    11. * s,
-                    DIM,
-                    Align2::CENTER_CENTER,
-                );
-                label(
-                    &p,
-                    r.center_top() + Vec2::new(0., 36. * s),
-                    &format!("1 / {count}"),
-                    19. * s,
-                    GOLD,
-                    Align2::CENTER_CENTER,
-                );
-                ui.interact(r, egui::Id::new(("preset-feature", i)), Sense::hover())
-                    .on_hover_text("当前角色使用固定外观预设");
-            }
-            paragraph(
-                &p,
-                box_at(o, s, 1243., 799., 298., 48.),
-                "当前角色使用固定外观预设。选择左侧装备，查看或更换已收藏的物品。",
-                13. * s,
-                DIM,
-            );
+            self.customization_controls(ui, state, o, s, intent);
         }
     }
     fn collection(
@@ -643,7 +580,7 @@ impl ArmoryUi {
         s: f32,
         intent: &mut crate::ui::Intent,
     ) {
-        self.equipment_rail(ui, state, o, s);
+        self.equipment_rail(ui, state, o, s, intent);
         let p = ui.painter().clone();
         panel(&p, box_at(o, s, 410., 110., 795., 770.), s);
         section_title(&p, o, s, 807.5, 138., "收藏记录", 748.);
@@ -826,7 +763,7 @@ impl ArmoryUi {
         s: f32,
         intent: &mut crate::ui::Intent,
     ) {
-        self.equipment_rail(ui, state, o, s);
+        self.equipment_rail(ui, state, o, s, intent);
         let p = ui.painter().clone();
         panel(&p, box_at(o, s, 410., 110., 795., 770.), s);
         for (i, (key, q)) in DROP_ZONES.iter().enumerate() {
@@ -2126,6 +2063,70 @@ mod tests {
     }
 
     #[test]
+    fn rotation_buttons_turn_while_held_and_stop_on_release_at_both_frame_rates() {
+        for hz in [30, 60] {
+            for (x, sign) in [(718.5, -1.), (896.5, 1.)] {
+                let ctx = egui::Context::default();
+                let mut armory = ArmoryUi::empty();
+                armory.open_tab(0);
+                armory.rotation = 3.;
+                let sim = warrior_sim();
+                let at = Pos2::new(x, 830.5);
+                let dt = 1. / hz as f64;
+                frame_output_at(&ctx, &mut armory, &sim, vec![], Some(0.));
+                frame_output_at(
+                    &ctx,
+                    &mut armory,
+                    &sim,
+                    vec![egui::Event::PointerMoved(at)],
+                    Some(dt),
+                );
+                frame_output_at(
+                    &ctx,
+                    &mut armory,
+                    &sim,
+                    vec![egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    Some(dt * 2.),
+                );
+                let after_press = armory.rotation;
+                for frame in 3..=hz + 2 {
+                    frame_output_at(&ctx, &mut armory, &sim, vec![], Some(dt * frame as f64));
+                }
+                assert!(
+                    ((armory.rotation - after_press) * sign - 1.8).abs() < 0.02,
+                    "held turn must advance by elapsed UI time at {hz} Hz: {} -> {}",
+                    after_press,
+                    armory.rotation
+                );
+                let before_release = armory.rotation;
+                frame_output_at(
+                    &ctx,
+                    &mut armory,
+                    &sim,
+                    vec![egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    Some(dt * (hz + 3) as f64),
+                );
+                frame_output_at(&ctx, &mut armory, &sim, vec![], Some(dt * (hz + 4) as f64));
+                assert_eq!(
+                    armory.rotation, before_release,
+                    "release must not add a click jump"
+                );
+                assert_eq!(sim.snapshot().phase, survivors_core::Phase::Menu);
+            }
+        }
+    }
+
+    #[test]
     fn armory_pages_present_without_a_transparent_first_frame_or_reopen_fade() {
         let ctx = egui::Context::default();
         crate::ui::configure(&ctx);
@@ -2180,12 +2181,14 @@ mod tests {
         assert_eq!(ui.talent_hover.len(), 40);
         assert_eq!(ui.selected_talent, 39);
         assert_eq!(sim.snapshot().talents, before);
-        assert!(ArmoryUi::talent_node_bounds_for_class(
-            Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.)),
-            ClassId::Mage,
-            39
-        )
-        .is_none());
+        assert!(
+            ArmoryUi::talent_node_bounds_for_class(
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.)),
+                ClassId::Mage,
+                39
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2194,13 +2197,15 @@ mod tests {
         let mut ui = ArmoryUi::empty();
         ui.open_tab(4);
         let mut sim = warrior_sim();
-        assert!(click(
-            &ctx,
-            &mut ui,
-            &sim,
-            class_talent_position(ClassId::Warrior, 39)
-        )
-        .is_none());
+        assert!(
+            click(
+                &ctx,
+                &mut ui,
+                &sim,
+                class_talent_position(ClassId::Warrior, 39)
+            )
+            .is_none()
+        );
         for _ in 0..5 {
             let cmd = click(
                 &ctx,
@@ -2220,14 +2225,16 @@ mod tests {
         )
         .unwrap();
         sim.command(cmd).unwrap();
-        assert!(click_button(
-            &ctx,
-            &mut ui,
-            &sim,
-            class_talent_position(ClassId::Warrior, 0),
-            egui::PointerButton::Secondary
-        )
-        .is_none());
+        assert!(
+            click_button(
+                &ctx,
+                &mut ui,
+                &sim,
+                class_talent_position(ClassId::Warrior, 0),
+                egui::PointerButton::Secondary
+            )
+            .is_none()
+        );
         let cmd = click(&ctx, &mut ui, &sim, Pos2::new(1393., 145.)).unwrap();
         assert_eq!(cmd, Command::SelectTalentLoadout { index: 1 });
         sim.command(cmd).unwrap();
@@ -2289,18 +2296,20 @@ mod tests {
         })
         .unwrap();
         let before = mage.snapshot().talents;
-        assert!(frame(
-            &ctx,
-            &mut ui,
-            &mage,
-            vec![egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE
-            }]
-        )
-        .is_none());
+        assert!(
+            frame(
+                &ctx,
+                &mut ui,
+                &mage,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE
+                }]
+            )
+            .is_none()
+        );
         assert_eq!(ui.bound_content, Some((ClassId::Mage, RegionId::Elwynn)));
         assert_eq!(ui.selected_gear, None);
         assert_eq!(ui.selected_codex, None);
@@ -2472,13 +2481,15 @@ mod tests {
             assert!(!details.iter().any(|text| text.contains("左键学习")));
             assert_eq!(sim.snapshot().talents, before);
         }
-        assert!(frame(
-            &ctx,
-            &mut ui,
-            &sim,
-            vec![egui::Event::PointerMoved(Pos2::new(1500., 850.))]
-        )
-        .is_none());
+        assert!(
+            frame(
+                &ctx,
+                &mut ui,
+                &sim,
+                vec![egui::Event::PointerMoved(Pos2::new(1500., 850.))]
+            )
+            .is_none()
+        );
         assert_eq!(ui.talent_preview_index(), Some(26));
         assert!(frame(&ctx, &mut ui, &sim, vec![egui::Event::PointerGone]).is_none());
         assert_eq!(ui.talent_preview_index(), Some(26));
@@ -2490,13 +2501,15 @@ mod tests {
         let mut ui = ArmoryUi::empty();
         ui.open_tab(4);
         let sim = survivors_core::Simulation::new(7);
-        assert!(frame(
-            &ctx,
-            &mut ui,
-            &sim,
-            vec![egui::Event::PointerMoved(talent_position(26))]
-        )
-        .is_none());
+        assert!(
+            frame(
+                &ctx,
+                &mut ui,
+                &sim,
+                vec![egui::Event::PointerMoved(talent_position(26))]
+            )
+            .is_none()
+        );
         // The new Area resolves its first layout, then the parked pointer is
         // recognized automatically, with no new movement or click required.
         assert!(frame(&ctx, &mut ui, &sim, vec![]).is_none());
@@ -2524,15 +2537,17 @@ mod tests {
             let start = 1. + i as f64;
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600., 900.));
             let bounds = ArmoryUi::talent_node_bounds(screen, index).unwrap();
-            assert!(frame_output_at(
-                &ctx,
-                &mut ui,
-                &sim,
-                vec![egui::Event::PointerMoved(bounds.center())],
-                Some(start)
-            )
-            .0
-            .is_none());
+            assert!(
+                frame_output_at(
+                    &ctx,
+                    &mut ui,
+                    &sim,
+                    vec![egui::Event::PointerMoved(bounds.center())],
+                    Some(start)
+                )
+                .0
+                .is_none()
+            );
             assert_eq!(ui.talent_hover[index].sample(start), 0.);
             assert!(ui.talent_hover[index].sample(start + 0.08) > 0.5);
             frame_output_at(&ctx, &mut ui, &sim, vec![], Some(start + 0.2));
@@ -2597,14 +2612,16 @@ mod tests {
         }
         sim.command(Command::LearnTalent { index: 2 }).unwrap();
         let before = sim.snapshot().talents;
-        assert!(click_button(
-            &ctx,
-            &mut ui,
-            &sim,
-            talent_position(0),
-            egui::PointerButton::Secondary
-        )
-        .is_none());
+        assert!(
+            click_button(
+                &ctx,
+                &mut ui,
+                &sim,
+                talent_position(0),
+                egui::PointerButton::Secondary
+            )
+            .is_none()
+        );
         assert_eq!(sim.snapshot().talents, before);
         // The same rule remains authoritative if a caller bypasses the UI.
         assert_eq!(
@@ -2701,14 +2718,16 @@ mod tests {
         let before = sim.snapshot();
         assert!(click(&ctx, &mut ui, &sim, Pos2::new(1298., 750.)).is_none());
         assert!(click(&ctx, &mut ui, &sim, talent_position(0)).is_none());
-        assert!(click_button(
-            &ctx,
-            &mut ui,
-            &sim,
-            talent_position(0),
-            egui::PointerButton::Secondary
-        )
-        .is_none());
+        assert!(
+            click_button(
+                &ctx,
+                &mut ui,
+                &sim,
+                talent_position(0),
+                egui::PointerButton::Secondary
+            )
+            .is_none()
+        );
         let command = frame(
             &ctx,
             &mut ui,

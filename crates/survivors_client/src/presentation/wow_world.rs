@@ -23,7 +23,7 @@ use survivors_core::{
 use crate::{
     assets::wow_assets::WowPackage,
     presentation::camera::{CameraInput, CameraRig},
-    presentation::wow_actor_pose::{ActorPoseHandle, ActorPoseSource},
+    presentation::wow_actor_pose::{ActorPoseHandle, ActorPoseSource, PreparedAppearanceRig},
 };
 
 const CORPSE_SECONDS: f32 = 5.0;
@@ -224,6 +224,7 @@ struct PendingMageAppearance {
     model: ModelAsset,
     lease: myth_wow_assets::PublishedModel,
     motion: Arc<ActorPoseSource>,
+    rig: Option<Arc<PreparedAppearanceRig>>,
 }
 
 #[derive(Default)]
@@ -406,6 +407,7 @@ pub struct WowWorld {
     pending_mage_appearance: Option<PendingMageAppearance>,
     mage_appearance_key: Option<String>,
     mage_appearance_lease: Option<myth_wow_assets::PublishedModel>,
+    mage_appearance_rig: Option<Arc<PreparedAppearanceRig>>,
     mage_appearance_error: Option<String>,
     monster_asset: ModelAsset,
     enemy_assets: BTreeMap<String, ModelAsset>,
@@ -686,6 +688,7 @@ impl WowWorld {
             pending_mage_appearance: None,
             mage_appearance_key: None,
             mage_appearance_lease: None,
+            mage_appearance_rig: None,
             mage_appearance_error: None,
             monster_asset,
             enemy_assets,
@@ -735,6 +738,25 @@ impl WowWorld {
         engine: &Engine,
         appearance: &myth_wow_assets::NativeAppearance,
     ) -> Result<(), Box<dyn Error>> {
+        self.queue_appearance_inner(engine, appearance, None)
+    }
+
+    pub fn queue_appearance_with_rig(
+        &mut self,
+        engine: &Engine,
+        appearance: &myth_wow_assets::NativeAppearance,
+        rig: &Arc<PreparedAppearanceRig>,
+    ) -> Result<(), Box<dyn Error>> {
+        rig.validate(appearance)?;
+        self.queue_appearance_inner(engine, appearance, Some(rig.clone()))
+    }
+
+    fn queue_appearance_inner(
+        &mut self,
+        engine: &Engine,
+        appearance: &myth_wow_assets::NativeAppearance,
+        rig: Option<Arc<PreparedAppearanceRig>>,
+    ) -> Result<(), Box<dyn Error>> {
         if self.mage_appearance_key.as_deref() == Some(appearance.key.as_str()) {
             self.pending_mage_appearance = None;
             return Ok(());
@@ -746,17 +768,21 @@ impl WowWorld {
         {
             return Ok(());
         }
+        let motion = match &rig {
+            Some(rig) => rig.pose(),
+            None => self
+                .motion_source
+                .for_appearance(&appearance.model, self.class_id)?,
+        };
         let lease = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
         let mut model = model_asset_from_value(lease.handle, &appearance.model, 1.0)?;
-        let motion = self
-            .motion_source
-            .for_appearance(&appearance.model, self.class_id)?;
         configure_class_pose(&mut model, self.class_id);
         self.pending_mage_appearance = Some(PendingMageAppearance {
             key: appearance.key.clone(),
             model,
             lease,
             motion,
+            rig,
         });
         self.mage_appearance_error = None;
         Ok(())
@@ -1011,6 +1037,11 @@ impl WowWorld {
                     self.mage_appearance_key = Some(pending.key);
                     // Old scene nodes are gone; release their resources only now.
                     self.mage_appearance_lease = Some(pending.lease);
+                    // Source event bones and attachment indices change with the
+                    // rig, atomically with replacement of the visible actor.
+                    if pending.rig.is_some() {
+                        self.mage_appearance_rig = pending.rig;
+                    }
                     self.mage_appearance_error = None;
                 }
                 Err(error) => {
@@ -2129,6 +2160,11 @@ impl WowWorld {
                 .or_else(|| self.summons.get(&id))
                 .or_else(|| self.corpses.get(&id).map(|c| &c.actor)),
         }?;
+        if actor.role == "mage" {
+            if let Some(rig) = &self.mage_appearance_rig {
+                return rig.attachment_frame(scene, actor.root, tag);
+            }
+        }
         library.sample(scene, actor.root, &actor.role, tag)
     }
 

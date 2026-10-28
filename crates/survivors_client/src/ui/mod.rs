@@ -53,6 +53,8 @@ pub struct Intent {
     pub command: Option<Command>,
     pub select_class: Option<survivors_core::ClassId>,
     pub select_region: Option<survivors_core::RegionId>,
+    /// Complete cosmetic intent, validated and saved after the layout pass.
+    pub select_appearance: Option<crate::profile::AppearanceProfile>,
     /// Presentation acknowledgement on the accepted press edge. The choice's
     /// authoritative command is submitted after its selection animation.
     pub choice_acknowledgement: Option<Command>,
@@ -75,10 +77,14 @@ impl Intent {
             }
             self.select_class = None;
             self.select_region = None;
+            self.select_appearance = None;
             self.command = None;
             self.choice_acknowledgement = None;
             self.quit = false;
-        } else if self.select_class.is_some() || self.select_region.is_some() {
+        } else if self.select_class.is_some()
+            || self.select_region.is_some()
+            || self.select_appearance.is_some()
+        {
             self.command = None;
             self.choice_acknowledgement = None;
         }

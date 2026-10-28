@@ -103,6 +103,49 @@ impl Default for AppearanceProfile {
     }
 }
 impl AppearanceProfile {
+    /// A new class uses the source's same-faction fallback, preserving sex but
+    /// resetting customization. Existing class records are restored verbatim.
+    pub fn for_new_class(previous: &Self, class_id: ClassId) -> Self {
+        let race = survivors_core::RaceId::from_raw(previous.race_id)
+            .map(|race| survivors_core::race_after_class_change(race, class_id))
+            .unwrap_or_else(|| survivors_core::default_race_for_class(class_id));
+        Self {
+            race_id: race.raw(),
+            sex: previous.sex,
+            ..Self::default()
+        }
+    }
+
+    pub fn native_request(
+        &self,
+        equipped: &[Option<GearId>; 10],
+        weapon_sheathed: bool,
+        show_helmet: bool,
+    ) -> myth_wow_assets::CharacterAppearanceRequest {
+        myth_wow_assets::CharacterAppearanceRequest {
+            race_id: self.race_id,
+            sex: self.sex,
+            skin: self.skin,
+            face: self.face,
+            hair_style: self.hair_style,
+            hair_color: self.hair_color,
+            facial_hair: self.facial_hair,
+            display_ids: self
+                .visual_equipped(equipped)
+                .map(|id| id.map_or(0, |id| id.definition().display_id)),
+            weapon_sheathed,
+            show_helmet,
+        }
+    }
+
+    pub fn reset_customizations(&mut self) {
+        self.skin = 0;
+        self.face = 0;
+        self.hair_style = 0;
+        self.hair_color = 0;
+        self.facial_hair = 0;
+    }
+
     /// Cosmetic equipment is a rendering view only. The caller must keep the
     /// authoritative equipped IDs for gameplay and saving. Unsupported race /
     /// customization options remain preserved data until their native rigs are
@@ -121,6 +164,8 @@ pub struct ProfileLoad {
     pub progress: survivors_core::ClassProgressSnapshot,
     pub talents: TalentProfileSnapshot,
     pub appearance: AppearanceProfile,
+    /// Distinguishes remembered identity from an uncreated class's fallback.
+    pub appearance_recorded: bool,
     pub discovered_jewelry: Vec<JewelryId>,
     pub recovered_from_backup: bool,
     pub migrated_from_legacy: bool,
@@ -234,6 +279,10 @@ impl ProfileStore {
             profile,
             talents,
             appearance,
+            appearance_recorded: account.value["classes"]
+                .get(class_id.raw().to_string())
+                .and_then(|class| class.get("appearance"))
+                .is_some(),
             discovered_jewelry: read_discoveries(&account.value)?,
             recovered_from_backup,
             migrated_from_legacy: account.migrated_from_legacy,

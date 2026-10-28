@@ -251,13 +251,23 @@ pub struct DotEffectSnapshot {
     pub stacks: u32,
 }
 
+/// A persistent reactive mark, independent of DoT ticks and cast cooldowns.
+/// Its presence, not a presentation timer, owns the attached spell State kit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassMarkSnapshot {
+    pub skill: SkillId,
+    pub target: EntityId,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub enemy_auras: Vec<EnemyAuraSnapshot>,
     pub summons: Vec<SummonSnapshot>,
     pub class_buffs: Vec<ClassBuffSnapshot>,
+    pub class_marks: Vec<ClassMarkSnapshot>,
     pub dot_effects: Vec<DotEffectSnapshot>,
     pub class_id: ClassId,
+    pub race_id: RaceId,
     pub region_id: RegionId,
     pub phase: Phase,
     pub hero: HeroSnapshot,

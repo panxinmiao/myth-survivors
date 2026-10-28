@@ -30,7 +30,10 @@ impl AppHandler for Box<Game> {
         let mut profile_warning = None;
         let mut discovered_jewelry = Vec::new();
         let mut class_progress = survivors_core::ClassProgress::new(options.selection.class_id);
-        let mut saved_appearance = equipment_profile::AppearanceProfile::default();
+        let mut saved_appearance = equipment_profile::AppearanceProfile::for_new_class(
+            &equipment_profile::AppearanceProfile::default(),
+            options.selection.class_id,
+        );
         if let Some(store) = &profile_store {
             match store.load_for_class(options.selection.class_id) {
                 Ok(loaded) => {
@@ -41,7 +44,9 @@ impl AppHandler for Box<Game> {
                         serde_json::json!({"class":loaded.class_id.raw(),"legacy_migration_pending":loaded.migrated_from_legacy})
                     );
                     discovered_jewelry = loaded.discovered_jewelry;
-                    saved_appearance = loaded.appearance;
+                    if loaded.appearance_recorded {
+                        saved_appearance = loaded.appearance;
+                    }
                     simulation
                         .restore_gear(loaded.profile)
                         .expect("validated equipment profile");
@@ -63,6 +68,11 @@ impl AppHandler for Box<Game> {
                 }
             }
         }
+        if let Some(race) = survivors_core::RaceId::from_raw(saved_appearance.race_id)
+            .filter(|race| race.allows_class(options.selection.class_id))
+        {
+            simulation.select_race(race).expect("valid menu identity");
+        }
         let saved_progress = class_progress.snapshot();
         let saved_gear = simulation.snapshot().gear;
         let saved_talents = simulation.snapshot().talents.profile;
@@ -83,6 +93,7 @@ impl AppHandler for Box<Game> {
         ui::configure(ui.context());
         let mut survivors_ui = survivors_ui::SurvivorsUi::new(ui.context(), &options.data)
             .expect("survivors UI assets");
+        survivors_ui.set_appearance(&saved_appearance);
         let mut benilla = benilla_view::BenillaView::new(
             &options.data,
             options.package.as_ref().unwrap(),
@@ -220,6 +231,7 @@ impl AppHandler for Box<Game> {
             loading_ui,
             map_ready_frames: 0,
             world_appearance: None,
+            world_appearance_rig: None,
             first_frame_logged: false,
             menu_drawn: false,
             menu_frame_logged: false,
@@ -835,6 +847,11 @@ impl AppHandler for Box<Game> {
         }
         if intent.select_class.is_some() || intent.select_region.is_some() {
             if let Err(error) = self.select_content(intent.select_class, intent.select_region) {
+                self.profile_warning = Some(error);
+            }
+        }
+        if let Some(appearance) = intent.select_appearance {
+            if let Err(error) = self.select_appearance(appearance) {
                 self.profile_warning = Some(error);
             }
         }

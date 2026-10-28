@@ -7,25 +7,89 @@ pub(super) struct PreparedMapViews {
 }
 
 impl Game {
-    pub(super) fn sync_appearance(&mut self, engine: &mut Engine) {
-        self.appearance.request_for_class(
-            self.options.selection.class_id,
-            &self
-                .saved_appearance
-                .visual_equipped(&self.simulation.snapshot().gear.equipped),
+    fn appearance_request(&self) -> myth_wow_assets::CharacterAppearanceRequest {
+        self.saved_appearance.native_request(
+            &self.simulation.snapshot().gear.equipped,
+            class_presentation::weapon_sheathed(self.options.selection.class_id),
             self.client_settings.show_helmet,
-        );
+        )
+    }
+
+    fn appearance_ready_for_run(&self) -> bool {
+        let key = myth_wow_assets::CharacterAppearanceCacheKey::new(
+            &self.options.package.as_ref().unwrap().source.fingerprint,
+            self.options.selection.class_id.raw(),
+            self.appearance_request(),
+        )
+        .asset_key();
+        self.world_appearance.as_ref().is_some_and(|appearance| {
+            appearance.key == key && self.world.mage_appearance_key() == Some(key.as_str())
+        }) && self.world_appearance_rig.is_some()
+    }
+
+    pub(super) fn select_appearance(
+        &mut self,
+        appearance: equipment_profile::AppearanceProfile,
+    ) -> Result<(), String> {
+        if self.simulation.snapshot().phase != Phase::Menu || self.map_loading.active {
+            return Err(text("appearance.menu_only").into());
+        }
+        self.survivors_ui
+            .validate_appearance(self.options.selection.class_id, &appearance)?;
+        if appearance == self.saved_appearance {
+            return Ok(());
+        }
+        // Save before installing the identity. A failed transaction cannot leave
+        // the menu displaying an unsaved choice, or overwrite a recovered save.
+        let state = self.simulation.snapshot();
+        if let Some(store) = &self.profile_store {
+            store
+                .save_for_class_progress(
+                    self.options.selection.class_id,
+                    &state.gear,
+                    &state.talents.profile,
+                    &appearance,
+                    &self.discovered_jewelry,
+                    &self.progress.snapshot(),
+                )
+                .map_err(|error| {
+                    message("appearance.save_failed", &[("error", error.to_string())])
+                })?;
+        } else if self.profile_warning.is_some() {
+            return Err(text("client.profile.switch_blocked").into());
+        }
+        self.simulation
+            .select_race(
+                survivors_core::RaceId::from_raw(appearance.race_id).expect("validated race"),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        self.saved_appearance = appearance;
+        self.survivors_ui.set_appearance(&self.saved_appearance);
+        self.world_appearance = None;
+        self.world_appearance_rig = None;
+        self.profile_warning = None;
+        Ok(())
+    }
+
+    pub(super) fn sync_appearance(&mut self, engine: &mut Engine) {
+        self.benilla.ui.set_player_sex(self.saved_appearance.sex);
+        let expected = self.appearance_request();
+        self.appearance
+            .request_for_identity(self.options.selection.class_id, expected);
         if let Some(ready) = self.appearance.poll() {
+            if ready.class_id != self.options.selection.class_id || ready.request != expected {
+                return;
+            }
             let result = self
                 .world
-                .queue_mage_appearance(engine, &ready.world)
+                .queue_appearance_with_rig(engine, &ready.world, &ready.rig)
                 .and_then(|_| {
                     self.character_preview
                         .queue_appearance(engine, &ready.preview)
                 })
                 .and_then(|_| {
                     self.player_portrait
-                        .queue_mage_appearance(engine, &ready.world)
+                        .queue_appearance_with_rig(engine, &ready.world, &ready.rig)
                 });
             if let Err(error) = result {
                 eprintln!("appearance_queue_failed={error}");
@@ -38,7 +102,11 @@ impl Game {
                     self.map_loading.fail(error.to_string());
                 }
             } else {
+                if let Some(audio) = &mut self.audio {
+                    audio.install_appearance_rig(&ready.rig);
+                }
                 self.world_appearance = Some(ready.world);
+                self.world_appearance_rig = Some(ready.rig);
             }
             println!(
                 "character_appearance={}",
@@ -100,7 +168,14 @@ impl Game {
                 (
                     loaded.profile,
                     loaded.talents,
-                    loaded.appearance,
+                    if loaded.appearance_recorded {
+                        loaded.appearance
+                    } else {
+                        equipment_profile::AppearanceProfile::for_new_class(
+                            &self.saved_appearance,
+                            selection.class_id,
+                        )
+                    },
                     loaded.progress,
                 )
             } else {
@@ -112,7 +187,10 @@ impl Game {
                 (
                     empty.gear,
                     empty.talents.profile,
-                    equipment_profile::AppearanceProfile::default(),
+                    equipment_profile::AppearanceProfile::for_new_class(
+                        &self.saved_appearance,
+                        selection.class_id,
+                    ),
                     survivors_core::ClassProgress::new(selection.class_id).snapshot(),
                 )
             };
@@ -132,6 +210,11 @@ impl Game {
             .map_err(|e| message("client.gear.restore", &[("error", format!("{e:?}"))]))?;
         next.restore_talents(talents.clone())
             .map_err(|e| message("client.talents.restore", &[("error", format!("{e:?}"))]))?;
+        if let Some(race) = survivors_core::RaceId::from_raw(appearance.race_id)
+            .filter(|race| race.allows_class(selection.class_id))
+        {
+            next.select_race(race).map_err(|e| format!("{e:?}"))?;
+        }
         self.simulation = next;
         self.options.selection = selection;
         self.progress = progress;
@@ -142,20 +225,17 @@ impl Game {
             self.saved_discoveries = self.discovered_jewelry.clone();
         }
         self.saved_appearance = appearance;
+        self.survivors_ui.set_appearance(&self.saved_appearance);
         self.survivors_ui.content_changed();
         self.benilla.clear_run();
         self.benilla.ui.select_target(None);
         self.target_portrait.request(None);
         if class_changed {
             self.world_appearance = None;
+            self.world_appearance_rig = None;
         }
-        self.appearance.request_for_class(
-            selection.class_id,
-            &self
-                .saved_appearance
-                .visual_equipped(&self.simulation.snapshot().gear.equipped),
-            self.client_settings.show_helmet,
-        );
+        self.appearance
+            .request_for_identity(selection.class_id, self.appearance_request());
         println!(
             "content_selected={}",
             serde_json::json!({"class":selection.class_id.raw(),"region":selection.region_id.raw(),"seed":self.options.seed})
@@ -163,6 +243,15 @@ impl Game {
         Ok(())
     }
     pub(super) fn submit(&mut self, command: Command) {
+        if command == Command::Start {
+            if let Err(error) = self
+                .survivors_ui
+                .validate_appearance(self.options.selection.class_id, &self.saved_appearance)
+            {
+                self.profile_warning = Some(error);
+                return;
+            }
+        }
         if command == Command::Start && !self.progress.is_unlocked(self.options.selection.region_id)
         {
             self.profile_warning = Some(text("client.progress.locked").into());
@@ -172,7 +261,8 @@ impl Game {
             && (!self.options.package.as_ref().unwrap().region_ready()
                 || self.options.package.as_ref().unwrap().config.region_id
                     != self.options.selection.region_id
-                || self.world.class_id != self.options.selection.class_id)
+                || self.world.class_id != self.options.selection.class_id
+                || !self.appearance_ready_for_run())
         {
             self.map_loading
                 .remember(self.options.package.as_ref().unwrap().clone());
@@ -230,6 +320,12 @@ impl Game {
         simulation
             .restore_talents(current.talents.profile)
             .map_err(|e| format!("{e:?}"))?;
+        simulation
+            .select_race(
+                survivors_core::RaceId::from_raw(self.saved_appearance.race_id)
+                    .ok_or_else(|| text("appearance.invalid_race").to_owned())?,
+            )
+            .map_err(|e| format!("{e:?}"))?;
         drop(_simulation_timing);
         let mut options = self.options.clone();
         options.package = Some(prepared.package.clone());
@@ -277,9 +373,13 @@ impl Game {
         };
         let (width, height) = engine.size();
         world.resize(engine, width as f32 / height.max(1) as f32);
-        if let Some(appearance) = &self.world_appearance {
+        if let Some((appearance, rig)) = self
+            .world_appearance
+            .as_ref()
+            .zip(self.world_appearance_rig.as_ref())
+        {
             let _timing = crate::presentation::loading_metrics::Stage::new("queue_appearance", "");
-            if let Err(error) = world.queue_mage_appearance(engine, appearance) {
+            if let Err(error) = world.queue_appearance_with_rig(engine, appearance, rig) {
                 if let Some(new) = engine
                     .scene_manager
                     .active_handle()
@@ -321,7 +421,11 @@ impl Game {
         let _audio_timing = crate::presentation::loading_metrics::Stage::new("install_audio", "");
         let previous_audio =
             if let (Some(audio), Some(region)) = (&mut self.audio, prepared.audio.take()) {
-                Some(audio.install_region(region))
+                let previous = audio.install_region(region);
+                if let Some(rig) = &self.world_appearance_rig {
+                    audio.install_appearance_rig(rig);
+                }
+                Some(previous)
             } else {
                 None
             };
@@ -350,6 +454,9 @@ impl Game {
         if let Some(mut fallback) = self.map_fallback.take() {
             if let (Some(audio), Some(previous)) = (&mut self.audio, fallback.audio.take()) {
                 audio.install_region(previous);
+                if let Some(rig) = &self.world_appearance_rig {
+                    audio.install_appearance_rig(rig);
+                }
             }
             let failed_scene = engine.scene_manager.active_handle();
             engine.scene_manager.set_active(fallback.scene);

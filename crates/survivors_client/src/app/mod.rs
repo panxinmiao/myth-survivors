@@ -244,6 +244,7 @@ struct Game {
     loading_ui: map_loading::LoadingUi,
     map_ready_frames: u8,
     world_appearance: Option<myth_wow_assets::NativeAppearance>,
+    world_appearance_rig: Option<Arc<crate::presentation::wow_actor_pose::PreparedAppearanceRig>>,
     first_frame_logged: bool,
     menu_drawn: bool,
     menu_frame_logged: bool,

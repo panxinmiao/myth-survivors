@@ -4,6 +4,17 @@ use wasm_bindgen::prelude::*;
 
 pub(crate) static UI_FONT: OnceLock<Vec<u8>> = OnceLock::new();
 
+/// Bootstrap/Worker Fetch results seed the synchronous format reader. Each
+/// WASM instance owns a bounded cache; no gameplay or profile data is accepted.
+#[wasm_bindgen]
+pub fn install_asset_file(url: String, bytes: Vec<u8>) -> Result<(), JsValue> {
+    if bytes.len() > 32 * 1024 * 1024 || !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(JsValue::from_str("Invalid browser asset cache entry"));
+    }
+    benilla_formats::install_cached_file(url, bytes);
+    Ok(())
+}
+
 /// Both the native FrameXML rasterizer and egui consume these exact bytes.
 /// Reject incomplete/malformed fonts before the first UI frame, rather than
 /// silently accepting the Latin-only FRIZQT font as a Chinese fallback.

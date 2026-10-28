@@ -6,6 +6,8 @@
   "client.load.display": "Preparing scene display…",
   "client.load.fx_not_ready": "Map effects are not ready yet.",
   "client.load.retry": "Retry",
+  "client.load.source_changed": "The asset source changed. Return to the menu and load again.",
+  "client.load.stage.region_prefetch": "Prefetching battlefield resources",
   "client.load.stage.region_audio": "Preparing region audio",
   "client.load.stage.region_fx": "Preparing spell and scene effects",
   "client.load.stage.region_validation": "Checking scene completeness",

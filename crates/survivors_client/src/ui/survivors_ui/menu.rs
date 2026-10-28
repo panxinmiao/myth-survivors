@@ -380,14 +380,28 @@ impl SurvivorsUi {
         icon_glow(&p, preview, BLUE, 0.4, s);
         p.rect_filled(preview, 9. * s, Color32::from_rgb(3, 4, 4));
         if let Some(texture) = self.equipment.armory.preview {
-            p.image(texture, preview, full_uv(), Color32::WHITE);
+            let uv = Rect::from_min_max(
+                Pos2::new(crate::presentation::character_preview::PORTRAIT_U_MIN, 0.),
+                Pos2::new(crate::presentation::character_preview::PORTRAIT_U_MAX, 1.),
+            );
+            p.image(texture, preview, uv, Color32::WHITE);
         } else if let Some(texture) = self.portrait {
             p.image(texture, preview.shrink(12. * s), full_uv(), Color32::WHITE);
         }
         left_text(
             &p,
             preview.min + Vec2::new(8., 12.) * s,
-            i18n::text("menu.faction.alliance"),
+            i18n::text(
+                if survivors_core::RaceId::from_raw(self.equipment.armory.appearance.race_id)
+                    .unwrap_or_default()
+                    .faction()
+                    == survivors_core::RaceFaction::Alliance
+                {
+                    "menu.faction.alliance"
+                } else {
+                    "appearance.faction.horde"
+                },
+            ),
             12. * s,
             BLUE,
         );
@@ -404,7 +418,16 @@ impl SurvivorsUi {
             &menu_format(
                 "menu.race_class",
                 &[
-                    ("race", i18n::text("race.human.name").into()),
+                    (
+                        "race",
+                        content_text::race_name(
+                            survivors_core::RaceId::from_raw(
+                                self.equipment.armory.appearance.race_id,
+                            )
+                            .unwrap_or_default(),
+                        )
+                        .into(),
+                    ),
                     ("class", class_name(state.class_id).into()),
                 ],
             ),
@@ -414,7 +437,11 @@ impl SurvivorsUi {
         left_text(
             &p,
             panel.min + Vec2::new(190., 138.) * s,
-            i18n::text("menu.sex.female"),
+            i18n::text(if self.equipment.armory.appearance.sex == 0 {
+                "appearance.sex.male"
+            } else {
+                "menu.sex.female"
+            }),
             15. * s,
             MUTED,
         );
@@ -568,7 +595,10 @@ impl SurvivorsUi {
         left_text(
             &p,
             panel.min + Vec2::new(80., 522.) * s,
-            i18n::text("race.human.name"),
+            content_text::race_name(
+                survivors_core::RaceId::from_raw(self.equipment.armory.appearance.race_id)
+                    .unwrap_or_default(),
+            ),
             22. * s,
             GOLD,
         );
@@ -578,7 +608,10 @@ impl SurvivorsUi {
                 panel.min + Vec2::new(80., 545.) * s,
                 Vec2::new(430., 77.) * s,
             ),
-            i18n::text("menu.human_racial_description"),
+            &content_text::race_description(
+                survivors_core::RaceId::from_raw(self.equipment.armory.appearance.race_id)
+                    .unwrap_or_default(),
+            ),
             15. * s,
             MUTED,
         );

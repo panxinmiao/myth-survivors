@@ -93,6 +93,13 @@ mod wasm {
     /// Return raw file bytes without converting their non-ASCII bytes to UTF-8.
     /// Sync XHR cannot use responseType=arraybuffer on the main browser thread.
     pub fn fetch_sync(url: &str) -> std::io::Result<Vec<u8>> {
+        // Worker-only optional read-set capture. It is a scheduling hint, never
+        // a substitute for the authoritative index or an asset failure.
+        if let Ok(callback) = js_sys::Reflect::get(&js_sys::global(), &"__myth_asset_read".into()) {
+            if let Some(callback) = wasm_bindgen::JsCast::dyn_ref::<js_sys::Function>(&callback) {
+                let _ = callback.call1(&JsValue::NULL, &url.into());
+            }
+        }
         let xhr = XmlHttpRequest::new().map_err(js_err)?;
         xhr.open_with_async("GET", url, false).map_err(js_err)?;
         let worker = web_sys::window().is_none();

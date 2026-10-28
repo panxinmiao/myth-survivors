@@ -92,7 +92,12 @@ fn cast_digest(class: ClassId, tree: usize) -> u64 {
             sim.events
         );
         sim.apply_queued_hits(hits);
-        let applied = format!("{}:{:?}:{:?}", sim.state_hash(), sim.events, sim.snapshot());
+        let applied = format!(
+            "{}:{:?}:{}",
+            sim.state_hash(),
+            sim.events,
+            pre_race_snapshot_debug(&sim.snapshot())
+        );
         // A repeated cast exercises shield rejection, retained DoT layers and
         // source target/proc sequencing without advancing the rules clock.
         let mut repeated = Vec::new();
@@ -107,6 +112,41 @@ fn cast_digest(class: ClassId, tree: usize) -> u64 {
         }
     }
     digest
+}
+
+// This historical fixture hashes Debug text as well as the rules fingerprint.
+// Project only the additive race catalog fields out, retaining every original
+// field and golden. Never hide nonhuman behavior or nonzero new runtime state.
+fn pre_race_snapshot_debug(snapshot: &Snapshot) -> String {
+    assert_eq!(snapshot.race_id, RaceId::Human);
+    assert_eq!(snapshot.racial.race_id, RaceId::Human);
+    assert_eq!(snapshot.racial.definition, HUMAN_PERCEPTION);
+    assert_eq!(snapshot.racial.shield_remaining, 0.);
+    assert!(!snapshot.racial.immune);
+    // This direct-cast fixture does not run reactive queues. Preserve its
+    // historical cast goldens while projecting only the corrected idle HUD
+    // readback (formerly the unused initial 0.15 s ordinary-cast timer).
+    // Active reactive timers/marks are asserted by fixed-step runtime tests.
+    assert!(snapshot.class_marks.is_empty());
+    let mut snapshot = snapshot.clone();
+    for skill in &mut snapshot.skills {
+        if skill.id.definition().behavior == SpellBehavior::Reactive {
+            assert_eq!(skill.cooldown_remaining, 0.);
+            skill.cooldown_remaining = 0.15;
+        }
+    }
+    let mut text = format!("{snapshot:?}");
+    assert_eq!(text.matches("class_marks: [], ").count(), 1);
+    text = text.replace("class_marks: [], ", "");
+    assert_eq!(text.matches("race_id: Human, ").count(), 2);
+    text = text.replace("race_id: Human, ", "");
+    let added_catalog =
+        ", effect: DamageBuff, status_tag: 8, amount: 0.15, base_damage: 0.0, radius: 0.0";
+    assert_eq!(text.matches(added_catalog).count(), 1);
+    text = text.replace(added_catalog, "");
+    let added_runtime = ", shield_remaining: 0.0, immune: false";
+    assert_eq!(text.matches(added_runtime).count(), 1);
+    text.replace(added_runtime, "")
 }
 
 #[test]

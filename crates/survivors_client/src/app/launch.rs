@@ -27,7 +27,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if argument == "--help" {
             println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
             println!(
-                "Myth Survivors — one current client\n  --data BUNDLE.mpq|WOW_DATA_DIR (explicit override; default bundle is located from the EXE, WOW_DATA env ignored)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --locale zh-CN|en-US (session override; settings also persist language)\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|options|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
+                "Myth Survivors — one current client\n  --data BUNDLE.mpq|WOW_DATA_DIR (explicit override; default bundle is located from the EXE, WOW_DATA env ignored)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --locale zh-CN|en-US (session override; settings also persist language)\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|options|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll|rotate-left|rotate-right --capture-ui-time SECONDS (0..10, default 2; rotation requires armory-profile and runs for at least 3 seconds)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
             );
             return Ok(());
         }
@@ -196,16 +196,33 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !options.capture_ui_time.is_finite() || !(0.0..=10.0).contains(&options.capture_ui_time) {
         return Err("--capture-ui-time must be within 0..10 seconds".into());
     }
-    if options
-        .capture_ui_motion
-        .as_deref()
-        .is_some_and(|m| !matches!(m, "reveal" | "hover" | "hover-cycle" | "select" | "reroll"))
-        || (options.capture_ui_motion.is_some() && options.capture_ui.is_none())
+    if options.capture_ui_motion.as_deref().is_some_and(|m| {
+        !matches!(
+            m,
+            "reveal"
+                | "hover"
+                | "hover-cycle"
+                | "select"
+                | "reroll"
+                | "rotate-left"
+                | "rotate-right"
+        )
+    }) || (options.capture_ui_motion.is_some() && options.capture_ui.is_none())
     {
         return Err(
-            "--capture-ui-motion reveal|hover|hover-cycle|select|reroll requires --capture-ui"
+            "--capture-ui-motion reveal|hover|hover-cycle|select|reroll|rotate-left|rotate-right requires --capture-ui"
                 .into(),
         );
+    }
+    if matches!(
+        options.capture_ui_motion.as_deref(),
+        Some("rotate-left" | "rotate-right")
+    ) {
+        if options.capture_ui.as_deref() != Some("armory-profile") {
+            return Err("rotation captures require --capture-ui armory-profile".into());
+        }
+        // Two seconds held, followed by release and a stable rest interval.
+        options.capture_ui_time = options.capture_ui_time.max(3.0);
     }
     if options
         .motion_scenario

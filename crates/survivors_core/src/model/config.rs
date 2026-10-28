@@ -16,6 +16,7 @@ pub struct Arena {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub class_id: ClassId,
+    pub race_id: RaceId,
     pub region_id: RegionId,
     pub arena_half_size: f32,
     /// Original circular battlefield: return beyond radius+10 to radius+6.
@@ -54,6 +55,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             class_id: ClassId::Mage,
+            race_id: RaceId::Human,
             region_id: RegionId::Elwynn,
             arena_half_size: 136.0,
             battlefield_radius: Some(120.0),

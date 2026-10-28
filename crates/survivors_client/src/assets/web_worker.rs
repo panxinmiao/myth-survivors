@@ -1,15 +1,19 @@
 //! Dedicated-worker CPU decoding. Each worker has its own WASM memory; only
 //! bounded binary payloads cross postMessage through an item/byte credit window.
 use super::{
-    map_loading::{Message, PreparedMap},
+    appearance_runtime::{self, worker_contract as appearance_contract},
+    map_loading::{worker_contract, Message, PreparedMap},
     wow_assets::{PackagePart, PackageReceiver, RegionLoadProgress, WowPackage},
 };
 use crate::presentation::{
     benilla_effects::{BenillaEffects, EffectWorkerPart, EffectWorkerReceiver},
+    wow_actor_pose::PreparedAppearanceRig,
     wow_audio::{PreparedRegionAudio, WowAudio},
 };
 use anyhow::{anyhow, Context, Result};
-use myth_wow_assets::{wire, DecodedModel, NativeAppearance, WowSource};
+use myth_wow_assets::{
+    wire, CharacterAppearanceRequest, DecodedModel, NativeAppearance, WowSource,
+};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -28,6 +32,7 @@ enum Payload {
     Effects(EffectWorkerPart),
     Audio(Vec<u8>),
     Appearance(Value),
+    AppearanceRig(Arc<PreparedAppearanceRig>),
 }
 thread_local! { static OUTPUT: RefCell<VecDeque<Payload>> = const {RefCell::new(VecDeque::new())}; }
 
@@ -81,18 +86,32 @@ fn prepare(request_json: &str) -> Result<()> {
                     .context("worker region missing")? as u8,
             )
             .context("invalid worker region")?;
-            let menu = WowPackage::load_menu(data)?;
-            emit_stage("menu_source", &mut stage_started);
-            output.push_back(Payload::Identity(menu.source.fingerprint.clone()));
-            let package = menu.load_region_for(region, emit_progress)?;
-            emit_stage("region_decode_and_validate", &mut stage_started);
+            let (source, package) = if request.get("cached_manifest").is_some() {
+                let source = Arc::new(WowSource::open(data)?);
+                worker_contract::cached_manifest(&request, &source.fingerprint, region)?;
+                emit_stage("cached_region_source", &mut stage_started);
+                (source, None)
+            } else {
+                let menu = WowPackage::load_menu(data)?;
+                worker_contract::cached_manifest(&request, &menu.source.fingerprint, region)?;
+                emit_stage("menu_source", &mut stage_started);
+                let package = menu.load_region_for(region, emit_progress)?;
+                emit_stage("region_decode_and_validate", &mut stage_started);
+                (package.source.clone(), Some(package))
+            };
+            output.push_back(Payload::Identity(source.fingerprint.clone()));
+            let manifest = match &package {
+                Some(package) => &package.manifest,
+                None => worker_contract::cached_manifest(&request, &source.fingerprint, region)?
+                    .context("Cached region metadata missing")?,
+            };
             emit_progress(RegionLoadProgress {
                 stage: "region_audio",
                 completed: 0,
                 total: 1,
             });
             let audio = if request["audio"].as_bool() == Some(true) {
-                Some(WowAudio::prepare_region(data, &package.manifest)?.encode_worker()?)
+                Some(WowAudio::prepare_region(data, manifest)?.encode_worker()?)
             } else {
                 None
             };
@@ -107,20 +126,20 @@ fn prepare(request_json: &str) -> Result<()> {
                 completed: 0,
                 total: 1,
             });
-            let mut effects = BenillaEffects::load_with_source(data, &package.source)?;
-            effects.load_region_doodads(&package.source, &package.manifest)?;
+            let mut effects = BenillaEffects::load_with_source(data, &source)?;
+            effects.load_region_doodads(&source, manifest)?;
             let effects = effects.into_worker_parts()?;
             emit_stage("region_effects", &mut stage_started);
             // Refresh the exact actor source dependencies needed by native
             // attachment/portrait publication, after the broad effect catalog.
-            for model in package.manifest["models"]
+            for model in manifest["models"]
                 .as_object()
                 .into_iter()
                 .flat_map(|v| v.values())
             {
                 if model["source_missing"].as_bool() != Some(true) {
                     if let Some(path) = model["source_m2"].as_str() {
-                        let _ = package.source.read_actor_source_bytes(path)?;
+                        let _ = source.read_actor_source_bytes(path)?;
                     }
                 }
             }
@@ -129,15 +148,18 @@ fn prepare(request_json: &str) -> Result<()> {
                 completed: 1,
                 total: 1,
             });
-            let (package, models) = package.into_worker_parts()?;
-            // Transfer source cache first so subsequent publication never races it.
+            // Cache hits own the already published package on the Window side.
+            // Only fresh effect/audio state and raw actor dependencies return.
             append_raw_batches(&mut output);
-            output.extend(
-                models
-                    .into_iter()
-                    .map(|(key, model)| Payload::Model(key, model)),
-            );
-            output.extend(package.into_iter().map(Payload::Package));
+            if let Some(package) = package {
+                let (package, models) = package.into_worker_parts()?;
+                output.extend(
+                    models
+                        .into_iter()
+                        .map(|(key, model)| Payload::Model(key, model)),
+                );
+                output.extend(package.into_iter().map(Payload::Package));
+            }
             if let Some(audio) = audio {
                 output.push_back(Payload::Audio(audio));
             }
@@ -146,38 +168,22 @@ fn prepare(request_json: &str) -> Result<()> {
         }
         Some("appearance") => {
             let source = WowSource::open(data)?;
+            let (class_id, appearance) =
+                appearance_contract::parse_request(&request, &source.fingerprint)?;
             output.push_back(Payload::Identity(source.fingerprint.clone()));
-            let class = request["class"]
-                .as_u64()
-                .context("appearance class missing")? as u8;
-            let display_ids: [u32; 10] = serde_json::from_value(request["display_ids"].clone())?;
-            let show_helmet = request["show_helmet"]
-                .as_bool()
-                .context("appearance helmet setting missing")?;
-            let class_id =
-                survivors_core::ClassId::from_raw(class).context("invalid appearance class")?;
-            let world = source.character_appearance(
-                class,
-                myth_wow_assets::MageAppearanceRequest {
-                    display_ids,
-                    show_helmet,
-                    weapon_sheathed: crate::presentation::class_presentation::weapon_sheathed(
-                        class_id,
-                    ),
-                },
-            )?;
-            let preview = source.character_appearance(
-                class,
-                myth_wow_assets::MageAppearanceRequest {
-                    display_ids,
-                    show_helmet,
-                    weapon_sheathed: false,
-                },
-            )?;
+            let ready = appearance_runtime::decode_appearance(&source, class_id, appearance)?;
+            let header = appearance_contract::header(
+                &source.fingerprint,
+                class_id,
+                appearance,
+                &ready.world,
+                &ready.preview,
+            );
             append_raw_batches(&mut output);
-            output.push_back(Payload::Model("world".into(), world.decoded));
-            output.push_back(Payload::Model("preview".into(), preview.decoded));
-            output.push_back(Payload::Appearance(json!({"world_key":world.key,"preview_key":preview.key,"world":world.model,"preview":preview.model})));
+            output.push_back(Payload::Model("world".into(), ready.world.decoded));
+            output.push_back(Payload::Model("preview".into(), ready.preview.decoded));
+            output.push_back(Payload::AppearanceRig(ready.rig));
+            output.push_back(Payload::Appearance(header));
         }
         _ => return Err(anyhow!("Unknown asset worker request")),
     }
@@ -229,6 +235,7 @@ pub fn asset_worker_next() -> Result<JsValue, JsValue> {
             Payload::Appearance(value) => {
                 ("appearance", String::new(), serde_json::to_vec(&value)?)
             }
+            Payload::AppearanceRig(rig) => ("appearance_rig", String::new(), rig.encode_worker()?),
         };
         let result = js_sys::Object::new();
         js_sys::Reflect::set(&result, &"kind".into(), &kind.into()).map_err(js_error)?;
@@ -245,15 +252,15 @@ fn js_error(error: JsValue) -> anyhow::Error {
 
 pub(super) struct Job {
     handle: JsValue,
-    _callback: Closure<dyn FnMut(JsValue)>,
-    pending: Rc<RefCell<VecDeque<JsValue>>>,
+    _callback: Closure<dyn FnMut(JsValue) -> bool>,
     progress: Rc<RefCell<Option<RegionLoadProgress>>>,
 }
 impl Job {
-    fn start(request: Value) -> Result<Self> {
-        let pending = Rc::new(RefCell::new(VecDeque::new()));
+    /// JS invokes this CPU-only receiver from a bounded MessageChannel task,
+    /// independently of rendering. The closure owns its assembler, not a Game,
+    /// renderer or Job; it cannot re-enter scene installation or form a cycle.
+    fn start(request: Value, mut receive: impl FnMut(JsValue) -> bool + 'static) -> Result<Self> {
         let progress = Rc::new(RefCell::new(None));
-        let q = pending.clone();
         let p = progress.clone();
         let callback = Closure::wrap(Box::new(move |event: JsValue| {
             if field(&event, "kind").as_deref() == Some("progress") {
@@ -269,10 +276,11 @@ impl Job {
                         }
                     }
                 }
+                true
             } else {
-                q.borrow_mut().push_back(event);
+                receive(event)
             }
-        }) as Box<dyn FnMut(JsValue)>);
+        }) as Box<dyn FnMut(JsValue) -> bool>);
         let start = js_sys::Reflect::get(&js_sys::global(), &"__myth_asset_start".into())
             .map_err(js_error)?
             .dyn_into::<js_sys::Function>()
@@ -287,34 +295,8 @@ impl Job {
         Ok(Self {
             handle,
             _callback: callback,
-            pending,
             progress,
         })
-    }
-    fn next(&self) -> Option<JsValue> {
-        self.pending.borrow_mut().pop_front()
-    }
-    fn advance(&self, event: &JsValue) {
-        if let (Ok(method), Ok(sequence)) = (
-            js_sys::Reflect::get(&self.handle, &"advance".into()),
-            js_sys::Reflect::get(event, &"sequence".into()),
-        ) {
-            if let Some(method) = method.dyn_ref::<js_sys::Function>() {
-                let _ = method.call1(&self.handle, &sequence);
-            }
-        }
-    }
-    fn record_receive(&self, event: &JsValue, elapsed: f64) {
-        if let Ok(method) = js_sys::Reflect::get(&self.handle, &"recordReceive".into()) {
-            if let Some(method) = method.dyn_ref::<js_sys::Function>() {
-                let _ = method.call3(
-                    &self.handle,
-                    &field(event, "kind").unwrap_or_default().into(),
-                    &field(event, "key").unwrap_or_default().into(),
-                    &elapsed.into(),
-                );
-            }
-        }
     }
     fn call(&self, name: &str) {
         if let Ok(method) = js_sys::Reflect::get(&self.handle, &name.into()) {
@@ -343,6 +325,7 @@ fn bytes(v: &JsValue) -> Result<Vec<u8>> {
 }
 fn stage(v: &str) -> Option<&'static str> {
     [
+        "region_prefetch",
         "terrain_tiles",
         "terrain_mesh",
         "terrain_textures",
@@ -365,12 +348,17 @@ fn stage(v: &str) -> Option<&'static str> {
 
 pub(super) struct MapJob {
     job: Job,
+    send: Sender<Message>,
+}
+struct MapReceiver {
     source: Arc<WowSource>,
     send: Sender<Message>,
     models: BTreeMap<String, Arc<DecodedModel>>,
     package: PackageReceiver,
+    cached_package: Option<Arc<WowPackage>>,
     effects: EffectWorkerReceiver,
     audio: Option<PreparedRegionAudio>,
+    audio_required: bool,
     done: bool,
     verified_source: bool,
 }
@@ -379,48 +367,62 @@ impl MapJob {
         source: Arc<WowSource>,
         audio: bool,
         region: survivors_core::RegionId,
+        cached_package: Option<Arc<WowPackage>>,
         send: Sender<Message>,
     ) -> Result<Self> {
         let data = benilla_formats::web::data_base(&source.data)?;
-        Ok(Self {
-            job: Job::start(json!({"kind":"map","data":data,"region":region.raw(),"audio":audio}))?,
+        if let Some(cached) = &cached_package {
+            anyhow::ensure!(
+                cached.region_ready()
+                    && cached.config.region_id == region
+                    && cached.source.fingerprint == source.fingerprint
+                    && cached.source.data == source.data,
+                "Cached map source or region is invalid"
+            );
+        }
+        let request = worker_contract::request(
+            &data,
+            &source.fingerprint,
+            region,
+            audio,
+            cached_package.as_ref().map(|p| &p.manifest),
+        );
+        let mut receiver = MapReceiver {
             source,
-            send,
+            send: send.clone(),
             models: BTreeMap::new(),
             package: PackageReceiver::default(),
+            cached_package,
             effects: EffectWorkerReceiver::default(),
             audio: None,
+            audio_required: audio,
             done: false,
             verified_source: false,
-        })
+        };
+        let job = Job::start(request, move |event| {
+            if receiver.done {
+                return false;
+            }
+            if let Err(error) = receiver.receive(event) {
+                receiver.done = true;
+                let _ = receiver
+                    .send
+                    .send(Message::Ready(Box::new(Err(format!("{error:#}")))));
+                return false;
+            }
+            true
+        })?;
+        Ok(Self { job, send })
     }
     pub fn poll(&mut self) {
-        if self.done {
-            return;
-        }
+        // Only publish presentation progress here. CPU assembly/ACK continues
+        // even when WebGPU redraw is slow; Ready is applied by MapLoading::poll.
         if let Some(progress) = self.job.progress.borrow_mut().take() {
             let _ = self.send.send(Message::Progress(progress));
         }
-        let frame_started = web_time::Instant::now();
-        for _ in 0..8 {
-            let Some(event) = self.job.next() else {
-                break;
-            };
-            let started = web_time::Instant::now();
-            let result = self.receive(event.clone());
-            self.job
-                .record_receive(&event, started.elapsed().as_secs_f64() * 1000.);
-            if let Err(error) = result {
-                self.done = true;
-                let _ = self
-                    .send
-                    .send(Message::Ready(Box::new(Err(format!("{error:#}")))));
-            }
-            if self.done || frame_started.elapsed().as_secs_f64() >= 0.004 {
-                break;
-            }
-        }
     }
+}
+impl MapReceiver {
     fn receive(&mut self, event: JsValue) -> Result<()> {
         let kind = field(&event, "kind");
         if kind.as_deref() == Some("identity") {
@@ -429,12 +431,18 @@ impl MapJob {
                 "Resource bundle changed while loading; reload the page before retrying"
             );
             self.verified_source = true;
-            self.job.advance(&event);
             return Ok(());
         }
         anyhow::ensure!(
             self.verified_source || kind.as_deref() == Some("error"),
             "Worker source identity was not verified"
+        );
+        anyhow::ensure!(
+            worker_contract::accepts_payload(
+                self.cached_package.is_some(),
+                kind.as_deref().unwrap_or("")
+            ),
+            "Cached map worker unexpectedly returned region geometry"
         );
         match field(&event, "kind").as_deref() {
             Some("raw_batch") => install_raw_batch(&bytes(&event)?)?,
@@ -455,11 +463,20 @@ impl MapJob {
                 self.audio = Some(PreparedRegionAudio::decode_worker(&bytes(&event)?)?)
             }
             Some("done") => {
-                let package = std::mem::take(&mut self.package)
-                    .finish(std::mem::take(&mut self.models), self.source.clone())?;
+                anyhow::ensure!(
+                    !self.audio_required || self.audio.is_some(),
+                    "Worker map audio is incomplete"
+                );
+                let package = match self.cached_package.take() {
+                    Some(package) => package,
+                    None => Arc::new(
+                        std::mem::take(&mut self.package)
+                            .finish(std::mem::take(&mut self.models), self.source.clone())?,
+                    ),
+                };
                 let effects = std::mem::take(&mut self.effects).finish()?;
                 let prepared = PreparedMap {
-                    package: Arc::new(package),
+                    package,
                     audio: self.audio.take(),
                     effects: Some(effects),
                 };
@@ -474,75 +491,88 @@ impl MapJob {
             }
             _ => return Err(anyhow!("Unexpected asset worker message")),
         }
-        self.job.advance(&event);
         Ok(())
     }
 }
 
 pub(super) struct AppearanceJob {
-    job: Job,
+    _job: Job,
+    result: Rc<RefCell<Option<Result<AppearanceResult>>>>,
+}
+type AppearanceResult = (
+    NativeAppearance,
+    NativeAppearance,
+    Arc<PreparedAppearanceRig>,
+);
+struct AppearanceReceiver {
     models: BTreeMap<String, Arc<DecodedModel>>,
     header: Option<Value>,
     done: bool,
     fingerprint: String,
+    class_id: survivors_core::ClassId,
+    request: CharacterAppearanceRequest,
     verified_source: bool,
+    rig: Option<Arc<PreparedAppearanceRig>>,
 }
 impl AppearanceJob {
     pub fn start(
         source: &WowSource,
         class: survivors_core::ClassId,
-        display_ids: [u32; 10],
-        show_helmet: bool,
+        request: CharacterAppearanceRequest,
     ) -> Result<Self> {
         let data = benilla_formats::web::data_base(&source.data)?;
-        Ok(Self {
-            job: Job::start(
-                json!({"kind":"appearance","data":data,"class":class.raw(),"display_ids":display_ids,"show_helmet":show_helmet}),
-            )?,
+        let mut receiver = AppearanceReceiver {
             models: BTreeMap::new(),
             header: None,
             done: false,
             fingerprint: source.fingerprint.clone(),
+            class_id: class,
+            request,
             verified_source: false,
-        })
-    }
-    pub fn poll(&mut self) -> Option<Result<(NativeAppearance, NativeAppearance)>> {
-        if self.done {
-            return None;
-        }
-        let frame_started = web_time::Instant::now();
-        for _ in 0..8 {
-            let event = self.job.next()?;
-            let started = web_time::Instant::now();
-            let result = self.receive(event.clone());
-            self.job
-                .record_receive(&event, started.elapsed().as_secs_f64() * 1000.);
-            match result {
-                Ok(Some(value)) => {
-                    self.done = true;
-                    return Some(Ok(value));
+            rig: None,
+        };
+        let result = Rc::new(RefCell::new(None));
+        let output = result.clone();
+        let job = Job::start(
+            appearance_contract::request(&data, &source.fingerprint, class, request),
+            move |event| {
+                if receiver.done {
+                    return false;
                 }
-                Err(error) => {
-                    self.done = true;
-                    return Some(Err(error));
+                match receiver.receive(event) {
+                    Ok(Some(value)) => {
+                        receiver.done = true;
+                        *output.borrow_mut() = Some(Ok(value));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        receiver.done = true;
+                        *output.borrow_mut() = Some(Err(error));
+                        return false;
+                    }
                 }
-                Ok(None) => {}
-            }
-            if frame_started.elapsed().as_secs_f64() >= 0.004 {
-                break;
-            }
-        }
-        None
+                true
+            },
+        )?;
+        Ok(Self { _job: job, result })
     }
-    fn receive(&mut self, event: JsValue) -> Result<Option<(NativeAppearance, NativeAppearance)>> {
+    pub fn poll(&mut self) -> Option<Result<AppearanceResult>> {
+        self.result.borrow_mut().take()
+    }
+}
+impl AppearanceReceiver {
+    fn receive(&mut self, event: JsValue) -> Result<Option<AppearanceResult>> {
         let kind = field(&event, "kind");
         if kind.as_deref() == Some("identity") {
+            anyhow::ensure!(
+                !self.verified_source,
+                "Duplicate appearance source identity"
+            );
             anyhow::ensure!(
                 field(&event, "key").as_deref() == Some(self.fingerprint.as_str()),
                 "Resource bundle changed while loading appearance; reload the page"
             );
             self.verified_source = true;
-            self.job.advance(&event);
             return Ok(None);
         }
         anyhow::ensure!(
@@ -552,28 +582,54 @@ impl AppearanceJob {
         match field(&event, "kind").as_deref() {
             Some("raw_batch") => install_raw_batch(&bytes(&event)?)?,
             Some("model") => {
-                self.models.insert(
-                    field(&event, "key").context("model key missing")?,
-                    Arc::new(wire::decode(&bytes(&event)?)?),
+                let key = field(&event, "key").context("model key missing")?;
+                anyhow::ensure!(
+                    matches!(key.as_str(), "world" | "preview") && !self.models.contains_key(&key),
+                    "Unexpected or duplicate appearance model {key}"
                 );
+                self.models
+                    .insert(key, Arc::new(wire::decode(&bytes(&event)?)?));
             }
-            Some("appearance") => self.header = Some(serde_json::from_slice(&bytes(&event)?)?),
+            Some("appearance") => {
+                anyhow::ensure!(self.header.is_none(), "Duplicate appearance header");
+                let header = serde_json::from_slice(&bytes(&event)?)?;
+                appearance_contract::validate_header(
+                    &header,
+                    &self.fingerprint,
+                    self.class_id,
+                    self.request,
+                )?;
+                self.header = Some(header);
+            }
+            Some("appearance_rig") => {
+                anyhow::ensure!(self.rig.is_none(), "Duplicate appearance rig");
+                self.rig = Some(PreparedAppearanceRig::decode_worker(&bytes(&event)?)?);
+            }
             Some("done") => {
                 let h = self.header.take().context("appearance header missing")?;
                 let mut take = |kind: &str| -> Result<NativeAppearance> {
+                    let decoded = self
+                        .models
+                        .remove(kind)
+                        .context("appearance model missing")?;
+                    anyhow::ensure!(
+                        decoded.metadata == h[kind],
+                        "Appearance {kind} binary model metadata differs from verified header"
+                    );
                     Ok(NativeAppearance {
                         key: h[format!("{kind}_key")]
                             .as_str()
                             .context("appearance key missing")?
                             .into(),
                         model: h[kind].clone(),
-                        decoded: self
-                            .models
-                            .remove(kind)
-                            .context("appearance model missing")?,
+                        decoded,
                     })
                 };
-                return Ok(Some((take("world")?, take("preview")?)));
+                let world = take("world")?;
+                let preview = take("preview")?;
+                let rig = self.rig.take().context("appearance rig missing")?;
+                rig.validate(&world)?;
+                return Ok(Some((world, preview, rig)));
             }
             Some("error") => {
                 return Err(anyhow!(
@@ -582,7 +638,6 @@ impl AppearanceJob {
             }
             _ => return Err(anyhow!("Unexpected appearance worker message")),
         }
-        self.job.advance(&event);
         Ok(None)
     }
 }

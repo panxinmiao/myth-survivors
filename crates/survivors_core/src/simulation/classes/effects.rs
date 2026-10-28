@@ -340,7 +340,9 @@ impl Simulation {
             .iter()
             .any(|b| b.skill == SkillId::PowerWordShield && b.until <= self.ticks)
         {
-            self.hero_shield = 0.;
+            if !self.racial_expire_class_shield() {
+                self.hero_shield = 0.;
+            }
             self.classes.shield_absorbed = 0.;
             self.classes.shield_peak = 0.;
         }

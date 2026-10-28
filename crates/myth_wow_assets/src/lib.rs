@@ -1,6 +1,8 @@
 //! Native Myth resource publication from a read-only WoW MPQ chain.
 //! No intermediate GLB/PNG serialization or Bevy renderer types are involved.
+mod appearance_key;
 mod builder;
+pub use appearance_key::CharacterAppearanceCacheKey;
 pub mod region;
 mod source;
 pub mod wire;
@@ -11,6 +13,6 @@ pub use wow_import::class_attack_animation;
 pub use wow_import::SupplementalSource;
 pub use wow_import::{class_outfit, class_weapon, region_actor_names, WeaponPresentation};
 pub use wow_import::{
-    decode_selected_models, DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel,
-    DecodedTexture, MageAppearanceRequest,
+    decode_selected_models, CharacterAppearanceRequest, DecodedBone, DecodedBoneTrack, DecodedClip,
+    DecodedModel, DecodedTexture, MageAppearanceRequest,
 };

@@ -1,21 +1,26 @@
 //! Presentation-only load gate. Core remains in Menu until a real scene is ready.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::presentation::wow_audio::WowAudio;
 use crate::ui::messages::{format as message, text as tr};
 use crate::{
     assets::wow_assets::{RegionLoadProgress, WowPackage},
-    presentation::wow_audio::{PreparedRegionAudio, WowAudio},
+    presentation::wow_audio::PreparedRegionAudio,
 };
 use myth::egui::egui::{self, Align2, Color32, FontId, Pos2, Rect, Vec2};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        mpsc::{self, Receiver, TryRecvError},
         Arc,
+        mpsc::{self, Receiver, TryRecvError},
     },
 };
 use web_time::Instant;
 
 use survivors_core::RegionId;
+mod cache;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) mod worker_contract;
 
 pub struct PreparedMap {
     pub package: Arc<WowPackage>,
@@ -33,10 +38,11 @@ pub struct MapLoading {
     #[cfg(target_arch = "wasm32")]
     browser_job: Option<super::web_worker::MapJob>,
     job_region: Option<RegionId>,
+    job_source: Option<cache::SourceKey>,
     requested: Option<RegionId>,
+    requested_source: Option<cache::SourceKey>,
     queued: Option<(Arc<WowPackage>, PathBuf, bool, RegionId)>,
-    cache: BTreeMap<u8, Arc<WowPackage>>,
-    cache_order: VecDeque<u8>,
+    cache: cache::RegionCache<WowPackage>,
     prepared: Option<PreparedMap>,
     pub active: bool,
     pub installing: bool,
@@ -63,21 +69,15 @@ impl MapLoading {
     }
     pub fn remember(&mut self, package: Arc<WowPackage>) {
         if package.region_ready() {
-            let key = package.config.region_id.raw();
-            self.cache.insert(key, package);
-            self.touch_cache(key);
-            // Keep the current and most recently used decoded scenes. Arc
-            // ownership lets an installed scene finish without pinning 12 maps.
-            while self.cache_order.len() > 2 {
-                if let Some(old) = self.cache_order.pop_front() {
-                    self.cache.remove(&old);
-                }
-            }
+            self.cache.insert(
+                package.config.region_id,
+                &cache::SourceKey::new(&package.source.fingerprint, &package.source.data),
+                package.clone(),
+            );
         }
     }
-    fn touch_cache(&mut self, key: u8) {
-        self.cache_order.retain(|v| *v != key);
-        self.cache_order.push_back(key);
+    fn is_current_job(&self) -> bool {
+        self.job_region == self.requested && self.job_source == self.requested_source
     }
     pub fn begin_region(
         &mut self,
@@ -89,11 +89,15 @@ impl MapLoading {
         self.active = true;
         self.error = None;
         self.requested = Some(region);
+        let source_key = cache::SourceKey::new(&package.source.fingerprint, &package.source.data);
+        self.requested_source = Some(source_key.clone());
         if self.installing {
             return;
         }
         if self.prepared.as_ref().is_some_and(|p| {
             p.package.config.region_id == region
+                && p.package.source.fingerprint == package.source.fingerprint
+                && p.package.source.data == package.source.data
                 && p.effects.is_some()
                 && (!audio || p.audio.is_some())
         }) {
@@ -104,21 +108,18 @@ impl MapLoading {
         }
         if self.job.is_some() {
             // One worker at a time; cancel/reselect replaces this one pending request.
-            self.queued =
-                (self.job_region != Some(region)).then_some((package, data, audio, region));
+            self.queued = (!self.is_current_job()).then_some((package, data, audio, region));
             return;
         }
         self.queued = None;
         self.started = Some(Instant::now());
         self.progress = None;
-        let cached = self.cache.get(&region.raw()).cloned();
-        if cached.is_some() {
-            self.touch_cache(region.raw());
-        }
+        let cached = self.cache.get(region, &source_key);
         let (send, receive) = mpsc::channel();
         #[cfg(target_arch = "wasm32")]
-        let worker = super::web_worker::MapJob::start(package.source.clone(), audio, region, send)
-            .map(|job| self.browser_job = Some(job));
+        let worker =
+            super::web_worker::MapJob::start(package.source.clone(), audio, region, cached, send)
+                .map(|job| self.browser_job = Some(job));
         #[cfg(not(target_arch = "wasm32"))]
         let worker = crate::platform::spawn_cpu("myth-map-loader", move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -176,6 +177,7 @@ impl MapLoading {
             Ok(_) => {
                 self.job = Some(receive);
                 self.job_region = Some(region);
+                self.job_source = Some(source_key);
                 self.jobs_started += 1;
             }
             Err(error) => {
@@ -194,32 +196,50 @@ impl MapLoading {
         while let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(Message::Progress(p)) => {
-                    if self.job_region == self.requested {
+                    if self.is_current_job() {
                         self.progress = Some(p);
                     }
                 }
                 Ok(Message::Ready(result)) => {
+                    let current_job = self.is_current_job();
                     self.job = None;
                     #[cfg(target_arch = "wasm32")]
                     {
                         self.browser_job = None;
                     }
-                    let completed_region = self.job_region.take();
+                    self.job_region = None;
+                    self.job_source = None;
                     match *result {
                         Ok(p) => {
-                            self.remember(p.package.clone());
-                            if completed_region == self.requested {
+                            // A superseded request can belong to an old asset
+                            // bundle. It must not poison the new source cache.
+                            let source_matches =
+                                self.requested_source.as_ref().is_none_or(|source| {
+                                    source.matches(
+                                        &p.package.source.fingerprint,
+                                        &p.package.source.data,
+                                    )
+                                });
+                            if source_matches {
+                                self.remember(p.package.clone());
+                            }
+                            if current_job && source_matches {
                                 self.prepared = Some(p);
+                            } else if current_job {
+                                self.error = Some(tr("client.load.source_changed").into());
                             }
                         }
-                        Err(e) if completed_region == self.requested => self.error = Some(e),
+                        Err(e) if current_job => self.error = Some(e),
                         Err(_) => {}
                     }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    let current_job = self.is_current_job();
                     self.job = None;
-                    if self.job_region.take() == self.requested {
+                    self.job_region = None;
+                    self.job_source = None;
+                    if current_job {
                         self.error = Some(tr("client.load.thread_stopped").into());
                     }
                 }
@@ -239,10 +259,12 @@ impl MapLoading {
         // retry loop; only begin() clears the error after an explicit request.
         (self.active
             && self.error.is_none()
-            && self
-                .prepared
-                .as_ref()
-                .is_some_and(|p| Some(p.package.config.region_id) == self.requested))
+            && self.prepared.as_ref().is_some_and(|p| {
+                Some(p.package.config.region_id) == self.requested
+                    && self.requested_source.as_ref().is_none_or(|source| {
+                        source.matches(&p.package.source.fingerprint, &p.package.source.data)
+                    })
+            }))
         .then(|| self.prepared.take())
         .flatten()
     }
@@ -252,6 +274,7 @@ impl MapLoading {
             self.browser_job = None;
             self.job = None;
             self.job_region = None;
+            self.job_source = None;
         }
         self.queued = None;
         self.active = false;
@@ -282,6 +305,7 @@ impl MapLoading {
 }
 
 const STAGES: &[(&str, &str)] = &[
+    ("region_prefetch", "client.load.stage.region_prefetch"),
     ("terrain_tiles", "client.load.stage.terrain_tiles"),
     ("terrain_mesh", "client.load.stage.terrain_mesh"),
     ("terrain_textures", "client.load.stage.terrain_textures"),
@@ -526,11 +550,12 @@ mod tests {
         gate.poll();
         assert!(gate.job.is_none());
         assert!(gate.active, "the error screen remains available");
-        assert!(gate
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("地图加载线程已停止"));
+        assert!(
+            gate.error
+                .as_deref()
+                .unwrap()
+                .contains("地图加载线程已停止")
+        );
         assert!(!gate.installing);
         assert!(gate.take_prepared().is_none());
         let error = gate.error.clone();
@@ -624,6 +649,33 @@ mod tests {
         drop(tx);
         gate.poll();
         assert!(gate.error.is_none());
+        assert!(gate.active);
+    }
+
+    #[test]
+    fn same_region_from_an_old_bundle_cannot_replace_new_progress_or_error() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = MapLoading {
+            job: Some(rx),
+            job_region: Some(RegionId::Elwynn),
+            requested: Some(RegionId::Elwynn),
+            job_source: Some(cache::SourceKey::new("old", Path::new("data"))),
+            requested_source: Some(cache::SourceKey::new("new", Path::new("data"))),
+            active: true,
+            ..Default::default()
+        };
+        tx.send(Message::Progress(RegionLoadProgress {
+            stage: "region_fx",
+            completed: 1,
+            total: 1,
+        }))
+        .unwrap();
+        tx.send(Message::Ready(Box::new(Err("stale source failure".into()))))
+            .unwrap();
+        gate.poll();
+        assert!(gate.progress.is_none());
+        assert!(gate.error.is_none());
+        assert!(gate.take_prepared().is_none());
         assert!(gate.active);
     }
 

@@ -147,7 +147,29 @@ pub(super) fn apply_globals(locals: &mut [Local], globals: &[GlobalSeqBone], tim
         }
     }
 }
+#[cfg(test)]
 pub(super) fn compose(skeleton: &Skeleton, locals: &[Local]) -> Result<Vec<Mat4>> {
+    compose_with_view(skeleton, locals, None)
+}
+
+/// Apply the source parent-arm law, then camera facing, before composing each
+/// descendant. Facing must participate in the source hierarchy, not patch only
+/// the final imported bone after its children's matrices have been computed.
+pub(super) fn compose_with_view(
+    skeleton: &Skeleton,
+    locals: &[Local],
+    view: Option<(Affine3A, Affine3A)>,
+) -> Result<Vec<Mat4>> {
+    let view = view.map(|(root, camera)| {
+        let to_world = Mat4::from(root) * basis();
+        (
+            to_world,
+            to_world.inverse(),
+            basis().inverse(),
+            basis(),
+            camera.to_scale_rotation_translation().1,
+        )
+    });
     let mut pose = Vec::with_capacity(locals.len());
     for (i, (bone, local)) in skeleton.bones.iter().zip(locals).enumerate() {
         let parent = usize::try_from(bone.parent)
@@ -156,12 +178,25 @@ pub(super) fn compose(skeleton: &Skeleton, locals: &[Local]) -> Result<Vec<Mat4>
         let parent = bone
             .parent_arm
             .map_or(parent, |arm| parent_override(arm, parent, local.bind));
-        let matrix = parent
+        let mut matrix = parent
             * Mat4::from_scale_rotation_translation(
                 local.scale.map_or(Vec3::ONE, |x| x.0),
                 local.rotation.map_or(Quat::IDENTITY, |x| x.0),
                 local.bind + local.translation.map_or(Vec3::ZERO, |x| x.0),
             );
+        if let (Some(kind), Some((to_world, from_world, ci, c, camera))) = (bone.billboard, view) {
+            let (scale, rotation, position) =
+                (to_world * matrix * ci).to_scale_rotation_translation();
+            let facing = crate::presentation::wow_billboards::billboard_basis(
+                kind,
+                rotation,
+                camera * -Vec3::Z,
+                camera * Vec3::X,
+                camera * Vec3::Y,
+            );
+            matrix =
+                from_world * Mat4::from_scale_rotation_translation(scale, facing, position) * c;
+        }
         if !matrix.is_finite() {
             bail!("source mixed bone {i} nonfinite");
         }

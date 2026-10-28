@@ -8,7 +8,7 @@ const COPY = {
     noGpu: '当前浏览器未提供 WebGPU。请使用已启用 WebGPU 的兼容浏览器。',
     noLocks: '当前浏览器不支持安全使用本地存档所需的 Web Locks。请使用兼容浏览器。',
     busy: '另一个标签页正在使用这个游戏存档。请先关闭那个游戏标签页，再重新加载。',
-    downloaded: '已接收', warm: '正在缓存启动资源', readyToStart: '资源已准备，正在进入游戏…',
+    downloaded: '已接收', warm: '后台准备界面资源', readyToStart: '资源已准备，正在进入游戏…',
     errorDetail: '未能启动游戏，请检查连接后重新加载。',
     stopped: '游戏已退出', restart: '点击重新加载可再次进入游戏。',
   },
@@ -20,7 +20,7 @@ const COPY = {
     noGpu: 'WebGPU is unavailable. Use a compatible browser with WebGPU enabled.',
     noLocks: 'This browser lacks Web Locks, which are required to protect the local game profile.',
     busy: 'Another tab is using this game profile. Close that game tab before reloading.',
-    downloaded: 'Received', warm: 'Caching startup assets', readyToStart: 'Assets ready. Entering the game…',
+    downloaded: 'Received', warm: 'Preparing interface resources in the background', readyToStart: 'Assets ready. Entering the game…',
     errorDetail: 'The game could not start. Check the connection and reload.',
     stopped: 'Game closed', restart: 'Reload the page to play again.',
   },
@@ -30,6 +30,7 @@ const copy = COPY[language];
 document.documentElement.lang = language;
 import { installAudioBridge } from './audio-bridge.js';
 import { installAssetWorkers } from './asset-bridge.js';
+import { indexAssets, commonAssets, selectAssets, prefetchAssets, normalizeAsset } from './asset-prefetch.js';
 installAudioBridge();
 
 const element = (id) => document.getElementById(id);
@@ -37,6 +38,8 @@ const canvas = element('myth-survivors');
 const overlay = element('boot-overlay');
 let failed = false;
 let ready = false;
+let menuPrefetch = null;
+let cancelBackground = null;
 element('boot-stage').textContent = copy.preparing;
 element('wasm-label').textContent = copy.client;
 element('asset-label').textContent = copy.assets;
@@ -45,6 +48,7 @@ element('boot-reload').addEventListener('click', () => location.reload());
 
 function failure(error) {
   if (failed) return;
+  cancelBackground?.();
   failed = true;
   overlay.hidden = false;
   element('boot-stage').textContent = copy.failed;
@@ -63,6 +67,7 @@ window.__myth_survivors_boot = (stage, detail) => {
   if (failed) return;
   if (stage === 'error') { failure(new Error(detail || copy.errorDetail)); return; }
   if (stage === 'stopped') {
+    cancelBackground?.();
     ready = false;
     overlay.hidden = false;
     element('boot-stage').textContent = copy.stopped;
@@ -79,6 +84,7 @@ window.__myth_survivors_boot = (stage, detail) => {
     element('web-controls').hidden = false;
     canvas.focus({ preventScroll: true });
     revealControls();
+    menuPrefetch?.();
     return;
   }
   element('boot-stage').textContent = detail || copy.starting;
@@ -87,6 +93,7 @@ window.addEventListener('error', (event) => {
   if (event.error || event.message) failure(event.error || new Error(event.message));
 });
 window.addEventListener('unhandledrejection', (event) => failure(event.reason));
+window.addEventListener('pagehide', () => cancelBackground?.());
 
 let controlsTimer;
 function revealControls() {
@@ -183,118 +190,114 @@ async function clientModule() {
   return module;
 }
 
-const normalize = (name) => name.replaceAll('/', '\\').toLowerCase();
 const packageCjkFonts = ['Fonts\\ARKai_T.TTF', 'Fonts\\ARKai_C.TTF', 'Fonts\\ARHei.TTF'];
 const fallbackCjkFont = {
   name: 'fonts/MythSurvivorsSansSC-Regular.ttf', size: 7486820,
   sha256: 'add58b3f5d50b7e40129a37f1a9a88e4b5d5648c2001af4d7cc4f450fa1209dc',
 };
-function indexedAssets(value) {
-  const rows = Array.isArray(value) ? value : value?.files;
-  if (!Array.isArray(rows)) throw new Error('Invalid asset index: expected an array');
-  const files = new Map();
-  for (const row of rows) {
-    const name = typeof row === 'string' ? row : row?.name;
-    const size = typeof row === 'string' ? 0 : row.size;
-    if (typeof name !== 'string' || !name || /[\0\r\n]/.test(name)
-        || !Number.isSafeInteger(size) || size < 0) throw new Error('Invalid asset index entry');
-    if (!files.has(normalize(name))) files.set(normalize(name), { name, size });
-  }
-  return files;
-}
-
-async function startupAssets() {
-  const base = new URL('./data/', document.baseURI);
+async function startupAssets(base) {
   const response = await fetch(new URL('__index', base));
   if (!response.ok) throw new Error(`Asset index HTTP ${response.status}`);
-  const files = indexedAssets(await response.json());
+  const indexBytes = new Uint8Array(await response.arrayBuffer());
+  if (indexBytes.length > 16 * 1024 * 1024) throw new Error('Asset index exceeds budget');
+  const files = indexAssets(JSON.parse(new TextDecoder().decode(indexBytes)));
   const manifestResponse = await fetch(new URL('./boot-manifest.json', import.meta.url));
   let requested = [];
   if (manifestResponse.ok) {
     const manifest = await manifestResponse.json();
     requested = Array.isArray(manifest) ? manifest : manifest.files;
-    if (!Array.isArray(requested) || !requested.every((name) => typeof name === 'string')) {
-      throw new Error('Invalid boot manifest');
-    }
+    if (!Array.isArray(requested) || !requested.every(name => typeof name === 'string')) throw new Error('Invalid boot manifest');
   } else if (manifestResponse.status !== 404) throw new Error(`Boot manifest HTTP ${manifestResponse.status}`);
-  // Chinese fonts are first, followed by Latin fonts and catalogs/UI text. A
-  // traced manifest then supplies exact actors/textures without a whole-pack fetch.
   const candidates = [];
-  const add = (name) => { const file = files.get(normalize(name)); if (file) candidates.push(file); };
+  const add = name => { const file = files.get(normalizeAsset(name)); if (file) candidates.push(file); };
   for (const name of packageCjkFonts) add(name);
-  // The independent English source pack has no Chinese font. Ship an OFL
-  // fallback separately; download it only when the package lacks a CJK font.
-  if (!packageCjkFonts.some((name) => files.has(normalize(name)))) {
-    candidates.push({ ...fallbackCjkFont, url: new URL(`./${fallbackCjkFont.name}`, import.meta.url) });
+  if (!packageCjkFonts.some(name => files.has(normalizeAsset(name)))) {
+    candidates.push({...fallbackCjkFont, url: new URL(`./${fallbackCjkFont.name}`, import.meta.url).href});
   }
-  for (const name of ['Fonts\\FRIZQT__.TTF', 'Wow.ini']) add(name);
-  for (const name of requested) add(name);
-  for (const [key, file] of files) {
-    if (/\.dbc$/.test(key) || /^interface\\.*\.(xml|lua|toc)$/.test(key)) candidates.push(file);
-  }
-  const selected = [];
-  const seen = new Set();
-  const budget = 24 * 1024 * 1024;
-  let reserved = 0;
-  for (const file of candidates) {
-    const key = normalize(file.name);
-    if (seen.has(key) || /\.mpq$/i.test(file.name)) continue;
-    const estimate = file.size || (/\.(ttf|ttc)$/i.test(file.name) ? 12 * 1024 * 1024 : 64 * 1024);
-    if (reserved + estimate > budget || selected.length >= 384) continue;
-    seen.add(key);
-    reserved += estimate;
-    selected.push(file);
-  }
+  for (const name of ['Fonts\\FRIZQT__.TTF', 'Wow.ini', ...requested]) add(name);
+  candidates.push(...commonAssets(files, 'catalog'));
+  for (const [key, file] of files) if (/^interface\\.*\.(xml|lua|toc)$/.test(key)) candidates.push(file);
+  const selected = selectAssets(candidates);
   const progress = element('asset-progress');
-  progress.max = Math.max(1, selected.length);
-  progress.value = 0;
-  let next = 0;
-  let done = 0;
-  let bytes = 0;
+  progress.max = Math.max(1, selected.length); progress.value = 0;
+  const entries = [[new URL('__index', base).href, indexBytes]];
   let uiFont = null;
-  const abort = new AbortController();
-  const worker = async () => {
-    while (next < selected.length) {
-      const file = selected[next++];
-      const response = await fetch(file.url || new URL(encodeURIComponent(file.name), base), { signal: abort.signal });
-      if (!response.ok) throw new Error(`Startup asset HTTP ${response.status}: ${file.name}`);
-      const body = await response.arrayBuffer();
+  const stats = await prefetchAssets(selected, {base,
+    install: async (url, data, file) => {
       if (file.url) {
-        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', body));
-        const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
-        if (body.byteLength !== file.size || hash !== file.sha256) throw new Error('Browser UI font integrity check failed');
-        uiFont = new Uint8Array(body);
-      }
-      bytes += body.byteLength;
-      done += 1;
-      if (!failed) {
-        progress.value = done;
-        element('asset-label').textContent = `${copy.assets}: ${done} / ${selected.length} ${copy.files} · ${mib(bytes)}`;
-      }
-    }
-  };
-  try { await Promise.all(Array.from({ length: Math.min(6, selected.length) }, worker)); }
-  catch (error) { abort.abort(); throw error; }
+        const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', data)), b => b.toString(16).padStart(2, '0')).join('');
+        if (hash !== file.sha256) throw new Error('Browser UI font integrity check failed');
+        uiFont = data;
+      } else entries.push([url, data]);
+    },
+    progress: ({done, total, bytes}) => {
+      if (failed) return;
+      progress.value = done;
+      element('asset-label').textContent = `${copy.assets}: ${done} / ${total} ${copy.files} · ${mib(bytes)}`;
+    },
+  });
   progress.value = progress.max;
-  return uiFont;
+  window.__myth_prefetch_stats = {startup: stats};
+  return {entries, files, uiFont};
+}
+
+function prepareMenuPrefetch(base, files, bindings) {
+  let started = false;
+  return () => {
+    if (started) return;
+    started = true;
+    const controller = new AbortController();
+    cancelBackground = () => controller.abort();
+    window.__myth_cancel_background_prefetch = cancelBackground;
+    const selected = selectAssets(commonAssets(files, 'interface'), {bytes: 32 * 1024 * 1024, count: 768});
+    const status = document.createElement('div');
+    status.id = 'asset-warmup';
+    status.style.cssText = 'position:fixed;left:12px;bottom:8px;pointer-events:none;color:#aca797;background:#080d13cc;padding:4px 8px;font:12px system-ui;z-index:4';
+    document.body.append(status);
+    prefetchAssets(selected, {base, signal: controller.signal,
+      install: (url, data) => bindings.install_asset_file(url, data),
+      progress: ({done, total}) => { status.textContent = `${copy.warm}: ${done}/${total}`; },
+    }).then(stats => { window.__myth_prefetch_stats.menu = stats; })
+      .catch(error => {
+        if (!controller.signal.aborted) console.warn('Optional menu prefetch:', error);
+      }).finally(() => status.remove());
+  };
 }
 
 async function boot() {
   if (!window.isSecureContext) throw new Error(copy.insecure);
   if (!navigator.gpu) throw new Error(copy.noGpu);
   await holdProfileLock();
+  const descriptorResponse = await fetch(new URL('./release.json', document.baseURI), {cache: 'no-cache'});
+  if (!descriptorResponse.ok) throw new Error(`Release descriptor HTTP ${descriptorResponse.status}`);
+  const release = await descriptorResponse.json();
+  if (release.schema_version !== 1 || !/^[a-f0-9]{64}$/.test(release.release)) throw new Error('Invalid release descriptor');
+  const staticBase = new URL(release.static_base, document.baseURI);
+  if (!import.meta.url.startsWith(staticBase.href)) throw new Error('Game version changed. Reload to use the current release.');
+  const base = new URL(release.data_base.replace(/\/?$/, '/'), document.baseURI).href;
+  if (new URL(base).origin !== location.origin || staticBase.origin !== location.origin) throw new Error('Release source must be same-origin');
   element('boot-stage').textContent = copy.downloading;
-  const [module, bindings, uiFont] = await Promise.all([
-    clientModule(), import('./myth_survivors.js'), startupAssets(),
+  const [module, bindings, prepared] = await Promise.all([
+    clientModule(), import('./myth_survivors.js'), startupAssets(base),
   ]);
   element('boot-stage').textContent = copy.starting;
   element('boot-detail').textContent = copy.readyToStart;
   await bindings.default({ module_or_path: module });
-  // Structured-clone the compiled module into isolated Workers; each Worker
-  // gets its own memory without downloading or compiling the client again.
   window.__myth_wasm_module = module;
   installAssetWorkers(module);
-  if (uiFont) bindings.install_ui_font(uiFont);
-  bindings.start_web('./data');
+  // Seed the real format reader, not only the browser HTTP cache. Yield between
+  // small installs so a large DBC does not combine with the next font/UI upload.
+  let installedAt = performance.now();
+  for (const [url, bytes] of prepared.entries) {
+    bindings.install_asset_file(url, bytes);
+    if (performance.now() - installedAt >= 4) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      installedAt = performance.now();
+    }
+  }
+  prepared.entries.length = 0;
+  if (prepared.uiFont) bindings.install_ui_font(prepared.uiFont);
+  menuPrefetch = prepareMenuPrefetch(base, prepared.files, bindings);
+  bindings.start_web(base);
 }
 boot().catch(failure);

@@ -143,10 +143,12 @@ mod tests {
         assert_eq!(measured, natural);
         assert_eq!(height, 14.);
         let stats = fonts.borrow().stats();
-        assert!(stats["fallback_source"]
-            .as_str()
-            .unwrap()
-            .contains("Windows"));
+        assert!(
+            stats["fallback_source"]
+                .as_str()
+                .unwrap()
+                .contains("Windows")
+        );
         for ch in "艾尔文森林".chars() {
             assert!(stats["fallback_glyphs"].as_str().unwrap().contains(ch));
         }

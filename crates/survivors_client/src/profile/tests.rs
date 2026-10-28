@@ -1,6 +1,96 @@
 use super::*;
 
 #[test]
+fn full_identity_round_trips_separately_for_each_class_without_resetting_older_records() {
+    let store = store("full-identity");
+    let initial = store.load_for_class(ClassId::Warrior).unwrap();
+    assert!(!initial.appearance_recorded);
+    let appearance = AppearanceProfile {
+        race_id: 6,
+        sex: 0,
+        skin: 2,
+        face: 1,
+        hair_style: 3,
+        hair_color: 1,
+        facial_hair: 2,
+        ..Default::default()
+    };
+    store
+        .save_for_class(
+            ClassId::Warrior,
+            &initial.profile,
+            &initial.talents,
+            &appearance,
+            &[],
+        )
+        .unwrap();
+    let restored = store.load_for_class(ClassId::Warrior).unwrap();
+    assert!(restored.appearance_recorded);
+    assert_eq!(restored.appearance, appearance);
+    assert!(
+        !store
+            .load_for_class(ClassId::Mage)
+            .unwrap()
+            .appearance_recorded
+    );
+    let next = AppearanceProfile::for_new_class(&appearance, ClassId::Mage);
+    assert_eq!((next.race_id, next.sex), (5, 0));
+    assert_eq!(
+        (
+            next.skin,
+            next.face,
+            next.hair_style,
+            next.hair_color,
+            next.facial_hair
+        ),
+        (0, 0, 0, 0, 0)
+    );
+    let mage = store.load_for_class(ClassId::Mage).unwrap();
+    store
+        .save_for_class(ClassId::Mage, &mage.profile, &mage.talents, &next, &[])
+        .unwrap();
+    assert_eq!(
+        store.load_for_class(ClassId::Warrior).unwrap().appearance,
+        appearance
+    );
+}
+
+#[test]
+fn profile_identity_request_contains_every_customization_and_cosmetic_override() {
+    let a = AppearanceProfile {
+        race_id: 8,
+        sex: 0,
+        skin: 2,
+        face: 3,
+        hair_style: 4,
+        hair_color: 5,
+        facial_hair: 1,
+        ..Default::default()
+    };
+    let request = a.native_request(&[None; 10], true, false);
+    assert_eq!(
+        (
+            request.race_id,
+            request.sex,
+            request.skin,
+            request.face,
+            request.hair_style,
+            request.hair_color,
+            request.facial_hair
+        ),
+        (8, 0, 2, 3, 4, 5, 1)
+    );
+    assert!(request.weapon_sheathed && !request.show_helmet);
+    let mut styled = a.clone();
+    styled.visual_overrides[0] = GearId::from_parts_for_class(ClassId::Mage, 0, 1);
+    assert_ne!(
+        styled.native_request(&[None; 10], true, false).display_ids,
+        request.display_ids
+    );
+    assert_eq!(a.visual_overrides, [None; 10]);
+}
+
+#[test]
 fn class_progress_roundtrips_without_inventing_other_class_completions() {
     use survivors_core::{ClassProgress, RegionId};
     let s = store("progress-class-isolation");
@@ -716,4 +806,81 @@ fn warrior_fortieth_talent_roundtrips_by_stable_key_in_all_three_loadouts() {
         s.load_for_class(ClassId::Mage).unwrap().talents.loadouts,
         [[0; survivors_core::TALENT_COUNT]; 3]
     );
+}
+
+#[test]
+fn legacy_disallowed_race_class_identity_is_preserved_until_explicit_reselection() {
+    let s = store("legacy-race-class-identity");
+    let legacy = AppearanceProfile {
+        skin: 2,
+        face: 1,
+        hair_style: 3,
+        hair_color: 1,
+        facial_hair: 2,
+        ..Default::default()
+    };
+    assert_eq!(legacy.race_id, survivors_core::RaceId::Human.raw());
+    for class in [ClassId::Druid, ClassId::Shaman] {
+        assert!(!survivors_core::RaceId::Human.allows_class(class));
+        s.save_for_class(
+            class,
+            &gear_for(class, 0),
+            &TalentProfileSnapshot::for_class(class),
+            &legacy,
+            &[],
+        )
+        .unwrap();
+        let before = fs::read(s.path()).unwrap();
+        let loaded = s.load_for_class(class).unwrap();
+        assert!(loaded.appearance_recorded);
+        assert_eq!(loaded.appearance, legacy);
+        assert_eq!(fs::read(s.path()).unwrap(), before, "read must not migrate identity");
+        s.save_for_class_progress(
+            class,
+            &loaded.profile,
+            &loaded.talents,
+            &loaded.appearance,
+            &loaded.discovered_jewelry,
+            &loaded.progress,
+        )
+        .unwrap();
+        assert_eq!(s.load_for_class(class).unwrap().appearance, legacy);
+    }
+}
+
+#[test]
+fn old_class_without_appearance_is_distinct_from_an_explicit_human_record() {
+    let s = store("class-without-appearance");
+    let class = ClassId::Shaman;
+    s.save_for_class(
+        class,
+        &gear_for(class, 0),
+        &TalentProfileSnapshot::for_class(class),
+        &AppearanceProfile::default(),
+        &[],
+    )
+    .unwrap();
+    assert!(s.load_for_class(class).unwrap().appearance_recorded);
+    let mut document = json_at(s.path());
+    document["classes"][class.raw().to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("appearance");
+    write_json(&s, &document);
+    let before = fs::read(s.path()).unwrap();
+    let loaded = s.load_for_class(class).unwrap();
+    assert!(!loaded.appearance_recorded);
+    assert_eq!(loaded.profile, gear_for(class, 0));
+    assert_eq!(fs::read(s.path()).unwrap(), before);
+    let previous = AppearanceProfile {
+        race_id: survivors_core::RaceId::Tauren.raw(),
+        sex: 0,
+        skin: 2,
+        hair_style: 1,
+        ..Default::default()
+    };
+    let fallback = AppearanceProfile::for_new_class(&previous, class);
+    assert_eq!((fallback.race_id, fallback.sex), (previous.race_id, 0));
+    assert_eq!((fallback.skin, fallback.hair_style), (0, 0));
+    assert_eq!(fs::read(s.path()).unwrap(), before, "fallback remains a caller decision");
 }

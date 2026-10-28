@@ -1,5 +1,6 @@
 //! Stock unit-frame portrait: native MPQ creature, authored M2 cameraLookup[0].
 //! The retained offscreen scene is presentation only and shares Myth's device.
+use super::wow_actor_pose::{PreparedAppearanceRig, PreparedPortraitCamera};
 use crate::assets::wow_assets::WowPackage;
 use benilla_formats::parse_m2_portrait_camera;
 use myth::{
@@ -7,7 +8,7 @@ use myth::{
     renderer::{renderer::FrameTime, view::ViewInstance, Renderer},
     resources::Input,
 };
-use std::{collections::BTreeMap, error::Error};
+use std::{collections::BTreeMap, error::Error, sync::Arc};
 
 struct Model {
     prefab: PrefabHandle,
@@ -16,6 +17,7 @@ struct Model {
     camera: Camera,
     camera_world: Affine3A,
     authored: bool,
+    source: String,
 }
 /// Prepared before a map transaction commits. Keeps the existing renderer,
 /// UI texture and dressed Human lease intact if either source form fails.
@@ -24,6 +26,10 @@ struct PendingAppearance {
     key: String,
     idle: String,
     resource: myth_wow_assets::PublishedModel,
+    camera: Camera,
+    camera_world: Affine3A,
+    authored: bool,
+    source: String,
 }
 pub struct UnitPortrait {
     renderer: Renderer,
@@ -55,7 +61,25 @@ fn source_model(
     let Some(source) = model["source_m2"].as_str() else {
         return Ok(None);
     };
-    let source_camera = parse_m2_portrait_camera(&package.source.read_actor_source_bytes(source)?);
+    let source_camera =
+        parse_m2_portrait_camera(&package.source.read_actor_source_bytes(source)?).map(Into::into);
+    let (camera, camera_world) = portrait_framing(model, source_camera);
+    let lease = package.prefab_lease(&engine.assets, key)?;
+    Ok(Some(Model {
+        prefab: lease.handle,
+        _lease: lease,
+        idle: model["clips"]["idle"].as_str().unwrap_or("idle").into(),
+        camera,
+        camera_world,
+        authored: source_camera.is_some(),
+        source: source.into(),
+    }))
+}
+
+fn portrait_framing(
+    model: &serde_json::Value,
+    source_camera: Option<PreparedPortraitCamera>,
+) -> (Camera, Affine3A) {
     let (eye, target, fovy, near, roll) = if let Some(c) = source_camera {
         // benilla portrait/framing.rs corrected the older formats comment:
         // the portrait target is square; the M2 field is a diagonal FOV.
@@ -82,15 +106,7 @@ fn source_model(
     let mut camera = Camera::new_perspective(fovy, 1., near.max(0.001));
     let camera_world = Affine3A::from_mat4(Mat4::look_at_rh(eye, target, up).inverse());
     camera.update_view_projection(&camera_world);
-    let lease = package.prefab_lease(&engine.assets, key)?;
-    Ok(Some(Model {
-        prefab: lease.handle,
-        _lease: lease,
-        idle: model["clips"]["idle"].as_str().unwrap_or("idle").into(),
-        camera,
-        camera_world,
-        authored: source_camera.is_some(),
-    }))
+    (camera, camera_world)
 }
 impl UnitPortrait {
     pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
@@ -180,6 +196,35 @@ impl UnitPortrait {
         engine: &Engine,
         appearance: &myth_wow_assets::NativeAppearance,
     ) -> Result<(), Box<dyn Error>> {
+        let model = self
+            .models
+            .get("mage")
+            .ok_or("mage portrait model missing")?;
+        if !appearance.model["source_m2"]
+            .as_str()
+            .is_some_and(|path| path.eq_ignore_ascii_case(&model.source))
+        {
+            return Err("Portrait body changed; a newly prepared source camera is required".into());
+        }
+        self.queue_appearance_inner(engine, appearance, None)
+    }
+
+    pub fn queue_appearance_with_rig(
+        &mut self,
+        engine: &Engine,
+        appearance: &myth_wow_assets::NativeAppearance,
+        rig: &Arc<PreparedAppearanceRig>,
+    ) -> Result<(), Box<dyn Error>> {
+        rig.validate(appearance)?;
+        self.queue_appearance_inner(engine, appearance, Some(rig))
+    }
+
+    fn queue_appearance_inner(
+        &mut self,
+        engine: &Engine,
+        appearance: &myth_wow_assets::NativeAppearance,
+        rig: Option<&PreparedAppearanceRig>,
+    ) -> Result<(), Box<dyn Error>> {
         if self.appearance_key.as_deref() == Some(appearance.key.as_str()) {
             self.pending_appearance = None;
             return Ok(());
@@ -191,9 +236,17 @@ impl UnitPortrait {
         {
             return Ok(());
         }
-        if !self.models.contains_key("mage") {
-            return Err("mage portrait model missing".into());
-        }
+        let model = self
+            .models
+            .get("mage")
+            .ok_or("mage portrait model missing")?;
+        let (camera, camera_world, authored) = match rig {
+            Some(rig) => {
+                let (camera, world) = portrait_framing(&appearance.model, rig.portrait);
+                (camera, world, rig.portrait.is_some())
+            }
+            None => (model.camera.clone(), model.camera_world, model.authored),
+        };
         let idle = appearance.model["clips"]["idle"]
             .as_str()
             .ok_or("mage portrait idle missing")?
@@ -203,6 +256,13 @@ impl UnitPortrait {
             key: appearance.key.clone(),
             idle,
             resource,
+            camera,
+            camera_world,
+            authored,
+            source: appearance.model["source_m2"]
+                .as_str()
+                .ok_or("portrait body source missing")?
+                .into(),
         });
         Ok(())
     }
@@ -228,6 +288,13 @@ impl UnitPortrait {
             if let Some(prefab) = replacement {
                 let pending = self.pending_appearance.take().unwrap();
                 let root = self.scene.instantiate(prefab.as_ref());
+                if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
+                    &mut self.scene,
+                    root,
+                    pending.camera_world,
+                ) {
+                    eprintln!("portrait_billboard={error:#}");
+                }
                 if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
                     mixer.play(&pending.idle);
                 }
@@ -237,6 +304,10 @@ impl UnitPortrait {
                 let model = self.models.get_mut("mage").unwrap();
                 model.prefab = pending.resource.handle;
                 model.idle = pending.idle;
+                model.camera = pending.camera;
+                model.camera_world = pending.camera_world;
+                model.authored = pending.authored;
+                model.source = pending.source;
                 self.appearance_key = Some(pending.key);
                 // Retire the previous lease only after its nodes are removed.
                 self.appearance = Some(pending.resource);

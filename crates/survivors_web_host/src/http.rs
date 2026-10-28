@@ -1,5 +1,4 @@
 use std::{
-    fs::File,
     io::{self, Read, Write},
     net::TcpStream,
     sync::Arc,
@@ -16,7 +15,6 @@ pub(crate) struct Request {
 pub(crate) enum Body {
     Empty,
     Bytes(Arc<[u8]>),
-    File(File),
 }
 
 pub(crate) struct Response {
@@ -25,6 +23,7 @@ pub(crate) struct Response {
     pub length: u64,
     pub body: Body,
     pub etag: Option<String>,
+    pub cache_control: &'static str,
 }
 
 impl Response {
@@ -36,6 +35,7 @@ impl Response {
             length: bytes.len() as u64,
             body: Body::Bytes(bytes),
             etag: None,
+            cache_control: "no-cache",
         }
     }
     pub fn error(status: u16) -> Self {
@@ -44,10 +44,13 @@ impl Response {
             403 => "Forbidden\n",
             404 => "Not found\n",
             405 => "Method not allowed\n",
+            409 => "Release version mismatch; reload the game\n",
             431 => "Request header too large\n",
             _ => "Internal server error\n",
         };
-        Self::bytes(status, "text/plain; charset=utf-8", text.as_bytes())
+        let mut response = Self::bytes(status, "text/plain; charset=utf-8", text.as_bytes());
+        response.cache_control = "no-store";
+        response
     }
     pub fn send(mut self, stream: &mut TcpStream, head: bool) -> io::Result<()> {
         let reason = match self.status {
@@ -57,10 +60,11 @@ impl Response {
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            409 => "Conflict",
             431 => "Request Header Fields Too Large",
             _ => "Internal Server Error",
         };
-        write!(stream,"HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-cache\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n",self.status,reason,self.content_type,self.length)?;
+        write!(stream,"HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {}\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\n",self.status,reason,self.content_type,self.length,self.cache_control)?;
         if let Some(etag) = &self.etag {
             write!(stream, "ETag: {etag}\r\n")?;
         }
@@ -72,9 +76,6 @@ impl Response {
             match &mut self.body {
                 Body::Empty => {}
                 Body::Bytes(bytes) => stream.write_all(bytes)?,
-                Body::File(file) => {
-                    io::copy(file, stream)?;
-                }
             }
         }
         stream.flush()
@@ -155,6 +156,40 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn wire(response: Response, head: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sender = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            response.send(&mut socket, head).unwrap();
+        });
+        let mut socket = TcpStream::connect(address).unwrap();
+        let mut result = String::new();
+        socket.read_to_string(&mut result).unwrap();
+        sender.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn head_and_304_remain_bodyless_with_cache_and_isolation_headers() {
+        for (head, status) in [(true, 200), (false, 304)] {
+            let mut response = Response::bytes(status, "application/wasm", b"data".as_slice());
+            response.etag = Some("\"content-hash\"".into());
+            response.cache_control = "public, max-age=31536000, immutable";
+            let result = wire(response, head);
+            let (headers, body) = result.split_once("\r\n\r\n").unwrap();
+            assert!(body.is_empty());
+            assert!(headers.contains("Content-Length: 4\r\n"));
+            assert!(headers.contains("Cache-Control: public, max-age=31536000, immutable"));
+            assert!(headers.contains("Cross-Origin-Embedder-Policy: require-corp"));
+            assert!(headers.contains("ETag: \"content-hash\""));
+        }
+        let result = wire(Response::error(409), false);
+        assert!(result.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        assert!(result.contains("Cache-Control: no-store\r\n"));
+        assert!(result.ends_with("Release version mismatch; reload the game\n"));
+    }
+
     #[test]
     fn only_get_head_with_bodyless_well_formed_headers_are_accepted() {
         let get=parse_headers(b"GET /data/a%5Cb.blp HTTP/1.1\r\nHost: localhost:8090\r\nIf-None-Match: \"abc\"\r\n\r\n").unwrap();

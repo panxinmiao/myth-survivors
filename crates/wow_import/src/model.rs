@@ -124,7 +124,14 @@ pub(crate) fn export_mage_loadout(
         chain,
         out,
         Some(&["mage"]),
-        Some((displays, sheathed, show_helmet, 8)),
+        Some((
+            crate::CharacterAppearanceRequest::from(crate::MageAppearanceRequest {
+                display_ids: displays,
+                weapon_sheathed: sheathed,
+                show_helmet,
+            }),
+            8,
+        )),
         None,
         None,
     )?;
@@ -135,7 +142,7 @@ fn export_selected_models_inner(
     chain: &mut Chain,
     out: &Path,
     only: Option<&[&str]>,
-    wardrobe: Option<([u32; 10], bool, bool, u8)>,
+    wardrobe: Option<(crate::CharacterAppearanceRequest, u8)>,
     mut decoded: Option<&mut BTreeMap<String, DecodedModel>>,
     supplemental: Option<&SupplementalSource>,
 ) -> Result<Value> {
@@ -159,9 +166,15 @@ fn export_selected_models_inner(
     };
     let catalog = load_creature_catalog(chain)?;
     let create = benilla_formats::CharCreateCatalog::load(chain)?;
+    if let Some((request, _)) = wardrobe {
+        request.validate(&create)?;
+    }
+    let (race, sex) = wardrobe.map_or((character::RACE, character::SEX), |(request, _)| {
+        (request.race_id, request.sex)
+    });
     let mage_display = create
-        .body_display(character::RACE, character::SEX)
-        .context("Human female ChrRaces display is missing")?;
+        .body_display(race, sex)
+        .context("Character ChrRaces display is missing")?;
     let mut result = serde_json::Map::new();
     let mut actors = vec![
         (
@@ -176,8 +189,8 @@ fn export_selected_models_inner(
                 // axes and maces use Attack2H 18; loose-grip staves use 19.
                 (
                     "melee",
-                    wardrobe.map_or(18, |(displays, _, _, class)| {
-                        crate::class_attack_animation(class, displays[8])
+                    wardrobe.map_or(18, |(request, class)| {
+                        crate::class_attack_animation(class, request.display_ids[8])
                     }),
                 ),
                 ("cast", 52),
@@ -321,21 +334,11 @@ fn export_selected_models_inner(
             load_m2_mesh_skinned(chain, &source, &creature.textures)?
         };
         let dressed = if name == "mage" {
-            Some(
-                if let Some((displays, sheathed, show_helmet, class_id)) = wardrobe {
-                    character::dress_loadout(
-                        chain,
-                        &bytes,
-                        displays,
-                        sheathed,
-                        show_helmet,
-                        class_id,
-                        &mut meshes,
-                    )?
-                } else {
-                    character::dress(chain, &create, &mut meshes)?
-                },
-            )
+            Some(if let Some((request, class_id)) = wardrobe {
+                character::dress_loadout(chain, &bytes, request, class_id, &mut meshes)?
+            } else {
+                character::dress(chain, &create, &mut meshes)?
+            })
         } else if let Some(appearance) = &creature.npc_appearance {
             Some(character::dress_npc(chain, appearance, &mut meshes)?)
         } else {
@@ -1481,6 +1484,15 @@ pub fn decode_character_appearance(
     class_id: u8,
     request: crate::MageAppearanceRequest,
 ) -> Result<DecodedModel> {
+    decode_character_appearance_with_identity(chain, class_id, request.into())
+}
+/// Decode an explicit race, sex and customization using the same native parser
+/// as the legacy Human female entry point. Does not grant playable content.
+pub fn decode_character_appearance_with_identity(
+    chain: &mut Chain,
+    class_id: u8,
+    request: crate::CharacterAppearanceRequest,
+) -> Result<DecodedModel> {
     ensure!(
         matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
         "Unsupported character class {class_id}"
@@ -1490,12 +1502,7 @@ pub fn decode_character_appearance(
         chain,
         Path::new("."),
         Some(&["mage"]),
-        Some((
-            request.display_ids,
-            request.weapon_sheathed,
-            request.show_helmet,
-            class_id,
-        )),
+        Some((request, class_id)),
         Some(&mut result),
         None,
     )?;

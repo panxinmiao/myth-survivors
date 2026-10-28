@@ -220,6 +220,46 @@ impl Simulation {
         }
     }
 
+    /// Racial abilities keep their original spell identity. They share ordinary
+    /// hit settlement without impersonating a learned skill's status or necklace.
+    pub(super) fn apply_racial_hit(
+        &mut self,
+        target: EntityId,
+        spell_id: u32,
+        damage: f32,
+        critical: bool,
+    ) {
+        let damage = self.ward_adjusted_damage(target, damage);
+        let Some(i) = self
+            .enemies
+            .iter()
+            .position(|e| e.id == target && e.hp > 0.0)
+        else {
+            return;
+        };
+        let position = self.enemies[i].position;
+        let popped =
+            (self.enemies[i].polymorph_until > self.ticks).then_some(self.enemies[i].max_hp);
+        self.enemies[i].polymorph_until = 0;
+        self.enemies[i].hp = (self.enemies[i].hp - damage).max(0.0);
+        self.damage_done += f64::from(damage);
+        self.events.push(Event::RacialHit {
+            spell_id,
+            target,
+            position,
+            damage,
+            critical,
+        });
+        self.resolve_enemy_death(i);
+        self.amulet_after_hit(target, position, damage, critical);
+        self.hp = (self.hp + damage * self.bonuses().lifesteal).min(self.max_hp());
+        if let Some(max_hp) = popped {
+            self.pop_polymorph(position, max_hp);
+        } else {
+            self.try_polymorph(target);
+        }
+    }
+
     /// Shared settlement for ordinary spells and non-mage damage such as the
     /// Soulstone pulse. The caller's index is only used before any actor removal.
     pub(super) fn resolve_enemy_death(&mut self, i: usize) {

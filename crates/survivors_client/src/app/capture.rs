@@ -1,4 +1,5 @@
 use super::*;
+use crate::presentation::wow_actor_pose;
 
 pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let capture_show_helmet = options
@@ -13,6 +14,20 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         std::fs::create_dir_all(parent)?;
     }
     let mut simulation = simulation(options);
+    let mut capture_appearance = equipment_profile::AppearanceProfile::default();
+    if options.inspect.is_none() {
+        if let Some(directory) = &options.profile_directory {
+            let loaded = equipment_profile::ProfileStore::in_directory(directory)
+                .load_for_class(options.selection.class_id)?;
+            if loaded.appearance_recorded {
+                capture_appearance = loaded.appearance;
+                simulation.select_race(
+                    survivors_core::RaceId::from_raw(capture_appearance.race_id)
+                        .ok_or("invalid capture race")?,
+                )?;
+            }
+        }
+    }
     // A ready capture can exercise actual, legally restored class talents and
     // forms without inventing a second presentation-only player state. Only an
     // explicit isolated profile directory is read, and captures never save it.
@@ -36,6 +51,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     } else {
         None
     };
+    if let Some(view) = &mut benilla {
+        view.ui.set_player_sex(capture_appearance.sex);
+    }
     // Asset inspections must expose the inspected model without a Menu overlay.
     let mut capture_ui = options
         .inspect
@@ -43,7 +61,8 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         .then(|| capture_ui::CaptureUi::new(&engine, options.size));
     let mut survivors_ui = if let Some(ui) = &capture_ui {
         ui::configure(&ui.context);
-        let game_ui = survivors_ui::SurvivorsUi::new(&ui.context, &options.data)?;
+        let mut game_ui = survivors_ui::SurvivorsUi::new(&ui.context, &options.data)?;
+        game_ui.set_appearance(&capture_appearance);
         if let Some(view) = &mut benilla {
             view.combat_text.install_font(&ui.context, &options.data)?;
         }
@@ -94,23 +113,22 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             .as_ref()
             .unwrap()
             .source
-            .character_appearance(
+            .character_appearance_with_identity(
                 options.selection.class_id.raw(),
-                myth_wow_assets::MageAppearanceRequest {
-                    display_ids: simulation
-                        .snapshot()
-                        .gear
-                        .equipped
-                        .map(|id| id.map_or(0, |id| id.definition().display_id)),
-                    weapon_sheathed: class_presentation::weapon_sheathed(
-                        options.selection.class_id,
-                    ),
-                    show_helmet: capture_show_helmet,
-                },
+                capture_appearance.native_request(
+                    &simulation.snapshot().gear.equipped,
+                    class_presentation::weapon_sheathed(options.selection.class_id),
+                    capture_show_helmet,
+                ),
             )?;
-        world.queue_mage_appearance(&engine, &appearance)?;
+        let rig = wow_actor_pose::PreparedAppearanceRig::prepare(
+            &options.package.as_ref().unwrap().source,
+            options.selection.class_id,
+            &appearance,
+        )?;
+        world.queue_appearance_with_rig(&engine, &appearance, &rig)?;
         if let Some(portrait) = &mut player_portrait {
-            portrait.queue_mage_appearance(&engine, &appearance)?;
+            portrait.queue_appearance_with_rig(&engine, &appearance, &rig)?;
         }
         initial_appearance_key = Some(appearance.key.clone());
     }
@@ -254,41 +272,32 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             simulation.restore_talents(saved.talents)?;
         }
         if let Some(preview) = &mut character_preview {
-            let display_ids = simulation
-                .snapshot()
-                .gear
-                .equipped
-                .map(|id| id.map_or(0, |v| v.definition().display_id));
-            let request = myth_wow_assets::MageAppearanceRequest {
-                display_ids,
-                weapon_sheathed: false,
-                show_helmet: capture_show_helmet,
-            };
-            let appearance = options
-                .package
-                .as_ref()
-                .unwrap()
-                .source
-                .character_appearance(options.selection.class_id.raw(), request)?;
+            let request = capture_appearance.native_request(
+                &simulation.snapshot().gear.equipped,
+                false,
+                capture_show_helmet,
+            );
+            let source = &options.package.as_ref().unwrap().source;
+            let appearance = source
+                .character_appearance_with_identity(options.selection.class_id.raw(), request)?;
             preview.queue_appearance(&engine, &appearance)?;
-            let world_appearance = options
-                .package
-                .as_ref()
-                .unwrap()
-                .source
-                .character_appearance(
-                    options.selection.class_id.raw(),
-                    myth_wow_assets::MageAppearanceRequest {
-                        display_ids,
-                        weapon_sheathed: class_presentation::weapon_sheathed(
-                            options.selection.class_id,
-                        ),
-                        show_helmet: capture_show_helmet,
-                    },
-                )?;
-            world.queue_mage_appearance(&engine, &world_appearance)?;
+            let world_appearance = source.character_appearance_with_identity(
+                options.selection.class_id.raw(),
+                myth_wow_assets::CharacterAppearanceRequest {
+                    weapon_sheathed: class_presentation::weapon_sheathed(
+                        options.selection.class_id,
+                    ),
+                    ..request
+                },
+            )?;
+            let rig = wow_actor_pose::PreparedAppearanceRig::prepare(
+                source,
+                options.selection.class_id,
+                &world_appearance,
+            )?;
+            world.queue_appearance_with_rig(&engine, &world_appearance, &rig)?;
             if let Some(portrait) = &mut player_portrait {
-                portrait.queue_mage_appearance(&engine, &world_appearance)?;
+                portrait.queue_appearance_with_rig(&engine, &world_appearance, &rig)?;
             }
             let loading = Instant::now();
             while !preview.ready()
@@ -700,6 +709,13 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     }
     let mut ui_interaction = serde_json::Value::Null;
     let mut ui_sequence = Vec::new();
+    let rotation_direction = match options.capture_ui_motion.as_deref() {
+        Some("rotate-left") => Some(-1.),
+        Some("rotate-right") => Some(1.),
+        _ => None,
+    };
+    let rotation_start = survivors_ui.as_ref().map(|ui| ui.preview_rotation());
+    let mut rotation_samples = Vec::new();
     let mut options_preview = (options.capture_ui.as_deref() == Some("options")).then(|| {
         let mut panel = settings::SettingsUi::default();
         panel.open(&settings::ClientSettings::default());
@@ -782,9 +798,6 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             portrait.render(&engine);
             view.ui.set_target_portrait_ready(portrait.ready());
         }
-        if let Some(preview) = &mut character_preview {
-            preview.render(&engine, 0.4, 1. / 60.);
-        }
         if let (Some(portrait), Some(view)) = (&mut player_portrait, &mut benilla) {
             portrait.request(Some(class_presentation::player_portrait_role(&state)));
             portrait.render(&engine);
@@ -815,6 +828,25 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 vec![]
             };
             let mut events = events;
+            if let Some(direction) = rotation_direction {
+                let size = myth::egui::egui::vec2(options.size.0 as f32, options.size.1 as f32);
+                let scale = (size.x / 1600.).min(size.y / 900.);
+                let origin = myth::egui::egui::Pos2::ZERO
+                    + (size - myth::egui::egui::vec2(1600., 900.) * scale) * 0.5;
+                let position = origin
+                    + myth::egui::egui::vec2(if direction < 0. { 718.5 } else { 896.5 }, 830.5)
+                        * scale;
+                match frame {
+                    5 => events.push(myth::egui::egui::Event::PointerMoved(position)),
+                    6 | 126 => events.push(myth::egui::egui::Event::PointerButton {
+                        pos: position,
+                        button: myth::egui::egui::PointerButton::Primary,
+                        pressed: frame == 6,
+                        modifiers: Default::default(),
+                    }),
+                    _ => {}
+                }
+            }
             let talent_hover = options.capture_ui.as_deref() == Some("talents")
                 && matches!(action, Some("hover" | "hover-cycle"))
                 && frame >= 48;
@@ -874,6 +906,19 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 }
                 game_ui.draw(root, &state)
             });
+            if rotation_direction.is_some() {
+                if intent.command.is_some() {
+                    return Err("preview rotation unexpectedly emitted a gameplay command".into());
+                }
+                if frame % 3 == 0 || matches!(frame, 5 | 125) || frame + 1 == ui_frames {
+                    rotation_samples.push(serde_json::json!({
+                        "frame":frame,
+                        "presentation_time":presentation_time,
+                        "rotation":game_ui.preview_rotation(),
+                        "pointer_down":(6..126).contains(&frame),
+                    }));
+                }
+            }
             if talent_hover {
                 if intent.command.is_some() {
                     return Err("talent hover unexpectedly emitted a gameplay command".into());
@@ -886,6 +931,14 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 state = simulation.snapshot();
                 ui_interaction = serde_json::json!({"source":"headless egui key -> animated UI intent -> core command","presentation_time":presentation_time,"before_phase":format!("{:?}",before.phase),"after_phase":format!("{:?}",state.phase),"before_revision":before.offer.as_ref().map(|o|o.revision),"after_revision":state.offer.as_ref().map(|o|o.revision),"before_rerolls":before.rerolls_remaining,"after_rerolls":state.rerolls_remaining});
             }
+        }
+        if let Some(preview) = &mut character_preview {
+            // Sample after real UI input so the saved image uses this frame's
+            // actual presentation rotation, including continuous held input.
+            let rotation = survivors_ui
+                .as_ref()
+                .map_or(0.4, |ui| ui.preview_rotation());
+            preview.render(&engine, rotation, 1. / 60.);
         }
         render_capture_frame(&mut engine, &world, &mut benilla, capture_ui.as_mut())?;
         if frame % 3 == 0 {
@@ -906,6 +959,25 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 ui_sequence.push(serde_json::json!({"file":file,"presentation_time":presentation_time,"gameplay_elapsed":simulation.snapshot().elapsed,"phase":format!("{:?}",state.phase),"ui":survivors_ui.as_ref().map(|ui|ui.stats()),"stock_ui":benilla.as_ref().map(|b|b.stats()),"scene":world.stats()}));
             }
         }
+    }
+    if let Some(direction) = rotation_direction {
+        ui_interaction = serde_json::json!({
+            "source":"headless egui PointerMoved and PointerButton -> real armory rotation controls -> Myth character preview",
+            "scope":"GPU UI fixture; no OS input injection or gameplay command",
+            "direction":if direction < 0. {"left"} else {"right"},
+            "reference_size":[1600,900],
+            "reference_pointer":[if direction < 0. {718.5} else {896.5},830.5],
+            "injected_events":[
+                {"frame":5,"event":"PointerMoved"},
+                {"frame":6,"event":"PointerButton Primary pressed"},
+                {"frame":126,"event":"PointerButton Primary released"}
+            ],
+            "initial_rotation":rotation_start,
+            "final_rotation":survivors_ui.as_ref().map(|ui|ui.preview_rotation()),
+            "samples":rotation_samples,
+            "command":null,
+            "gameplay_elapsed_unchanged":simulation.snapshot().elapsed == visual_start.elapsed,
+        });
     }
     if let Some(directory) = options
         .capture_frames

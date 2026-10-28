@@ -109,6 +109,13 @@ impl CombatText {
                     critical,
                     ..
                 }
+                | Event::RacialHit {
+                    target,
+                    position,
+                    damage,
+                    critical,
+                    ..
+                }
                 | Event::SummonHit {
                     target,
                     position,

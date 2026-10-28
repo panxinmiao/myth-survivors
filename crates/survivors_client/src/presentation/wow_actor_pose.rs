@@ -27,7 +27,9 @@ use std::{
 
 #[path = "wow_actor_pose/math.rs"]
 mod math;
-use math::{compose, decompose_safe, sample_locals};
+#[cfg(test)]
+use math::compose;
+use math::{decompose_safe, sample_locals};
 #[path = "wow_actor_pose/transition.rs"]
 mod transition;
 use transition::{BaseSample, BaseTransitions};
@@ -38,6 +40,9 @@ use events::CastEventState;
 pub(crate) use events::MissileReleaseFrame;
 mod native_events;
 pub use native_events::NativeAttackEvents;
+mod appearance_rig;
+pub use appearance_rig::{PreparedAppearanceRig, PreparedPortraitCamera};
+pub(crate) use appearance_rig::{PreparedFootstepClip, PreparedFootstepKey, PreparedFootsteps};
 
 const OVERLAY_WEIGHT: f32 = 8.;
 const RELEASE_FADE: f32 = 0.150;
@@ -77,6 +82,15 @@ impl ActorPoseSource {
             .as_str()
             .context("mage source M2 missing")?;
         let bytes = Chain::open(data)?.read(source)?;
+        Self::from_source_bytes(source, model, class, &bytes)
+    }
+
+    fn from_source_bytes(
+        source: &str,
+        model: &Value,
+        class: survivors_core::ClassId,
+        bytes: &[u8],
+    ) -> Result<Arc<Self>> {
         let skeleton = parse_m2_skeleton(&bytes)?;
         let all: Vec<_> = parse_m2_animations(&bytes)
             .into_iter()
@@ -87,10 +101,6 @@ impl ActorPoseSource {
             ensure!(
                 bone.parent < 0 || (bone.parent as usize) < i,
                 "actor bone {i} has non-topological parent"
-            );
-            ensure!(
-                bone.billboard.is_none(),
-                "actor bone {i} needs billboard sampling"
             );
         }
         let mut clips = BTreeMap::new();
@@ -144,6 +154,12 @@ impl ActorPoseSource {
         model: &Value,
         class: survivors_core::ClassId,
     ) -> Result<Arc<Self>> {
+        ensure!(
+            model["source_m2"]
+                .as_str()
+                .is_some_and(|path| path.eq_ignore_ascii_case(&self.source)),
+            "Actor source body changed; a newly prepared source rig is required"
+        );
         let mut clips = self.clips.clone();
         // The previous weapon's optional release must not survive a new loadout
         // with no source substitute visual (or a class switch).
@@ -222,6 +238,7 @@ impl ActorPoseSource {
         let mut metadata = BehaviorMetadata::new(format!("wow-actor-pose-{root:?}"));
         metadata.owner = BehaviorOwner::Node(root);
         metadata.phase = BehaviorPhase::AfterAnimation;
+        let camera = crate::presentation::wow_billboards::installed_camera(scene, root);
         scene.add_behavior(
             metadata,
             PoseBehavior {
@@ -231,6 +248,7 @@ impl ActorPoseSource {
                 parents,
                 state: Arc::clone(&state),
                 previous_rotations: vec![Quat::IDENTITY; self.skeleton.bones.len()],
+                camera: Mutex::new(camera),
             },
         )?;
         // This behavior evaluates all source parent arms as part of the mixed
@@ -280,12 +298,24 @@ impl ActorPoseSource {
         Ok((model, lower_error))
     }
 
+    #[cfg(test)]
     fn evaluate_layers(
         &self,
         bases: &[BaseSample],
         clock: &CastClock,
         gap: f32,
         previous: Option<&[math::Local]>,
+    ) -> Result<(Vec<Mat4>, Vec<math::Local>, f32)> {
+        self.evaluate_layers_with_view(bases, clock, gap, previous, None)
+    }
+
+    fn evaluate_layers_with_view(
+        &self,
+        bases: &[BaseSample],
+        clock: &CastClock,
+        gap: f32,
+        previous: Option<&[math::Local]>,
+        view: Option<(Affine3A, Affine3A)>,
     ) -> Result<(Vec<Mat4>, Vec<math::Local>, f32)> {
         let first = bases.first().context("no weighted base animation")?;
         let template = sample_locals(&self.skeleton, &self.clips[&first.name], first.time);
@@ -321,7 +351,7 @@ impl ActorPoseSource {
         // Save before PosePost: a paused/static key can never accumulate twist.
         let animated = locals.clone();
         math::apply_twist(&self.skeleton, &mut locals, gap);
-        let models = compose(&self.skeleton, &locals)?;
+        let models = math::compose_with_view(&self.skeleton, &locals, view)?;
         // Compare untouched lower-body joints against the identical blended base,
         // not against one of its moving endpoints.
         let mut plain: Vec<_> = template.iter().map(math::Local::empty).collect();
@@ -337,7 +367,7 @@ impl ActorPoseSource {
             }
         }
         math::apply_globals(&mut plain, &self.globals, clock.time);
-        let plain = compose(&self.skeleton, &plain)?;
+        let plain = math::compose_with_view(&self.skeleton, &plain, view)?;
         let lower_error = models
             .iter()
             .zip(plain)
@@ -757,6 +787,23 @@ struct PoseBehavior {
     parents: Vec<Option<usize>>,
     state: Arc<Mutex<State>>,
     previous_rotations: Vec<Quat>,
+    camera: Mutex<Option<crate::presentation::wow_billboards::CameraFrame>>,
+}
+
+/// Both install orders are supported: generic billboards may be attached
+/// before the source pose, or the live camera may be supplied afterwards.
+pub(crate) fn bind_billboard_camera(
+    scene: &Scene,
+    root: NodeHandle,
+    camera: crate::presentation::wow_billboards::CameraFrame,
+) {
+    if let Some(pose) = scene
+        .behavior_instances()
+        .find(|b| b.metadata().id == format!("wow-actor-pose-{root:?}"))
+        .and_then(|b| (b.logic() as &dyn std::any::Any).downcast_ref::<PoseBehavior>())
+    {
+        *pose.camera.lock().expect("actor camera poisoned") = Some(camera);
+    }
 }
 impl SceneLogic for PoseBehavior {
     fn update(&mut self, scene: &mut Scene, _input: &Input, _dt: f32) {
@@ -787,11 +834,32 @@ impl SceneLogic for PoseBehavior {
                 let sample = BaseSample::from_action(action, clip.seq_index);
                 let dt = std::mem::take(&mut state.frame_dt);
                 let bases = state.transitions.samples(sample, dt);
-                let (models, animated, error) = self.source.evaluate_layers(
+                let view = if self
+                    .source
+                    .skeleton
+                    .bones
+                    .iter()
+                    .any(|b| b.billboard.is_some())
+                {
+                    Some((
+                        scene
+                            .world_transform(self.root)
+                            .context("actor model root missing")?,
+                        self.camera
+                            .lock()
+                            .expect("actor camera poisoned")
+                            .and_then(|camera| camera.world(scene))
+                            .context("billboard actor camera is not attached")?,
+                    ))
+                } else {
+                    None
+                };
+                let (models, animated, error) = self.source.evaluate_layers_with_view(
                     &bases,
                     &clock,
                     state.yaw_gap,
                     state.previous_animated.as_deref(),
+                    view,
                 )?;
                 state.previous_animated = Some(animated);
                 Ok((models, error))
