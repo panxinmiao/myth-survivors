@@ -1,0 +1,8 @@
+{
+  "generator": "OpenAI built-in image_gen",
+  "date": "2026-10-28",
+  "source": "app-icon-source.png",
+  "runtime": "app-icon.png",
+  "windows": "app-icon.ico",
+  "prompt": "Use case: logo-brand. Asset type: final Windows desktop game application icon for Myth Survivors, a third-person fantasy survivors game with a dark and gold interface. Create ONE finished square app icon, not a sheet or a mockup. A bold, easily recognized forged-gold angular M-shaped arcane rune at the center of a deep midnight-blue enchanted stone medallion, a restrained cyan inner magical glow, subtle aged metal bevels. Hand-painted high-fantasy game-item icon craftsmanship, polished and substantial, readable silhouette at 16 and 32 pixels. Close framing, front-facing, symmetric balanced composition. The dark interior is opaque; only the space outside the medallion silhouette is truly transparent. Keep the emblem within a roughly square silhouette with slightly clipped corners and a substantial gold rim, with 8 percent transparent margin. Favor broad shapes and strong contrast over intricate detail. No surrounding scenery, no characters, no weapons, no additional letters, no title, no caption, no watermark. Deliver high-resolution square RGBA artwork with genuine transparent exterior."
+}
