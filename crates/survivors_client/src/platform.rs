@@ -28,8 +28,8 @@ pub(crate) fn configure_application_identity() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Supply both icons before native creation. winit installs these attributes
-/// before making the HWND visible, so Explorer never first sees a default icon.
+/// Supply both icons before native creation. Myth suppresses winit's early
+/// AddTab until creation has installed them, then registers and shows the HWND.
 #[cfg(target_os = "windows")]
 pub(crate) fn configure_application_window(app: myth::App) -> myth::App {
     use winit::{dpi::PhysicalSize, platform::windows::IconExtWindows, window::Icon};
@@ -42,7 +42,7 @@ pub(crate) fn configure_application_window(app: myth::App) -> myth::App {
         Icon::from_resource(1, Some(PhysicalSize::new(256, 256)))
             .expect("embedded taskbar icon group 1 must load"),
     ));
-    println!("application_icon_configuration={{\"stage\":\"before-window-creation\",\"source\":\"exe-resource-group-1\"}}");
+    println!("application_icon_configuration={{\"stage\":\"before-first-taskbar-registration\",\"source\":\"exe-resource-group-1\"}}");
     app
 }
 
