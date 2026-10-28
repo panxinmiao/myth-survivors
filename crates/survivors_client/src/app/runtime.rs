@@ -4,7 +4,7 @@ use super::*;
 // handler initialization; Windows' main thread has only a 1 MiB default stack.
 impl AppHandler for Box<Game> {
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
-        crate::platform::install_application_icon(window);
+        crate::platform::log_application_icon_readback(window);
         native(window).set_min_inner_size(Some(winit::dpi::LogicalSize::new(960.0, 640.0)));
         let options = OPTIONS.get().expect("startup options").clone();
         if options.input_lab {

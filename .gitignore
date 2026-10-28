@@ -3,6 +3,7 @@
 /runs/
 /cache/
 /assets/packs/
+/启动游戏.lnk
 __pycache__/
 *.py[cod]
 

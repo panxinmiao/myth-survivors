@@ -1,21 +1,14 @@
 use super::*;
+#[path = "asset_location.rs"]
+mod asset_location;
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    crate::platform::configure_application_identity()?;
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let mut options = Options {
         launch_started: Some(Instant::now()),
         seed: 42,
         assets: PathBuf::from("cache/native-wow"),
-        data: std::env::var_os("WOW_DATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let bundle = PathBuf::from("assets/packs/myth-survivors.mpq");
-                if bundle.is_file() {
-                    bundle
-                } else {
-                    PathBuf::from(r"Data")
-                }
-            }),
         camera_yaw: camera::DEFAULT_YAW_DEGREES,
         camera_pitch: camera::DEFAULT_PITCH_DEGREES,
         camera_distance: camera::DEFAULT_DISTANCE,
@@ -28,12 +21,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         audio_enabled: true,
         ..Default::default()
     };
+    let mut explicit_data = None;
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--help" {
             println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
             println!(
-                "Myth Survivors — one current client\n  --data BUNDLE.mpq|WOW_DATA_DIR (built bundle preferred; native MPQ resources)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --locale zh-CN|en-US (session override; settings also persist language)\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|options|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
+                "Myth Survivors — one current client\n  --data BUNDLE.mpq|WOW_DATA_DIR (explicit override; default bundle is located from the EXE, WOW_DATA env ignored)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --locale zh-CN|en-US (session override; settings also persist language)\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|options|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll --capture-ui-time SECONDS (0..10, default 2)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
             );
             return Ok(());
         }
@@ -48,7 +42,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--fall-lab" => options.fall_lab = value.parse()?,
             "--input-lab" => options.input_lab = value.parse()?,
             "--assets" => options.assets = value.into(),
-            "--data" => options.data = value.into(),
+            "--data" => explicit_data = Some(PathBuf::from(value)),
             "--inspect" => options.inspect = Some(value),
             "--pose" => options.pose = value,
             "--pose-time" => options.pose_time = value.parse()?,
@@ -242,11 +236,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if options.input_lab && (options.capture.is_some() || options.smoke.is_some()) {
         return Err("--input-lab is only a standalone native locomotion input fixture".into());
     }
+    options.data = asset_location::resolve(explicit_data)?;
     let source_started = Instant::now();
-    println!(
-        "Loading native WoW resources from {}",
-        options.data.display()
-    );
+    println!("Loading game resources from {}", options.data.display());
     // Explicit capture/rules fixtures load synchronously. Ordinary interactive
     // startup reads menu actors only; Start is gated on the background map job.
     let eager = (options.capture.is_some()
@@ -305,11 +297,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let smoke = options.smoke.is_some();
     let title = options.window_title();
     OPTIONS.set(options).map_err(|_| "Duplicate startup")?;
-    App::new()
+    let app = App::new()
         .with_title(title)
         .with_inner_size(size.0, size.1)
-        .with_settings(renderer_settings())
-        .run::<Box<Game>>()?;
+        .with_settings(renderer_settings());
+    crate::platform::configure_application_window(app).run::<Box<Game>>()?;
     if smoke && SMOKE_STATUS.load(Ordering::Relaxed) != 1 {
         return Err(
             "Native smoke did not complete a victory and restart; see native-smoke.json".into(),

@@ -35,5 +35,7 @@
   "ui.common.apply": "应用",
   "ui.common.reset": "重置",
   "ui.common.none": "无",
-  "ui.common.empty": "空"
+  "ui.common.empty": "空",
+  "startup.failed": "游戏启动失败。",
+  "startup.log_location": "日志：{path}"
 }

@@ -13,6 +13,11 @@ def main():
     parser.add_argument("--ico", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    executable_bytes = args.exe.read_bytes()
+    pe_offset = struct.unpack_from("<I", executable_bytes, 0x3C)[0]
+    assert executable_bytes[pe_offset:pe_offset + 4] == b"PE\0\0"
+    subsystem = struct.unpack_from("<H", executable_bytes, pe_offset + 24 + 68)[0]
+    assert subsystem == 2, f"Game must use Windows GUI subsystem, got {subsystem}"
     kernel, user, gdi = c.WinDLL("kernel32", use_last_error=True), c.WinDLL("user32", use_last_error=True), c.WinDLL("gdi32", use_last_error=True)
     handle, word = c.c_void_p, c.c_uint32
 
@@ -82,7 +87,7 @@ def main():
             rows.append({"size": dims, "bits": bits, "resource_id": rid, "resource_matches_ico": True, "windows_extraction_ok": True})
     finally:
         free(module)
-    report = {"passed": True, "scope": "PE group/icon bytes and Windows native icon extraction; application code not executed", "exe_sha256": hashlib.sha256(args.exe.read_bytes()).hexdigest(), "ico_sha256": hashlib.sha256(ico).hexdigest(), "sizes": rows}
+    report = {"passed": True, "scope": "PE GUI subsystem, group/icon bytes and Windows native icon extraction; application code not executed", "pe_subsystem": subsystem, "exe_sha256": hashlib.sha256(executable_bytes).hexdigest(), "ico_sha256": hashlib.sha256(ico).hexdigest(), "sizes": rows}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))

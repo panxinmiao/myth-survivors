@@ -11,7 +11,8 @@ $taskExe = Join-Path $taskRoot 'target\release\myth-survivors.exe'
 if (-not (Test-Path -LiteralPath $taskExe -PathType Leaf)) { throw 'Run scripts/Build.ps1 first.' }
 if (-not $Data) {
     $taskBundle = Join-Path $taskRoot 'assets\packs\myth-survivors.mpq'
-    $Data = if (Test-Path -LiteralPath $taskBundle -PathType Leaf) { $taskBundle } else { (Join-Path $PSScriptRoot '../Data') }
+    if (-not (Test-Path -LiteralPath $taskBundle -PathType Leaf)) { throw 'Missing generated asset bundle. Run scripts/Build-Assets.ps1; development sources require explicit -Data.' }
+    $Data = $taskBundle
 }
 if (-not (Test-Path -LiteralPath $Data)) { throw "Missing asset bundle or source Data directory: $Data" }
 $taskExisting = @(Get-Process -Name 'myth-survivors' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $taskExe })

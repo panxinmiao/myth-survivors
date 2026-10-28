@@ -35,5 +35,7 @@
   "ui.common.apply": "Apply",
   "ui.common.reset": "Reset",
   "ui.common.none": "None",
-  "ui.common.empty": "Empty"
+  "ui.common.empty": "Empty",
+  "startup.failed": "The game could not start.",
+  "startup.log_location": "Log: {path}"
 }
