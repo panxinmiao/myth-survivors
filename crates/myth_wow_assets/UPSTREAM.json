@@ -1,0 +1,279 @@
+{
+  "schema_version": 1,
+  "repository": "https://github.com/samwhosung/benilla",
+  "commit": "7a403d0506fc4958f9aedb1f358d8032e3720240",
+  "license": "MIT OR Apache-2.0",
+  "copyright": "Copyright (c) 2026 Sam",
+  "hash_basis": "SHA256 of exact git blob bytes from git show <commit>:<path>, independent of checkout line-ending conversion",
+  "backport_from_game_commit": "99002aa7ba6aa7cb0f9840e4ed83a1ec301ac0bb",
+  "backport_base_game_commit": "50407e9441b69c6fab9d6a340b47aa1fa3d0b6a4",
+  "scope": "Selective AlphaKey publication plus complete active fullbright M2 source material surface and per-instance material clocks. WMO/lit M2 retain the compatibility path. No world-lighting/probe/PVS/environment transfer is activated. Current validation belongs to the new baseline acceptance report.",
+  "source_files": [
+    {
+      "path": "crates/benilla-assets/src/materials.rs",
+      "sha256": "ea5c9d90afa228d93671898d6dfcdfdf3e3f5815db75cd5b3ee3695278cf8a52",
+      "symbols": [
+        "VANILLA_ALPHA_KEY_REF",
+        "WowModelExt::specialize",
+        "WowModelKey"
+      ],
+      "role": "AlphaKey reference and pipeline-state contract; full specialization remains pending"
+    },
+    {
+      "path": "crates/benilla-assets/src/shaders/wow_model.wgsl",
+      "sha256": "c75bc88c0bebe747a07b6285d2045f93421e749847e656073404b96e8ade3633",
+      "symbols": [
+        "VANILLA_ALPHA_KEY",
+        "fragment",
+        "stage_alpha"
+      ],
+      "role": "Hard cutout, WMO texture-only coverage and stage/fade ordering; complete shader not copied by this slice"
+    },
+    {
+      "path": "crates/benilla-world/src/model_render.rs",
+      "sha256": "d378e9167183cae65a71b49b416580bbb16c3f76b1d4ac421a5e3c2530828521",
+      "symbols": [
+        "model_material",
+        "stage1_params",
+        "TWIN_CUTOUT_MARKER"
+      ],
+      "role": "M2/WMO AlphaTest material selection and distinction between ordinary cutouts and fade twins"
+    },
+    {
+      "path": "crates/benilla-formats/src/models/wmo/group.rs",
+      "sha256": "61ae7b22a2daf96ed5e157807b636dccdd72f498b3184b6946cea20f704ccc77",
+      "symbols": [
+        "wmo_group_submeshes"
+      ],
+      "role": "MOMT blend mapping, wmo_batch identity and MOCV alpha retained as interior lighting data; existing format reuse remains authoritative"
+    },
+    {
+      "path": "crates/benilla-formats/src/models/m2_batches.rs",
+      "sha256": "39b9ed073d51dd6534188be45fcd0516d88e3298242a8d50c6f7948129478971",
+      "symbols": [
+        "parse_m2_render_submeshes"
+      ],
+      "role": "Static invisible-batch cull, separate alpha tracks and RGB-only vertex tint; existing format reuse remains authoritative"
+    }
+  ],
+  "adapter_paths": [
+    "src/material_contract.rs",
+    "src/builder.rs",
+    "src/material_animation.rs",
+    "src/model_material.rs",
+    "src/surface_material.rs",
+    "src/shaders/model_surface_source.wgsl",
+    "src/shaders/model_surface_backend.wgsl"
+  ],
+  "contract": [
+    "Static, single-stage, non-clutter AlphaTest coverage uses a hard 224/255 reference; equality survives.",
+    "WMO MOCV alpha is lighting data, not texture coverage. Keep the decoded RGBA source intact; adapt only the GPU coverage input while preserving RGB.",
+    "Use wmo_batch identity, not an interior heuristic, to distinguish WMO coverage.",
+    "Explicitly disable alpha-to-coverage; preserve decoded vertex colors and all RGB components."
+  ],
+  "validation_limits": [
+    "Only fullbright non-WMO M2 surfaces use this source shader. Lit M2/WMO source lighting, probes, fog, source gamma framebuffer and global world scheduling remain outside this restoration.",
+    "Static AlphaKey is retained together with material/fade ordering for the active source surface lane; authored mip/filter and complete RGBA equivalence still require their own evidence.",
+    "This provenance does not claim fresh Native/Web or performance acceptance."
+  ],
+  "license_sources": {
+    "LICENSE-MIT": {
+      "sha256": "bb5e0128050c349695ead59646679a093f77e540b17791958a629c2477aed97f",
+      "url": "https://github.com/samwhosung/benilla/blob/7a403d0506fc4958f9aedb1f358d8032e3720240/LICENSE-MIT"
+    },
+    "LICENSE-APACHE": {
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "url": "https://github.com/samwhosung/benilla/blob/7a403d0506fc4958f9aedb1f358d8032e3720240/LICENSE-APACHE"
+    }
+  },
+  "mit_notice": "MIT License\n\nCopyright (c) 2026 Sam\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
+  "selective_material_restoration": {
+    "original_game_commit": "e10b8b38d1eb0e8b4916f88f8c4785ab4234b0eb",
+    "normal_fix_game_commit": "11644a23411e5fb2ef75d795968d19b6fb904e60",
+    "status": "candidate awaiting fresh Native/Web/performance acceptance",
+    "upstream_commit": "7a403d0506fc4958f9aedb1f358d8032e3720240",
+    "source_files": [
+      {
+        "path": "crates/benilla-assets/src/materials.rs",
+        "sha256": "ea5c9d90afa228d93671898d6dfcdfdf3e3f5815db75cd5b3ee3695278cf8a52",
+        "symbols": [
+          "WowModelExt::specialize",
+          "WowModelKey"
+        ]
+      },
+      {
+        "path": "crates/benilla-assets/src/shaders/wow_model.wgsl",
+        "sha256": "c75bc88c0bebe747a07b6285d2045f93421e749847e656073404b96e8ade3633",
+        "symbols": [
+          "stage1_rgb",
+          "stage_alpha",
+          "wow_normalize",
+          "fragment"
+        ]
+      },
+      {
+        "path": "crates/benilla-world/src/model_render.rs",
+        "sha256": "d378e9167183cae65a71b49b416580bbb16c3f76b1d4ac421a5e3c2530828521",
+        "symbols": [
+          "model_material",
+          "stage1_params",
+          "ShadeSel"
+        ]
+      },
+      {
+        "path": "crates/benilla-formats/src/models/wmo/group.rs",
+        "sha256": "61ae7b22a2daf96ed5e157807b636dccdd72f498b3184b6946cea20f704ccc77",
+        "symbols": [
+          "wmo_group_submeshes"
+        ]
+      },
+      {
+        "path": "crates/benilla-formats/src/models/m2_batches.rs",
+        "sha256": "39b9ed073d51dd6534188be45fcd0516d88e3298242a8d50c6f7948129478971",
+        "symbols": [
+          "color_tint",
+          "rgb_anim"
+        ]
+      },
+      {
+        "path": "crates/benilla-formats/src/models/mat_anim.rs",
+        "sha256": "4714dce0452677a187cfda99325d2a53ef43fcabea3e80eed55efe9ffab24c91",
+        "symbols": [
+          "AlphaSeq::sample",
+          "AlphaAnim::sample"
+        ]
+      },
+      {
+        "path": "crates/benilla-world/src/doodad_anim/mat_anim.rs",
+        "sha256": "48229a8b37b4d1c83c4cd4edea4001eb730b85d781d69fd0d04d28dd9a9c95e4",
+        "symbols": [
+          "MatAnim",
+          "playing_seq",
+          "sample_mat_anim",
+          "UvAnimEntry",
+          "TintAnimEntry"
+        ]
+      },
+      {
+        "path": "crates/benilla-assets/src/blp.rs",
+        "sha256": "3a969c3d73fdc1e480b80370face9997fd2eb705df0c581b503103c05dd574d7",
+        "symbols": [
+          "world_art_image"
+        ]
+      },
+      {
+        "path": "crates/benilla-assets/src/tex_filter.rs",
+        "sha256": "bfe2641c77f03d78a0f98922ef70ff965cc322242cd3960ef7fa2bfc1fbb8479",
+        "symbols": [
+          "TexFilterSetting::default",
+          "TexFilterSetting::mode",
+          "TexFilterSetting::mipmap_filter",
+          "TexFilterSetting::anisotropy_clamp"
+        ]
+      },
+      {
+        "path": "crates/benilla-assets/src/m2.rs",
+        "sha256": "31df472bb01cbf59d4c88e3a2b72eb20623374fd20170bb14f8078b80bba98a1",
+        "symbols": [
+          "M2ModelLoader",
+          "load"
+        ]
+      },
+      {
+        "path": "crates/benilla-world/src/mat_anim_table.rs",
+        "sha256": "69ea113575519c806f5915a4ea015747794716d749d88fe700406a9160f360ab",
+        "symbols": [
+          "affine_row"
+        ]
+      },
+      {
+        "path": "crates/benilla-app/src/entities/spell_fx/mod.rs",
+        "sha256": "5b44f4e7f63936d1f20a9c24d79c56eb58d197f8138dde839da35bcb0bc5ab1b",
+        "symbols": [
+          "tick_fx_tint"
+        ]
+      },
+      {
+        "path": "crates/benilla-app/src/entities/attach/dress.rs",
+        "sha256": "e6800ca8c1bc9634cf33d7807e4e105267603d1e54f71801a89392503f685dd8",
+        "symbols": [
+          "own_per_sequence_materials",
+          "mark_mat_anim",
+          "spawn_part"
+        ]
+      },
+      {
+        "path": "crates/benilla-app/src/entities/equipment/spawn.rs",
+        "sha256": "b678cd38b761541fb40426150b0f3febb8e88acf6ed1214e5301473343a88e61",
+        "symbols": [
+          "attach_held_items",
+          "spawn_slot",
+          "MatAnim::resting"
+        ]
+      },
+      {
+        "path": "crates/benilla-world/src/model_render/batch.rs",
+        "sha256": "ff8deeea0eef83406f747db64af6620c8a41d9662c7e8f02dccb5ece4a728fb1",
+        "symbols": [
+          "M2BatchMaterials",
+          "entity_variants"
+        ]
+      },
+      {
+        "path": "crates/benilla-world/src/terrain_stream/spawn/assemble.rs",
+        "sha256": "e28d1254216068d9cadb2da1773a2504e65d461136349c19689b2440ecede1b7",
+        "symbols": [
+          "spawn_model_entities"
+        ]
+      },
+      {
+        "path": "crates/benilla-app/src/portrait/glue_booth.rs",
+        "sha256": "1263ad11eb0c5c56652dfb16625ea8a51f1125d704e1f00a24e51c942ff299d4",
+        "symbols": [
+          "sync_glue_scene",
+          "scene_clocked"
+        ]
+      }
+    ],
+    "adapter_paths": [
+      "src/builder.rs",
+      "src/lib.rs",
+      "src/material_animation.rs",
+      "src/model_material.rs",
+      "src/surface_material.rs",
+      "src/shaders/model_surface_source.wgsl",
+      "src/shaders/model_surface_backend.wgsl"
+    ],
+    "engine_requirement": "717f78cd5c4942a5d4899c69459b2fc6a634b024",
+    "runtime_scope": "Only fullbright non-WMO M2 source surfaces and their complete per-instance material clocks/hover/preview bindings. WMO and lit M2 keep the existing compatibility path.",
+    "excluded": [
+      "unwired model_lighting CPU oracle",
+      "world lighting/probes/fog/gamma data",
+      "PVS/body room adapters",
+      "extra Worker geometry or metadata transfer",
+      "old inventory warnings and GPU diagnostic executables"
+    ],
+    "compatibility_notes": [
+      "MaterialSettings later opt-in fields retain Default values",
+      "unused Mat3Uniform import removed",
+      "unused ActorPoseHandle getter omitted; live same-frame sequence reader retained",
+      "detach/restore-only fields gated to existing tests; normal root destruction still releases clone handles",
+      "skin normal helper copied alone from11644 lighting source; no full lighting program activation"
+    ],
+    "validation_note": "Historical evidence is not new acceptance. Existing publisher, clock and instance-ownership tests are retained; root must measure current baseline and candidate.",
+    "client_adapter_paths": [
+      "../survivors_client/src/presentation/wow_material_animation.rs",
+      "../survivors_client/src/presentation/wow_actor_pose.rs",
+      "../survivors_client/src/presentation/wow_world.rs",
+      "../survivors_client/src/presentation/character_preview.rs",
+      "../survivors_client/src/presentation/unit_portrait.rs",
+      "../survivors_client/src/presentation/wow_world/interaction.rs",
+      "../survivors_client/src/presentation/wow_world/markers.rs"
+    ]
+  },
+  "backport_from_game_commits": [
+    "99002aa7ba6aa7cb0f9840e4ed83a1ec301ac0bb",
+    "e10b8b38d1eb0e8b4916f88f8c4785ab4234b0eb",
+    "11644a23411e5fb2ef75d795968d19b6fb904e60"
+  ]
+}

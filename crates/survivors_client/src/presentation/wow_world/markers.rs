@@ -10,10 +10,12 @@ use crate::presentation::wow_effect_pass::{FxFrame, FxTexture};
 use myth::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use survivors_core::{EnemyHazardSnapshot, HazardShape, LootKind, Snapshot, Vec2 as CoreVec2};
 
 /// Capture-only evidence fixture. It clones a render snapshot and never sends
 /// commands, changes the simulation, or claims to exercise boss/loot rules.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn presentation_fixture(base: &Snapshot) -> (Snapshot, Vec<survivors_core::Event>) {
     use survivors_core::{BossId, LootPickupSnapshot, Phase};
     let mut state = base.clone();
@@ -95,6 +97,8 @@ pub struct WorldMarkers {
     gold: MaterialHandle,
     chest: MaterialHandle,
     chest_prefab: Option<PrefabHandle>,
+    chest_model: Option<Arc<myth_wow_assets::DecodedModel>>,
+    material_clock: crate::presentation::wow_material_animation::SceneClock,
     chest_min_y: f32,
     guardian: MaterialHandle,
     coin: GeometryHandle,
@@ -104,7 +108,13 @@ pub struct WorldMarkers {
 }
 
 impl WorldMarkers {
-    pub fn new(assets: &AssetServer, chest_prefab: Option<PrefabHandle>, chest_min_y: f32) -> Self {
+    pub fn new(
+        assets: &AssetServer,
+        chest_prefab: Option<PrefabHandle>,
+        chest_model: Option<Arc<myth_wow_assets::DecodedModel>>,
+        material_clock: crate::presentation::wow_material_animation::SceneClock,
+        chest_min_y: f32,
+    ) -> Self {
         let translucent = |color: Vec4| {
             let material = UnlitMaterial::new(color)
                 .with_alpha_mode(AlphaMode::Blend)
@@ -114,6 +124,8 @@ impl WorldMarkers {
         };
         Self {
             chest_prefab,
+            chest_model,
+            material_clock,
             chest_min_y,
             hazards: BTreeMap::new(),
             run_id: None,
@@ -193,7 +205,20 @@ impl WorldMarkers {
                 let nodes = if pickup.kind == LootKind::Gold {
                     vec![scene.add_mesh(Mesh::new(self.coin, self.gold))]
                 } else if let Some(prefab) = self.chest_prefab.and_then(|h| assets.prefabs.get(h)) {
-                    vec![scene.instantiate(prefab.as_ref())]
+                    let root = scene.instantiate(prefab.as_ref());
+                    if let Some(model) = &self.chest_model {
+                        if let Err(error) = crate::presentation::wow_material_animation::install(
+                            scene,
+                            assets,
+                            root,
+                            model,
+                            &self.material_clock,
+                            myth_wow_assets::material_animation::ModelAnimationKind::GameObject,
+                        ) {
+                            eprintln!("chest material animation: {error:#}");
+                        }
+                    }
+                    vec![root]
                 } else {
                     vec![
                         scene.add_mesh(Mesh::new(self.box_body, self.chest)),

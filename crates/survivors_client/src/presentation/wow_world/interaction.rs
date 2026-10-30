@@ -22,6 +22,7 @@ pub(super) struct InteractionFeedback {
     // Only lit instances change their mesh handle. Original shared materials
     // are never edited, so hovering one wolf cannot brighten every wolf.
     lit: Vec<(NodeHandle, MaterialHandle)>,
+    animated_highlights: Vec<NodeHandle>,
     materials: Vec<(MaterialHandle, MaterialHandle)>,
     ring_key: Option<RingKey>,
     ring: Geometry,
@@ -69,6 +70,9 @@ impl InteractionFeedback {
     }
 
     fn restore(&mut self, scene: &mut Scene) {
+        for root in self.animated_highlights.drain(..) {
+            crate::presentation::wow_material_animation::set_highlight(scene, root, Vec3::ZERO);
+        }
         for (node, original) in self.lit.drain(..) {
             if let Some(mesh) = scene.mesh_mut(node) {
                 mesh.material = original;
@@ -77,6 +81,16 @@ impl InteractionFeedback {
     }
 
     fn brighten(&mut self, scene: &mut Scene, assets: &AssetServer, roots: &[NodeHandle]) {
+        for &root in roots {
+            if crate::presentation::wow_material_animation::set_highlight(
+                scene,
+                root,
+                scene.environment.ambient,
+            ) && !self.animated_highlights.contains(&root)
+            {
+                self.animated_highlights.push(root);
+            }
+        }
         let mut nodes = roots.to_vec();
         while let Some(node) = nodes.pop() {
             let Some(view) = scene.node(node) else {
@@ -86,6 +100,9 @@ impl InteractionFeedback {
                 continue;
             }
             nodes.extend_from_slice(view.children());
+            if crate::presentation::wow_material_animation::controls_node(scene, node) {
+                continue;
+            }
             if self.lit.iter().any(|(n, _)| *n == node) {
                 continue;
             }
@@ -103,6 +120,12 @@ impl InteractionFeedback {
                         assets
                             .materials
                             .add(highlighted_physical(physical, scene.environment.ambient))
+                    } else if let Some(surface) =
+                        source.as_custom::<myth_wow_assets::surface_material::WowSurfaceMaterial>()
+                    {
+                        let highlighted = surface.clone();
+                        highlighted.set_highlight(scene.environment.ambient.extend(0.));
+                        assets.materials.add(Material::new_custom(highlighted))
                     } else {
                         let unlit = source.as_unlit()?;
                         // The imported unlit adapter has no additive-emissive

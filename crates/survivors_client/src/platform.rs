@@ -12,30 +12,13 @@ pub(crate) fn spawn_cpu(name: &str, task: impl FnOnce() + Send + 'static) -> std
         .map(|_| ())
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn spawn_cpu(_name: &str, task: impl FnOnce() + 'static) -> std::io::Result<()> {
-    wasm_bindgen_futures::spawn_local(async move {
-        // Let the loading overlay reach the compositor before synchronous decode.
-        for _ in 0..2 {
-            let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-                web_sys::window()
-                    .expect("browser window")
-                    .request_animation_frame(&resolve)
-                    .expect("request animation frame");
-            });
-            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-        }
-        task();
-    });
-    Ok(())
-}
-
 pub(crate) fn native_window(window: &dyn Window) -> &winit::window::Window {
     window.as_any().downcast_ref().expect("Myth winit window")
 }
 
 /// Assign the game its own taskbar identity before any native window appears.
 /// Console/PowerShell launchers must not decide the game's Shell grouping.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn configure_application_identity() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {

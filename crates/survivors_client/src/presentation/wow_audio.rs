@@ -14,7 +14,9 @@ mod melee;
 mod music;
 mod rooms;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use anyhow::Context;
 use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
 use benilla_ui::script::{MusicRequest, SoundRequest};
 use myth_audio::{AudioConfig, AudioEngine, Bus, ClipId, Playback, VoiceId};
@@ -136,6 +138,7 @@ pub(crate) struct PreparedRegionAudio {
     ambience: u32,
 }
 
+#[cfg(target_arch = "wasm32")]
 impl PreparedRegionAudio {
     pub(crate) fn encode_worker(&self) -> Result<Vec<u8>> {
         myth_wow_assets::wire::encode(self)
@@ -295,6 +298,7 @@ impl WowAudio {
     pub(crate) fn apply_settings(&mut self, settings: &crate::settings::AudioSettings) {
         crate::settings::runtime::apply_audio(&mut self.engine, settings);
     }
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn new(data: &Path, manifest: &Value, audible: bool) -> Result<Self> {
         Self::new_with_source(Arc::new(WowSource::open(data)?), manifest, audible)
     }
@@ -531,6 +535,7 @@ impl WowAudio {
     /// Diagnostics must account for the same pinned recovery source as clip().
     /// An original archive entry that fails to read remains a read failure,
     /// rather than being mislabeled as a missing asset.
+    #[cfg(not(target_arch = "wasm32"))]
     fn source_file_available(&self, path: &str) -> bool {
         self.chain.contains(path) || self.source.read_supplemental_bytes(path).is_ok()
     }
@@ -1665,6 +1670,7 @@ fn choose_variation(pool: &mut Vec<u32>, weights: &[u32], rng: &mut u64) -> usiz
 /// A bounded real-resource probe, explicitly separate from native user input.
 /// Always render offline PCM first. Device output, when requested, is reported
 /// as a device exercise rather than proof that a human heard it.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn verification_region(manifest: &Value) -> Result<survivors_core::RegionId> {
     let key = manifest["region"]["region_id"]
         .as_str()
@@ -1675,6 +1681,7 @@ fn verification_region(manifest: &Value) -> Result<survivors_core::RegionId> {
         .with_context(|| format!("audio verification region is unsupported: {key}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool) -> Result<()> {
     let region = verification_region(manifest)?;
     std::fs::create_dir_all(output)?;
@@ -2017,6 +2024,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
 
 /// Real MPQ assets and real core pickup events, with a silent mixer. This is a
 /// rule-driven diagnostic fixture, not human hearing or native input acceptance.
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_rune_audio(
     audio: &mut WowAudio,
     region: survivors_core::RegionId,
@@ -2196,6 +2204,7 @@ fn verify_rune_audio(
     Ok(report)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_source_behavior(
     audio: &mut WowAudio,
     snapshot: &Snapshot,
@@ -2425,10 +2434,12 @@ fn verify_source_behavior(
     Ok(report)
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn peak(frames: &[[f32; 2]]) -> f32 {
     frames.iter().flatten().map(|v| v.abs()).fold(0., f32::max)
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn write_wav(path: &Path, frames: &[[f32; 2]]) -> Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create(path)?;

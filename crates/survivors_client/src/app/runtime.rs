@@ -10,6 +10,7 @@ impl AppHandler for Box<Game> {
     fn init(engine: &mut Engine, window: &dyn Window) -> Self {
         native(window).set_min_inner_size(Some(winit::dpi::LogicalSize::new(960.0, 640.0)));
         let options = OPTIONS.get().expect("startup options").clone();
+        runtime_metrics::initialize(options.launch_elapsed_ms(), engine);
         if options.input_lab {
             println!("input_lab=true: native OS-input fixture; no spawns, no combat acceptance");
         }
@@ -461,6 +462,9 @@ impl AppHandler for Box<Game> {
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        let _perf = runtime_metrics::enabled().then(|| runtime_metrics::update(
+            self.phase, self.map_loading.active, engine.size(), native(window).has_focus(),
+        ));
         self.sync_appearance(engine);
         self.finish_capture(engine);
         if self.update_map_loading(engine, window, frame.dt) {
@@ -941,6 +945,7 @@ impl AppHandler for Box<Game> {
     }
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
+        let _perf = runtime_metrics::enabled().then(runtime_metrics::render);
         self.benilla.after_animation(engine, &self.world);
         // Always drain; disabling audio must not queue stale attacks for later.
         let cast_events = self.world.drain_hero_cast_events(engine);
@@ -1023,6 +1028,7 @@ impl AppHandler for Box<Game> {
                 }
             })
             .render();
+        runtime_metrics::presented(engine, self.phase == Phase::Playing, self.map_loading.active);
         if !self.first_frame_logged {
             println!(
                 "first_surface_frame_ms={}",
@@ -1043,6 +1049,6 @@ impl AppHandler for Box<Game> {
         if self.exit {
             crate::web::notify("stopped", "");
         }
-        self.exit
+        runtime_metrics::should_exit(self.exit)
     }
 }

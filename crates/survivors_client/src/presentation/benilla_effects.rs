@@ -17,6 +17,7 @@ pub(crate) mod hazards;
 #[path = "benilla_effects/pose.rs"]
 mod pose;
 mod worker;
+#[cfg(target_arch = "wasm32")]
 pub(crate) use worker::{WorkerPart as EffectWorkerPart, WorkerReceiver as EffectWorkerReceiver};
 #[path = "benilla_effects/world_objects.rs"]
 mod world_objects;
@@ -51,6 +52,7 @@ const SHARDS: [&str; 7] = [
 
 /// An explicitly synthetic presentation fixture. No Simulation is advanced or mutated.
 /// Call at exact `frame / 60` times, beginning at zero; the ordinary sync/frame path renders it.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Vec<Event>) {
     use survivors_core::{AreaSnapshot, EnemySnapshot, ProjectileSnapshot};
     const ENEMY: u64 = 9_000_001;

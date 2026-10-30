@@ -53,6 +53,7 @@ pub struct MapLoading {
 }
 impl MapLoading {
     /// Offline screenshot fixture; never starts a worker or advances the run.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn preview(region: RegionId) -> Self {
         Self {
             requested: Some(region),

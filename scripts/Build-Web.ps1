@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$Offline,
-    [string]$BindgenPath = ''
+    [string]$BindgenPath = '',
+    [string]$OutputDirectory = ''
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -14,7 +15,7 @@ $taskLock = Get-Content -LiteralPath (Join-Path $taskRoot 'Cargo.lock') -Raw
 if ($taskLock -notmatch '(?m)^name = "wasm-bindgen"\r?\nversion = "0\.2\.122"\r?$') { throw 'Cargo.lock does not match the pinned wasm-bindgen CLI.' }
 $taskTarget = Join-Path $taskRoot 'target'
 $taskWasm = Join-Path $taskTarget 'wasm32-unknown-unknown\release\survivors_client.wasm'
-$taskDist = Join-Path $taskRoot 'web\dist'
+$taskDist = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $taskRoot 'web\dist' }
 Push-Location -LiteralPath $taskRoot
 try {
     $taskArgs = @('build', '--release', '--locked', '--target', 'wasm32-unknown-unknown', '--target-dir', $taskTarget, '-p', 'survivors_client', '--lib')

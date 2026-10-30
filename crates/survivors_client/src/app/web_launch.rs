@@ -6,15 +6,11 @@ pub(crate) fn run_browser(data_url: &str) -> Result<(), Box<dyn std::error::Erro
         launch_started: Some(Instant::now()),
         seed: 42,
         data: PathBuf::from(data_url),
-        size: (1440, 900),
         camera_yaw: camera::DEFAULT_YAW_DEGREES,
         camera_pitch: camera::DEFAULT_PITCH_DEGREES,
         camera_distance: camera::DEFAULT_DISTANCE,
-        capture_ui_time: 2.,
         smoke_speed: 1.,
         audio_enabled: true,
-        pose: "idle".into(),
-        pose_time: 0.35,
         ..Default::default()
     };
     if let Ok(query) =

@@ -453,8 +453,16 @@ pub(super) fn decode(
             liquids.push((liquid, position, rotation));
         }
     }
-    let liquid_info =
-        super::liquids::append(chain, identity, &liquids, &mut models, &mut instances)?;
+    let lights = if liquids.is_empty() {
+        None
+    } else {
+        Some(benilla_formats::LightCatalog::load(chain)?)
+    };
+    let liquid_info = if let Some(lights) = &lights {
+        super::liquids::append(chain, identity, lights, &liquids, &mut models, &mut instances)?
+    } else {
+        json!([])
+    };
     let min_y = heights
         .iter()
         .flatten()
@@ -472,7 +480,10 @@ pub(super) fn decode(
         "heightfield":{"min":[-half,-half],"max":[half,half],"columns":floors.side,"rows":floors.side,"cell_size":1.,"heights":heights},
         "static_meshes":static_meshes,
         "projected_blockers":blockers,"limitations":limits});
-    let lights = benilla_formats::LightCatalog::load(chain)?;
+    let lights = match lights {
+        Some(lights) => lights,
+        None => benilla_formats::LightCatalog::load(chain)?,
+    };
     let a = lights.sample_noon(identity.map_id(), center);
     let metadata = json!({"name":identity.title(),"asset_key":terrain_key,"terrain_source":"wdt_global_wmo",
         "region_id":identity.key(),"map_id":identity.map_id(),"area_id":identity.area_id(),"map_directory":identity.map_directory(),

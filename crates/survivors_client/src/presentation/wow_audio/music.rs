@@ -455,6 +455,7 @@ impl MusicController {
 
     /// Diagnostic isolation: explicit Lua music remains usable while zone music
     /// is disabled. Re-enabling takes the normal cold-entry path.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(super) fn set_automatic_enabled(&mut self, engine: &mut AudioEngine, enabled: bool) {
         if self.automatic_enabled == enabled {
             return;

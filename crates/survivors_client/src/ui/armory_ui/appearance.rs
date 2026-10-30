@@ -362,8 +362,8 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |root| {
+        let _ = ctx.run_ui(input, |frame_root| {
+            egui::CentralPanel::default().show_inside(frame_root, |root| {
                 result = ui.draw(root, state);
             });
         });

@@ -5,6 +5,7 @@ use benilla_formats::{LiquidKind, LiquidMesh, ModelBlend};
 pub(super) fn append(
     chain: &mut Chain,
     identity: RegionIdentity,
+    lights: &benilla_formats::LightCatalog,
     surfaces: &[(LiquidMesh, Vec3, Quat)],
     models: &mut BTreeMap<String, Arc<DecodedModel>>,
     instances: &mut Vec<Value>,
@@ -12,8 +13,7 @@ pub(super) fn append(
     if surfaces.is_empty() {
         return Ok(json!([]));
     }
-    let atmosphere = benilla_formats::LightCatalog::load(chain)?
-        .sample_noon(identity.map_id(), identity.center_wow());
+    let atmosphere = lights.sample_noon(identity.map_id(), identity.center_wow());
     let mut records = Vec::new();
     for (index, (source, translation, rotation)) in surfaces.iter().enumerate() {
         if source.indices.is_empty() {

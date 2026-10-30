@@ -264,6 +264,7 @@ impl Game {
                 || self.world.class_id != self.options.selection.class_id
                 || !self.appearance_ready_for_run())
         {
+            runtime_metrics::map_requested();
             self.map_loading
                 .remember(self.options.package.as_ref().unwrap().clone());
             self.map_loading.begin_region(
@@ -577,6 +578,7 @@ impl Game {
                 drop(fallback);
             }
             self.map_loading.finished();
+            runtime_metrics::map_ready();
             self.camera_controls.cancel();
             self.locomotion_controls.cancel();
             self.submit(Command::Start);

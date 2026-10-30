@@ -1,9 +1,13 @@
 //! Cold effect resources cross the loading Worker in bounded individual parts.
 //! Live particles, clocks and gameplay state are never transferred.
+#[cfg(any(target_arch = "wasm32", test))]
 use super::*;
+#[cfg(any(target_arch = "wasm32", test))]
 use myth_wow_assets::wire;
+#[cfg(any(target_arch = "wasm32", test))]
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Serialize, Deserialize)]
 struct Header {
     chains: chains::ChainBeams,
@@ -18,15 +22,18 @@ struct Header {
     model_report: Value,
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 enum PartData {
     Header(Header),
     Texture(usize, FxTexture),
     Model(usize, Model),
 }
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) struct WorkerPart {
     key: String,
     data: PartData,
 }
+#[cfg(any(target_arch = "wasm32", test))]
 impl WorkerPart {
     pub(crate) fn encode(self) -> Result<(&'static str, String, Vec<u8>)> {
         let (kind, bytes) = match self.data {
@@ -40,6 +47,7 @@ impl WorkerPart {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 impl BenillaEffects {
     pub(crate) fn into_worker_parts(self) -> Result<Vec<WorkerPart>> {
         anyhow::ensure!(
@@ -88,12 +96,14 @@ impl BenillaEffects {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 pub(crate) struct WorkerReceiver {
     header: Option<Header>,
     textures: Vec<FxTexture>,
     models: Vec<Model>,
 }
+#[cfg(any(target_arch = "wasm32", test))]
 impl WorkerReceiver {
     pub(crate) fn receive(&mut self, kind: &str, bytes: &[u8]) -> Result<()> {
         match kind {

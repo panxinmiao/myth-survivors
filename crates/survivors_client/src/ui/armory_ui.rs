@@ -205,6 +205,7 @@ impl ArmoryUi {
     pub fn talent_node_bounds(screen: Rect, index: usize) -> Option<Rect> {
         Self::talent_node_bounds_for_class(screen, ClassId::Mage, index)
     }
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub fn talent_node_bounds_for_class(
         screen: Rect,
         class_id: ClassId,

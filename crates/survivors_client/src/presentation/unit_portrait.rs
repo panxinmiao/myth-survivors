@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, error::Error, sync::Arc};
 
 struct Model {
     prefab: PrefabHandle,
+    decoded: Arc<myth_wow_assets::DecodedModel>,
     _lease: myth_wow_assets::PublishedModel,
     idle: String,
     camera: Camera,
@@ -24,6 +25,7 @@ struct Model {
 pub(crate) struct PlayerFormModels(BTreeMap<String, Model>);
 struct PendingAppearance {
     key: String,
+    decoded: Arc<myth_wow_assets::DecodedModel>,
     idle: String,
     resource: myth_wow_assets::PublishedModel,
     camera: Camera,
@@ -43,6 +45,7 @@ pub struct UnitPortrait {
     appearance: Option<myth_wow_assets::PublishedModel>,
     pending_appearance: Option<PendingAppearance>,
     frame: u64,
+    material_clock: super::wow_material_animation::SceneClock,
 }
 fn convert(v: [f32; 3]) -> Vec3 {
     Vec3::new(-v[1], v[2], -v[0])
@@ -67,6 +70,11 @@ fn source_model(
     let lease = package.prefab_lease(&engine.assets, key)?;
     Ok(Some(Model {
         prefab: lease.handle,
+        decoded: package
+            .models
+            .get(key)
+            .cloned()
+            .ok_or("portrait decoded model missing")?,
         _lease: lease,
         idle: model["clips"]["idle"].as_str().unwrap_or("idle").into(),
         camera,
@@ -147,6 +155,7 @@ impl UnitPortrait {
             appearance: None,
             pending_appearance: None,
             frame: 0,
+            material_clock: super::wow_material_animation::SceneClock::local(),
         })
     }
 
@@ -191,6 +200,7 @@ impl UnitPortrait {
     /// The same native equipped actor is shared with the world/armory. Source
     /// portrait framing belongs to the body M2 and remains stable through gear
     /// changes. Keep the old portrait until the replacement prefab is ready.
+    #[cfg(test)]
     pub fn queue_mage_appearance(
         &mut self,
         engine: &Engine,
@@ -254,6 +264,7 @@ impl UnitPortrait {
         let resource = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
         self.pending_appearance = Some(PendingAppearance {
             key: appearance.key.clone(),
+            decoded: appearance.decoded.clone(),
             idle,
             resource,
             camera,
@@ -288,6 +299,16 @@ impl UnitPortrait {
             if let Some(prefab) = replacement {
                 let pending = self.pending_appearance.take().unwrap();
                 let root = self.scene.instantiate(prefab.as_ref());
+                if let Err(error) = super::wow_material_animation::install(
+                    &mut self.scene,
+                    &engine.assets,
+                    root,
+                    &pending.decoded,
+                    &self.material_clock,
+                    myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                ) {
+                    eprintln!("portrait material animation: {error}");
+                }
                 if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
                     &mut self.scene,
                     root,
@@ -303,6 +324,7 @@ impl UnitPortrait {
                 }
                 let model = self.models.get_mut("mage").unwrap();
                 model.prefab = pending.resource.handle;
+                model.decoded = pending.decoded;
                 model.idle = pending.idle;
                 model.camera = pending.camera;
                 model.camera_world = pending.camera_world;
@@ -325,6 +347,16 @@ impl UnitPortrait {
                 self.scene.remove_node(old);
             }
             let root = self.scene.instantiate(prefab.as_ref());
+            if let Err(error) = super::wow_material_animation::install(
+                &mut self.scene,
+                &engine.assets,
+                root,
+                &model.decoded,
+                &self.material_clock,
+                myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+            ) {
+                eprintln!("portrait material animation: {error}");
+            }
             if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
                 &mut self.scene,
                 root,
@@ -354,6 +386,7 @@ impl UnitPortrait {
         }
         self.frame += 1;
     }
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub fn stats(&self) -> serde_json::Value {
         serde_json::json!({"requested":self.requested,"loaded":self.loaded,"appearance":self.appearance_key,"pending_appearance":self.pending_appearance.as_ref().map(|p|&p.key),"authored_camera":self.loaded.as_ref().and_then(|r|self.models.get(r)).is_some_and(|m|m.authored),"renders":self.frame,"asset_path":"native MPQ -> Myth prefab"})
     }

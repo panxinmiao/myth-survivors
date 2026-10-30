@@ -7,6 +7,7 @@ mod map_lifecycle;
 #[cfg(target_arch = "wasm32")]
 mod map_publication;
 mod runtime;
+mod runtime_metrics;
 #[cfg(not(target_arch = "wasm32"))]
 pub use launch::run;
 #[cfg(target_arch = "wasm32")]
@@ -14,16 +15,18 @@ mod web_launch;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_launch::run_browser;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{presentation::benilla_effects, ui::armory_ui, validation::azeroth_verify, validation::capture_ui};
 use crate::platform::native_window as native;
 use crate::ui::messages::{format as message, text};
 use crate::{
     assets::appearance_runtime, assets::content_selection, assets::map_loading, assets::wow_assets,
     input::camera_controls, input::locomotion_controls, input::pointer_routing, input::wow_cursor,
-    presentation::benilla_effects, presentation::benilla_view, presentation::camera,
+    presentation::benilla_view, presentation::camera,
     presentation::character_preview, presentation::class_presentation, presentation::unit_portrait,
     presentation::wow_attachments, presentation::wow_audio, presentation::wow_world,
     profile as equipment_profile, settings, settings::runtime as settings_runtime, ui,
-    ui::armory_ui, ui::survivors_ui, validation::azeroth_verify, validation::capture_ui,
+    ui::survivors_ui,
     validation::locomotion_verify, validation::motion_verify, validation::verify,
 };
 use std::{
@@ -55,29 +58,46 @@ struct Options {
     selection: content_selection::RunSelection,
     smoke: Option<PathBuf>,
     smoke_speed: f32,
+    #[cfg(not(target_arch = "wasm32"))]
     verify: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     verify_content: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     verify_level: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     verify_audio: Option<PathBuf>,
     audio_enabled: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     capture: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     capture_seconds: f32,
+    #[cfg(not(target_arch = "wasm32"))]
     size: (u32, u32),
+    #[cfg(not(target_arch = "wasm32"))]
     assets: PathBuf,
     package: Option<Arc<wow_assets::WowPackage>>,
+    #[cfg(not(target_arch = "wasm32"))]
     inspect: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     pose: String,
+    #[cfg(not(target_arch = "wasm32"))]
     pose_time: f32,
     camera_yaw: f32,
     camera_pitch: f32,
     camera_distance: f32,
     data: PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
     effect: Option<survivors_core::SkillId>,
+    #[cfg(not(target_arch = "wasm32"))]
     motion_scenario: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     capture_frames: Option<PathBuf>,
     input_lab: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     capture_ui: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     capture_ui_motion: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     capture_ui_time: f32,
     fall_lab: bool,
     profile_directory: Option<PathBuf>,

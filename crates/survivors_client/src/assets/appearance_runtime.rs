@@ -1,13 +1,17 @@
 //! Serial source decoding; browsers use isolated, cancellable asset Workers.
 use crate::presentation::wow_actor_pose::PreparedAppearanceRig;
 use myth_wow_assets::{
-    CharacterAppearanceRequest, MageAppearanceRequest, NativeAppearance, WowSource,
+    CharacterAppearanceRequest, NativeAppearance, WowSource,
 };
 use std::sync::{
     mpsc::{self, Receiver, Sender},
     Arc,
 };
-use survivors_core::{ClassId, GearId};
+use survivors_core::ClassId;
+#[cfg(test)]
+use myth_wow_assets::MageAppearanceRequest;
+#[cfg(test)]
+use survivors_core::GearId;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(super) mod worker_contract;
@@ -127,6 +131,7 @@ impl AppearanceRuntime {
     pub fn request(&mut self, equipped: &[Option<GearId>; 10], show_helmet: bool) {
         self.request_for_class(ClassId::Mage, equipped, show_helmet);
     }
+    #[cfg(test)]
     pub fn request_for_class(
         &mut self,
         class_id: ClassId,

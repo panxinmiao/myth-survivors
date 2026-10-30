@@ -36,6 +36,21 @@ installAudioBridge();
 const element = (id) => document.getElementById(id);
 const canvas = element('myth-survivors');
 const overlay = element('boot-overlay');
+// Explicit local performance runs expose a readonly summary without a debugger.
+// The normal game UI and every gameplay state remain in Rust.
+if (new URLSearchParams(location.search).get('perf') === '1') {
+  const readout = document.createElement('pre');
+  readout.id = 'runtime-perf';
+  readout.style.cssText = 'position:fixed;left:4px;bottom:4px;z-index:10;max-width:48vw;max-height:42vh;overflow:auto;pointer-events:none;background:#000d;color:#fff;font:10px monospace;white-space:pre-wrap';
+  readout.textContent = 'Runtime measurement awaiting first frame';
+  document.body.append(readout);
+  window.__myth_survivors_perf = text => {
+    const report = JSON.parse(text);
+    window.__myth_runtime_perf = report;
+    const {raw_frames, ...summary} = report;
+    readout.textContent = JSON.stringify(summary, null, 2);
+  };
+}
 let failed = false;
 let ready = false;
 let menuPrefetch = null;

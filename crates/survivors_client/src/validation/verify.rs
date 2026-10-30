@@ -2,13 +2,14 @@
 //!
 //! The same driver can feed a native smoke run; that is injected input, not OS input evidence.
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use std::{error::Error, fs, path::Path};
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use serde_json::{json, Value};
-use survivors_core::{
-    Command, CommandError, Config, Event, Phase, Simulation, SkillId, Snapshot, UpgradeAction,
-    UpgradeKind, Vec2, FIXED_DT, MAX_SPELL_SLOTS,
-};
+use survivors_core::{Command, Phase, Simulation, SkillId, Snapshot, UpgradeKind, Vec2};
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use survivors_core::{CommandError, Config, Event, UpgradeAction, FIXED_DT, MAX_SPELL_SLOTS};
 
 /// Submit one frame's deterministic test-player intent, without advancing time or consuming events.
 pub fn autopilot(sim: &mut Simulation) {
@@ -509,6 +510,7 @@ pub(crate) fn steering(snapshot: &Snapshot) -> Vec2 {
     best.1
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 struct Counts {
     casts: [u64; SkillId::RUNTIME.len()],
     hits: [u64; SkillId::RUNTIME.len()],
@@ -537,6 +539,7 @@ struct Counts {
     guardian_status: std::collections::BTreeMap<usize, survivors_core::GuardianStatus>,
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 impl Default for Counts {
     fn default() -> Self {
         Self {
@@ -569,6 +572,7 @@ impl Default for Counts {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 impl Counts {
     fn observe(&mut self, snapshot: &Snapshot) {
         for lair in &snapshot.guardians.lairs {
@@ -665,6 +669,7 @@ impl Counts {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 struct Trace {
     snapshot: Snapshot,
     ticks: usize,
@@ -674,6 +679,7 @@ struct Trace {
     counts: Counts,
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn trace(seed: u64, config: Config, max_ticks: usize, drive: bool) -> Trace {
     let mut sim = Simulation::with_config(seed, config);
     let _ = sim.command(Command::Start);
@@ -719,6 +725,7 @@ fn trace(seed: u64, config: Config, max_ticks: usize, drive: bool) -> Trace {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn brief(snapshot: &Snapshot) -> Value {
     json!({
         "phase": format!("{:?}", snapshot.phase), "elapsed": snapshot.elapsed,
@@ -745,6 +752,7 @@ fn brief(snapshot: &Snapshot) -> Value {
     })
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn trace_report(trace: &Trace) -> Value {
     json!({
         "final": brief(&trace.snapshot), "ticks": trace.ticks,
@@ -758,6 +766,7 @@ fn trace_report(trace: &Trace) -> Value {
 }
 
 /// Full-length acceptance for an imported level, using its unchanged rule config.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn run_level(directory: &Path, config: &Config) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(directory)?;
     let runs: Vec<_> = [42, 7, 1]
@@ -814,6 +823,7 @@ pub fn run_level(directory: &Path, config: &Config) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn short_win_config() -> Config {
     Config {
         obstacles: Vec::new(),
@@ -841,6 +851,7 @@ fn short_win_config() -> Config {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn wait_for_offer(sim: &mut Simulation, max_ticks: usize) -> bool {
     if sim.snapshot().phase == Phase::Menu {
         let _ = sim.command(Command::Start);
@@ -863,12 +874,14 @@ fn wait_for_offer(sim: &mut Simulation, max_ticks: usize) -> bool {
     false
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn begin_stationary_encounter(sim: &mut Simulation) {
     let _ = sim.command(Command::Move(Vec2::new(1.0, 0.0)));
     sim.step(FIXED_DT);
     let _ = sim.command(Command::Move(Vec2::ZERO));
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn boundary_checks() -> Value {
     let mut config = short_win_config();
     config.victory_seconds = 30.0;
@@ -1031,6 +1044,7 @@ fn boundary_checks() -> Value {
 
 /// All four real content configurations, without stat, HP or RNG overrides.
 /// Losing is recorded rather than hidden behind a special balance configuration.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn run_content(output: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(output)?;
     let mut rows = Vec::new();
@@ -1084,6 +1098,7 @@ pub fn run_content(output: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 /// Validate rules through the production public interface, writing CPU evidence before returning.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn run(output: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(output)?;
     let seed = 42;

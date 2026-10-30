@@ -779,6 +779,7 @@ struct State {
     previous_animated: Option<Vec<math::Local>>,
     events: CastEventState,
     missile_events: CastEventState,
+    material_sequence: Option<(usize, f32)>,
 }
 struct PoseBehavior {
     source: Arc<ActorPoseSource>,
@@ -804,6 +805,26 @@ pub(crate) fn bind_billboard_camera(
     {
         *pose.camera.lock().expect("actor camera poisoned") = Some(camera);
     }
+}
+
+/// Read the material sequence from the same weighted base samples that pose
+/// the bones. Capturing the shared readback avoids re-querying behaviors while
+/// Myth has temporarily removed its active callbacks during phase execution.
+pub(crate) fn material_sequence_reader(
+    scene: &Scene,
+    root: NodeHandle,
+) -> Option<std::sync::Arc<dyn Fn() -> Option<(usize, f32)> + Send + Sync>> {
+    let state = scene
+        .behavior_instances()
+        .find(|b| b.metadata().id == format!("wow-actor-pose-{root:?}"))
+        .and_then(|b| (b.logic() as &dyn std::any::Any).downcast_ref::<PoseBehavior>())
+        .map(|pose| Arc::clone(&pose.state))?;
+    Some(Arc::new(move || {
+        state
+            .lock()
+            .expect("actor pose state poisoned")
+            .material_sequence
+    }))
 }
 impl SceneLogic for PoseBehavior {
     fn update(&mut self, scene: &mut Scene, _input: &Input, _dt: f32) {
@@ -834,6 +855,12 @@ impl SceneLogic for PoseBehavior {
                 let sample = BaseSample::from_action(action, clip.seq_index);
                 let dt = std::mem::take(&mut state.frame_dt);
                 let bases = state.transitions.samples(sample, dt);
+                // benilla-world/doodad_anim/mat_anim.rs::playing_seq chooses
+                // the heaviest base clip, not a blend of material samples.
+                state.material_sequence = bases
+                    .iter()
+                    .max_by(|a, b| a.weight.total_cmp(&b.weight))
+                    .map(|base| (base.node, base.time));
                 let view = if self
                     .source
                     .skeleton

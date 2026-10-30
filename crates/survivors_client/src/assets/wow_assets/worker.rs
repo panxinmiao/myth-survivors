@@ -62,6 +62,7 @@ impl PackagePart {
 }
 
 impl WowPackage {
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn into_worker_parts(
         self,
     ) -> Result<(Vec<PackagePart>, BTreeMap<String, Arc<DecodedModel>>)> {
@@ -273,6 +274,7 @@ impl PackageReceiver {
         };
         Ok((header, config, Arc::new(self.camera)))
     }
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn finish(
         self,
         models: BTreeMap<String, Arc<DecodedModel>>,

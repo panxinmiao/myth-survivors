@@ -919,13 +919,24 @@ fn decode_region_impl(
         completed: wmos.len(),
         total: wmos.len(),
     });
-    let liquid_info = liquids::append(
-        chain,
-        identity,
-        &source_liquids,
-        &mut models,
-        &mut instances,
-    )?;
+    // Empty liquid sets previously deferred the required catalog read until metadata.
+    let lights = if source_liquids.is_empty() {
+        None
+    } else {
+        Some(benilla_formats::LightCatalog::load(chain)?)
+    };
+    let liquid_info = if let Some(lights) = &lights {
+        liquids::append(
+            chain,
+            identity,
+            lights,
+            &source_liquids,
+            &mut models,
+            &mut instances,
+        )?
+    } else {
+        json!([])
+    };
     progress(RegionLoadProgress {
         stage: "terrain_metadata",
         completed: 0,
@@ -1003,7 +1014,10 @@ fn decode_region_impl(
             "ground_y_range":[min_y,max_y],"static_instances":instances.len(),"distinct_static_models":decoded_models.len()+building_models.len(),
             "static_collision_triangles":static_triangles+building_triangles,"wmo_instances":building_instances,"wmo_collision_triangles":building_triangles,"projected_blockers":blockers.len(),"omitted_noncollidable_clutter":omitted_noncollidable});
     let view_contract = json!({"maximum_player_radius":130.0,"maximum_camera_boom":42.0,"haze_start":160.0,"haze_opaque":300.0,"minimum_edge_distance_from_camera":render_half-130.0-42.0,"kind":"Myth outdoor visibility adapter; source ADT surroundings, not recovered original fog"});
-    let lights = benilla_formats::LightCatalog::load(chain)?;
+    let lights = match lights {
+        Some(lights) => lights,
+        None => benilla_formats::LightCatalog::load(chain)?,
+    };
     let atmosphere = lights.sample_noon(identity.map_id(), center);
     let source_lighting = json!({"source":"MPQ Light.dbc + LightParams.dbc + LightIntBand.dbc + LightFloatBand.dbc via pinned benilla LightCatalog::sample_noon",
         "map_id":identity.map_id(),"position_wow":center,"minute_of_day":720,"weather":"clear",

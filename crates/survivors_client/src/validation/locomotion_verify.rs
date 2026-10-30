@@ -35,6 +35,7 @@ pub fn autopilot(sim: &mut Simulation) {
     }));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn drive(sim: &mut Simulation, scenario: &str) {
     let s = sim.snapshot();
     if s.phase != Phase::Playing {

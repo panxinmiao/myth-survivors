@@ -212,6 +212,7 @@ fn source_cast_layered(flags: u32) -> bool {
 
 struct ModelAsset {
     prefab: PrefabHandle,
+    decoded: Arc<myth_wow_assets::DecodedModel>,
     scale: f32,
     min_y: f32,
     clips: BTreeMap<String, String>,
@@ -353,6 +354,7 @@ struct CastClock {
 
 struct StaticView {
     prefab: PrefabHandle,
+    asset_key: String,
     source: String,
     position: Vec3,
     rotation: Quat,
@@ -429,6 +431,7 @@ pub struct WowWorld {
     gem_material: MaterialHandle,
     run_id: u64,
     clock: f32,
+    material_clock: super::wow_material_animation::SceneClock,
     cast_clock: CastClock,
     transitions: BTreeMap<String, u64>,
     corpses_created: u64,
@@ -441,15 +444,6 @@ pub struct WowWorld {
 }
 
 impl WowWorld {
-    pub fn new(
-        engine: &mut Engine,
-        snapshot: &Snapshot,
-        package: Arc<WowPackage>,
-        data: &Path,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::new_with_pose(engine, snapshot, package, data, None)
-    }
-
     /// Menu and world use the same source body. Keep its immutable decoded
     /// animation bank when all identities match; otherwise load normally.
     pub(crate) fn reusable_pose(
@@ -537,6 +531,7 @@ impl WowWorld {
                 .ok_or_else(|| invalid("native terrain key missing"))?;
             statics.push(StaticView {
                 prefab: load_prefab(engine, &package, terrain)?,
+                asset_key: terrain.to_owned(),
                 source: terrain.to_owned(),
                 position: Vec3::ZERO,
                 rotation: Quat::IDENTITY,
@@ -553,6 +548,7 @@ impl WowWorld {
                     .ok_or_else(|| invalid("surrounding terrain key missing"))?;
                 statics.push(StaticView {
                     prefab: load_prefab(engine, &package, path)?,
+                    asset_key: path.to_owned(),
                     source: path.to_owned(),
                     position: Vec3::ZERO,
                     rotation: Quat::IDENTITY,
@@ -578,6 +574,7 @@ impl WowWorld {
                     .normalize();
                 statics.push(StaticView {
                     prefab: handle,
+                    asset_key: path.to_owned(),
                     source: instance["source"].as_str().unwrap_or(path).into(),
                     position: array3(&instance["position"])
                         .map(Vec3::from)
@@ -609,9 +606,15 @@ impl WowWorld {
             .as_str()
             .map(|path| load_prefab(engine, &package, path))
             .transpose()?;
+        let material_clock = super::wow_material_animation::SceneClock::default();
         let markers = markers::WorldMarkers::new(
             &engine.assets,
             chest_prefab,
+            chest["asset_key"]
+                .as_str()
+                .and_then(|key| package.models.get(key))
+                .cloned(),
+            material_clock.clone(),
             chest["bounds"]["min"][1].as_f64().unwrap_or(0.) as f32,
         );
         let scene = engine.scene_manager.create_active();
@@ -711,6 +714,7 @@ impl WowWorld {
             gem_material,
             run_id: snapshot.run_id,
             clock: 0.,
+            material_clock,
             cast_clock: CastClock::default(),
             transitions: BTreeMap::new(),
             corpses_created: 0,
@@ -733,14 +737,6 @@ impl WowWorld {
 
     /// Queue a source-dressed actor. The current hero stays visible until its
     /// replacement prefab, clips and source pose are all ready and validated.
-    pub fn queue_mage_appearance(
-        &mut self,
-        engine: &Engine,
-        appearance: &myth_wow_assets::NativeAppearance,
-    ) -> Result<(), Box<dyn Error>> {
-        self.queue_appearance_inner(engine, appearance, None)
-    }
-
     pub fn queue_appearance_with_rig(
         &mut self,
         engine: &Engine,
@@ -775,7 +771,12 @@ impl WowWorld {
                 .for_appearance(&appearance.model, self.class_id)?,
         };
         let lease = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
-        let mut model = model_asset_from_value(lease.handle, &appearance.model, 1.0)?;
+        let mut model = model_asset_from_value(
+            lease.handle,
+            &appearance.model,
+            1.0,
+            appearance.decoded.clone(),
+        )?;
         configure_class_pose(&mut model, self.class_id);
         self.pending_mage_appearance = Some(PendingMageAppearance {
             key: appearance.key.clone(),
@@ -794,6 +795,7 @@ impl WowWorld {
         self.mage_appearance_key.as_deref()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn markers_presentation_fixture(base: &Snapshot) -> (Snapshot, Vec<Event>) {
         markers::presentation_fixture(base)
     }
@@ -900,6 +902,7 @@ impl WowWorld {
         let animate = matches!(snapshot.phase, Phase::Playing | Phase::Won | Phase::Lost);
         let visual_dt = if animate { dt } else { 0. };
         self.clock += visual_dt;
+        self.material_clock.advance(visual_dt);
         let assets = engine.assets.clone();
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
@@ -916,6 +919,18 @@ impl WowWorld {
                         &prop.source,
                     );
                     let root = scene.instantiate(prefab.as_ref());
+                    if let Some(decoded) = self.package.models.get(&prop.asset_key) {
+                        if let Err(error) = super::wow_material_animation::install(
+                            scene,
+                            &assets,
+                            root,
+                            decoded,
+                            &self.material_clock,
+                            myth_wow_assets::material_animation::ModelAnimationKind::PlacedDoodad,
+                        ) {
+                            self.load_error = Some(error.to_string());
+                        }
+                    }
                     if let Err(error) =
                         crate::presentation::wow_billboards::attach(scene, root, self.camera)
                     {
@@ -1010,6 +1025,16 @@ impl WowWorld {
             });
             match installed {
                 Ok(pose) => {
+                    if let Err(error) = super::wow_material_animation::install(
+                        scene,
+                        &assets,
+                        root,
+                        &pending.model.decoded,
+                        &self.material_clock,
+                        myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                    ) {
+                        self.load_error = Some(error.to_string());
+                    }
                     let position =
                         hero_position(&snapshot.hero, pending.model.min_y, pending.model.scale);
                     scene
@@ -1091,6 +1116,16 @@ impl WowWorld {
                 match self.motion_source.install(scene, hero.root) {
                     Ok(handle) => {
                         self.hero_pose = Some(handle);
+                        if let Err(error) = super::wow_material_animation::install(
+                            scene,
+                            &assets,
+                            hero.root,
+                            &self.mage_asset.decoded,
+                            &self.material_clock,
+                            myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                        ) {
+                            self.load_error = Some(error.to_string());
+                        }
                     }
                     Err(error) => {
                         self.load_error = Some(format!("source actor pose install: {error}"))
@@ -1158,6 +1193,16 @@ impl WowWorld {
                         .or_else(|| {
                             let prefab = assets.prefabs.get(model.prefab)?;
                             let root = scene.instantiate(prefab.as_ref());
+                            if let Err(error) = super::wow_material_animation::install(
+                                scene,
+                                &assets,
+                                root,
+                                &model.decoded,
+                                &self.material_clock,
+                                myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                            ) {
+                                self.load_error = Some(error.to_string());
+                            }
                             if let Err(error) = crate::presentation::wow_billboards::attach(
                                 scene,
                                 root,
@@ -1368,6 +1413,16 @@ impl WowWorld {
             if !self.enemies.contains_key(&enemy.id) {
                 if let Some(prefab) = assets.prefabs.get(model.prefab) {
                     let root = scene.instantiate(prefab.as_ref());
+                    if let Err(error) = super::wow_material_animation::install(
+                        scene,
+                        &assets,
+                        root,
+                        &model.decoded,
+                        &self.material_clock,
+                        myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                    ) {
+                        self.load_error = Some(error.to_string());
+                    }
                     if let Err(error) =
                         crate::presentation::wow_billboards::attach(scene, root, self.camera)
                     {
@@ -1547,6 +1602,16 @@ impl WowWorld {
             if !self.summons.contains_key(&summon.id) {
                 if let Some(prefab) = assets.prefabs.get(model.prefab) {
                     let root = scene.instantiate(prefab.as_ref());
+                    if let Err(error) = super::wow_material_animation::install(
+                        scene,
+                        &assets,
+                        root,
+                        &model.decoded,
+                        &self.material_clock,
+                        myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                    ) {
+                        self.load_error = Some(error.to_string());
+                    }
                     if let Err(error) =
                         crate::presentation::wow_billboards::attach(scene, root, self.camera)
                     {
@@ -1623,6 +1688,16 @@ impl WowWorld {
                 if self.hero_form.is_none() {
                     if let Some(prefab) = assets.prefabs.get(model.prefab) {
                         let root = scene.instantiate(prefab.as_ref());
+                        if let Err(error) = super::wow_material_animation::install(
+                            scene,
+                            &assets,
+                            root,
+                            &model.decoded,
+                            &self.material_clock,
+                            myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                        ) {
+                            self.load_error = Some(error.to_string());
+                        }
                         self.hero_form = Some(Actor {
                             role,
                             root,
@@ -1709,6 +1784,16 @@ impl WowWorld {
                 if self.talent_pet.is_none() {
                     if let Some(prefab) = assets.prefabs.get(model.prefab) {
                         let root = scene.instantiate(prefab.as_ref());
+                        if let Err(error) = super::wow_material_animation::install(
+                            scene,
+                            &assets,
+                            root,
+                            &model.decoded,
+                            &self.material_clock,
+                            myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                        ) {
+                            self.load_error = Some(error.to_string());
+                        }
                         if let Err(error) =
                             crate::presentation::wow_billboards::attach(scene, root, self.camera)
                         {
@@ -1857,6 +1942,7 @@ impl WowWorld {
 
     /// Resource acceptance only: independent actor and sampled real clip, with
     /// ordinary gameplay actors hidden. No snapshot or simulation is modified.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn inspect(
         &mut self,
         engine: &mut Engine,
@@ -1918,6 +2004,14 @@ impl WowWorld {
             set_subtree_visible(scene, *node, false);
         }
         let root = scene.instantiate(prefab.as_ref());
+        super::wow_material_animation::install(
+            scene,
+            &engine.assets,
+            root,
+            &model.decoded,
+            &self.material_clock,
+            myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+        )?;
         if let Err(error) = crate::presentation::wow_billboards::attach(scene, root, self.camera) {
             self.load_error = Some(error.to_string());
         }
@@ -2041,6 +2135,7 @@ impl WowWorld {
 
     /// Read already-sampled Myth node transforms after the engine's update. This
     /// does not advance any mixer; capture calls it after its zero-dt warm frames.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn refresh_animation_readback(&mut self, engine: &Engine) {
         let Some(scene) = engine.scene_manager.active_scene() else {
             return;
@@ -2466,12 +2561,18 @@ fn load_model(
     let path = value["asset_key"]
         .as_str()
         .ok_or_else(|| invalid("native model key missing"))?;
-    model_asset_from_value(load_prefab(engine, package, path)?, value, scale)
+    let decoded = package
+        .models
+        .get(path)
+        .cloned()
+        .ok_or_else(|| invalid("model decoded source missing"))?;
+    model_asset_from_value(load_prefab(engine, package, path)?, value, scale, decoded)
 }
 fn model_asset_from_value(
     prefab: PrefabHandle,
     value: &Value,
     scale: f32,
+    decoded: Arc<myth_wow_assets::DecodedModel>,
 ) -> Result<ModelAsset, Box<dyn Error>> {
     let clips = value["clips"]
         .as_object()
@@ -2507,6 +2608,7 @@ fn model_asset_from_value(
         .collect();
     Ok(ModelAsset {
         prefab,
+        decoded,
         scale,
         min_y,
         clips,

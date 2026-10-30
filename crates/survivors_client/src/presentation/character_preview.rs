@@ -3,7 +3,7 @@ use crate::assets::wow_assets::WowPackage;
 use myth::resources::Input;
 use myth::{
     prelude::*,
-    renderer::{Renderer, renderer::FrameTime, view::ViewInstance},
+    renderer::{renderer::FrameTime, view::ViewInstance, Renderer},
 };
 use std::{error::Error, sync::Arc};
 
@@ -35,6 +35,8 @@ pub struct CharacterPreview {
     )>,
     appearance_lease: Option<myth_wow_assets::PublishedModel>,
     framing_model: Option<Arc<myth_wow_assets::DecodedModel>>,
+    material_model: Arc<myth_wow_assets::DecodedModel>,
+    material_clock: super::wow_material_animation::SceneClock,
 }
 impl CharacterPreview {
     pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
@@ -79,7 +81,9 @@ impl CharacterPreview {
             frame: 0,
             pending: None,
             appearance_lease: None,
-            framing_model: Some(framing_model),
+            framing_model: Some(framing_model.clone()),
+            material_model: framing_model,
+            material_clock: super::wow_material_animation::SceneClock::local(),
         })
     }
     pub fn queue_appearance(
@@ -111,6 +115,16 @@ impl CharacterPreview {
         if let Some((lease, idle, decoded)) = &self.pending {
             if let Some(prefab) = engine.assets.prefabs.get(lease.handle) {
                 let root = self.scene.instantiate(prefab.as_ref());
+                if let Err(error) = super::wow_material_animation::install(
+                    &mut self.scene,
+                    &engine.assets,
+                    root,
+                    decoded,
+                    &self.material_clock,
+                    myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                ) {
+                    eprintln!("preview material animation: {error}");
+                }
                 if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
                     &mut self.scene,
                     root,
@@ -128,12 +142,23 @@ impl CharacterPreview {
                 self.idle = idle.clone();
                 self.appearance_lease = Some(lease.clone());
                 self.framing_model = Some(decoded.clone());
+                self.material_model = decoded.clone();
                 self.pending = None;
             }
         }
         if self.root.is_none() {
             if let Some(prefab) = engine.assets.prefabs.get(self.prefab) {
                 let root = self.scene.instantiate(prefab.as_ref());
+                if let Err(error) = super::wow_material_animation::install(
+                    &mut self.scene,
+                    &engine.assets,
+                    root,
+                    &self.material_model,
+                    &self.material_clock,
+                    myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                ) {
+                    eprintln!("preview material animation: {error}");
+                }
                 if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
                     &mut self.scene,
                     root,
@@ -152,6 +177,7 @@ impl CharacterPreview {
                 .edit_node(root)
                 .set_rotation(Quat::from_rotation_y(rotation));
         }
+        self.material_clock.advance(dt.clamp(0., 0.1));
         self.scene.update(&Input::default(), dt.clamp(0., 0.1));
         if let Some(root) = self.root {
             if let Some(model) = self.framing_model.take() {
@@ -326,7 +352,11 @@ fn preview_framing(model: &serde_json::Value) -> Affine3A {
             v[1].as_f64().unwrap_or(fallback.y as f64) as f32,
             v[2].as_f64().unwrap_or(fallback.z as f64) as f32,
         );
-        if p.is_finite() { p } else { fallback }
+        if p.is_finite() {
+            p
+        } else {
+            fallback
+        }
     };
     let min = read("min", Vec3::new(-0.5, 0., -0.5));
     let max = read("max", Vec3::new(0.5, 2., 0.5));
@@ -492,12 +522,11 @@ mod tests {
         } else {
             data
         };
-        assert!(
-            data.parent()
-                .unwrap()
-                .join("myth-survivors.bundle.json")
-                .is_file()
-        );
+        assert!(data
+            .parent()
+            .unwrap()
+            .join("myth-survivors.bundle.json")
+            .is_file());
         let source = myth_wow_assets::WowSource::open(&data).unwrap();
         let mut reports = vec![];
         for race_id in 1..=8 {

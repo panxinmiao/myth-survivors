@@ -1,5 +1,5 @@
 //! Native resource construction: this module does not read a file or encode a GLB.
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, ensure};
 use benilla_formats::ModelBlend;
 use glam::{Affine3A, Vec3, Vec4};
 use myth::resources::material::MaterialSettings;
@@ -13,8 +13,8 @@ use myth::{
         PrefabHandle, PrefabNode, PrefabSkeleton, SharedPrefab, TextureHandle,
     },
     resources::{
-        AlphaMode, Attribute, Geometry, Image, ImageDimension, Material, Mesh, PhysicalMaterial,
-        PixelFormat, Side, Texture, TextureSampler, UnlitMaterial,
+        AlphaMode, Attribute, ColorSpace, Geometry, Image, ImageDimension, Material, Mesh,
+        PhysicalMaterial, PixelFormat, Side, Texture, TextureSampler, UnlitMaterial,
     },
 };
 use std::{
@@ -171,12 +171,23 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
             !m.positions.is_empty() && m.indices.iter().all(|&i| (i as usize) < m.positions.len()),
             "invalid native mesh indices"
         );
+        let source_surface = crate::surface_material::uses_source_surface(m);
+        let compatibility_additive = m.additive && !source_surface;
         let texture = if let Some(name) = m.texture.as_deref() {
-            let texture_key = (name.to_owned(), m.wrap_x, m.wrap_y, m.additive);
+            // Identical authored bytes can be shared, but the source shader
+            // reads raw gamma values while the remaining PBR route decodes
+            // sRGB. Cache the view policy as well as its sampler.
+            let texture_key = (
+                name.to_owned(),
+                m.wrap_x,
+                m.wrap_y,
+                compatibility_additive,
+                source_surface,
+            );
             let texture = if let Some(h) = textures.get(&texture_key) {
                 *h
             } else {
-                let image_key = (name.to_owned(), m.additive);
+                let image_key = (name.to_owned(), compatibility_additive);
                 let image = if let Some(h) = images.get(&image_key) {
                     *h
                 } else {
@@ -195,7 +206,7 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
                         );
                         let start = bytes.len();
                         bytes.extend_from_slice(mip);
-                        if m.additive {
+                        if compatibility_additive {
                             // Explicit compatibility mapping until native additive pipeline exists.
                             for p in bytes[start..].as_chunks_mut::<4>().0 {
                                 let v = u32::from(p[0].max(p[1]).max(p[2]));
@@ -224,6 +235,9 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
                     h
                 };
                 let mut texture = Texture::new_2d(Some(name), image);
+                if source_surface {
+                    texture.color_space = ColorSpace::Linear;
+                }
                 texture.sampler = TextureSampler::default();
                 texture.sampler.address_mode_u = if m.wrap_x {
                     wgpu::AddressMode::Repeat
@@ -253,6 +267,8 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
             None
         };
         let settings = MaterialSettings {
+            // Source AlphaKey is a hard cutoff, not an MSAA smoothstep.
+            alpha_to_coverage: false,
             alpha_mode: if m.additive {
                 AlphaMode::Blend
             } else {
@@ -271,14 +287,60 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
             depth_test: !m.no_depth_test,
             ..Default::default()
         };
-        let mut material: Material = if m.emissive || m.interior {
+        let mut material: Material = if source_surface {
+            let contract =
+                crate::model_material::ModelMaterialContract::from_mesh(m, Default::default());
+            let mat = crate::surface_material::WowSurfaceMaterial::from_contract(&contract);
+            mat.set_map(texture);
+            if let Some(stage) = crate::model_material::accepted_stage1(m) {
+                let name = stage.texture.as_deref().expect("accepted named stage");
+                let source = model
+                    .textures
+                    .get(name)
+                    .with_context(|| format!("missing stage1 image {name}"))?;
+                ensure!(!source.mips.is_empty(), "empty stage1 image {name}");
+                for (level, mip) in source.mips.iter().enumerate() {
+                    ensure!(
+                        mip.len()
+                            == (source.width >> level).max(1) as usize
+                                * (source.height >> level).max(1) as usize
+                                * 4,
+                        "bad stage1 RGBA mip {name}/{level}"
+                    );
+                }
+                let mut image = Image::new(
+                    source.width,
+                    source.height,
+                    1,
+                    ImageDimension::D2,
+                    PixelFormat::Rgba8Unorm,
+                    Some(source.mips.concat()),
+                );
+                image.mip_level_count = source.mips.len() as u32;
+                let image = assets.images.add(image);
+                resources.images.push(image);
+                let mut tex = Texture::new_2d(Some(name), image);
+                tex.color_space = ColorSpace::Linear;
+                tex.sampler.address_mode_u = if stage.wrap_x {
+                    wgpu::AddressMode::Repeat
+                } else {
+                    wgpu::AddressMode::ClampToEdge
+                };
+                tex.sampler.address_mode_v = if stage.wrap_y {
+                    wgpu::AddressMode::Repeat
+                } else {
+                    wgpu::AddressMode::ClampToEdge
+                };
+                tex.generate_mipmaps = source.mips.len() == 1;
+                let tex = assets.textures.add(tex);
+                resources.textures.push(tex);
+                mat.set_stage1_map(Some(tex));
+            }
+            Material::new_custom(mat)
+        } else if m.emissive || m.interior {
             let mat = UnlitMaterial::new(Vec4::ONE);
             mat.set_map(texture);
-            mat.set_alpha_test(if m.blend == ModelBlend::AlphaTest {
-                0.5
-            } else {
-                0.0
-            });
+            mat.set_alpha_test(crate::material_contract::alpha_test(m));
             *mat.settings_mut() = settings;
             mat.into()
         } else {
@@ -286,11 +348,7 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
             mat.set_map(texture);
             mat.set_roughness(1.);
             mat.set_metalness(0.);
-            mat.set_alpha_test(if m.blend == ModelBlend::AlphaTest {
-                0.5
-            } else {
-                0.0
-            });
+            mat.set_alpha_test(crate::material_contract::alpha_test(m));
             *mat.settings_mut() = settings;
             mat.into()
         };
@@ -328,9 +386,10 @@ fn publish_uncached(assets: &AssetServer, model: &DecodedModel) -> Result<Publis
             geometry.compute_vertex_normals();
         }
         if m.vertex_colors.len() == m.positions.len() {
+            let colors = crate::material_contract::vertex_colors_for_publication(m);
             geometry.set_attribute(
                 "color",
-                Attribute::new_planar(&m.vertex_colors, wgpu::VertexFormat::Float32x4),
+                Attribute::new_planar(colors.as_ref(), wgpu::VertexFormat::Float32x4),
             );
         }
         if !model.bones.is_empty() && billboard.is_none() {
@@ -506,6 +565,155 @@ mod tests {
     };
     use glam::{Mat4, Quat, Vec3};
     use myth::{assets::SceneExt, scene::Scene};
+
+    #[test]
+    fn fullbright_additive_publication_keeps_authored_texels_and_exact_blend() {
+        let mut model = animated_triangle(false);
+        model.meshes[0].emissive = true;
+        model.meshes[0].additive = true;
+        let original = vec![40, 90, 120, 128];
+        model.textures.values_mut().next().unwrap().mips = vec![original.clone()];
+        let assets = AssetServer::new();
+        let prefab = publish_model(&assets, &model).unwrap();
+        let prefab = assets.prefabs.get(prefab).unwrap();
+        let mesh = prefab.nodes[1].mesh.as_ref().unwrap();
+        let material = assets.materials.get(mesh.material).unwrap();
+        let surface = material
+            .as_custom::<crate::surface_material::WowSurfaceMaterial>()
+            .unwrap();
+        assert_eq!(
+            material.settings().resolved_blend_state(),
+            crate::model_material::ModelBlendState::Add.gpu_state()
+        );
+        assert_eq!(surface.alpha_test(), 0.);
+        let texture = assets.textures.get(surface.map().unwrap()).unwrap();
+        assert_eq!(texture.color_space, ColorSpace::Linear);
+        let image = assets.images.get(texture.image).unwrap();
+        assert_eq!(image.data().as_ref().unwrap().as_ref(), original.as_slice());
+    }
+
+    #[test]
+    fn source_and_pbr_views_share_bytes_without_aliasing_color_space_in_either_order() {
+        for source_first in [false, true] {
+            let mut model = animated_triangle(false);
+            let mut source = model.meshes[0].clone();
+            source.emissive = true;
+            source.stage1 = Some(benilla_formats::TextureStage {
+                texture: source.texture.clone(),
+                wrap_x: true,
+                wrap_y: false,
+                env_map: true,
+                combine: 1,
+            });
+            if source_first {
+                model.meshes.insert(0, source);
+            } else {
+                model.meshes.push(source);
+            }
+            let assets = AssetServer::new();
+            let handle = publish_model(&assets, &model).unwrap();
+            let prefab = assets.prefabs.get(handle).unwrap();
+            let mut images = Vec::new();
+            let mut handles = Vec::new();
+            for node in prefab.nodes.iter().filter_map(|n| n.mesh.as_ref()) {
+                let mat = assets.materials.get(node.material).unwrap();
+                let (handle, expected) = if let Some(surface) =
+                    mat.as_custom::<crate::surface_material::WowSurfaceMaterial>()
+                {
+                    let stage = assets.textures.get(surface.stage1_map().unwrap()).unwrap();
+                    assert_eq!(stage.color_space, ColorSpace::Linear);
+                    (surface.map().unwrap(), ColorSpace::Linear)
+                } else {
+                    (mat.as_physical().unwrap().map().unwrap(), ColorSpace::Srgb)
+                };
+                let texture = assets.textures.get(handle).unwrap();
+                assert_eq!(texture.color_space, expected);
+                handles.push(handle);
+                images.push(texture.image);
+            }
+            assert_eq!(images.len(), 2);
+            assert_eq!(images[0], images[1]);
+            assert_ne!(handles[0], handles[1]);
+        }
+    }
+
+    #[test]
+    fn alpha_key_publication_preserves_source_mocv_and_all_pass_coverage_inputs() {
+        use crate::material_contract::VANILLA_ALPHA_KEY_REF;
+        use benilla_formats::WmoBatchClass;
+        for wmo in [
+            None,
+            Some(WmoBatchClass::Int),
+            Some(WmoBatchClass::Trans),
+            Some(WmoBatchClass::Ext),
+        ] {
+            for unlit in [false, true] {
+                let mut model = animated_triangle(false);
+                let source_color = [0.2, 0.4, 0.6, 0.0];
+                model.meshes[0].blend = ModelBlend::AlphaTest;
+                model.meshes[0].vertex_colors = vec![source_color; 3];
+                model.meshes[0].wmo_batch = wmo;
+                model.meshes[0].emissive = unlit;
+                model.meshes[0].two_sided = true;
+                model.meshes[0].no_depth_write = true;
+                let assets = AssetServer::new();
+                let handle = publish_model(&assets, &model).unwrap();
+                let prefab = assets.prefabs.get(handle).unwrap();
+                let mesh = prefab.nodes[1].mesh.as_ref().unwrap();
+                let material = assets.materials.get(mesh.material).unwrap();
+                let settings = material.settings();
+                assert_eq!(settings.alpha_mode, AlphaMode::Mask);
+                assert!(!settings.alpha_to_coverage);
+                assert!(!settings.depth_write);
+                assert_eq!(settings.side, Side::Double);
+                let threshold = if let Some(surface) =
+                    material.as_custom::<crate::surface_material::WowSurfaceMaterial>()
+                {
+                    surface.alpha_test()
+                } else if unlit {
+                    material.as_unlit().unwrap().alpha_test()
+                } else {
+                    material.as_physical().unwrap().alpha_test()
+                };
+                assert_eq!(threshold, VANILLA_ALPHA_KEY_REF);
+                let geometry = assets.geometries.get(mesh.geometry).unwrap();
+                let bytes = geometry
+                    .get_attribute("color")
+                    .unwrap()
+                    .data
+                    .as_ref()
+                    .unwrap();
+                let uploaded = bytes
+                    .chunks_exact(4)
+                    .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
+                    .collect::<Vec<_>>();
+                let expected = [0.2, 0.4, 0.6, if wmo.is_some() { 1.0 } else { 0.0 }];
+                assert_eq!(uploaded, expected.repeat(3));
+                assert_eq!(model.meshes[0].vertex_colors, vec![source_color; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn non_mask_materials_keep_original_vertex_alpha_and_zero_cutoff() {
+        for blend in [
+            ModelBlend::Opaque,
+            ModelBlend::Blend,
+            ModelBlend::Mod,
+            ModelBlend::Mod2x,
+        ] {
+            let mut model = animated_triangle(false);
+            let mesh = &mut model.meshes[0];
+            mesh.blend = blend;
+            mesh.wmo_batch = Some(benilla_formats::WmoBatchClass::Int);
+            mesh.vertex_colors = vec![[0.2, 0.4, 0.6, 0.25]; 3];
+            assert_eq!(crate::material_contract::alpha_test(mesh), 0.0);
+            assert!(matches!(
+                crate::material_contract::vertex_colors_for_publication(mesh),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+    }
     fn animated_triangle(hierarchical: bool) -> DecodedModel {
         let mut model = DecodedModel::static_mesh(
             "test",
@@ -573,12 +781,14 @@ mod tests {
             assert_eq!(events[0].name, "$FSD");
             assert_eq!(events[0].clip_name, "run");
             let joint = scene.find_node_by_name("m2_bone_1").unwrap();
-            assert!(scene
-                .node(joint)
-                .unwrap()
-                .transform
-                .position
-                .abs_diff_eq(Vec3::Y * 0.5, 1e-6));
+            assert!(
+                scene
+                    .node(joint)
+                    .unwrap()
+                    .transform
+                    .position
+                    .abs_diff_eq(Vec3::Y * 0.5, 1e-6)
+            );
         }
     }
     #[test]
