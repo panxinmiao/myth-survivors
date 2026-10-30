@@ -68,7 +68,7 @@ fn main() -> Result<()> {
     let effects_source = effects_source::describe(&mut chain)?;
     let manifest = json!({
         "schema_version":1,
-        "source":{"data":data,"client":"User-supplied Azeroth Survivors MPQ data; Vanilla-format parsers","community_sha":"dd5e330d7dbdcd25e0989535d71c49198a31819b","parser_sha":"7a403d0506fc4958f9aedb1f358d8032e3720240"},
+        "source":{"data":data,"client":"User-supplied Azeroth Survivors MPQ data; Vanilla-format parsers","community_sha":"dd5e330d7dbdcd25e0989535d71c49198a31819b","parser_sha":"03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3"},
         "coordinates":"WoW(x,y,z) -> Myth(-y,z,-x), region center subtracted",
         "models":models,"pickups":pickups,"region":region,"effects_source":effects_source,
         "generated_assets":"local cache from user-supplied Data; not part of the source distribution"

@@ -89,7 +89,7 @@ impl WowPackage {
                 "data": data,
                 "client": "User-supplied Azeroth Survivors MPQ data; Vanilla-format parsers",
                 "community_sha": "dd5e330d7dbdcd25e0989535d71c49198a31819b",
-                "parser_sha": "7a403d0506fc4958f9aedb1f358d8032e3720240",
+                "parser_sha": "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3",
                 "asset_pipeline": "MPQ -> decoded CPU model -> native Myth Prefab",
                 "snapshot": source.provenance,
             },

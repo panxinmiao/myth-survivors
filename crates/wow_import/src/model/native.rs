@@ -145,6 +145,7 @@ fn empty_mesh() -> RenderSubmesh {
         rgb_anim: None,
         rgb_seq: None,
         wmo_batch: None,
+        wmo_group: None,
         section: None,
         env_map: false,
         stage1: None,

@@ -1,6 +1,9 @@
 use std::{env, io, path::PathBuf, process::Command};
 
+mod menilla_pin;
+
 fn main() {
+    menilla_pin::verify();
     const PIN: &str = "7a403d0506fc4958f9aedb1f358d8032e3720240";
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("../../../benilla-myth-reference");
