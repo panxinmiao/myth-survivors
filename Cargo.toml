@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/survivors_core", "crates/survivors_client", "crates/survivors_i18n", "crates/wow_import", "crates/myth_audio", "crates/myth_ui_native", "crates/myth_wow_assets", "crates/myth_wow_formats", "crates/myth_wow_ui", "crates/myth_wow_lua", "crates/myth_wow_mlua", "crates/survivors_web_host"]
+members = ["crates/survivors_core", "crates/survivors_client", "crates/survivors_i18n", "crates/wow_import", "crates/myth_audio", "crates/myth_ui_native", "crates/myth_wow_assets", "crates/myth_wow_formats", "crates/myth_wow_ui", "crates/survivors_web_host"]
 resolver = "2"
 
 [workspace.package]

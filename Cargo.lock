@@ -271,10 +271,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "benilla-lua"
+version = "0.2.0"
+dependencies = [
+ "web-time",
+]
+
+[[package]]
 name = "benilla-m2"
 version = "0.2.0"
 dependencies = [
  "benilla-bytes",
+]
+
+[[package]]
+name = "benilla-mlua"
+version = "0.2.0"
+dependencies = [
+ "benilla-lua",
 ]
 
 [[package]]
@@ -2228,29 +2242,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "myth_wow_lua"
-version = "0.1.0"
-dependencies = [
- "myth_wow_formats",
- "roxmltree",
- "web-time",
-]
-
-[[package]]
-name = "myth_wow_mlua"
-version = "0.1.0"
-dependencies = [
- "myth_wow_lua",
-]
-
-[[package]]
 name = "myth_wow_ui"
 version = "0.1.0"
 dependencies = [
+ "benilla-mlua",
  "js-sys",
  "libc",
- "myth_wow_mlua",
  "roxmltree",
+ "serde_json",
+ "sha2",
  "wasm-bindgen",
  "web-time",
 ]

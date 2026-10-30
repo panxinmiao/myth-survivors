@@ -140,5 +140,5 @@ pub(crate) fn invoke_with_globals(
         globals.push((name.as_ref(), v));
     }
     // A protected call; the globals are put back before its outcome returns.
-    lua.call_with_globals(func, &globals)
+    lua.call_with_globals(func, &globals, None)
 }

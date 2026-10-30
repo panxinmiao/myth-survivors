@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "provider_path": "../menilla",
+  "provider_commit": "4ed3b135fde9cf8c748ae45493c8efd38b1d4e7e",
+  "upstream_repository": "https://github.com/samwhosung/benilla",
+  "upstream_commit": "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3",
+  "previous_consumer": {
+    "game_commit": "2ca8645819f7571bad602bd766703fd5d40b19e8",
+    "upstream_commit": "7a403d0506fc4958f9aedb1f358d8032e3720240",
+    "local_crates": [
+      "crates/myth_wow_lua",
+      "crates/myth_wow_mlua"
+    ]
+  },
+  "consumer_change": "B1 consumes menilla Lua/mlua and explicitly upgrades their source semantics from 7a403d0 to 03b99f4; this is not a byte-identical ownership-only move.",
+  "web_patch_scope": [
+    "Lua: preserve interpreter algorithms; use web-time for existing random-seed and profiler clocks.",
+    "Lua: keep the 64-byte frame assertion on native 64-bit targets only.",
+    "mlua: retain checked pointer-width object identity encoding and its existing behavioral fixture."
+  ],
+  "outside_this_batch": [
+    "formats/parser upgrade",
+    "UI-core upstream upgrade",
+    "Myth rendering/animation/world backend",
+    "Web Worker/cache/transport/audio scheduling"
+  ],
+  "workspace_package": {
+    "version": "0.2.0",
+    "edition": "2021",
+    "license": "MIT OR Apache-2.0"
+  },
+  "source_roots": [
+    "crates/benilla-lua/src",
+    "crates/benilla-mlua/src"
+  ],
+  "hash_policy": "SHA256 of UTF-8 file bytes with CRLF normalized to LF. At generation, every normalized working file was compared with git show at provider_commit. No unrelated menilla worktree cleanliness requirement.",
+  "verified_provider_files": 34,
+  "files": {
+    "LICENSE-APACHE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "LICENSE-MIT": "bb5e0128050c349695ead59646679a093f77e540b17791958a629c2477aed97f",
+    "crates/benilla-lua/Cargo.toml": "fefae5d77344ac9da202ee9dd6c256f168e58f2a0352d0ed5bb23ef0390dc0d6",
+    "crates/benilla-lua/UPSTREAM.json": "b111b8e3cc7e2026bed84b21685cab60b0e67fda1e37bb1fbe1d36883e8df0f9",
+    "crates/benilla-lua/WEB-PLATFORM.md": "97aa0a8fe91fb2ce6e03db8aeb3e8b3916d39c617253f8c5f34e2bd0da308176",
+    "crates/benilla-lua/src/api.rs": "11b7dda7bf877fdc0b4c500efab63db175def4676aa24c89d3614bb7f75ee087",
+    "crates/benilla-lua/src/cfmt.rs": "cedb8949ab4ba73ce8d78f89c7ef4613f74ea2983bcc471e97f6b87fbf965d77",
+    "crates/benilla-lua/src/cfmt/i10.rs": "ac264c493a34f23c0bf05d8e98ea542df1e4db316472615cf17a3e19a199a76b",
+    "crates/benilla-lua/src/compile.rs": "9e7574cc2a4a73c7459d98c5841a720aaab6577e7d9bef32d6b4f9ff17d1089a",
+    "crates/benilla-lua/src/heap.rs": "48c5ede64021eeeb6bcc805b8766530b150ef97ce2cfa8d2fd28fca7e6113edf",
+    "crates/benilla-lua/src/ld12.rs": "7fcc69460219afe1cbb650063a43544540b365f232ee328fb43b3e77ba8d6aba",
+    "crates/benilla-lua/src/lex.rs": "10fe62e92df2280b2f7df119fc4f9b599c832843ee88d8a313d867795e6fd33a",
+    "crates/benilla-lua/src/lib.rs": "68385af58c19f12c8684c55b2a7616c45a2916cbcd82a857bc965f66d83fa725",
+    "crates/benilla-lua/src/lib_base.rs": "b58be6e0c91ba6e79267e40f73de60df9f442e41e81a7c7183adf22e3026bb0f",
+    "crates/benilla-lua/src/lib_math.rs": "36c7ee735a308d8ac2a7951eb9612cdfd45a4999061a89a1493306b507c73864",
+    "crates/benilla-lua/src/lib_string.rs": "a10c211a7b23918310923e7d19959fbdc89faaa75452ff0ee53dfa196c4e1729",
+    "crates/benilla-lua/src/lib_table.rs": "ff7db8ee65fffb5eaeb85342d31e033c934cf0e070aa8bcd07adf821524d391b",
+    "crates/benilla-lua/src/number.rs": "a4c4d65b377fac08d75e695b90b9ae410505af95a5a572b32bbd27485be34075",
+    "crates/benilla-lua/src/parse.rs": "d833a672ab8d40c7b8613c9307a8c47bacea8455c8a343c103583760525c76f5",
+    "crates/benilla-lua/src/pools.rs": "a77d6a0f85ef0aaa84529452ecdd542b988ff7f6a0f592c65f31f09b90bad9ee",
+    "crates/benilla-lua/src/proto.rs": "0657f27e933e183d29d1e73ddfc3aad45c7d479647539f7c822460b714160f8a",
+    "crates/benilla-lua/src/reload.rs": "13d604e6d36ed202e94877e77c9ba01d3f091aaca1978faee3e9cffa2531d422",
+    "crates/benilla-lua/src/strtod.rs": "e6f4f01a3043e53fdc955ab0ba6434bd02bbf35f8d32236fa06a6284200ab7b3",
+    "crates/benilla-lua/src/table.rs": "8d85d4b95bc8ccfb2ec83d96edcf90e56386ab3eff00d87fc0173b047a30ec8c",
+    "crates/benilla-lua/src/value.rs": "4c2038c74e3ce7376fa90f97a6da5463b6aac71923f126d46cbe387058d3a378",
+    "crates/benilla-lua/src/vm.rs": "9e6c75a48693f36415264067c7eeb29676a3fc10497531920e5d1fd1955dcd45",
+    "crates/benilla-mlua/Cargo.toml": "8fe0cf192e582f9f0a7143cd9abc95af3b757744942dc67d970998e556bd9052",
+    "crates/benilla-mlua/UPSTREAM.json": "f82cc43ebd81d9f78971a86f5c87a7ff16ee8da4ca6e2f5f8f00bda5504ed792",
+    "crates/benilla-mlua/WEB-PLATFORM.md": "1028178dade05f547300150ad1d65aa9f7a8a3fa1cb70ed68c449b0a8eaf77f9",
+    "crates/benilla-mlua/src/conv.rs": "7cb399a9174041c9bc4d984056fea238535b06599a20fc5d81e907c9809b9b41",
+    "crates/benilla-mlua/src/error.rs": "bf917acf7a67c33894d26446b33b2d19fa722fd7d16334f824923207d1cf419a",
+    "crates/benilla-mlua/src/lib.rs": "3b99ee6c57719f8917ea036f78f929b8e43306340e3a2eafdec3a1f8b63b3756",
+    "crates/benilla-mlua/src/object_identity.rs": "c271abfd55ba2cd3077f6283218ae540420e8f66b3045e2ad163b018c9fc331c",
+    "crates/benilla-mlua/tests/pointer_identity.rs": "aab5ed03d03af58f6d6b9813bd5fa59cbd85ee4d3bddd0b93d181ada09647c62"
+  }
+}

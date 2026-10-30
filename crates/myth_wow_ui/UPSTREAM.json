@@ -3,6 +3,8 @@
   "commit": "7a403d0506fc4958f9aedb1f358d8032e3720240",
   "source": "crates/benilla-ui/src",
   "license": "MIT OR Apache-2.0",
+  "lua_provider_lock": "../../MENILLA-LUA.lock.json",
+  "lua_compatibility": "UI source remains at 7a403d0; the pinned 03b99f4 Lua/mlua dependency uses an explicit None error handler at the existing event call boundary.",
   "source_file_count": 371,
   "original_sha256": {
     "auction_sort.rs": "d934c3f648a6d9a13f4b42544acca457fa69154375302fe9b524e2dec811624c",
@@ -402,6 +404,7 @@
     "civil.rs",
     "lib.rs",
     "script/census.rs",
+    "script/event.rs",
     "script/glue_create.rs",
     "script/handler_prof.rs",
     "script/layout.rs",
