@@ -1,5 +1,6 @@
 //! Myth host for benilla's engine-free, stock 1.12 FrameXML runtime.
-//! Source mechanisms: samwhosung/benilla 7a403d0506fc4958f9aedb1f358d8032e3720240.
+//! UI core: samwhosung/benilla 03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3.
+//! The Myth drawing adapter retains its original 7a403d0 source mechanisms.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 //! The install is read-only. The game snapshot is the only gameplay authority.
 
@@ -31,7 +32,7 @@ use survivors_core::{Phase, SkillId, Snapshot};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 
 type UiResult<T> = Result<T, Box<dyn Error>>;
-const PIN: &str = "7a403d0506fc4958f9aedb1f358d8032e3720240";
+const PIN: &str = "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3";
 const COOLDOWN: &str = r"Interface\Cooldown\UI-Cooldown-Indicator.mdx";
 const FULL_UV: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
 /// The single same-device live character view, outside the uploaded BLP atlas.

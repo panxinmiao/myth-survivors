@@ -30,7 +30,7 @@ benilla-blp = { path = "../menilla/crates/benilla-blp", version = "=0.2.0" }
 benilla-adt = { path = "../menilla/crates/benilla-adt", version = "=0.2.0" }
 benilla-wmo = { path = "../menilla/crates/benilla-wmo", version = "=0.2.0" }
 benilla-dbc = { path = "../menilla/crates/benilla-dbc", version = "=0.2.0" }
-benilla-ui = { package = "menilla-ui", path = "../menilla/crates/menilla-ui", version = "=0.2.0" }
+benilla-ui = { path = "../menilla/crates/benilla-ui", version = "=0.2.0" }
 wgpu = "29.0.4"
 bytemuck = { version = "1", features = ["derive"] }
 fontdue = "0.9"
