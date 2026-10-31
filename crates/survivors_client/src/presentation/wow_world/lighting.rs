@@ -1,6 +1,5 @@
-//! Duskwood's source Light.dbc bands, adapted to Myth's linear HDR lighting.
-//! Elwynn keeps the previously accepted appearance. Sampling is fixed noon/clear
-//! at the source battlefield center; dynamic weather and sky domes are not ported.
+//! Menu backdrop and game-owned physical primitive lighting.
+//! Source world sky and materials use Menilla's same-frame room/weather sample.
 use myth::prelude::*;
 use serde_json::Value;
 

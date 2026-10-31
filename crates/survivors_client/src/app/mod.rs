@@ -15,19 +15,21 @@ mod web_launch;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_launch::run_browser;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::{presentation::benilla_effects, ui::armory_ui, validation::azeroth_verify, validation::capture_ui};
 use crate::platform::native_window as native;
 use crate::ui::messages::{format as message, text};
 use crate::{
     assets::appearance_runtime, assets::content_selection, assets::map_loading, assets::wow_assets,
     input::camera_controls, input::locomotion_controls, input::pointer_routing, input::wow_cursor,
-    presentation::benilla_view, presentation::camera,
-    presentation::character_preview, presentation::class_presentation, presentation::unit_portrait,
-    presentation::wow_attachments, presentation::wow_audio, presentation::wow_world,
-    profile as equipment_profile, settings, settings::runtime as settings_runtime, ui,
-    ui::survivors_ui,
-    validation::locomotion_verify, validation::motion_verify, validation::verify,
+    presentation::benilla_view, presentation::camera, presentation::character_preview,
+    presentation::class_presentation, presentation::unit_portrait, presentation::wow_attachments,
+    presentation::wow_audio, presentation::wow_world, profile as equipment_profile, settings,
+    settings::runtime as settings_runtime, ui, ui::survivors_ui, validation::locomotion_verify,
+    validation::motion_verify, validation::verify,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
+    presentation::benilla_effects, ui::armory_ui, validation::azeroth_verify,
+    validation::capture_ui,
 };
 use std::{
     any::Any,
@@ -85,6 +87,8 @@ struct Options {
     camera_yaw: f32,
     camera_pitch: f32,
     camera_distance: f32,
+    source_minute: Option<u32>,
+    source_weather: Option<String>,
     data: PathBuf,
     #[cfg(not(target_arch = "wasm32"))]
     effect: Option<survivors_core::SkillId>,
@@ -165,6 +169,10 @@ impl SceneView {
             &options.data,
             pose,
         )?;
+        world.configure_source_environment(
+            options.source_minute.unwrap_or(720),
+            options.source_weather.as_deref(),
+        );
         world.set_camera_orbit(
             options.camera_yaw,
             options.camera_pitch,

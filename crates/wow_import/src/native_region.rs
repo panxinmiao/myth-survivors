@@ -23,13 +23,13 @@ use benilla_formats::{
 };
 use glam::{Mat3, Quat, Vec3};
 use menilla_assets::{
+    environment::atmosphere_assets::{load_environment_assets, EnvironmentAssets},
     environment_extract,
     terrain_packing::{build_tile_selected_cached, LayerCache},
 };
 use serde_json::{json, Value};
 
 mod interior;
-mod liquids;
 mod rooms;
 
 /// Stable source encounter identity, separate from class/loadout and GPU handles.
@@ -303,6 +303,7 @@ pub struct NativeRegion {
     pub models: BTreeMap<String, Arc<DecodedModel>>,
     pub terrain: Vec<Arc<TerrainTile>>,
     pub environment: Arc<RegionEnvironment>,
+    pub atmosphere: Arc<EnvironmentAssets>,
     pub lighting_catalog: Arc<benilla_formats::LightCatalog>,
 }
 
@@ -760,12 +761,6 @@ fn decode_region_impl(
     let mut building_instances = 0;
     let mut building_triangles = 0;
     let mut wmo_rooms = Vec::new();
-    let mut source_liquids: Vec<_> = selected
-        .iter()
-        .flat_map(|chunk| chunk.liquids.iter())
-        .cloned()
-        .map(|liquid| (liquid, -axis(center), Quat::IDENTITY))
-        .collect();
     progress(RegionLoadProgress {
         stage: "terrain_buildings",
         completed: 0,
@@ -845,9 +840,6 @@ fn decode_region_impl(
             if let Some(room) = room_placement.group(group, &bytes, &root) {
                 wmo_rooms.push(room);
             }
-            if let Some(liquid) = benilla_formats::wmo_group_liquid_mesh(&bytes) {
-                source_liquids.push((liquid, p, rotation));
-            }
         }
         let environment_model = if let Some(index) = environment_model {
             index
@@ -902,24 +894,6 @@ fn decode_region_impl(
         completed: wmos.len(),
         total: wmos.len(),
     });
-    // Empty liquid sets previously deferred the required catalog read until metadata.
-    let lights = if source_liquids.is_empty() {
-        None
-    } else {
-        Some(benilla_formats::LightCatalog::load(chain)?)
-    };
-    let liquid_info = if let Some(lights) = &lights {
-        liquids::append(
-            chain,
-            identity,
-            lights,
-            &source_liquids,
-            &mut models,
-            &mut instances,
-        )?
-    } else {
-        json!([])
-    };
     progress(RegionLoadProgress {
         stage: "terrain_metadata",
         completed: 0,
@@ -999,10 +973,13 @@ fn decode_region_impl(
             "ground_y_range":[min_y,max_y],"static_instances":instances.len(),"distinct_static_models":decoded_models.len()+building_models.len(),
             "static_collision_triangles":static_triangles+building_triangles,"wmo_instances":building_instances,"wmo_collision_triangles":building_triangles,"projected_blockers":blockers.len(),"omitted_noncollidable_clutter":omitted_noncollidable});
     let view_contract = json!({"maximum_player_radius":130.0,"maximum_camera_boom":42.0,"haze_start":160.0,"haze_opaque":300.0,"minimum_edge_distance_from_camera":render_half-130.0-42.0,"kind":"Myth outdoor visibility adapter; source ADT surroundings, not recovered original fog"});
-    let lights = match lights {
-        Some(lights) => lights,
-        None => benilla_formats::LightCatalog::load(chain)?,
-    };
+    let lights = benilla_formats::LightCatalog::load(chain)?;
+    let atmosphere_assets = Arc::new(load_environment_assets(
+        chain,
+        &environment,
+        identity.map_directory(),
+    )?);
+    let liquid_info = source_liquid_metadata(&environment);
     let atmosphere = lights.sample_noon(identity.map_id(), center);
     let source_lighting = json!({"source":"MPQ Light.dbc + LightParams.dbc + LightIntBand.dbc + LightFloatBand.dbc via pinned benilla LightCatalog::sample_noon",
         "map_id":identity.map_id(),"position_wow":center,"minute_of_day":720,"weather":"clear",
@@ -1030,7 +1007,7 @@ fn decode_region_impl(
         "limitations":collision["limitations"],
         "rendering_limits":[
             "Original MCNK chunks and authored layer/alpha/shadow arrays use Menilla source terrain rendering; gameplay collision remains independently clipped.",
-            "Source liquid wet cells render with a static material adapter; animated ripples and liquid gameplay are not implemented. Terrain detail-doodad scatter is not rendered.",
+            "Liquid surfaces, frame arrays and WMO material tint use the canonical Menilla renderer; survivor swim/damage rules are unchanged. Terrain detail-doodad scatter is not rendered.",
             "M2 props without collision hulls remain omitted, matching the established outdoor region subset.",
             "WMO root/group geometry, separate camera/physical hulls and liquids are decoded. ADT placement internal doodad sets and portal visibility remain pending; placement doodad_set is retained."]});
     progress(RegionLoadProgress {
@@ -1044,8 +1021,15 @@ fn decode_region_impl(
         models,
         terrain,
         environment: Arc::new(environment),
+        atmosphere: atmosphere_assets,
         lighting_catalog: Arc::new(lights),
     })
+}
+
+fn source_liquid_metadata(environment: &RegionEnvironment) -> Value {
+    json!({"source":"Menilla canonical MCLQ/MLIQ and source frame arrays", "adt_surfaces":environment.adt_liquids.len(),
+        "wmo_group_surfaces":environment.wmo_models.iter().flat_map(|m| &m.groups).flatten().filter(|g| g.liquid.is_some()).count(),
+        "static_model_adapter":false})
 }
 
 fn camera_bounds(points: impl Iterator<Item = Vec3>) -> bool {

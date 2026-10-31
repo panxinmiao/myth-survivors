@@ -1,6 +1,6 @@
 //! WDT one-object maps. Retain actual WMO floors and walls; never synthesize an ADT plane.
 use super::*;
-use benilla_formats::{wmo_group_liquid_mesh, GlobalWmo, LiquidMesh};
+use benilla_formats::GlobalWmo;
 use std::collections::VecDeque;
 
 /// One navigable sheet selected from authored ADT and physical WMO triangles.
@@ -435,7 +435,6 @@ pub(super) fn decode(
         .model
         .trim_end_matches(".wmo")
         .trim_end_matches(".WMO");
-    let mut liquids = Vec::<(LiquidMesh, Vec3, Quat)>::new();
     let mut wmo_rooms = Vec::new();
     let room_placement = super::rooms::Placement {
         source: &global.model,
@@ -451,27 +450,7 @@ pub(super) fn decode(
         if let Some(room) = room_placement.group(group, &bytes, &root) {
             wmo_rooms.push(room);
         }
-        if let Some(liquid) = wmo_group_liquid_mesh(&bytes) {
-            liquids.push((liquid, position, rotation));
-        }
     }
-    let lights = if liquids.is_empty() {
-        None
-    } else {
-        Some(benilla_formats::LightCatalog::load(chain)?)
-    };
-    let liquid_info = if let Some(lights) = &lights {
-        super::liquids::append(
-            chain,
-            identity,
-            lights,
-            &liquids,
-            &mut models,
-            &mut instances,
-        )?
-    } else {
-        json!([])
-    };
     let min_y = heights
         .iter()
         .flatten()
@@ -489,11 +468,23 @@ pub(super) fn decode(
         "heightfield":{"min":[-half,-half],"max":[half,half],"columns":floors.side,"rows":floors.side,"cell_size":1.,"heights":heights},
         "static_meshes":static_meshes,
         "projected_blockers":blockers,"limitations":limits});
-    let lights = match lights {
-        Some(lights) => lights,
-        None => benilla_formats::LightCatalog::load(chain)?,
-    };
+    let lights = benilla_formats::LightCatalog::load(chain)?;
     let a = lights.sample_noon(identity.map_id(), center);
+    environment_extract::finish_model(&mut environment_model);
+    let mut environment = RegionEnvironment::default();
+    environment.wmo_models.push(environment_model);
+    environment.wmo_placements.push(WmoPlacement {
+        id: environment_extract::GLOBAL_PLACEMENT,
+        model: 0,
+        name_set: global.name_set,
+        transform: environment_extract::source_transform(global.position, global.rotation, 1.),
+    });
+    let atmosphere_assets = Arc::new(load_environment_assets(
+        chain,
+        &environment,
+        identity.map_directory(),
+    )?);
+    let liquid_info = source_liquid_metadata(&environment);
     let metadata = json!({"name":identity.title(),"asset_key":terrain_key,"terrain_source":"wdt_global_wmo",
         "region_id":identity.key(),"map_id":identity.map_id(),"area_id":identity.area_id(),"map_directory":identity.map_directory(),
         "loading_texture":identity.loading_texture(),"heading":identity.heading(),"center_wow":center,"original_spawn_wow":center,
@@ -507,21 +498,13 @@ pub(super) fn decode(
             "heightfield_samples":heights.len(),"connected_floor_samples":connected,"ground_y_range":[min_y,max_y],
             "wmo_instances":1,"wmo_collision_triangles":physical.indices.len()/3,"static_instances":instances.len(),"effect_doodads":effect_doodads.len(),
             "projected_blockers":blockers.len(),"missing_heightfield_samples":heights.len()-connected},"limitations":limits});
-    environment_extract::finish_model(&mut environment_model);
-    let mut environment = RegionEnvironment::default();
-    environment.wmo_models.push(environment_model);
-    environment.wmo_placements.push(WmoPlacement {
-        id: environment_extract::GLOBAL_PLACEMENT,
-        model: 0,
-        name_set: global.name_set,
-        transform: environment_extract::source_transform(global.position, global.rotation, 1.),
-    });
     Ok(NativeRegion {
         metadata,
         collision,
         models,
         terrain: Vec::new(),
         environment: Arc::new(environment),
+        atmosphere: atmosphere_assets,
         lighting_catalog: Arc::new(lights),
     })
 }

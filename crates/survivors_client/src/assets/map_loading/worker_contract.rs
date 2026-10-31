@@ -87,6 +87,7 @@ mod tests {
             "package_gameplay",
             "package_camera",
             "package_terrain",
+            "package_atmosphere",
         ] {
             assert!(!accepts_payload(true, kind));
         }

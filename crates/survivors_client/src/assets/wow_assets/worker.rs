@@ -10,7 +10,7 @@ const TRIANGLES_PER_PART: usize = 4096;
 const BIN_BYTES_PER_PART: usize = 256 * 1024;
 // Fixint bincode uses three u64 scalar fields plus one u64 slice length.
 #[cfg(target_arch = "wasm32")]
-const TERRAIN_FRAGMENT_BYTES: usize = BIN_BYTES_PER_PART - 4 * 8;
+const BINARY_FRAGMENT_BYTES: usize = BIN_BYTES_PER_PART - 4 * 8;
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -48,6 +48,12 @@ enum Part {
     #[cfg(target_arch = "wasm32")]
     Environment(Arc<benilla_formats::environment::RegionEnvironment>),
     #[cfg(target_arch = "wasm32")]
+    AtmosphereFragment {
+        encoded: Arc<Vec<u8>>,
+        offset: usize,
+        end: usize,
+    },
+    #[cfg(target_arch = "wasm32")]
     Lighting(Arc<benilla_formats::LightCatalog>),
 }
 impl PackagePart {
@@ -63,6 +69,16 @@ impl PackagePart {
                 "package_terrain",
                 format!("{tile}:{offset}"),
                 wire::encode(&(tile, encoded.len(), offset, &encoded[offset..end]))?,
+            ),
+            #[cfg(target_arch = "wasm32")]
+            Part::AtmosphereFragment {
+                encoded,
+                offset,
+                end,
+            } => (
+                "package_atmosphere",
+                offset.to_string(),
+                wire::encode(&(encoded.len(), offset, &encoded[offset..end]))?,
             ),
             #[cfg(target_arch = "wasm32")]
             Part::Environment(environment) => (
@@ -121,16 +137,30 @@ impl WowPackage {
         );
         for (index, tile) in self.terrain.into_iter().enumerate() {
             let encoded = Arc::new(wire::encode(tile.as_ref())?);
-            for offset in (0..encoded.len()).step_by(TERRAIN_FRAGMENT_BYTES) {
+            for offset in (0..encoded.len()).step_by(BINARY_FRAGMENT_BYTES) {
                 output.push(PackagePart {
                     data: Part::TerrainFragment {
                         tile: index,
-                        end: (offset + TERRAIN_FRAGMENT_BYTES).min(encoded.len()),
+                        end: (offset + BINARY_FRAGMENT_BYTES).min(encoded.len()),
                         encoded: encoded.clone(),
                         offset,
                     },
                 });
             }
+        }
+        let atmosphere = self.atmosphere.context("region atmosphere missing")?;
+        let encoded = Arc::new(wire::encode(&(
+            menilla_assets::environment::atmosphere_assets::ENVIRONMENT_ASSETS_VERSION,
+            atmosphere.as_ref(),
+        ))?);
+        for offset in (0..encoded.len()).step_by(BINARY_FRAGMENT_BYTES) {
+            output.push(PackagePart {
+                data: Part::AtmosphereFragment {
+                    end: (offset + BINARY_FRAGMENT_BYTES).min(encoded.len()),
+                    encoded: encoded.clone(),
+                    offset,
+                },
+            });
         }
         output.push(PackagePart {
             data: Part::Environment(self.environment.context("region environment missing")?),
@@ -237,6 +267,8 @@ pub(crate) struct PackageReceiver {
     lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
     terrain: Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
     terrain_pending: Option<TerrainAssembly>,
+    atmosphere: Option<Arc<menilla_assets::environment::atmosphere_assets::EnvironmentAssets>>,
+    atmosphere_pending: Option<TerrainAssembly>,
 }
 impl PackageReceiver {
     pub(crate) fn receive(&mut self, kind: &str, bytes: &[u8]) -> Result<()> {
@@ -336,6 +368,51 @@ impl PackageReceiver {
                         "worker terrain source identity differs from header",
                     )?;
                     self.terrain.push(Arc::new(tile));
+                }
+            }
+            "package_atmosphere" => {
+                require(self.atmosphere.is_none(), "duplicate worker atmosphere")?;
+                require(
+                    bytes.len() <= BIN_BYTES_PER_PART,
+                    "atmosphere fragment exceeds transfer budget",
+                )?;
+                let (total, offset, data): (usize, usize, Vec<u8>) = wire::decode(bytes)?;
+                require(
+                    total > 0 && total <= wire::MAX_PAYLOAD && !data.is_empty(),
+                    "worker atmosphere byte count is invalid",
+                )?;
+                if self.atmosphere_pending.is_none() {
+                    require(offset == 0, "worker atmosphere first fragment is missing")?;
+                    self.atmosphere_pending = Some(TerrainAssembly {
+                        expected_bytes: total,
+                        bytes: Vec::with_capacity(total),
+                    });
+                }
+                let pending = self
+                    .atmosphere_pending
+                    .as_mut()
+                    .expect("created atmosphere assembly");
+                require(
+                    pending.expected_bytes == total
+                        && offset == pending.bytes.len()
+                        && offset
+                            .checked_add(data.len())
+                            .is_some_and(|end| end <= total),
+                    "worker atmosphere fragment is duplicate, out of order or too large",
+                )?;
+                pending.bytes.extend_from_slice(&data);
+                if pending.bytes.len() == pending.expected_bytes {
+                    let pending = self
+                        .atmosphere_pending
+                        .take()
+                        .expect("completed atmosphere assembly");
+                    let (version, atmosphere): (
+                        u32,
+                        menilla_assets::environment::atmosphere_assets::EnvironmentAssets,
+                    ) = wire::decode(&pending.bytes)?;
+                    require(version == menilla_assets::environment::atmosphere_assets::ENVIRONMENT_ASSETS_VERSION, "worker atmosphere version mismatch")?;
+                    atmosphere.validate_transport()?;
+                    self.atmosphere = Some(Arc::new(atmosphere));
                 }
             }
             "package_environment" => {
@@ -453,6 +530,15 @@ impl PackageReceiver {
                 .take()
                 .context("worker environment missing")?,
         );
+        require(
+            self.atmosphere_pending.is_none(),
+            "worker atmosphere is incomplete",
+        )?;
+        let atmosphere = Some(
+            self.atmosphere
+                .take()
+                .context("worker atmosphere missing")?,
+        );
         let lighting_catalog = Some(
             self.lighting_catalog
                 .take()
@@ -469,6 +555,7 @@ impl PackageReceiver {
             models,
             terrain,
             environment,
+            atmosphere,
             lighting_catalog,
             ground: header.ground,
             config,

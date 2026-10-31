@@ -1,8 +1,11 @@
 //! Myth view of the authoritative survivors snapshot using local WoW imports.
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
 mod interaction;
+mod environment;
 mod lighting;
 mod markers;
+mod movement;
+use movement::SampledMovement;
 mod picking;
 pub(crate) use picking::WorldHover;
 use std::{
@@ -232,12 +235,11 @@ struct StaticView {
 struct Actor {
     role: String,
     root: NodeHandle,
-    previous: CoreVec2,
+    movement: SampledMovement,
     position: Vec3,
     facing: f32,
     clip: String,
     scale: f32,
-    moving_until: f32,
     source_animation: Option<(ActorPoseHandle, SourceCreatureAnimation)>,
 }
 
@@ -261,6 +263,7 @@ pub struct WowWorld {
     package: Arc<WowPackage>,
     camera: NodeHandle,
     source_gamma: menilla_world::presentation::SourceGammaPresentation,
+    environment: environment::WorldEnvironment,
     markers: markers::WorldMarkers,
     interaction: interaction::InteractionFeedback,
     aspect: f32,
@@ -484,10 +487,14 @@ impl WowWorld {
             chest["bounds"]["min"][1].as_f64().unwrap_or(0.) as f32,
         );
         let scene = engine.scene_manager.create_active();
-        scene.background.set_mode(BackgroundMode::gradient(
-            menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_top).extend(1.),
-            menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_bottom).extend(1.),
-        ));
+        if package.region_ready() {
+            scene.set_background_color(0., 0., 0.);
+        } else {
+            scene.background.set_mode(BackgroundMode::gradient(
+                menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_top).extend(1.),
+                menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_bottom).extend(1.),
+            ));
+        }
         scene.environment.set_ambient_light(region_lighting.ambient);
         menilla_world::presentation::SourceGammaPresentation::configure_tone_mapping(scene);
         scene.bloom.set_enabled(true);
@@ -544,6 +551,7 @@ impl WowWorld {
             package.environment.clone(), &package.manifest["region"], &package.models,
         );
         let source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
+        let environment = environment::WorldEnvironment::new(engine, &package, source_renderer.bindings())?;
         let terrain = package
             .terrain
             .iter()
@@ -558,6 +566,7 @@ impl WowWorld {
             package,
             camera,
             source_gamma,
+            environment,
             markers,
             interaction,
             aspect,
@@ -618,6 +627,10 @@ impl WowWorld {
 
     pub fn camera_input(&mut self, input: CameraInput) {
         self.camera_rig.apply_input(input);
+    }
+
+    pub(crate) fn configure_source_environment(&mut self, minute: u32, weather: Option<&str>) {
+        self.environment.configure(minute, weather);
     }
 
     /// Queue a source-dressed actor. The current hero stays visible until its
@@ -683,14 +696,13 @@ impl WowWorld {
     pub fn markers_presentation_fixture(base: &Snapshot) -> (Snapshot, Vec<Event>) {
         markers::presentation_fixture(base)
     }
-    /// Source model and terrain materials already contain the same source fog.
-    /// Decode their authored gamma once before linear presentation and UI.
+    /// Complete the shared source atmosphere/FFX before world decode and UI.
     pub fn wire_scene<'a>(
-        &'a self,
+        &'a mut self,
         graph: &mut myth::renderer::graph::core::RenderGraph<'a>,
         bb: myth::renderer::graph::core::GraphBlackboard,
     ) -> myth::renderer::graph::core::GraphBlackboard {
-        self.source_gamma.wire(graph, bb)
+        self.environment.wire(graph, bb, &self.source_gamma)
     }
 
     pub fn camera_follow(&mut self, input: crate::presentation::camera::CameraFollowInput) {
@@ -997,12 +1009,11 @@ impl WowWorld {
                     self.hero = Some(Actor {
                         role: "mage".into(),
                         root,
-                        previous: snapshot.hero.position,
+                        movement: SampledMovement::new(snapshot.hero.position, snapshot.elapsed),
                         position,
                         facing: self.hero_locomotion.body_yaw,
                         clip: String::new(),
                         scale: pending.model.scale,
-                        moving_until: 0.0,
                         source_animation: None,
                     });
                     self.hero_pose = Some(pose);
@@ -1051,12 +1062,11 @@ impl WowWorld {
                 self.hero = Some(Actor {
                     role: "mage".into(),
                     root,
-                    previous: snapshot.hero.position,
+                    movement: SampledMovement::new(snapshot.hero.position, snapshot.elapsed),
                     position,
                     facing: 0.,
                     clip: String::new(),
                     scale: self.mage_asset.scale,
-                    moving_until: 0.,
                     source_animation: None,
                 });
             }
@@ -1174,12 +1184,11 @@ impl WowWorld {
                             Some(Actor {
                                 role: role.clone(),
                                 root,
-                                previous: position,
+                                movement: SampledMovement::new(position, snapshot.elapsed),
                                 position: p,
                                 facing: 0.,
                                 clip: String::new(),
                                 scale: model.scale,
-                                moving_until: 0.,
                                 source_animation: None,
                             })
                         });
@@ -1242,7 +1251,6 @@ impl WowWorld {
             scene.edit_node(hero.root).set_position_vec(position)
                 .set_rotation(Quat::from_rotation_y(hero.facing));
             freeze(scene, hero.root, !animate);
-            hero.previous = snapshot.hero.position;
             self.position_samples += 1;
             self.max_ground_error = self.max_ground_error.max(
                 (hero.position.y + self.mage_asset.min_y * hero.scale
@@ -1322,24 +1330,20 @@ impl WowWorld {
                         Actor {
                             role: role.clone(),
                             root,
-                            previous: enemy.position,
+                            movement: SampledMovement::new(enemy.position, snapshot.elapsed),
                             position,
                             facing: facing(snapshot.hero.position - enemy.position, 0.),
                             clip: String::new(),
                             scale,
-                            moving_until: 0.,
                             source_animation: None,
                         },
                     );
                 }
             }
             if let Some(actor) = self.enemies.get_mut(&enemy.id) {
-                let delta = enemy.position - actor.previous;
-                let actual_movement = delta.length_squared() > 1e-7;
-                if actual_movement {
-                    actor.moving_until = self.clock + 0.13;
-                }
-                let moving = self.clock < actor.moving_until;
+                let velocity = actor.movement.observe(enemy.position, snapshot.elapsed);
+                let actual_movement = velocity.length_squared() > 1e-7;
+                let moving = actual_movement;
                 let close = enemy.position.distance(snapshot.hero.position) <= enemy.attack_range;
                 let boss_action_remaining = snapshot
                     .boss_combat
@@ -1370,7 +1374,7 @@ impl WowWorld {
                         Event::EnemyHazardTriggered { owner, .. } if *owner == enemy.id)
                 });
                 if moving {
-                    actor.facing = facing(delta, actor.facing);
+                    actor.facing = facing(velocity, actor.facing);
                 } else if close || casting || attacked {
                     actor.facing = facing(snapshot.hero.position - enemy.position, actor.facing);
                 }
@@ -1379,8 +1383,10 @@ impl WowWorld {
                     .edit_node(actor.root)
                     .set_position_vec(actor.position)
                     .set_rotation(Quat::from_rotation_y(actor.facing));
-                let source_moving = (moving && !close || charging) && enemy.root_remaining <= 0.;
-                let speed = if source_moving && visual_dt > 0. { delta.length() / visual_dt } else { 0. };
+                // Proximity does not stop a moving source track. A moving attack
+                // belongs on the source upper lane while the gait keeps its rate.
+                let source_moving = moving && enemy.root_remaining <= 0.;
+                let speed = if source_moving { velocity.length() } else { 0. };
                 let cast_clip = if model.clips.contains_key("cast") { "cast" } else { "attack" };
                 if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
                     f64::from(self.clock), visual_dt, MovementState { speed,
@@ -1395,7 +1401,6 @@ impl WowWorld {
                     actor.root,
                     !animate || (enemy.root_remaining > 0. && actor.clip == "idle"),
                 );
-                actor.previous = enemy.position;
                 self.position_samples += 1;
                 self.max_ground_error = self.max_ground_error.max(
                     (actor.position.y + model.min_y * actor.scale
@@ -1450,7 +1455,7 @@ impl WowWorld {
                         Actor {
                             role: role.clone(),
                             root,
-                            previous: summon.position,
+                            movement: SampledMovement::new(summon.position, snapshot.elapsed),
                             position: grounded(
                                 &self.package,
                                 summon.position,
@@ -1460,7 +1465,6 @@ impl WowWorld {
                             facing: summon.facing,
                             clip: String::new(),
                             scale: summon.scale,
-                            moving_until: 0.,
                             source_animation: None,
                         },
                     );
@@ -1477,16 +1481,15 @@ impl WowWorld {
                     .set_position_vec(actor.position)
                     .set_scale(summon.scale)
                     .set_rotation(Quat::from_rotation_y(summon.facing));
-                let distance = summon.position.distance(actor.previous);
-                let speed = if visual_dt > 0. { distance / visual_dt } else { 0. };
+                let velocity = actor.movement.observe(summon.position, snapshot.elapsed);
+                let speed = velocity.length();
                 if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
                     f64::from(self.clock), visual_dt, MovementState { speed,
-                        flags: if distance > 0.001 { FORWARD } else { 0 }, ..Default::default() },
+                        flags: if speed > 0.001 { FORWARD } else { 0 }, ..Default::default() },
                     None, attack.then_some("attack"), None, false, &mut self.animation_rng) {
                     self.load_error = Some(format!("source summon animation: {error}"));
                 }
                 freeze(scene, actor.root, !animate);
-                actor.previous = summon.position;
             }
         }
         let form =
@@ -1521,12 +1524,11 @@ impl WowWorld {
                         self.hero_form = Some(Actor {
                             role,
                             root,
-                            previous: snapshot.hero.position,
+                            movement: SampledMovement::new(snapshot.hero.position, snapshot.elapsed),
                             position: Vec3::ZERO,
                             facing: self.hero_locomotion.body_yaw,
                             clip: String::new(),
                             scale: 1.,
-                            moving_until: 0.,
                             source_animation: None,
                         });
                     }
@@ -1553,7 +1555,6 @@ impl WowWorld {
                         self.load_error = Some(format!("source form animation: {error}"));
                     }
                     freeze(scene, actor.root, !animate);
-                    actor.previous = snapshot.hero.position;
                 }
             }
         }
@@ -1581,18 +1582,18 @@ impl WowWorld {
                         self.talent_pet = Some(Actor {
                             role: "water_elemental".into(),
                             root,
-                            previous: pet.position,
+                            movement: SampledMovement::new(pet.position, snapshot.elapsed),
                             position: grounded(&self.package, pet.position, model.min_y, pet.scale),
                             facing: pet.facing,
                             clip: String::new(),
                             scale: pet.scale,
-                            moving_until: 0.,
                             source_animation: None,
                         });
                     }
                 }
                 if let Some(actor) = &mut self.talent_pet {
-                    let moved = pet.position.distance(actor.previous) > 0.001;
+                    let velocity = actor.movement.observe(pet.position, snapshot.elapsed);
+                    let speed = velocity.length();
                     let cast = events
                         .iter()
                         .any(|e| matches!(e, Event::TalentPetCast { .. }));
@@ -1602,15 +1603,13 @@ impl WowWorld {
                         .set_position_vec(actor.position)
                         .set_scale(pet.scale)
                         .set_rotation(Quat::from_rotation_y(pet.facing));
-                    let speed = if moved && visual_dt > 0. { pet.position.distance(actor.previous) / visual_dt } else { 0. };
                     if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
                         f64::from(self.clock), visual_dt, MovementState { speed,
-                            flags: if moved { FORWARD } else { 0 }, ..Default::default() },
+                            flags: if speed > 0.001 { FORWARD } else { 0 }, ..Default::default() },
                         None, cast.then_some("attack"), None, false, &mut self.animation_rng) {
                         self.load_error = Some(format!("source pet animation: {error}"));
                     }
                     freeze(scene, actor.root, !animate);
-                    actor.previous = pet.position;
                 }
             }
         } else if let Some(actor) = self.talent_pet.take() {
@@ -1734,10 +1733,17 @@ impl WowWorld {
                 self.source_renderer.register_entity(scene, actor.root, &model.decoded, true);
             }
         }
-        self.source_scene.sync(scene.camera(self.camera), scene.node(self.camera).map(|node| &node.transform), visual_dt,
-            self.inspection.is_some(), self.package.lighting_catalog.as_deref());
+        let origin = array3(&self.package.manifest["region"]["center_wow"]).map(menilla_assets::wow_to_myth).unwrap_or(Vec3::ZERO);
+        let facing = Quat::from_rotation_y(self.hero_locomotion.body_yaw) * Vec3::NEG_Z;
+        self.environment.begin_frame(dt,
+            Vec3::new(snapshot.hero.position.x, snapshot.hero.ground_y + snapshot.hero.jump.height, snapshot.hero.position.z) + origin,
+            facing, snapshot.hero.locomotion.speed);
+        let (minute, sky_density) = self.environment.light_inputs();
+        self.source_scene.sync_environment(scene.camera(self.camera), scene.node(self.camera).map(|node| &node.transform), dt,
+            self.inspection.is_some(), self.package.lighting_catalog.as_deref(), minute, sky_density);
         self.source_renderer.sync(scene, &self.source_scene, visual_dt);
         self.source_scene.publish_terrain(scene);
+        self.environment.sync(scene, &self.source_scene, self.package.lighting_catalog.as_deref());
         for tile in &self.terrain {
             if let Some(material) = tile
                 .published
@@ -1838,7 +1844,7 @@ impl WowWorld {
         let p = self
             .hero
             .as_ref()
-            .map(|a| a.previous)
+            .map(|a| CoreVec2::new(a.position.x, a.position.z))
             .unwrap_or(CoreVec2::ZERO);
         let scale = if role == "mage" || role == "portrait" {
             1.0
@@ -1933,9 +1939,9 @@ impl WowWorld {
         let mut source_environment = self.source_scene.diagnostics();
         source_environment["lighting_used_by_renderer"] = json!(self.source_renderer.is_published());
         source_environment["render_consumers"] = json!([
-            "source_terrain",
+            "source_terrain", "source_sky", "source_weather", "source_liquids",
             "model_materials", "entity_room_lighting", "point_lights"]);
-        source_environment["renderer_remaining"] = json!("sky/weather/liquids and world effect consumers are separate nodes");
+        source_environment["renderer_remaining"] = json!("placed doodad animation and complete world effect consumers are separate nodes");
         json!({
             "terrain_loaded":self.package.region_ready() && if self.terrain.is_empty() {
                 self.statics.first().is_some_and(|s|s.node.is_some())
@@ -1959,13 +1965,14 @@ impl WowWorld {
             "camera":{"projection":"perspective","focus_height":CAMERA_FOCUS_HEIGHT,"inspection_override":self.inspection.is_some(),"fov_y_degrees":self.camera_fov_y,"rig":self.camera_rig.stats(),"target":self.camera_target.to_array(),"eye":self.camera_eye.to_array(),"collision_limited":self.camera_collision_limited,"source_collision_triangles":self.camera_solids.len()},
             "hero_loaded":self.hero.is_some(),"talent_pet":self.talent_pet.as_ref().map(|actor|json!({"role":actor.role,"scale":actor.scale,"clip":actor.clip,"position":actor.position.to_array()})),"live_monsters":self.enemies.len(),"visible_corpses":self.corpses.len(),"corpses_created":self.corpses_created,"gems":self.gems.len(),"animation_transitions":self.transitions,
             "encounter_models":self.enemy_assets.iter().map(|(role,model)| json!({"role":role,"display_id":self.package.manifest["models"][role]["display_id"],"scale":model.scale,"source_missing":self.package.manifest["models"][role]["source_missing"],"presentation_fallback":self.package.manifest["models"][role]["presentation_fallback"]})).collect::<Vec<_>>(),
-            "live_actor_models":self.enemies.iter().map(|(id,actor)| json!({"entity_id":id,"role":actor.role,"scale":actor.scale,"clip":actor.clip})).collect::<Vec<_>>(),
+            "live_actor_models":self.enemies.iter().map(|(id,actor)| json!({"entity_id":id,"role":actor.role,"scale":actor.scale,"clip":actor.clip,"movement_speed":actor.movement.speed(),"source_animation_id":actor.source_animation.as_ref().and_then(|(_,driver)|driver.active_anim())})).collect::<Vec<_>>(),
             "boss_animation_policy":{"windup":"core boss_combat.casting_remaining and BossAction::Cast","release":"core EnemyHazardTriggered.owner and EnemyAttack.id","charge":"actual core displacement during action uses source Run","missing_cast_clip":"explicit Attack pose fallback","smite_phase_weapon_meshes":false,"qualification":"presentation only; current NPC packages do not contain changing held-weapon attachments"},
             "hero_animation_policy":{"moving":"source directional flags: backwards13, Walk/Run/Sprint; signed source moveSpeed rate","measured_speed":self.hero_locomotion.speed,"stationary":"full-body source cast only on accepted new stationary Cast","upper_body_overlay":true},
             "actor_pose":self.hero_pose.as_ref().map(|pose|pose.stats()),
             "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.aim,"body_yaw":self.hero_locomotion.body_yaw,"yaw_gap":self.hero_locomotion.yaw_gap,"animation_flags":self.hero_locomotion.flags,"achieved_speed":self.hero_locomotion.speed,"airborne_direction_flags":self.hero_locomotion.airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
             "jump":{"enabled":true,"airborne":self.hero_jump.last.airborne,"falling_far":self.hero_jump.last.falling_far,"launch_speed":self.hero_jump.last.launch_speed,"launch_y":self.hero_jump.last.launch_y,"height":self.hero_jump.last.height,"vertical_speed":self.hero_jump.last.vertical_speed,"elapsed":self.hero_jump.last.elapsed,"sequence":self.hero_jump.sequence,"takeoffs":self.hero_jump.takeoffs,"landings":self.hero_jump.landings,"driver":"menilla source creature actions","authority":"survivors_core ground_y + jump.height"},
             "source_render":self.source_renderer.diagnostics(),"source_environment":source_environment,
+            "source_atmosphere":self.environment.diagnostics(),
             "last_sampled_animation_readback":self.pose_readback,"ground_position_samples":self.position_samples,"max_ground_position_error":self.max_ground_error,
             "models":{"mage":{"display_id":self.package.manifest["models"]["mage"]["display_id"],"scale":self.mage_asset.scale},"monster":{"display_id":self.package.manifest["models"]["monster"]["display_id"],"base_scale":self.monster_asset.scale,"radius_scale":"core radius / 0.45 clamped 0.75..2.2"}},"inspection":self.inspection_role,"load_error":self.load_error
         })

@@ -25,6 +25,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         if argument == "--help" {
+            println!("Source environment: --minute 0..1439 (default 720), --weather 'kind,grade[;kind,grade,smooth@seconds]' (1 rain, 2 snow)");
             println!("World feedback capture fixtures: --capture-ui feedback|boundary|guardian");
             println!(
                 "Myth Survivors — one current client\n  --data BUNDLE.mpq|WOW_DATA_DIR (explicit override; default bundle is located from the EXE, WOW_DATA env ignored)\n  --assets DIR (optional diagnostic location; no GLB/cache prerequisite)\n  --class mage|warrior|paladin|hunter|rogue|priest|shaman|warlock|druid --region elwynn|duskwood|wsg|ungoro|ab|feralas|arena|sm|av|brm|aq|naxx\n  --seed N --size WIDTHxHEIGHT\n  --locale zh-CN|en-US (session override; settings also persist language)\n  --camera-yaw DEGREES --camera-pitch DEGREES --camera-distance YARDS\n  --verify-core DIR (CPU Mage regression, no assets)\n  --verify-content DIR (CPU 9 classes x 12 maps replay, no assets)\n  --verify-level DIR (CPU native MPQ level acceptance)\n  --verify-audio DIR [--audio true|false] (real MPQ PCM and optional device probe)\n  --audio true|false (native playback, default true)\n  --smoke-dir DIR [--smoke-speed 1..8] (native injected-input acceptance)\n  --capture FILE --capture-seconds N (complete final surface)\n  --capture-ui menu|options|ready|upgrade|reroll|equipment|markers|decals|armory|talents|character|victory|target|guardian|combat|collection|drops|codex|buffs|bosscast|castfx|pause\n  --inspect mage|monster|portrait --pose CLIP --pose-time SECONDS\n  --effect SPELL_KEY (all 103 class spells; capture-only presentation fixture)\n  --profile-dir DIR (isolated native equipment profile)\n  --motion-scenario run-cast|standing-jump|running-jump|strafe-left|strafe-right|backpedal|turn|transitions|fall|jump-fall|camera-follow\n  --capture-ui-motion reveal|hover|hover-cycle|select|reroll|rotate-left|rotate-right --capture-ui-time SECONDS (0..10, default 2; rotation requires armory-profile and runs for at least 3 seconds)\n  --capture-frames DIR (20 FPS motion or UI sequence beside --capture)\n  --fall-lab true (explicit 20-yard validation platform)\n  --input-lab true (native movement fixture without enemy spawns)"
@@ -73,6 +74,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--camera-yaw" => options.camera_yaw = value.parse()?,
             "--camera-pitch" => options.camera_pitch = value.parse()?,
             "--camera-distance" => options.camera_distance = value.parse()?,
+            "--minute" => {
+                let minute = value.parse::<u32>()?;
+                if minute >= 1440 {
+                    return Err("--minute must be 0..1439".into());
+                }
+                options.source_minute = Some(minute);
+            }
+            "--weather" => options.source_weather = Some(value),
             "--smoke-dir" => options.smoke = Some(value.into()),
             "--smoke-speed" => options.smoke_speed = value.parse()?,
             "--verify-core" => options.verify = Some(value.into()),

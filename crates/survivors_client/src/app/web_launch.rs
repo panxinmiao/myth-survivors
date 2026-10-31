@@ -22,6 +22,14 @@ pub(crate) fn run_browser(data_url: &str) -> Result<(), Box<dyn std::error::Erro
         if let Some(locale) = query.get("locale") {
             options.locale = Some(locale.parse()?);
         }
+        if let Some(minute) = query.get("minute") {
+            let minute = minute.parse::<u32>()?;
+            if minute >= 1440 {
+                return Err("minute must be 0..1439".into());
+            }
+            options.source_minute = Some(minute);
+        }
+        options.source_weather = query.get("weather");
     }
     let saved_locale = settings::SettingsStore::new(&options.settings_directory())
         .load()?

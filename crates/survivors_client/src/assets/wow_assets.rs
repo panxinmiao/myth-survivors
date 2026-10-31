@@ -37,6 +37,7 @@ pub struct WowPackage {
     pub models: BTreeMap<String, Arc<DecodedModel>>,
     pub terrain: Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
     pub environment: Option<Arc<benilla_formats::environment::RegionEnvironment>>,
+    pub atmosphere: Option<Arc<menilla_assets::environment::atmosphere_assets::EnvironmentAssets>>,
     pub lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
     pub ground: Ground,
     pub config: Config,
@@ -114,6 +115,7 @@ impl WowPackage {
             models,
             terrain: Vec::new(),
             environment: None,
+            atmosphere: None,
             lighting_catalog: None,
             ground: Ground::empty(),
             config: Config {
@@ -164,6 +166,7 @@ impl WowPackage {
         })?;
         let terrain = native_region.terrain;
         let environment = Some(native_region.environment.clone());
+        let atmosphere = Some(native_region.atmosphere.clone());
         let lighting_catalog = Some(native_region.lighting_catalog.clone());
         let region_at = started.elapsed();
         progress(RegionLoadProgress {
@@ -492,6 +495,7 @@ impl WowPackage {
             models,
             terrain,
             environment,
+            atmosphere,
             lighting_catalog,
             ground,
             config,
@@ -1153,7 +1157,9 @@ mod tests {
             center[2].as_f64().unwrap() as f32,
             -center[0].as_f64().unwrap() as f32,
         );
-        let render_half = package.manifest["region"]["render_half_size"].as_f64().unwrap() as f32;
+        let render_half = package.manifest["region"]["render_half_size"]
+            .as_f64()
+            .unwrap() as f32;
         for tile in &package.terrain {
             assert!(tile.validate());
             for chunk in &tile.chunks {

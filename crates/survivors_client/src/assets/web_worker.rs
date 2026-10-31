@@ -504,7 +504,8 @@ impl MapReceiver {
                 | "package_camera"
                 | "package_environment"
                 | "package_lighting"
-                | "package_terrain"),
+                | "package_terrain"
+                | "package_atmosphere"),
             ) => self.package.receive(kind, &bytes(&event)?)?,
             Some(kind @ ("effects_header" | "effects_texture" | "effects_model")) => {
                 self.effects.receive(kind, &bytes(&event)?)?

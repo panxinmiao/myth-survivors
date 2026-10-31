@@ -1005,7 +1005,7 @@ impl AppHandler for Box<Game> {
             .resolve_textures(composer.device(), composer.resource_manager());
         let ui = &mut self.ui;
         let benilla = &mut self.benilla;
-        let world = &self.world;
+        let world = &mut self.world;
         composer
             .add_custom_pass(HookStage::BeforePostProcess, move |graph, bb| {
                 world.wire_scene(graph, bb)
