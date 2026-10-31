@@ -368,10 +368,16 @@ impl Simulation {
                 .ranged
                 .is_some_and(|ranged| delta.length() <= ranged.range);
             let mut attack = false;
+            let mut attack_kind = EnemyAttackKind::Melee;
             if let Some(end) = e.casting_until {
                 if self.ticks >= end {
                     e.casting_until = None;
                     attack = in_cast_range;
+                    if let Some(ranged) = e.ranged {
+                        attack_kind = EnemyAttackKind::Ranged {
+                            spell_id: ranged.spell_id,
+                        };
+                    }
                 }
             } else if let Some(ranged) = e.ranged {
                 if in_cast_range && e.attack_cd <= 0.0 {
@@ -418,9 +424,16 @@ impl Simulation {
                     damage,
                 });
                 let source = self.enemies[i].id;
+                let position = self.enemies[i].position;
                 // Source reflects raw incoming melee damage before reduction/absorb.
                 self.amulet_melee_reflect(source, damage);
-                self.receive_damage(damage, source);
+                let outcome = self.receive_damage(damage, source);
+                self.events.push(Event::EnemyAttackResolved {
+                    id: source,
+                    position,
+                    kind: attack_kind,
+                    outcome,
+                });
                 if self.hp == 0.0 {
                     return;
                 }

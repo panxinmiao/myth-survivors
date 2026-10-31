@@ -46,70 +46,99 @@ impl WowWorld {
             .audio_environment(scene, &self.source_scene, root)
     }
 
-    pub(crate) fn drain_hero_footfalls(
+    /// Every body submits only its actual crossed $FSD keys and its own source
+    /// room/liquid verdict. Hidden/replaced bodies drain without replaying later.
+    pub(crate) fn drain_source_footfalls(
         &mut self,
         engine: &Engine,
     ) -> Vec<menilla_world::runtime::source_footfall::FootfallFrame> {
+        use menilla_world::runtime::source_footfall::{FootfallFrame, FootfallKind};
         let selected = self
             .hero_form
             .as_ref()
             .or(self.hero.as_ref())
-            .map(|actor| actor.root);
-        let mut events = Vec::new();
-        // Every live body queue is consumed, including silent non-player lanes.
-        // The Game currently selects only its player for footstep output.
-        for (root, pose, _) in self.sound_bodies() {
-            let drained = pose.map_or_else(Vec::new, |pose| pose.drain_footstep_events());
-            if Some(root) == selected {
-                events = drained;
-            }
-        }
-        if events.is_empty() {
-            return Vec::new();
-        }
-        let Some(environment) = self.source_audio_environment(engine) else {
-            return Vec::new();
-        };
+            .map(|a| a.root);
+        let human = self.hero.as_ref().map(|a| a.root);
+        let sampled = self
+            .sound_bodies()
+            .into_iter()
+            .map(|(root, pose, _)| {
+                (
+                    root,
+                    pose.map_or_else(Vec::new, |p| p.drain_footstep_events()),
+                )
+            })
+            .collect::<Vec<_>>();
         let Some(scene) = engine.scene_manager.active_scene() else {
             return Vec::new();
         };
-        let Some(actor) = self.hero_form.as_ref().or(self.hero.as_ref()) else {
-            return Vec::new();
-        };
-        let model = self
-            .hero_form
-            .as_ref()
-            .and_then(|actor| self.enemy_assets.get(&actor.role))
-            .unwrap_or(&self.mage_asset);
-        let display_id = model.decoded.metadata["display_id"].as_u64().unwrap_or(0) as u32;
-        let native_display_id = self.mage_asset.decoded.metadata["display_id"]
-            .as_u64()
-            .unwrap_or(0) as u32;
-        let Some(root) = scene.node(actor.root) else {
-            return Vec::new();
-        };
-        let origin = Mat4::from(*root.world_matrix())
-            .transform_point3(Vec3::ZERO)
-            .to_array();
-        events
-            .into_iter()
-            .filter_map(|event| {
-                Some(menilla_world::runtime::source_footfall::FootfallFrame {
+        let mut frames = Vec::new();
+        for (root, events) in sampled {
+            if events.is_empty()
+                || !owner_visible(scene, root)
+                || (Some(root) == human && Some(root) != selected)
+            {
+                continue;
+            }
+            let actor = self
+                .hero
+                .iter()
+                .chain(self.enemies.values())
+                .chain(self.summons.values())
+                .chain(self.talent_pet.iter())
+                .chain(self.hero_form.iter())
+                .chain(self.corpses.values().map(|c| &c.actor))
+                .find(|a| a.root == root);
+            let Some(actor) = actor else { continue };
+            let model = if Some(root) == human {
+                &self.mage_asset
+            } else {
+                self.enemy_assets
+                    .get(&actor.role)
+                    .unwrap_or(&self.monster_asset)
+            };
+            let display_id = model.decoded.metadata["display_id"].as_u64().unwrap_or(0) as u32;
+            let kind = if Some(root) == selected {
+                FootfallKind::Player
+            } else {
+                FootfallKind::Creature
+            };
+            let native_display_id = if kind == FootfallKind::Player {
+                self.mage_asset.decoded.metadata["display_id"]
+                    .as_u64()
+                    .unwrap_or(0) as u32
+            } else {
+                display_id
+            };
+            let scale = actor.scale;
+            let origin = scene
+                .world_transform(root)
+                .map(|world| world.transform_point3(Vec3::ZERO).to_array());
+            let Some(origin) = origin else { continue };
+            let Some(environment) =
+                self.source_renderer
+                    .audio_environment(scene, &self.source_scene, root)
+            else {
+                continue;
+            };
+            frames.extend(events.into_iter().filter_map(|event| {
+                Some(FootfallFrame {
+                    kind,
                     display_id,
                     native_display_id,
-                    scale: actor.scale,
+                    scale,
                     origin,
-                    point: event_point(scene, actor.root, &event)?,
+                    point: event_point(scene, root, &event)?,
                     environment,
                     foley_material: None,
                     hover: false,
                     stealth: false,
                     ghost: false,
                 })
-            })
-            .collect()
+            }));
+        }
+        frames
     }
-
     pub(crate) fn source_sound_kit_ids(&self) -> Vec<u32> {
         self.package
             .models

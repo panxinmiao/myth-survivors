@@ -24,6 +24,8 @@ pub(super) struct Footsteps {
     environment: Option<AudioEnvironmentFrame>,
     emitted: u64,
     unknown_surface: u64,
+    #[serde(skip)]
+    by_display: BTreeMap<u32, u64>,
 }
 impl Footsteps {
     pub(super) fn install_body(&mut self, body: &PreparedFootsteps) {
@@ -47,13 +49,17 @@ impl Footsteps {
             body_display,
             Display::read(body_display, &creatures, &voices),
         );
-        // These are Game form choices; their sound/collision facts come from DBCs.
-        for display in [2281u32, 892] {
-            if manifest["models"]
-                .get(format!("display_{display}"))
-                .is_some()
-            {
-                displays.insert(display, Display::read(display, &creatures, &voices));
+        // The source tables are prepared once for every body the package may
+        // publish: ordinary NPCs, summons, pets and the local player's forms.
+        for model in manifest["models"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+        {
+            if let Some(display) = model["display_id"].as_u64().map(|v| v as u32) {
+                displays
+                    .entry(display)
+                    .or_insert_with(|| Display::read(display, &creatures, &voices));
             }
         }
         let loaded = manifest["region"]["loaded"].as_bool() != Some(false);
@@ -76,6 +82,7 @@ impl Footsteps {
             environment: None,
             emitted: 0,
             unknown_surface: 0,
+            by_display: Default::default(),
         })
     }
 
@@ -88,7 +95,7 @@ impl Footsteps {
             return Vec::new();
         }
         self.data
-            .kit_ids(self.displays.values().map(|display| display.class))
+            .kit_ids_for_displays(self.displays.values().copied())
     }
 
     pub(super) fn sample_frame(&mut self, frame: FootfallFrame) -> Vec<StepCue> {
@@ -106,7 +113,9 @@ impl Footsteps {
         if !frame.gated() && !cues.iter().any(|cue| cue.footstep_lane) {
             self.unknown_surface += 1;
         }
-        self.emitted += cues.iter().filter(|cue| cue.footstep_lane).count() as u64;
+        let count = cues.iter().filter(|cue| cue.footstep_lane).count() as u64;
+        self.emitted += count;
+        *self.by_display.entry(frame.display_id).or_default() += count;
         cues
     }
 
@@ -117,7 +126,7 @@ impl Footsteps {
             "body_display":self.body_display,"body_source":self.body_source,
             "footstep_class":self.displays.get(&self.body_display).map(|d|d.class),
             "chunks":self.data.chunk_count(),"preloaded_kits":self.kit_ids(),
-            "emitted":self.emitted,"unknown_surface":self.unknown_surface,
+            "emitted":self.emitted,"emitted_by_display":self.by_display,"unknown_surface":self.unknown_surface,
             "missing_tiles":source["missing_tiles"],"wmo_rooms":source["rooms"],
             "surface":source["surface"],"water":source["water"],"foley":source["foley"]})
     }

@@ -3,16 +3,17 @@
 //! This deliberately retains the reference installation's effective named files,
 //! then adds exact audited recoveries, source literals and recursively discoverable
 //! embedded paths. It is not a minimum-size, schema-complete WoW dependency graph.
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use benilla_formats::Chain;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
 };
-use survivors_client::assets::content::model::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
+use survivors_client::assets::content::model::{SUPPLEMENTAL_ASSET_PATHS, SupplementalSource};
 use wow_assets_tool::asset_source::{
-    canonical_destination, hash, stage, stage_path, DeclaredSoundSources, Resolved,
+    DeclaredChainTextureSources, DeclaredSoundSources, canonical_destination, embedded_paths, hash,
+    normalize, resolve_asset as resolve, stage, stage_path,
 };
 
 struct Options {
@@ -50,6 +51,7 @@ fn main() -> Result<()> {
     let sound_kits = benilla_formats::load_sound_kit_catalog(&mut reference)?;
     let wow = Chain::open(&wow_path)?;
     let sound_sources = DeclaredSoundSources::open(&wow_path)?;
+    let chain_textures = DeclaredChainTextureSources::open(&wow_path)?;
     let recovery = SupplementalSource::from_path(&reference, Some(&wow_path))?;
     let mut requests = BTreeMap::<String, Request>::new();
     let combat_audio =
@@ -58,6 +60,12 @@ fn main() -> Result<()> {
         let required = wow_assets_tool::combat_audio::known_source_omission(path, owners).is_none();
         for owner in owners {
             request(&mut requests, path, required, owner);
+        }
+    }
+    let unit_behaviors = wow_assets_tool::unit_behaviors::collect(&mut reference)?;
+    for (path, owners) in &unit_behaviors.files {
+        for owner in owners {
+            request(&mut requests, path, true, owner);
         }
     }
     let listed = reference.list()?;
@@ -120,6 +128,8 @@ fn main() -> Result<()> {
         });
         let result = if model_sound && path.starts_with("sound\\") {
             sound_sources.resolve(&reference, &path)
+        } else if DeclaredChainTextureSources::handles(&path) {
+            chain_textures.resolve(&reference, &path)
         } else {
             resolve(&reference, &wow, &recovery, &path)
         };
@@ -266,139 +276,12 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn resolve(
-    reference: &Chain,
-    wow: &Chain,
-    recovery: &SupplementalSource,
-    path: &str,
-) -> Result<Option<Resolved>> {
-    if reference.contains(path) {
-        let reference_bytes = reference.read(path)?;
-        let reference_hash = hash(&reference_bytes);
-        let wow_bytes = wow.read(path).ok();
-        let wow_hash = wow_bytes.as_deref().map(hash);
-        if wow_hash.as_deref() == Some(reference_hash.as_str()) {
-            return Ok(Some(Resolved {
-                bytes: wow_bytes.context("matching WoW bytes absent")?,
-                kind: "wow",
-                selection: "wow_same_sha256",
-                archive: wow
-                    .find_file_archive(path)
-                    .context("WoW provenance absent")?
-                    .to_owned(),
-                reference_hash: Some(reference_hash),
-                wow_hash,
-            }));
-        }
-        return Ok(Some(Resolved {
-            bytes: reference_bytes,
-            kind: "reference",
-            selection: if wow_hash.is_some() {
-                "reference_override"
-            } else {
-                "reference_only"
-            },
-            archive: reference
-                .find_file_archive(path)
-                .context("reference provenance absent")?
-                .to_owned(),
-            reference_hash: Some(reference_hash),
-            wow_hash,
-        }));
-    }
-    // A present delete marker is deliberately not considered a missing file.
-    if reference.find_file_archive(path).is_some() {
-        return Ok(None);
-    }
-    if recovery.contains(reference, path) {
-        let bytes = recovery.read(reference, path)?;
-        return Ok(Some(Resolved {
-            wow_hash: Some(hash(&bytes)),
-            bytes,
-            kind: "audited_wow_recovery",
-            selection: "audited_exact_addition",
-            archive: recovery
-                .archive(reference, path)
-                .context("recovery provenance absent")?,
-            reference_hash: None,
-        }));
-    }
-    Ok(None)
-}
-
-fn normalize(path: &str) -> Option<String> {
-    let path = path.trim().replace('/', "\\");
-    let parts: Vec<_> = path.split('\\').filter(|part| !part.is_empty()).collect();
-    if parts.is_empty()
-        || path.starts_with('\\')
-        || parts.iter().any(|part| {
-            matches!(*part, "." | "..")
-                || part
-                    .chars()
-                    .any(|c| c.is_control() || ":*?{}<>|\"".contains(c))
-        })
-    {
-        return None;
-    }
-    Some(parts.join("\\").to_ascii_lowercase())
-}
-
 fn request(requests: &mut BTreeMap<String, Request>, name: &str, required: bool, owner: &str) {
     if let Some(name) = normalize(name) {
         let value = requests.entry(name).or_default();
         value.required |= required;
         value.owners.insert(owner.to_owned());
     }
-}
-
-fn embedded_paths(owner: &str, bytes: &[u8]) -> BTreeSet<String> {
-    const EXTENSIONS: [&str; 14] = [
-        ".blp", ".m2", ".mdx", ".wmo", ".wav", ".mp3", ".ogg", ".xml", ".lua", ".ttf", ".tga",
-        ".adt", ".wdt", ".toc",
-    ];
-    const ROOTS: [&str; 11] = [
-        "interface\\",
-        "textures\\",
-        "creature\\",
-        "world\\",
-        "character\\",
-        "item\\",
-        "spells\\",
-        "sound\\",
-        "fonts\\",
-        "dbfilesclient\\",
-        "environments\\",
-    ];
-    let mut paths = BTreeSet::new();
-    for token in bytes.split(|b| !b.is_ascii_graphic() && *b != b' ' || b"\"'<>".contains(b)) {
-        if token.len() < 5 || token.len() > 1024 {
-            continue;
-        }
-        let token = String::from_utf8_lossy(token).trim().replace('/', "\\");
-        let lower = token.to_ascii_lowercase();
-        if !EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
-            continue;
-        }
-        let start = ROOTS.iter().filter_map(|root| lower.find(root)).min();
-        let candidate = if let Some(start) = start {
-            token[start..].to_owned()
-        } else if !owner.is_empty() && !token.contains('=') && !token.contains(':') {
-            let parent = owner.rsplit_once('\\').map_or("", |(parent, _)| parent);
-            format!("{parent}\\{token}")
-        } else {
-            continue;
-        };
-        if let Some(mut path) = normalize(&candidate) {
-            if path.ends_with(".mdx") {
-                path.truncate(path.len() - 4);
-                path.push_str(".m2");
-            }
-            if path != owner {
-                paths.insert(path);
-            }
-        }
-    }
-    paths
 }
 
 fn collect_source_literals(
@@ -440,7 +323,9 @@ fn options() -> Result<Options> {
     let mut args = std::env::args().skip(1);
     while let Some(key) = args.next() {
         if key == "--help" {
-            println!("asset_scan --reference <Data> --wow <Data> --output <scan.json> --staging <directory> [--requests <newline-paths.txt>]\nRead-only source resolution; faithful bytes, conservative reference superset, no implicit unreviewed WoW fallback.");
+            println!(
+                "asset_scan --reference <Data> --wow <Data> --output <scan.json> --staging <directory> [--requests <newline-paths.txt>]\nRead-only source resolution; faithful bytes, conservative reference superset, no implicit unreviewed WoW fallback."
+            );
             std::process::exit(0);
         }
         if !matches!(

@@ -2,9 +2,15 @@
 //! Joins use the same Menilla catalogs as runtime; no DBC columns are decoded here.
 use anyhow::Result;
 use benilla_formats as bf;
-use menilla_world::sound::combat::{CombatCatalog, CreatureSounds, WeaponFacts};
+use menilla_world::{
+    runtime::source_footfall::Display,
+    sound::{
+        combat::{CombatCatalog, CreatureSounds, WeaponFacts},
+        footsteps::kits_for_displays,
+    },
+};
 use std::collections::{BTreeMap, BTreeSet};
-use survivors_client::assets::content::{class_outfit, class_weapon, REGION_ACTOR_DISPLAYS};
+use survivors_client::assets::content::{REGION_ACTOR_DISPLAYS, class_outfit, class_weapon};
 
 pub const TABLES: &[&str] = &[
     r"DBFilesClient\CreatureDisplayInfo.dbc",
@@ -15,6 +21,9 @@ pub const TABLES: &[&str] = &[
     r"DBFilesClient\WeaponImpactSounds.dbc",
     r"DBFilesClient\Material.dbc",
     r"DBFilesClient\ItemSubClass.dbc",
+    r"DBFilesClient\GroundEffectTexture.dbc",
+    r"DBFilesClient\TerrainType.dbc",
+    r"DBFilesClient\FootstepTerrainLookup.dbc",
 ];
 
 #[derive(Default)]
@@ -47,6 +56,9 @@ pub fn collect_with_sound_kits(
     let voices = bf::load_creature_voice_catalog(chain)?;
     let create = bf::CharCreateCatalog::load(chain)?;
     let combat = CombatCatalog::load(chain)?;
+    let creatures = bf::load_creature_catalog(chain)?;
+    let footsteps = bf::load_footstep_catalog(chain)?;
+    let materials = bf::load_material_catalog(chain)?;
     let mut out = CombatAudioClosure::default();
     let mut displays = BTreeMap::<u32, BTreeSet<String>>::new();
     for &(role, _, display, _) in REGION_ACTOR_DISPLAYS {
@@ -70,6 +82,18 @@ pub fn collect_with_sound_kits(
             .insert(format!("form:{display}"));
     }
     for (display, owners) in displays {
+        for kit in kits_for_displays(
+            &footsteps,
+            &materials,
+            [Display::read(display, &creatures, &voices)],
+        ) {
+            for owner in &owners {
+                out.kits
+                    .entry(kit)
+                    .or_default()
+                    .insert(format!("footfall:{display}:{owner}"));
+            }
+        }
         if let Some(voice) = voices.for_display(display) {
             for kit in CreatureSounds::from_voice(voice).kit_ids() {
                 for owner in &owners {

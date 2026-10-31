@@ -101,10 +101,6 @@ impl AppHandler for Box<Game> {
             engine.size(),
         )
         .expect("Loading pinned benilla UI and effects");
-        benilla
-            .combat_text
-            .install_font(ui.context(), &options.data)
-            .expect("original damage font");
         let target_portrait =
             unit_portrait::UnitPortrait::new(engine, options.package.as_ref().unwrap())
                 .expect("target portrait");
@@ -717,8 +713,6 @@ impl AppHandler for Box<Game> {
         let input = self.ui.begin_frame(native(window));
         let ((mut intent, settings_intent), output) =
             input.run(|root| {
-                self.benilla
-                    .draw_combat_text(root.ctx(), engine, &self.world);
                 let (mut intent, settings_intent) = ui::draw_overlay(
                     root,
                     &snapshot,
@@ -962,7 +956,7 @@ impl AppHandler for Box<Game> {
         let npc_combat_events = self.world.drain_npc_combat_events(engine);
         let model_events = self.world.drain_source_sound_events(engine);
         let model_owners = self.world.source_sound_owners(engine);
-        let footfalls = self.world.drain_hero_footfalls(engine);
+        let footfalls = self.world.drain_source_footfalls(engine);
         if let Some(audio) = &mut self.audio {
             let snapshot = self.simulation.snapshot();
             for event in cast_events {
@@ -980,6 +974,8 @@ impl AppHandler for Box<Game> {
                 }
             }
             audio.npc_animation_events(&snapshot, npc_combat_events);
+            let impacts = audio.take_victim_impacts();
+            self.world.queue_source_impacts(&impacts);
             audio.source_footfall_events(&snapshot, footfalls);
         }
         if let Some(audio) = &mut self.audio {

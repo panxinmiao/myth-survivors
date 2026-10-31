@@ -88,12 +88,31 @@ impl WorldEnvironment {
         source: &menilla_world::runtime::scene_state::SourceSceneState,
         catalog: Option<&benilla_formats::LightCatalog>,
     ) {
+        self.sync_camera(scene, source, catalog, self.delta);
+    }
+
+    pub(super) fn refresh_camera(
+        &mut self,
+        scene: &mut Scene,
+        source: &menilla_world::runtime::scene_state::SourceSceneState,
+        catalog: Option<&benilla_formats::LightCatalog>,
+    ) {
+        self.sync_camera(scene, source, catalog, 0.);
+    }
+
+    fn sync_camera(
+        &mut self,
+        scene: &mut Scene,
+        source: &menilla_world::runtime::scene_state::SourceSceneState,
+        catalog: Option<&benilla_formats::LightCatalog>,
+        delta: f32,
+    ) {
         let Some(atmosphere) = &mut self.atmosphere else {
             return;
         };
         self.active = false;
         if let (Some(sample), Some(catalog)) = (source.atmosphere_sample(), catalog) {
-            match atmosphere.sync_sample(scene, &sample, catalog, self.seconds, self.delta) {
+            match atmosphere.sync_sample(scene, &sample, catalog, self.seconds, delta) {
                 Ok(()) => {
                     self.active = true;
                     self.error = None;

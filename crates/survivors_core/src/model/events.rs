@@ -12,6 +12,22 @@ pub struct MeleeHitOutcome {
     pub critical: bool,
 }
 
+/// The actual encounter attack arm, independent of render/sound classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnemyAttackKind {
+    Melee,
+    Ranged { spell_id: u32 },
+}
+
+/// Values from the existing incoming-damage settlement. `damage` is the same
+/// post-reduction/absorb amount as HeroHurt, before the HP/overkill cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DamageTakenOutcome {
+    pub damage: f32,
+    pub absorbed: f32,
+    pub immune: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     SummonAttack {
@@ -193,6 +209,14 @@ pub enum Event {
         id: EntityId,
         position: Vec2,
         damage: f32,
+    },
+    /// Published after the same EnemyAttack's existing reflect/receive path.
+    /// This receipt does not advance or defer any combat result.
+    EnemyAttackResolved {
+        id: EntityId,
+        position: Vec2,
+        kind: EnemyAttackKind,
+        outcome: DamageTakenOutcome,
     },
     EnemyCastStarted {
         id: EntityId,

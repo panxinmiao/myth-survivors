@@ -1,6 +1,8 @@
 //! Myth view of the authoritative survivors snapshot using local WoW imports.
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
+mod body;
 mod camera;
+mod combat_text_binding;
 mod environment;
 mod interaction;
 mod lighting;
@@ -137,6 +139,9 @@ struct Actor {
     clip: String,
     scale: f32,
     source_animation: Option<(ActorPoseHandle, SourceCreatureAnimation)>,
+    body: menilla_world::runtime::source_body_state::SourceBodyState,
+    equipment: Option<menilla_world::runtime::source_equipment::EquipmentHandle>,
+    equipment_bound: bool,
 }
 
 struct Corpse {
@@ -157,6 +162,8 @@ pub struct WowWorld {
     aspect: f32,
     camera_target: Vec3,
     camera_eye: Vec3,
+    camera_shake_offset: Vec3,
+    camera_shake_suspended: bool,
     camera_fov_y: f32,
     camera_rig: CameraRig,
     camera_collision: menilla_world::runtime::camera::collision::CollisionWorld,
@@ -185,6 +192,7 @@ pub struct WowWorld {
         BTreeMap<u32, Arc<menilla_assets::spell_visual::SpellVisualDefinition>>,
     spell_visual_definitions_ready: bool,
     npc_spells: npc_spells::NpcSpells,
+    body_auras: body::BodyAuras,
     hero_jump: JumpPresentation,
     hero_locomotion: BodyFacing,
     enemies: BTreeMap<u64, Actor>,
@@ -220,6 +228,126 @@ impl WowWorld {
     ) {
         self.spell_visual_definitions_ready = true;
         self.spell_visual_definitions = facts;
+    }
+
+    /// Accepted contact receipts are presented at the real source marker. Core
+    /// damage is already settled; source sync consumes the last victim wound.
+    pub(crate) fn queue_source_impacts(
+        &mut self,
+        impacts: &[menilla_world::sound::combat::VictimImpact],
+    ) {
+        use menilla_assets::source_creature_animation::{WoundEdge, WoundRequest};
+        use menilla_world::sound::combat::ImpactKind;
+        for impact in impacts {
+            // Ordinary spell/periodic damage is not source play_impact(flinch).
+            if impact.kind != ImpactKind::Melee {
+                continue;
+            }
+            let driver = if impact.victim == 0 {
+                self.hero_form
+                    .as_mut()
+                    .and_then(|actor| actor.source_animation.as_mut().map(|(_, driver)| driver))
+                    .or(self.hero_animation.as_mut())
+            } else {
+                self.enemies
+                    .get_mut(&impact.victim)
+                    .and_then(|actor| actor.source_animation.as_mut().map(|(_, driver)| driver))
+            };
+            if let Some(driver) = driver {
+                driver.queue_wound(WoundRequest {
+                    edge: WoundEdge::Melee(
+                        0x2 | if impact.critical == Some(true) {
+                            0x80
+                        } else {
+                            0
+                        },
+                    ),
+                    no_wound_anim: false,
+                    proc11_rate_node: false,
+                });
+            }
+        }
+    }
+
+    fn source_kit_actor(&self, owner: Option<u64>) -> Option<&Actor> {
+        match owner {
+            None => self.hero_form.as_ref().or(self.hero.as_ref()),
+            Some(id) => self
+                .enemies
+                .get(&id)
+                .or_else(|| self.summons.get(&id))
+                .or_else(|| self.corpses.get(&id).map(|corpse| &corpse.actor)),
+        }
+    }
+
+    pub(crate) fn source_kit_owners(&self) -> Vec<Option<u64>> {
+        self.source_kit_actor(None)
+            .map(|_| None)
+            .into_iter()
+            .chain(
+                self.enemies
+                    .keys()
+                    .chain(self.summons.keys())
+                    .chain(self.corpses.keys())
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(Some),
+            )
+            .collect()
+    }
+
+    pub(crate) fn source_animation_start_serial(&self, owner: Option<u64>) -> Option<u64> {
+        if owner.is_none() && self.hero_form.is_none() {
+            return self
+                .hero_animation
+                .as_ref()
+                .map(SourceCreatureAnimation::animation_start_serial);
+        }
+        let actor = self.source_kit_actor(owner)?;
+        actor
+            .source_animation
+            .as_ref()
+            .map(|(_, driver)| driver.animation_start_serial())
+    }
+
+    pub(crate) fn source_body_ambient(&self, owner: Option<u64>) -> Option<[f32; 3]> {
+        let actor = self.source_kit_actor(owner)?;
+        self.source_renderer.node_ambient(actor.root)
+    }
+
+    pub(crate) fn source_body_alpha(&self, owner: Option<u64>) -> Option<f32> {
+        let actor = self.source_kit_actor(owner)?;
+        Some(
+            actor.body.alpha()
+                * if owner.is_none() {
+                    self.camera_rig.self_fade_alpha()
+                } else {
+                    1.
+                },
+        )
+    }
+
+    pub(crate) fn source_body_visible(&self, engine: &Engine, owner: Option<u64>) -> bool {
+        let Some(scene) = engine.scene_manager.active_scene() else {
+            return false;
+        };
+        let actor = self.source_kit_actor(owner);
+        actor.is_some_and(|actor| self.source_renderer.body_visible(scene, actor.root))
+    }
+
+    pub(crate) fn source_equipped_props(
+        &self,
+        engine: &Engine,
+        owner: Option<u64>,
+    ) -> Vec<menilla_world::runtime::source_equipment::EquippedProp> {
+        let Some(scene) = engine.scene_manager.active_scene() else {
+            return vec![];
+        };
+        let actor = self.source_kit_actor(owner);
+        actor
+            .and_then(|actor| actor.equipment.as_ref())
+            .map_or_else(Vec::new, |equipment| equipment.trail_points(scene))
     }
 
     /// Menu and world use the same source body. Keep its immutable decoded
@@ -487,6 +615,8 @@ impl WowWorld {
             aspect,
             camera_target: target,
             camera_eye: pose.eye,
+            camera_shake_offset: Vec3::ZERO,
+            camera_shake_suspended: false,
             camera_fov_y: pose.fov_y_degrees,
             camera_rig,
             camera_collision,
@@ -515,6 +645,7 @@ impl WowWorld {
             spell_visual_definitions: BTreeMap::new(),
             spell_visual_definitions_ready: false,
             npc_spells: Default::default(),
+            body_auras: Default::default(),
             hero_jump: JumpPresentation::default(),
             hero_locomotion: BodyFacing::default(),
             enemies: BTreeMap::new(),
@@ -726,11 +857,16 @@ impl WowWorld {
             0.
         };
         let animate = matches!(snapshot.phase, Phase::Playing | Phase::Won | Phase::Lost);
+        self.camera_shake_offset = Vec3::ZERO;
+        self.camera_shake_suspended = !animate;
         let visual_dt = if animate { dt } else { 0. };
         self.native_effect_deltas = (visual_dt, dt);
         self.live_doodads.advance(dt);
         self.clock += visual_dt;
         self.material_clock.advance(visual_dt);
+        let body_slots = self
+            .body_auras
+            .slots(snapshot, events, &self.spell_visual_definitions);
         let assets = engine.assets.clone();
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
@@ -978,6 +1114,9 @@ impl WowWorld {
                         clip: String::new(),
                         scale: pending.model.scale,
                         source_animation: None,
+                        body: Default::default(),
+                        equipment: None,
+                        equipment_bound: false,
                     });
                     self.hero_pose = Some(pose);
                     self.hero_animation = Some(driver);
@@ -1029,6 +1168,9 @@ impl WowWorld {
                     clip: String::new(),
                     scale: self.mage_asset.scale,
                     source_animation: None,
+                    body: Default::default(),
+                    equipment: None,
+                    equipment_bound: false,
                 });
             }
         }
@@ -1177,9 +1319,13 @@ impl WowWorld {
                                 clip: String::new(),
                                 scale: model.scale,
                                 source_animation: None,
+                            body: Default::default(),
+                        equipment: None,
+                        equipment_bound: false,
                             })
                         });
                     if let Some(mut actor) = actor {
+                        actor.body.set_slots(&[]);
                         actor.position =
                             grounded(&self.package, position, model.min_y, actor.scale);
                         scene.edit_node(actor.root).set_position_vec(actor.position);
@@ -1216,6 +1362,9 @@ impl WowWorld {
             self.hero_jump.observe(snapshot.hero.jump);
             hero.facing = self.hero_locomotion.output().body_yaw;
             if let (Some(driver), Some(pose)) = (&mut self.hero_animation, &self.hero_pose) {
+                bind_equipment(scene, hero);
+                hero.body.set_slots(body_slots.get(None));
+                hero.body.sync(scene, hero.root, driver, self.clock);
                 let requested = requested_animation;
                 let melee_tick = cast_request.and_then(|request| request.1);
                 if let Some(intent) = requested_kit_intent {
@@ -1359,11 +1508,34 @@ impl WowWorld {
                             clip: String::new(),
                             scale,
                             source_animation: None,
+                            body: Default::default(),
+                            equipment: None,
+                            equipment_bound: false,
                         },
                     );
                 }
             }
             if let Some(actor) = self.enemies.get_mut(&enemy.id) {
+                actor.body.set_slots(body_slots.get(Some(enemy.id)));
+                bind_equipment(scene, actor);
+                let wielded = actor
+                    .equipment
+                    .as_ref()
+                    .zip(snapshot.boss_combat.iter().find(|boss| boss.id == enemy.id))
+                    .map(|(equipment, boss)| {
+                        equipment.set_virtual_items(
+                            scene,
+                            [
+                                menilla_assets::appearance::virtual_items::VirtualItem::display(
+                                    boss.main_hand_display,
+                                ),
+                                menilla_assets::appearance::virtual_items::VirtualItem::display(
+                                    boss.off_hand_display,
+                                ),
+                            ],
+                        )
+                    })
+                    .unwrap_or_default();
                 let velocity = actor.movement.observe(enemy.position, snapshot.elapsed);
                 let actual_movement = velocity.length_squared() > 1e-7;
                 let moving = actual_movement;
@@ -1414,7 +1586,7 @@ impl WowWorld {
                         engaged: spell_frame.casting
                             || spell_frame.melee
                             || !spell_frame.intents.is_empty(),
-                        wielded: Wielded::default(),
+                        wielded,
                         cast_hold: spell_frame.hold,
                         melee_tick: None,
                         melee_request: spell_frame.melee,
@@ -1427,11 +1599,7 @@ impl WowWorld {
                 ) {
                     self.load_error = Some(format!("source creature animation: {error}"));
                 }
-                freeze(
-                    scene,
-                    actor.root,
-                    !animate || (enemy.root_remaining > 0. && actor.clip == "idle"),
-                );
+                freeze(scene, actor.root, !animate);
                 self.position_samples += 1;
                 self.max_ground_error = self.max_ground_error.max(
                     (actor.position.y + model.min_y * actor.scale
@@ -1500,6 +1668,9 @@ impl WowWorld {
                             clip: String::new(),
                             scale: summon.scale,
                             source_animation: None,
+                            body: Default::default(),
+                            equipment: None,
+                            equipment_bound: false,
                         },
                     );
                 }
@@ -1617,10 +1788,14 @@ impl WowWorld {
                             clip: String::new(),
                             scale: 1.,
                             source_animation: None,
+                            body: Default::default(),
+                            equipment: None,
+                            equipment_bound: false,
                         });
                     }
                 }
                 if let Some(actor) = &mut self.hero_form {
+                    actor.body.set_slots(body_slots.get(None));
                     let attack = events
                         .iter()
                         .any(|event| matches!(event, Event::MeleeAttackStarted { .. }));
@@ -1695,6 +1870,9 @@ impl WowWorld {
                             clip: String::new(),
                             scale: pet.scale,
                             source_animation: None,
+                            body: Default::default(),
+                            equipment: None,
+                            equipment_bound: false,
                         });
                     }
                 }
@@ -1823,6 +2001,8 @@ impl WowWorld {
                     true,
                 );
             }
+            self.source_renderer
+                .set_body_alpha(hero.root, hero.body.alpha());
         }
         for actor in self
             .enemies
@@ -1840,6 +2020,8 @@ impl WowWorld {
                 self.source_renderer
                     .register_entity(scene, actor.root, &model.decoded, true);
             }
+            self.source_renderer
+                .set_body_alpha(actor.root, actor.body.alpha());
         }
         if self.inspection.is_none() {
             let pose = self.update_camera(scene, snapshot, dt);
@@ -1924,6 +2106,18 @@ impl WowWorld {
         }
         self.source_renderer
             .sync(scene, &self.source_scene, visual_dt);
+        // The camera's existing self fade composes with the body's RenderAlpha
+        // for the actual player model and its held/native particle owners.
+        for actor in self.hero.iter().chain(self.hero_form.iter()) {
+            self.source_renderer.set_body_alpha(
+                actor.root,
+                actor.body.alpha() * self.camera_rig.self_fade_alpha(),
+            );
+        }
+        if self.inspection.is_none() {
+            self.source_renderer
+                .sync_body_visibility(scene, &self.source_scene);
+        }
         self.source_scene.publish_terrain(scene);
         self.environment.sync(
             scene,
@@ -2108,6 +2302,7 @@ impl WowWorld {
             .set_position_vec(target + offset)
             .look_at(target);
         self.camera_eye = target + offset;
+        self.camera_shake_offset = Vec3::ZERO;
         self.camera_target = target;
         self.camera_fov_y = 38.;
         self.camera_collision_limited = false;
@@ -2159,7 +2354,7 @@ impl WowWorld {
             "actor_pose":self.hero_pose.as_ref().map(|pose|pose.stats()),
             "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.output().aim,"body_yaw":self.hero_locomotion.output().body_yaw,"yaw_gap":self.hero_locomotion.output().yaw_gap,"animation_flags":self.hero_locomotion.output().flags,"achieved_speed":self.hero_locomotion.output().speed,"airborne_direction_flags":self.hero_locomotion.output().airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
             "jump":{"enabled":true,"airborne":self.hero_jump.last.airborne,"falling_far":self.hero_jump.last.falling_far,"launch_speed":self.hero_jump.last.launch_speed,"launch_y":self.hero_jump.last.launch_y,"height":self.hero_jump.last.height,"vertical_speed":self.hero_jump.last.vertical_speed,"elapsed":self.hero_jump.last.elapsed,"sequence":self.hero_jump.sequence,"takeoffs":self.hero_jump.takeoffs,"landings":self.hero_jump.landings,"driver":"menilla source creature actions","authority":"survivors_core ground_y + jump.height"},
-            "source_render":self.source_renderer.diagnostics(),"source_doodads":self.live_doodads.stats(),"source_environment":source_environment,
+            "source_render":self.source_renderer.diagnostics(),"source_body_alpha":self.source_body_alpha(None),"source_doodads":self.live_doodads.stats(),"source_environment":source_environment,
             "source_atmosphere":self.environment.diagnostics(),
             "last_sampled_animation_readback":self.pose_readback,"ground_position_samples":self.position_samples,"max_ground_position_error":self.max_ground_error,
             "models":{"mage":{"display_id":self.package.manifest["models"]["mage"]["display_id"],"scale":self.mage_asset.scale},"monster":{"display_id":self.package.manifest["models"]["monster"]["display_id"],"base_scale":self.monster_asset.scale,"radius_scale":"core radius / 0.45 clamped 0.75..2.2"}},"inspection":self.inspection_role,"load_error":self.load_error
@@ -2248,7 +2443,7 @@ impl WowWorld {
         engine: &Engine,
         library: &crate::presentation::wow_attachments::AttachmentLibrary,
         actor: Option<u64>,
-        tag: u16,
+        request: menilla_assets::source_attachments::Endpoint,
     ) -> Option<Mat4> {
         let scene = engine.scene_manager.active_scene()?;
         let actor = match actor {
@@ -2261,10 +2456,10 @@ impl WowWorld {
         }?;
         if actor.role == "mage" {
             if let Some(rig) = &self.mage_appearance_rig {
-                return rig.attachment_frame(scene, actor.root, tag);
+                return rig.endpoint_frame(scene, actor.root, request);
             }
         }
-        library.sample(scene, actor.root, &actor.role, tag)
+        library.sample_endpoint(scene, actor.root, &actor.role, request)
     }
 
     pub fn view_frame(&self, engine: &Engine) -> (Vec3, Vec3, Mat4) {
@@ -2334,7 +2529,7 @@ impl WowWorld {
 
     /// Native FX collision asks in local render space, like actor grounding.
     pub(crate) fn source_effect_ground(&self, p: Vec3) -> Option<f32> {
-        self.package.ground.sample(CoreVec2::new(p.x, p.z))
+        self.source_scene.cast_ground_down(p, 20.)
     }
 
     pub fn ground(&self, p: CoreVec2) -> f32 {
@@ -2556,10 +2751,12 @@ fn sync_unit_source_frame(
             &source,
         )?);
     }
+    bind_equipment(scene, actor);
     let (pose, driver) = actor
         .source_animation
         .as_mut()
         .expect("installed source animation");
+    actor.body.sync(scene, actor.root, driver, now as f32);
     for &intent in intents {
         driver.queue_kit_intent(intent);
     }
@@ -2577,6 +2774,13 @@ fn sync_unit_source_frame(
         actor.clip = clip;
     }
     Ok(())
+}
+
+fn bind_equipment(scene: &Scene, actor: &mut Actor) {
+    if !actor.equipment_bound {
+        actor.equipment = menilla_world::runtime::source_equipment::binding(scene, actor.root);
+        actor.equipment_bound = true;
+    }
 }
 
 fn install_actor_animation(

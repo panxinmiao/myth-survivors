@@ -19,18 +19,23 @@ use benilla_formats::{self as bf, Chain, ParticleEmitterDef};
 #[cfg(test)]
 use benilla_formats::{RibbonEmitterDef, Skeleton};
 use menilla_assets::effects::{FxFrame, FxTexture};
+use menilla_assets::source_attachments::Endpoint;
 use menilla_assets::spell_visual::{SourceSpellCatalog, SpellVisualDefinition};
 use menilla_world::effects::kernel::{
-    self, geometry, ground, mesh_batch, ribbon_batch, simulate_trail, InstanceSource, Model,
-    ObjectClock, Pool, Stage, Trail, MAX_POOL,
+    self, InstanceSource, MAX_POOL, Model, ObjectClock, Pool, Stage, Trail, geometry, ground,
+    mesh_batch, ribbon_batch, simulate_trail,
 };
 #[cfg(test)]
 use menilla_world::effects::kernel::{
-    integrate_particle, sequence_time, Particle, ParticleStep, Ribbon,
+    Particle, ParticleStep, Ribbon, integrate_particle, sequence_time,
 };
-use menilla_world::effects::{emit, lighting, pose, SourceEffectFrame};
+use menilla_world::effects::{SourceEffectFrame, emit, lighting, pose};
+use menilla_world::{
+    effects::weapon_trail::{UnitFrame as WeaponTrailUnit, WeaponTrailRuntime},
+    runtime::source_camera_shake::{CameraShakes, ShakeData},
+};
 use myth::prelude::{Mat4, Quat, Vec3};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -436,9 +441,12 @@ impl Instance {
 }
 
 struct Flight {
-    launch_y: f32,
+    launch: Vec3,
+    origin: Vec2,
     initial_remaining: f32,
     target_actor: Option<u64>,
+    target_tag: Option<u16>,
+    last_target: Vec3,
 }
 /// Presentation flight begins at the source GO, independently of its delayed damage receipt.
 struct VolleyFlight {
@@ -447,12 +455,17 @@ struct VolleyFlight {
     target_position: Vec2,
     remaining: f32,
     source: Flight,
-    last_target_y: Option<f32>,
     hold_first_frame: bool,
 }
 
 pub struct BenillaEffects {
     chains: chains::ChainBeams,
+    shake_data: ShakeData,
+    camera_shakes: CameraShakes,
+    weapon_trails: WeaponTrailRuntime<Option<u64>>,
+    presentation_time: f32,
+    kit_plays: u64,
+    shake_groups: u64,
     supplemental: crate::assets::content::SupplementalSource,
     world_objects: world_objects::WorldObjects,
     textures: Vec<FxTexture>,
@@ -496,6 +509,10 @@ impl BenillaEffects {
         self.ranged_release.clear();
         self.instances.clear();
         self.chains.clear_run();
+        self.camera_shakes.clear();
+        self.weapon_trails.clear();
+        self.kit_plays = 0;
+        self.shake_groups = 0;
         self.known_projectiles.clear();
         self.visual_missiles.clear();
         self.flights.clear();
@@ -509,6 +526,12 @@ impl BenillaEffects {
     pub fn empty() -> Self {
         Self {
             chains: Default::default(),
+            shake_data: Default::default(),
+            camera_shakes: Default::default(),
+            weapon_trails: Default::default(),
+            presentation_time: 0.,
+            kit_plays: 0,
+            shake_groups: 0,
             supplemental: Default::default(),
             world_objects: world_objects::WorldObjects::default(),
             textures: vec![FxTexture {
@@ -586,10 +609,9 @@ impl BenillaEffects {
     ) -> Result<Self> {
         let mut chain = Chain::open(data_dir)?;
         let mut out = Self::empty();
+        // Loading thread/Worker only. The render host receives these exact tables.
+        out.shake_data = ShakeData::load(&mut chain)?;
         out.supplemental = supplemental;
-        out.chains = chains::ChainBeams::load(&catalog, &mut |path| {
-            out.load_texture(&mut chain, Some(path))
-        })?;
         for (skill, id) in SkillId::RUNTIME
             .into_iter()
             .map(|skill| (Some(skill), skill.definition().spell_id))
@@ -653,6 +675,10 @@ impl BenillaEffects {
             }
         }
         ammunition::load(&mut out, &mut chain, &catalog)?;
+        let definitions = out.spell_visual_definitions().into_values();
+        out.chains = chains::ChainBeams::load(&catalog, definitions, &mut |path| {
+            out.load_texture(&mut chain, Some(path))
+        })?;
         out.load_world_objects(&mut chain)?;
         out.model_report=json!(out.models.iter().map(|m|json!({
             "source":m.path,"meshes":m.meshes.len(),"bones":m.skeleton.bones.len(),
@@ -728,8 +754,35 @@ impl BenillaEffects {
         self.eye = eye;
         self.target = target;
     }
+    /// The world's existing source-clock observation, never an independent timer.
+    pub fn set_presentation_time(&mut self, now: f32) {
+        if now.is_finite() {
+            self.presentation_time = now;
+        }
+    }
+    pub fn camera_shake_offset(
+        &mut self,
+        eye: Vec3,
+        followed_facing_yaw: f32,
+        suspended: bool,
+    ) -> Vec3 {
+        self.camera_shakes
+            .evaluate(eye, followed_facing_yaw, self.presentation_time, suspended)
+    }
+    pub fn weapon_trail_frame(
+        &mut self,
+        now_ms: u32,
+        units: impl IntoIterator<Item = WeaponTrailUnit<Option<u64>>>,
+        eye: Vec3,
+        target: Vec3,
+    ) -> FxFrame {
+        self.weapon_trails
+            .after_animation(now_ms, units, eye, target)
+    }
     pub fn stats(&self) -> Value {
-        json!({"procedural_chains":self.chains.source(),"world_objects":self.world_objects.report(&self.instances),"backend":"Menilla source FX kernel and authored-gamma world stream","source_models":self.model_report,"source_spells":self.spells.iter().map(|s|&s.source).collect::<Vec<_>>(),"ground_projection":{"last_frame_batches":self.projected_batches,"last_frame_triangles":self.projected_triangles,"qualification":"source ground_quad on world/base attachment only","receiver":"original ADT triangles clipped to posed source rectangle and vertical slab","raster_bias":32768},"boss_visual_spells":self.boss_spells.keys().collect::<Vec<_>>(),"boss_casts":self.boss_casts,"source_spell_radii":self.spells.iter().map(|s|s.definition.as_deref().map_or(0.,|d|d.source_radius)).collect::<Vec<_>>(),"textures":self.texture_paths,"active_instances":self.instances.len(),"active_missiles":self.instances.iter().filter(|i|i.projectile.is_some()&&i.decay_age.is_none()).map(|i|json!({"projectile":i.projectile,"source":self.models[i.model].path,"position":[i.transform.w_axis.x,i.transform.w_axis.y,i.transform.w_axis.z]})).collect::<Vec<_>>(),"active_geometry_particles":self.instances.iter().flat_map(|i|self.models[i.model].emitters.iter().zip(&i.pools)).filter(|(e,_)|e.geometry.is_some()).map(|(_,p)|p.particles.len()).sum::<usize>(),"active_particles":self.instances.iter().flat_map(|i|&i.pools).map(kernel::recursive::live_count).sum::<usize>(),"spawned_particles":self.spawned_particles,"spawned_instances":self.spawned_instances,"ribbon_edges":self.ribbon_edges,"attachment_samples":self.attachment_samples,"missing_attachment_samples":self.attachment_misses,"missile_height_attachment_samples":self.missile_height_samples,"missile_height_fallbacks":self.missile_height_fallbacks,"missile_contract":"Arcane: exact-target immediate GO volley, independent .12-index delayed core damage; other spells: core XZ/lifetime. Source 0x16 launch to 0x0f target; missing target uses ground+0.9","dropped_visuals":self.dropped,"casts":SkillId::RUNTIME.into_iter().map(|id|(id.definition().key,self.casts[id.index()])).collect::<BTreeMap<_,_>>(),"limits":{"instances":MAX_INSTANCES,"particles":MAX_PARTICLES,"per_emitter":MAX_POOL,"geometry_draws_per_emitter":geometry::MAX_DRAW_PARTICLES},"clock_contract":"instant core Cast emits release; no invented precast duration or delayed damage","source_subsets":{"bone_animation":true,"uv_animation":true,"ribbons":true,"raw_atlas":true,"additive_blend":true,"geometry_particles":true,"geometry_lighting":true,"geometry_environment_uv":true,"geometry_second_texture_stage":true,"recursive_emitters":true,"sound":false}})
+        json!({"kit_side_effects":{"actual_kit_plays":self.kit_plays,"shake_groups":self.shake_groups,
+            "live_shakes":self.camera_shakes.len(),"shake_presets":self.shake_data.presets.len(),"shake_catalog_groups":self.shake_data.groups.len(),
+            "presentation_time":self.presentation_time,"weapon_trails":self.weapon_trails.stats()},"procedural_chains":self.chains.source(),"world_objects":self.world_objects.report(&self.instances),"backend":"Menilla source FX kernel and authored-gamma world stream","source_models":self.model_report,"source_spells":self.spells.iter().map(|s|&s.source).collect::<Vec<_>>(),"ground_projection":{"last_frame_batches":self.projected_batches,"last_frame_triangles":self.projected_triangles,"qualification":"source ground_quad on world/base attachment only","receiver":"original ADT triangles clipped to posed source rectangle and vertical slab","raster_bias":32768},"boss_visual_spells":self.boss_spells.keys().collect::<Vec<_>>(),"boss_casts":self.boss_casts,"source_spell_radii":self.spells.iter().map(|s|s.definition.as_deref().map_or(0.,|d|d.source_radius)).collect::<Vec<_>>(),"textures":self.texture_paths,"active_instances":self.instances.len(),"active_missiles":self.instances.iter().filter(|i|i.projectile.is_some()&&i.decay_age.is_none()).map(|i|json!({"projectile":i.projectile,"source":self.models[i.model].path,"position":[i.transform.w_axis.x,i.transform.w_axis.y,i.transform.w_axis.z]})).collect::<Vec<_>>(),"active_geometry_particles":self.instances.iter().flat_map(|i|self.models[i.model].emitters.iter().zip(&i.pools)).filter(|(e,_)|e.geometry.is_some()).map(|(_,p)|p.particles.len()).sum::<usize>(),"active_particles":self.instances.iter().flat_map(|i|&i.pools).map(kernel::recursive::live_count).sum::<usize>(),"spawned_particles":self.spawned_particles,"spawned_instances":self.spawned_instances,"ribbon_edges":self.ribbon_edges,"attachment_samples":self.attachment_samples,"missing_attachment_samples":self.attachment_misses,"missile_height_attachment_samples":self.missile_height_samples,"missile_height_fallbacks":self.missile_height_fallbacks,"missile_contract":"Arcane: exact-target immediate GO volley, independent .12-index delayed core damage; other spells: core XZ/lifetime. source $CSL/$CSR/$CST launch and per-definition target attachment; full live XYZ endpoints; unavailable units retain confirmed destination/base facts","dropped_visuals":self.dropped,"casts":SkillId::RUNTIME.into_iter().map(|id|(id.definition().key,self.casts[id.index()])).collect::<BTreeMap<_,_>>(),"limits":{"instances":MAX_INSTANCES,"particles":MAX_PARTICLES,"per_emitter":MAX_POOL,"geometry_draws_per_emitter":geometry::MAX_DRAW_PARTICLES},"clock_contract":"instant core Cast emits release; no invented precast duration or delayed damage","source_subsets":{"bone_animation":true,"uv_animation":true,"ribbons":true,"raw_atlas":true,"additive_blend":true,"geometry_particles":true,"geometry_lighting":true,"geometry_environment_uv":true,"geometry_second_texture_stage":true,"recursive_emitters":true,"sound":false}})
     }
     #[allow(clippy::too_many_arguments)] // Source instance placement and three independent lifetime owners.
     fn spawn(
@@ -785,6 +838,36 @@ impl BenillaEffects {
         });
         self.spawned_instances += 1;
     }
+    /// Source play_kit ordering: shake, unit CharProc lanes, then authored model slots.
+    /// A world point is not a unit; it may shake without acquiring chain/trail owners.
+    fn kit_side_effects(
+        &mut self,
+        definition: &SpellVisualDefinition,
+        stage: Stage,
+        transform: Mat4,
+        actor: Option<Option<u64>>,
+    ) {
+        let Some(kit) = definition.kit(stage) else {
+            return;
+        };
+        self.kit_plays += 1;
+        if let Some(group) = kit.shake {
+            self.shake_groups += 1;
+            self.camera_shakes.add_group(
+                group,
+                &self.shake_data,
+                transform.w_axis.truncate(),
+                self.presentation_time,
+            );
+        }
+        if let Some(owner) = actor {
+            self.chains
+                .play_kit(definition.spell_id, stage, owner, kit.id);
+            for trail in kit.char_procs().filter_map(|proc| proc.as_weapon_trail()) {
+                self.weapon_trails.arm(owner, trail);
+            }
+        }
+    }
     #[allow(clippy::too_many_arguments)] // Kit dispatch forwards the source instance contract unchanged.
     fn stage(
         &mut self,
@@ -796,6 +879,9 @@ impl BenillaEffects {
         projectile: Option<u64>,
         area: Option<u64>,
     ) {
+        if let Some(definition) = self.spells[index(skill)].definition.clone() {
+            self.kit_side_effects(&definition, stage, transform, actor);
+        }
         for b in self.spells[index(skill)]
             .bindings
             .clone()
@@ -817,7 +903,7 @@ impl BenillaEffects {
         duration: f32,
         actor: Option<Option<u64>>,
     ) {
-        let bindings = self
+        let (definition, bindings) = self
             .boss_spells
             .get(&id)
             // SourceSpellVisual also carries a class spell ID (for example
@@ -829,8 +915,11 @@ impl BenillaEffects {
                     .find(|skill| skill.definition().spell_id == id)
                     .map(|skill| &self.spells[index(*skill)])
             })
-            .map(|s| s.bindings.clone())
+            .map(|s| (s.definition.clone(), s.bindings.clone()))
             .unwrap_or_default();
+        if let Some(definition) = definition {
+            self.kit_side_effects(&definition, stage, transform, actor);
+        }
         for b in bindings.into_iter().filter(|b| b.stage == stage) {
             let attached =
                 actor.and_then(|a| (b.attachment != u16::MAX).then_some((a, b.attachment)));
@@ -866,7 +955,7 @@ impl BenillaEffects {
         events: &[Event],
         dt: f32,
         ground: &dyn Fn(Vec2) -> f32,
-        attachments: &dyn Fn(Option<u64>, u16) -> Option<Mat4>,
+        attachments: &dyn Fn(Option<u64>, Endpoint) -> Option<Mat4>,
         source: Option<&menilla_world::runtime::scene_state::SourceSceneState>,
     ) {
         ammunition::select(self, snapshot);
@@ -874,6 +963,10 @@ impl BenillaEffects {
             self.ranged_release.clear();
             self.instances.clear();
             self.chains.clear_run();
+            self.camera_shakes.clear();
+            self.weapon_trails.clear();
+            self.kit_plays = 0;
+            self.shake_groups = 0;
             self.known_projectiles.clear();
             self.visual_missiles.clear();
             self.flights.clear();
@@ -1011,17 +1104,33 @@ impl BenillaEffects {
                         0.,
                         Some(Some(*summon)),
                     );
-                    let launch_y = attachments(Some(*summon), 0x16)
-                        .map_or_else(|| ground(*origin) + 0.9, |m| m.w_axis.y);
-                    let target_y = attachments(Some(*target), 0x0f)
-                        .map_or_else(|| ground(*target_position) + 0.9, |m| m.w_axis.y);
+                    let target_tag = self
+                        .boss_spells
+                        .get(spell_id)
+                        .and_then(|spell| spell.definition.as_deref())
+                        .and_then(|definition| definition.missile_attach);
+                    let launch = spatial_endpoint(
+                        attachments,
+                        Some(*summon),
+                        Endpoint::MissileLaunch,
+                        at(*origin, ground),
+                    );
+                    let endpoint = spatial_endpoint(
+                        attachments,
+                        Some(*target),
+                        Endpoint::MissileTarget(target_tag),
+                        at(*target_position, ground),
+                    );
                     let source = Flight {
-                        launch_y,
+                        launch,
+                        origin: *origin,
                         initial_remaining: duration.max(0.001),
                         target_actor: Some(*target),
+                        target_tag,
+                        last_target: endpoint,
                     };
                     let transform =
-                        missile_placement(*origin, *target_position, *duration, &source, target_y);
+                        missile_placement(*origin, *target_position, *duration, &source, endpoint);
                     let start = self.instances.len();
                     self.boss_stage(*spell_id, Stage::Missile, transform, *duration, None);
                     for instance in &mut self.instances[start..] {
@@ -1031,12 +1140,14 @@ impl BenillaEffects {
                             position: *origin,
                             target_position: *target_position,
                             remaining: *duration,
-                            last_target_y: None,
                             hold_first_frame: false,
                             source: Flight {
-                                launch_y,
+                                launch,
+                                origin: *origin,
                                 initial_remaining: duration.max(0.001),
                                 target_actor: Some(*target),
+                                target_tag,
+                                last_target: endpoint,
                             },
                         });
                     }
@@ -1149,18 +1260,33 @@ impl BenillaEffects {
                     if !self.visual_missiles.insert(*id) {
                         continue;
                     }
-                    let launch_y = attachments(None, 0x16)
-                        .map_or_else(|| ground(*origin) + 0.9, |m| m.w_axis.y);
+                    let launch = spatial_endpoint(
+                        attachments,
+                        None,
+                        Endpoint::MissileLaunch,
+                        at(*origin, ground),
+                    );
+                    let target_tag = self.spells[index(*skill)]
+                        .definition
+                        .as_deref()
+                        .and_then(|definition| definition.missile_attach);
+                    let endpoint = spatial_endpoint(
+                        attachments,
+                        Some(*target),
+                        Endpoint::MissileTarget(target_tag),
+                        at(*target_position, ground),
+                    );
                     let start = self.instances.len();
                     let source = Flight {
-                        launch_y,
+                        launch,
+                        origin: *origin,
                         initial_remaining: duration.max(0.001),
                         target_actor: Some(*target),
+                        target_tag,
+                        last_target: endpoint,
                     };
-                    let target_y = attachments(Some(*target), 0x0f)
-                        .map_or_else(|| ground(*target_position) + 0.9, |m| m.w_axis.y);
                     let transform =
-                        missile_placement(*origin, *target_position, *duration, &source, target_y);
+                        missile_placement(*origin, *target_position, *duration, &source, endpoint);
                     self.stage(
                         *skill,
                         Stage::Missile,
@@ -1176,12 +1302,14 @@ impl BenillaEffects {
                             position: *origin,
                             target_position: *target_position,
                             remaining: *duration,
-                            last_target_y: None,
                             hold_first_frame: false,
                             source: Flight {
-                                launch_y,
+                                launch,
+                                origin: *origin,
                                 initial_remaining: duration.max(0.001),
                                 target_actor: Some(*target),
+                                target_tag,
+                                last_target: endpoint,
                             },
                         });
                     }
@@ -1410,20 +1538,33 @@ impl BenillaEffects {
                     }
                     continue;
                 }
-                let launch_y = if let Some(m) = attachments(None, 0x16) {
+                let launch = if let Some(m) = attachments(None, Endpoint::MissileLaunch) {
                     self.missile_height_samples += 1;
-                    m.w_axis.y
+                    m.w_axis.truncate()
                 } else {
                     self.missile_height_fallbacks += 1;
-                    ground(p.position) + 0.9
+                    at(p.origin, ground)
                 };
                 let target_actor = Some(p.target);
+                let target_tag = self.spells[index(p.skill)]
+                    .definition
+                    .as_deref()
+                    .and_then(|definition| definition.missile_attach);
+                let last_target = spatial_endpoint(
+                    attachments,
+                    target_actor,
+                    Endpoint::MissileTarget(target_tag),
+                    at(p.target_position, ground),
+                );
                 self.flights.insert(
                     p.id,
                     Flight {
-                        launch_y,
+                        launch,
+                        origin: p.origin,
                         initial_remaining: p.remaining.max(0.01),
                         target_actor,
+                        target_tag,
+                        last_target,
                     },
                 );
                 let m = placement(p.position, p.target_position, ground);
@@ -1587,7 +1728,7 @@ impl BenillaEffects {
                         .map_or(0., |a| a.remaining);
             }
             if let Some((actor, tag)) = instance.attached {
-                if let Some(m) = attachments(actor, tag) {
+                if let Some(m) = attachments(actor, Endpoint::Spell(tag)) {
                     instance.transform =
                         m * Mat4::from_scale(Vec3::splat(instance.attachment_scale));
                     self.attachment_samples += 1;
@@ -1616,26 +1757,22 @@ impl BenillaEffects {
                     volley.position =
                         volley.position + (volley.target_position - volley.position) * step;
                     volley.remaining = (volley.remaining - flight_dt).max(0.0);
-                    let target_y = if let Some(m) = volley
-                        .source
-                        .target_actor
-                        .and_then(|id| attachments(Some(id), 0x0f))
-                    {
+                    let endpoint = if let Some(m) = volley.source.target_actor.and_then(|id| {
+                        attachments(Some(id), Endpoint::MissileTarget(volley.source.target_tag))
+                    }) {
                         self.missile_height_samples += 1;
-                        m.w_axis.y
+                        m.w_axis.truncate()
                     } else {
                         self.missile_height_fallbacks += 1;
-                        volley
-                            .last_target_y
-                            .unwrap_or_else(|| ground(volley.target_position) + 0.9)
+                        volley.source.last_target
                     };
-                    volley.last_target_y = Some(target_y);
+                    volley.source.last_target = endpoint;
                     instance.transform = missile_placement(
                         volley.position,
                         volley.target_position,
                         volley.remaining,
                         &volley.source,
-                        target_y,
+                        endpoint,
                     );
                     instance.duration = instance.age + volley.remaining;
                     if volley.remaining == 0.0 {
@@ -1643,11 +1780,7 @@ impl BenillaEffects {
                             visual_arrivals.push((
                                 skill,
                                 volley.source.target_actor,
-                                Mat4::from_translation(Vec3::new(
-                                    volley.target_position.x,
-                                    target_y,
-                                    volley.target_position.z,
-                                )),
+                                Mat4::from_translation(endpoint),
                             ));
                         }
                     }
@@ -1657,23 +1790,23 @@ impl BenillaEffects {
                     // The core owner decides arrival. A render-frame clock must not terminate
                     // a missile one tick early or during a long/stalled simulation frame.
                     instance.duration = instance.age + p.remaining.max(0.001);
-                    if let Some(flight) = self.flights.get(&id) {
-                        let target_y = if let Some(m) = flight
-                            .target_actor
-                            .and_then(|actor| attachments(Some(actor), 0x0f))
-                        {
+                    if let Some(flight) = self.flights.get_mut(&id) {
+                        let endpoint = if let Some(m) = flight.target_actor.and_then(|actor| {
+                            attachments(Some(actor), Endpoint::MissileTarget(flight.target_tag))
+                        }) {
                             self.missile_height_samples += 1;
-                            m.w_axis.y
+                            m.w_axis.truncate()
                         } else {
                             self.missile_height_fallbacks += 1;
-                            ground(p.target_position) + 0.9
+                            flight.last_target
                         };
+                        flight.last_target = endpoint;
                         instance.transform = missile_placement(
                             p.position,
                             p.target_position,
                             p.remaining,
                             flight,
-                            target_y,
+                            endpoint,
                         );
                     }
                 } else {
@@ -1743,7 +1876,7 @@ impl BenillaEffects {
                     emitting,
                     &mut instance.rng,
                     &mut remaining,
-                    ground,
+                    &|position| source.and_then(|scene| scene.cast_ground_down(position, 20.)),
                 );
                 kernel::recursive::prepare(pool, e, instance.rng);
                 let (children, child_deferred) = kernel::recursive::simulate(
@@ -1798,6 +1931,7 @@ impl BenillaEffects {
                 None,
             );
         }
+        self.chains.sample_endpoints(attachments);
     }
     /// Independent fixtures have no loaded world; their source geometry remains visible.
     #[cfg(test)]
@@ -2009,11 +2143,15 @@ fn missile_placement(
     target: Vec2,
     remaining: f32,
     flight: &Flight,
-    target_y: f32,
+    endpoint: Vec3,
 ) -> Mat4 {
     let progress = (1. - remaining / flight.initial_remaining).clamp(0., 1.);
-    let y = flight.launch_y + (target_y - flight.launch_y) * progress;
-    let delta = Vec3::new(target.x - p.x, target_y - y, target.z - p.z);
+    // Core retains its XZ trajectory and hit/deadline authority. Only the
+    // source endpoint offsets are interpolated onto that presentation path.
+    let launch_offset = flight.launch - Vec3::new(flight.origin.x, 0., flight.origin.z);
+    let target_offset = endpoint - Vec3::new(target.x, 0., target.z);
+    let position = Vec3::new(p.x, 0., p.z) + launch_offset.lerp(target_offset, progress);
+    let delta = endpoint - position;
     let rotation = if delta.length_squared() > 1e-8 {
         let yaw = (-delta.x).atan2(-delta.z);
         let pitch = delta.y.atan2(Vec3::new(delta.x, 0., delta.z).length());
@@ -2021,7 +2159,16 @@ fn missile_placement(
     } else {
         Quat::IDENTITY
     };
-    Mat4::from_rotation_translation(rotation, Vec3::new(p.x, y, p.z))
+    Mat4::from_rotation_translation(rotation, position)
+}
+
+fn spatial_endpoint(
+    attachments: &dyn Fn(Option<u64>, Endpoint) -> Option<Mat4>,
+    actor: Option<u64>,
+    request: Endpoint,
+    unavailable: Vec3,
+) -> Vec3 {
+    attachments(actor, request).map_or(unavailable, |frame| frame.w_axis.truncate())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2036,7 +2183,7 @@ fn simulate_pool(
     enabled: bool,
     rng: &mut u32,
     budget: &mut usize,
-    ground: &dyn Fn(Vec2) -> f32,
+    ground: &dyn Fn(Vec3) -> Option<f32>,
 ) -> (usize, usize) {
     if dt <= 0. {
         return (0, 0);
@@ -2052,7 +2199,7 @@ fn simulate_pool(
         enabled,
         rng,
         budget,
-        &|p| Some(ground(Vec2::new(p.x, p.z))),
+        ground,
         1.,
         Mat4::IDENTITY,
     )
@@ -2061,6 +2208,148 @@ fn simulate_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoded_zero_model_kit_dispatches_shake_chain_and_real_blade_trail() {
+        use menilla_assets::spell_visual::{CharProcDefinition, KitDefinition};
+        use menilla_world::{
+            effects::chain::ChainBinding, runtime::source_camera_shake::CameraShake,
+        };
+        let skill = SkillId::Cleave;
+        let spell_id = skill.definition().spell_id;
+        let mut fx = BenillaEffects::empty();
+        let mut slots = [None; bf::KIT_CHAR_PROCS];
+        slots[0] = Some(CharProcDefinition {
+            ty: 8,
+            params: [0x00f8_2929 as f32, 0., 600., 100.],
+        });
+        fx.spells[index(skill)].definition = Some(Arc::new(SpellVisualDefinition {
+            spell_id,
+            kits: vec![KitDefinition {
+                stage: Stage::Cast,
+                id: 324,
+                animation_id: Some(16),
+                sound: None,
+                shake: Some(4),
+                effects: vec![],
+                char_proc_slots: slots,
+            }],
+            ..Default::default()
+        }));
+        fx.shake_data.groups.insert(4, [1, 0, 0]);
+        fx.shake_data.presets.insert(
+            1,
+            CameraShake {
+                id: 1,
+                shake_type: 0,
+                direction: 2,
+                amplitude: 36.,
+                frequency: 1.,
+                duration: 1.,
+                phase: 0.,
+                coefficient: 0.,
+            },
+        );
+        // This is the same typed cold binding the existing Worker decoder owns.
+        // There is deliberately no FX model or synthetic stand-in geometry.
+        let source = ChainBinding {
+            effect: bf::ChainEffect {
+                avg_seg_len: 2.,
+                half_width: 0.5,
+                noise_scale: 0.04,
+                scroll_period_s: -0.5,
+                bolt_life_ms: 300,
+                bolt_stagger_ms: 0,
+                texture: "fixture.blp".into(),
+            },
+            proc: bf::ChainProc {
+                effect_id: 1,
+                beams: 1,
+                flag: false,
+                ty: 12,
+            },
+            texture: 0,
+            dest_tag: None,
+        };
+        fx.chains = serde_json::from_value(json!({"bindings":[{"spell_id":spell_id,"visual_id":1,
+            "stage":"Cast","kit_id":324,"source":source}],"channeled_spells":[]}))
+        .unwrap();
+        let mut snapshot = survivors_core::Simulation::new(1).snapshot();
+        snapshot.phase = Phase::Playing;
+        let endpoints = |owner, _| {
+            Some(Mat4::from_translation(if owner == Some(7) {
+                Vec3::X * 10.
+            } else {
+                Vec3::ZERO
+            }))
+        };
+        fx.chains.sync(
+            &snapshot,
+            &[Event::Hit {
+                target: 7,
+                position: Vec2::new(10., 0.),
+                damage: 12.,
+                critical: false,
+                skill,
+            }],
+            0.,
+            &|_| 0.,
+            &endpoints,
+        );
+        fx.set_presentation_time(10.);
+        fx.stage(
+            skill,
+            Stage::Cast,
+            Mat4::IDENTITY,
+            0.,
+            Some(None),
+            None,
+            None,
+        );
+        assert!(fx.instances.is_empty());
+        fx.chains.sample_endpoints(&endpoints);
+        assert!(
+            !fx.chains
+                .frame(Vec3::Z * 10., Vec3::ZERO)
+                .batches
+                .is_empty()
+        );
+        fx.set_presentation_time(10.25);
+        assert!((fx.camera_shake_offset(Vec3::ZERO, 0., false).y - 1.).abs() < 1e-6);
+        let mut scene = myth::prelude::Scene::new();
+        let root = scene.add_node(myth::prelude::Node::new());
+        let blade = |x| WeaponTrailUnit {
+            owner: None,
+            animation_start_serial: 1,
+            visible: true,
+            ambient: [1.; 3],
+            props: vec![menilla_world::runtime::source_equipment::EquippedProp {
+                root,
+                display: 1,
+                index: 0,
+                hand: 0,
+                bottom: Vec3::X * x,
+                top: Vec3::X * x + Vec3::Y,
+            }],
+        };
+        assert!(
+            fx.weapon_trail_frame(10_000, [blade(0.)], Vec3::Z * 10., Vec3::ZERO)
+                .batches
+                .is_empty()
+        );
+        assert!(
+            !fx.weapon_trail_frame(10_016, [blade(0.2)], Vec3::Z * 10., Vec3::ZERO)
+                .batches
+                .is_empty()
+        );
+        fx.clear_run();
+        // A world-point Kit retains its shake but cannot invent a unit for the
+        // chain or weapon latch. No model binding is needed in either case.
+        fx.stage(skill, Stage::Cast, Mat4::IDENTITY, 0., None, None, None);
+        assert_eq!(fx.camera_shakes.len(), 1);
+        assert_eq!(fx.weapon_trails.stats()["arms"], 0);
+        assert_eq!(fx.chains.source()["active_chains"], 0);
+    }
 
     #[test]
     fn faerie_fire_state_tracks_marks_without_restarting_and_reuses_class_spell_kits() {
@@ -2103,7 +2392,7 @@ mod tests {
             target: first,
         }];
         let ground = |_: Vec2| 0.;
-        let attachments = |actor: Option<u64>, _: u16| {
+        let attachments = |actor: Option<u64>, _: Endpoint| {
             Some(Mat4::from_translation(Vec3::new(
                 if actor == Some(first) { 1. } else { 2. },
                 1.,
@@ -2130,24 +2419,27 @@ mod tests {
         snapshot.phase = Phase::Playing;
         snapshot.class_marks[0].target = second;
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments, None);
-        assert!(fx
-            .instances
-            .iter()
-            .filter(|i| i.aura == Some((SkillId::FaerieFire, Some(first))))
-            .all(|i| i.decay_age.is_some()));
-        assert!(fx
-            .instances
-            .iter()
-            .any(|i| i.aura == Some((SkillId::FaerieFire, Some(second)))
-                && i.decay_age.is_none()
-                && i.transform.w_axis.x == 2.));
+        assert!(
+            fx.instances
+                .iter()
+                .filter(|i| i.aura == Some((SkillId::FaerieFire, Some(first))))
+                .all(|i| i.decay_age.is_some())
+        );
+        assert!(
+            fx.instances
+                .iter()
+                .any(|i| i.aura == Some((SkillId::FaerieFire, Some(second)))
+                    && i.decay_age.is_none()
+                    && i.transform.w_axis.x == 2.)
+        );
         snapshot.enemies[1].hp = 0.;
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments, None);
-        assert!(fx
-            .instances
-            .iter()
-            .filter(|i| i.aura.is_some())
-            .all(|i| i.decay_age.is_some()));
+        assert!(
+            fx.instances
+                .iter()
+                .filter(|i| i.aura.is_some())
+                .all(|i| i.decay_age.is_some())
+        );
         fx.sync(
             &snapshot,
             &[Event::SourceSpellVisual {
@@ -2203,15 +2495,17 @@ mod tests {
         });
         let ground = |_: Vec2| 0.;
         let attachments =
-            |_: Option<u64>, _: u16| Some(Mat4::from_translation(Vec3::new(0., 1., -8.)));
+            |_: Option<u64>, _: Endpoint| Some(Mat4::from_translation(Vec3::new(0., 1., -8.)));
         assert!(
             fx.boss_spells.contains_key(&6524),
             "guardian ground slam is loaded"
         );
-        assert!(fx.boss_spells[&133]
-            .bindings
-            .iter()
-            .any(|b| b.stage == Stage::Precast));
+        assert!(
+            fx.boss_spells[&133]
+                .bindings
+                .iter()
+                .any(|b| b.stage == Stage::Precast)
+        );
         fx.sync(
             &snapshot,
             &[Event::EnemyCastStarted {
@@ -2227,11 +2521,10 @@ mod tests {
             None,
         );
         assert_eq!(fx.boss_casts[&133], 1);
-        assert!(fx
-            .instances
-            .iter()
-            .any(|i| i.stage == Stage::Precast
-                && i.attached.is_some_and(|(id, _)| id == Some(actor))));
+        assert!(
+            fx.instances.iter().any(|i| i.stage == Stage::Precast
+                && i.attached.is_some_and(|(id, _)| id == Some(actor)))
+        );
         let ages = fx.instances.iter().map(|i| i.age).collect::<Vec<_>>();
         snapshot.phase = Phase::Paused;
         fx.sync(&snapshot, &[], 1., &ground, &attachments, None);
@@ -2256,10 +2549,12 @@ mod tests {
         assert!(fx.instances.iter().any(|i| i.stage == Stage::Impact));
         // Region tag 23 retains the original State binding until the core
         // removes the shield (expiry, crystal mechanic, or owner death).
-        assert!(fx.boss_spells[&642]
-            .bindings
-            .iter()
-            .any(|b| b.stage == Stage::State));
+        assert!(
+            fx.boss_spells[&642]
+                .bindings
+                .iter()
+                .any(|b| b.stage == Stage::State)
+        );
         snapshot
             .enemy_auras
             .push(survivors_core::EnemyAuraSnapshot {
@@ -2268,25 +2563,27 @@ mod tests {
                 remaining: 4.,
             });
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments, None);
-        assert!(fx
-            .instances
-            .iter()
-            .any(|i| i.enemy_aura == Some((actor, 642))
-                && i.stage == Stage::State
-                && i.decay_age.is_none()));
+        assert!(
+            fx.instances
+                .iter()
+                .any(|i| i.enemy_aura == Some((actor, 642))
+                    && i.stage == Stage::State
+                    && i.decay_age.is_none())
+        );
         snapshot.enemy_auras.clear();
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments, None);
-        assert!(fx
-            .instances
-            .iter()
-            .filter(|i| i.enemy_aura == Some((actor, 642)))
-            .all(|i| i.decay_age.is_some()));
+        assert!(
+            fx.instances
+                .iter()
+                .filter(|i| i.enemy_aura == Some((actor, 642)))
+                .all(|i| i.decay_age.is_some())
+        );
         // Environmental damage still presents a resolved impact when the
         // target was removed in the same simulation batch. It cannot borrow
         // a dead target's attachment or resurrect a gameplay projectile.
         snapshot.enemies.clear();
         let before_impact = fx.serial;
-        let no_attachments = |_: Option<u64>, _: u16| None;
+        let no_attachments = |_: Option<u64>, _: Endpoint| None;
         let point = Vec2::new(3., -4.);
         fx.sync(
             &snapshot,
@@ -2306,11 +2603,12 @@ mod tests {
         assert!(fx.instances.iter().any(|i| i.stage == Stage::Impact
             && i.attached.is_none()
             && (i.transform.w_axis.truncate() - at(point, &ground)).length() < 0.001));
-        assert!(fx
-            .instances
-            .iter()
-            .filter(|i| i.stage == Stage::Precast)
-            .all(|i| i.decay_age.is_some()));
+        assert!(
+            fx.instances
+                .iter()
+                .filter(|i| i.stage == Stage::Precast)
+                .all(|i| i.decay_age.is_some())
+        );
         assert_eq!(simulation.state_hash(), before);
     }
 
@@ -2322,33 +2620,41 @@ mod tests {
         let before = simulation.state_hash();
         let mut base = simulation.snapshot();
         let ground = |_: Vec2| 0.;
-        let attachments = |_: Option<u64>, _: u16| Some(Mat4::IDENTITY);
-        assert!(fx.spells[index(SkillId::Fireball)]
-            .bindings
-            .iter()
-            .any(|b| {
-                b.stage == Stage::Missile
+        let attachments = |_: Option<u64>, _: Endpoint| Some(Mat4::IDENTITY);
+        assert!(
+            fx.spells[index(SkillId::Fireball)]
+                .bindings
+                .iter()
+                .any(|b| {
+                    b.stage == Stage::Missile
+                        && fx.models[b.model]
+                            .path
+                            .to_ascii_lowercase()
+                            .contains("fireball")
+                })
+        );
+        assert!(
+            fx.spells[index(SkillId::FireBlast)]
+                .bindings
+                .iter()
+                .any(|b| b.stage == Stage::Impact)
+        );
+        assert!(
+            fx.spells[index(SkillId::ArcaneMissiles)]
+                .bindings
+                .iter()
+                .any(|b| b.stage == Stage::Missile
                     && fx.models[b.model]
                         .path
                         .to_ascii_lowercase()
-                        .contains("fireball")
-            }));
-        assert!(fx.spells[index(SkillId::FireBlast)]
-            .bindings
-            .iter()
-            .any(|b| b.stage == Stage::Impact));
-        assert!(fx.spells[index(SkillId::ArcaneMissiles)]
-            .bindings
-            .iter()
-            .any(|b| b.stage == Stage::Missile
-                && fx.models[b.model]
-                    .path
-                    .to_ascii_lowercase()
-                    .contains("arcane_missile_lvl2")));
-        assert!(!fx.spells[index(SkillId::Flamestrike)]
-            .definition
-            .as_deref()
-            .is_some_and(|d| d.channeled));
+                        .contains("arcane_missile_lvl2"))
+        );
+        assert!(
+            !fx.spells[index(SkillId::Flamestrike)]
+                .definition
+                .as_deref()
+                .is_some_and(|d| d.channeled)
+        );
         for skill in SkillId::RUNTIME {
             base.run_id += 1;
             let mut emitted = false;
@@ -2367,9 +2673,11 @@ mod tests {
                         "the original GO dispatches the whole volley immediately"
                     );
                     for missile in missiles {
-                        assert!(fx.models[missile.model]
-                            .path
-                            .contains("Arcane_Missile_Lvl2"));
+                        assert!(
+                            fx.models[missile.model]
+                                .path
+                                .contains("Arcane_Missile_Lvl2")
+                        );
                         assert!(
                             missile.attached.is_none(),
                             "missile must follow its core owner, not a caster hand"
@@ -2387,11 +2695,12 @@ mod tests {
                     }
                 }
                 if skill == SkillId::ArcaneMissiles && frame > 72 {
-                    assert!(fx
-                        .instances
-                        .iter()
-                        .filter(|i| i.stage == Stage::Missile)
-                        .all(|i| i.decay_age.is_some()));
+                    assert!(
+                        fx.instances
+                            .iter()
+                            .filter(|i| i.stage == Stage::Missile)
+                            .all(|i| i.decay_age.is_some())
+                    );
                     assert!(fx.known_projectiles.is_empty());
                     assert!(fx.flights.is_empty());
                 }
@@ -2426,18 +2735,20 @@ mod tests {
                     assert!(!fx.instances.iter().any(|i| i.stage == Stage::Channel));
                 }
                 if frame > 61 && skill == SkillId::Fireball {
-                    assert!(fx
-                        .instances
-                        .iter()
-                        .filter(|i| i.stage == Stage::Missile)
-                        .all(|i| i.decay_age.is_some()));
+                    assert!(
+                        fx.instances
+                            .iter()
+                            .filter(|i| i.stage == Stage::Missile)
+                            .all(|i| i.decay_age.is_some())
+                    );
                 }
                 if frame > 241 && skill == SkillId::Flamestrike {
-                    assert!(fx
-                        .instances
-                        .iter()
-                        .filter(|i| i.stage == Stage::Area)
-                        .all(|i| i.decay_age.is_some()));
+                    assert!(
+                        fx.instances
+                            .iter()
+                            .filter(|i| i.stage == Stage::Area)
+                            .all(|i| i.decay_age.is_some())
+                    );
                 }
             }
             assert!(
@@ -2547,20 +2858,24 @@ mod tests {
     }
 
     #[test]
-    fn missile_keeps_core_xz_and_interpolates_live_bone_height() {
+    fn missile_keeps_core_trajectory_and_interpolates_source_endpoint_offsets() {
         let flight = Flight {
-            launch_y: 2.,
+            launch: Vec3::new(1., 2., 0.),
+            origin: Vec2::ZERO,
             initial_remaining: 1.,
             target_actor: Some(7),
+            target_tag: None,
+            last_target: Vec3::new(3., 1., -9.),
         };
         let p = Vec2::new(3., -4.);
         let target = Vec2::new(3., -8.);
-        let m = missile_placement(p, target, 0.5, &flight, 1.);
-        assert_eq!(m.w_axis.truncate(), Vec3::new(3., 1.5, -4.));
-        let direction = Vec3::new(0., -0.5, -4.).normalize();
-        assert!(m
-            .transform_vector3(Vec3::NEG_Z)
-            .abs_diff_eq(direction, 1e-5));
+        let m = missile_placement(p, target, 0.5, &flight, Vec3::new(3., 1., -9.));
+        assert_eq!(m.w_axis.truncate(), Vec3::new(3.5, 1.5, -4.5));
+        let direction = Vec3::new(-0.5, -0.5, -4.5).normalize();
+        assert!(
+            m.transform_vector3(Vec3::NEG_Z)
+                .abs_diff_eq(direction, 1e-5)
+        );
     }
 
     #[test]

@@ -289,6 +289,29 @@ fn decode_selected_models_inner(
             .map(|d| &d.textures)
             .cloned()
             .unwrap_or_default();
+        // Phase display ids come from the same Core content that emits their
+        // runtime snapshot. Prepare once on this loading thread/Worker.
+        let virtual_items = REGION_ACTOR_DISPLAYS
+            .iter()
+            .find(|(role, _, _, _)| *role == name)
+            .and_then(|(_, id, _, _)| {
+                survivors_core::BossId::ALL
+                    .into_iter()
+                    .find(|boss| boss.original_id() == *id)
+            })
+            .map(|boss| boss.equipment_displays())
+            .unwrap_or_default();
+        let virtual_items = menilla_assets::appearance::virtual_items::append(
+            chain,
+            &bytes,
+            &virtual_items
+                .iter()
+                .map(|phase| {
+                    phase.map(menilla_assets::appearance::virtual_items::VirtualItem::display)
+                })
+                .collect::<Vec<_>>(),
+            &mut meshes,
+        )?;
         if let Some(recovered) = &recovered {
             textures.extend(recovered.textures.clone());
         }
@@ -298,6 +321,19 @@ fn decode_selected_models_inner(
         let mut info = model.metadata.clone();
         if let Some(dressed) = dressed {
             info["appearance"] = dressed.provenance;
+        }
+        if !virtual_items.is_empty() {
+            if !info["appearance"].is_object() {
+                info["appearance"] = json!({});
+            }
+            if !info["appearance"]["attachments"].is_array() {
+                info["appearance"]["attachments"] = json!([]);
+            }
+            info["appearance"]["attachments"]
+                .as_array_mut()
+                .expect("appearance attachments")
+                .extend(virtual_items);
+            info["appearance"]["virtual_item_facts"] = json!("Core phase display ids only; class/subclass/material/sheath absent, source defaults retained");
         }
         info["source_m2"] = json!(source);
         info["source_archive"] = json!(chain

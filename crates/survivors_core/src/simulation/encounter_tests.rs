@@ -246,6 +246,127 @@ fn begin_stationary(sim: &mut Simulation) {
     sim.command(Command::Move(Vec2::ZERO)).unwrap();
 }
 
+#[test]
+fn enemy_attack_receipt_distinguishes_melee_ranged_and_absorb_without_changing_settlement() {
+    fn ready(ranged: bool, shield: f32) -> Simulation {
+        let mut sim = Simulation::with_config(
+            73,
+            Config {
+                max_enemies: 0,
+                bosses: vec![],
+                obstacles: vec![],
+                zone_multiplier: 1.,
+                run_multiplier: 1.,
+                ..Config::default()
+            },
+        );
+        begin_stationary(&mut sim);
+        sim.skill_levels = [0; crate::SKILL_STORAGE_COUNT];
+        let spec = EnemyArchetype {
+            damage: 8.,
+            speed: 0.,
+            attack_range: 2.,
+            ranged: ranged.then_some(RangedAttack {
+                spell_id: 133,
+                range: 18.,
+                cast_time: 0.2,
+            }),
+            ..EnemyArchetype::default()
+        };
+        sim.add_enemy(Vec2::new(if ranged { 12. } else { 1. }, 0.), &spec);
+        sim.enemies[0].attack_cd = 0.;
+        if ranged {
+            sim.move_enemies();
+            assert!(
+                !sim.events
+                    .iter()
+                    .any(|event| matches!(event, Event::EnemyAttack { .. }))
+            );
+            sim.ticks = sim.enemies[0].casting_until.unwrap();
+        }
+        sim.hero_shield = shield;
+        sim.events.clear();
+        sim
+    }
+    for (ranged, shield, damage, absorbed) in [
+        (false, 0., 10., 0.),
+        (true, 0., 10., 0.),
+        (false, 4., 6., 4.),
+        (false, 30., 0., 10.),
+    ] {
+        let mut actual = ready(ranged, shield);
+        let mut control = ready(ranged, shield);
+        let hp = actual.hp;
+        let rng = actual.rng.0;
+        let source = control.enemies[0].id;
+        // The old settlement sequence is the independent control. No new
+        // outcome publisher may move reflection, apply damage twice or roll RNG.
+        let incoming = control.enemies[0].damage * control.enemy_damage_multiplier(source);
+        control.amulet_melee_reflect(source, incoming);
+        let expected = control.receive_damage(incoming, source);
+        actual.move_enemies();
+        let (kind, outcome) = actual
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::EnemyAttackResolved {
+                    id, kind, outcome, ..
+                } if *id == source => Some((*kind, *outcome)),
+                _ => None,
+            })
+            .expect("the actual completed attack must publish its settled result");
+        assert_eq!(
+            kind,
+            if ranged {
+                EnemyAttackKind::Ranged { spell_id: 133 }
+            } else {
+                EnemyAttackKind::Melee
+            }
+        );
+        assert_eq!(
+            outcome,
+            DamageTakenOutcome {
+                damage,
+                absorbed,
+                immune: false
+            }
+        );
+        assert_eq!(outcome, expected);
+        assert_eq!(actual.hp, hp - damage);
+        assert_eq!(
+            (
+                actual.hp,
+                actual.hero_shield,
+                actual.damage_taken,
+                actual.rng.0
+            ),
+            (
+                control.hp,
+                control.hero_shield,
+                control.damage_taken,
+                control.rng.0
+            )
+        );
+        assert_eq!(actual.rng.0, rng);
+        let attack = actual
+            .events
+            .iter()
+            .position(|event| matches!(event, Event::EnemyAttack { .. }))
+            .unwrap();
+        let hurt = actual
+            .events
+            .iter()
+            .position(|event| matches!(event, Event::HeroHurt { .. }))
+            .unwrap();
+        let resolved = actual
+            .events
+            .iter()
+            .position(|event| matches!(event, Event::EnemyAttackResolved { .. }))
+            .unwrap();
+        assert!(attack < hurt && hurt < resolved);
+    }
+}
+
 fn clock_config() -> Config {
     let mut config = Config {
         max_enemies: 0,
@@ -310,10 +431,11 @@ fn complete_original_timeline_uses_exact_ticks_and_final_death_can_leave_earlier
     for _ in 0..120 {
         sim.step(FIXED_DT);
     }
-    assert!(!sim
-        .drain_events()
-        .iter()
-        .any(|event| matches!(event, Event::BossSpawned { .. })));
+    assert!(
+        !sim.drain_events()
+            .iter()
+            .any(|event| matches!(event, Event::BossSpawned { .. }))
+    );
     assert_eq!(sim.elapsed(), 962.0);
     let final_id = sim.bosses.last().unwrap().entity_id.unwrap();
     let lethal = Hit {
@@ -354,10 +476,11 @@ fn complete_original_timeline_uses_exact_ticks_and_final_death_can_leave_earlier
     sim.command(Command::Restart).unwrap();
     assert_eq!(sim.elapsed(), 0.0);
     assert!(sim.waiting_for_movement && sim.enemies.is_empty());
-    assert!(sim
-        .bosses
-        .iter()
-        .all(|boss| !boss.spawned && !boss.defeated && boss.entity_id.is_none()));
+    assert!(
+        sim.bosses
+            .iter()
+            .all(|boss| !boss.spawned && !boss.defeated && boss.entity_id.is_none())
+    );
     assert!(sim.next_id >= old_id);
     assert_eq!(sim.next_elite_tick, 240 * 60);
     assert_eq!(sim.spawn_budget, 0.0);
@@ -444,22 +567,24 @@ fn extracted_traits_have_real_effects_and_legendary_applies_two_rank_steps_once(
     assert_eq!(sim.skill(id).target_count, preview.target_count);
     assert_eq!(sim.skill(id).damage, preview.damage);
     let hash = sim.state_hash();
-    assert!(sim
-        .command(Command::ChooseUpgrade {
+    assert!(
+        sim.command(Command::ChooseUpgrade {
             index: 0,
             offer_revision: 17
         })
-        .is_err());
+        .is_err()
+    );
     assert_eq!(sim.state_hash(), hash);
     sim.skill_levels[id.index()] = 40;
     sim.roll_offer();
-    assert!(sim
-        .offer
-        .as_ref()
-        .unwrap()
-        .choices
-        .iter()
-        .all(|choice| choice.kind != UpgradeKind::Heal));
+    assert!(
+        sim.offer
+            .as_ref()
+            .unwrap()
+            .choices
+            .iter()
+            .all(|choice| choice.kind != UpgradeKind::Heal)
+    );
     let rare_new =
         sim.describe_with_rarity(UpgradeKind::Skill(SkillId::Frostbolt), UpgradeRarity::Rare);
     assert!((rare_new.preview.as_ref().unwrap().damage - 36.5 * 1.4 * 1.25).abs() < 0.0001);
@@ -541,16 +666,18 @@ fn ranged_enemy_cast_uses_the_rule_clock_and_leaving_range_prevents_release_dama
     for _ in 0..20 {
         sim.step(FIXED_DT);
     }
-    assert!(!sim
-        .drain_events()
-        .iter()
-        .any(|event| matches!(event, Event::EnemyAttack { .. })));
+    assert!(
+        !sim.drain_events()
+            .iter()
+            .any(|event| matches!(event, Event::EnemyAttack { .. }))
+    );
     sim.position = Vec2::ZERO;
     for _ in 0..40 {
         sim.step(FIXED_DT);
     }
-    assert!(sim
-        .drain_events()
-        .iter()
-        .any(|event| matches!(event, Event::EnemyAttack { .. })));
+    assert!(
+        sim.drain_events()
+            .iter()
+            .any(|event| matches!(event, Event::EnemyAttack { .. }))
+    );
 }

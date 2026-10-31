@@ -9,6 +9,7 @@ const MAX_FLIGHT_SPEED: f32 = 100.;
 pub(in super::super) struct Pending {
     pub id: u64,
     pub target: u64,
+    pub target_tag: Option<u16>,
     pub origin: Vec3,
     pub endpoint: Vec3,
     pub total: f32,
@@ -92,25 +93,20 @@ pub(in super::super) fn enqueue(
     snapshot: &Snapshot,
     projectile: &survivors_core::ProjectileSnapshot,
     ground: &dyn Fn(Vec2) -> f32,
-    attachments: &dyn Fn(Option<u64>, u16) -> Option<Mat4>,
+    attachments: &dyn Fn(Option<u64>, Endpoint) -> Option<Mat4>,
 ) {
-    let endpoint = attachments(Some(projectile.target), 0x0f)
+    let target_tag = fx.spells[index(SkillId::AutoShot)].definition.as_deref()
+        .and_then(|definition| definition.missile_attach);
+    let endpoint = attachments(Some(projectile.target), Endpoint::MissileTarget(target_tag))
         .map(|m| m.w_axis.truncate())
-        .unwrap_or_else(|| {
-            Vec3::new(
-                projectile.target_position.x,
-                ground(projectile.target_position) + 0.9,
-                projectile.target_position.z,
-            )
-        });
+        .unwrap_or_else(|| at(projectile.target_position, ground));
+    let origin = spatial_endpoint(attachments, None, Endpoint::MissileLaunch,
+        at(projectile.origin, ground));
     fx.ranged_release.push(Pending {
         id: projectile.id,
         target: projectile.target,
-        origin: Vec3::new(
-            projectile.origin.x,
-            ground(projectile.origin) + 0.9,
-            projectile.origin.z,
-        ),
+        target_tag,
+        origin,
         endpoint,
         total: projectile.total,
         go_time: snapshot.elapsed - (projectile.total - projectile.remaining).max(0.),
@@ -123,8 +119,8 @@ pub(in super::super) fn enqueue(
 pub(in super::super) fn launch(
     fx: &mut BenillaEffects,
     snapshot: &Snapshot,
-    ground: &dyn Fn(Vec2) -> f32,
-    attachments: &dyn Fn(Option<u64>, u16) -> Option<Mat4>,
+    _ground: &dyn Fn(Vec2) -> f32,
+    attachments: &dyn Fn(Option<u64>, Endpoint) -> Option<Mat4>,
 ) {
     for (pending, origin) in fx
         .ranged_release
@@ -132,21 +128,8 @@ pub(in super::super) fn launch(
     {
         // Keep the confirmed GO target, even if it has died while waiting. Never
         // replace it with the nearest enemy (including coincident enemies).
-        let endpoint = snapshot
-            .enemies
-            .iter()
-            .find(|e| e.id == pending.target && e.hp > 0.)
-            .map(|enemy| {
-                attachments(Some(enemy.id), 0x0f)
-                    .map(|m| m.w_axis.truncate())
-                    .unwrap_or_else(|| {
-                        Vec3::new(
-                            enemy.position.x,
-                            ground(enemy.position) + 0.9,
-                            enemy.position.z,
-                        )
-                    })
-            })
+        let endpoint = attachments(Some(pending.target), Endpoint::MissileTarget(pending.target_tag))
+            .map(|m| m.w_axis.truncate())
             .unwrap_or(pending.endpoint);
         let duration = flight_duration(
             origin.distance(endpoint),
@@ -161,12 +144,15 @@ pub(in super::super) fn launch(
             .filter(|binding| binding.stage == Stage::Missile)
         {
             let source = Flight {
-                launch_y: origin.y,
+                launch: origin,
+                origin: position,
                 initial_remaining: duration,
                 target_actor: Some(pending.target),
+                target_tag: pending.target_tag,
+                last_target: endpoint,
             };
             let transform =
-                missile_placement(position, target_position, duration, &source, endpoint.y);
+                missile_placement(position, target_position, duration, &source, endpoint);
             let before = fx.instances.len();
             fx.spawn(
                 binding.model,
@@ -184,7 +170,6 @@ pub(in super::super) fn launch(
                     target_position,
                     remaining: duration,
                     source,
-                    last_target_y: Some(endpoint.y),
                     hold_first_frame: true,
                 });
             }
@@ -218,6 +203,7 @@ mod tests {
         Pending {
             id,
             target: id + 10,
+            target_tag: None,
             origin: Vec3::ZERO,
             endpoint: Vec3::new(10., 2., 0.),
             total: 0.5,
@@ -343,7 +329,7 @@ mod tests {
             .collect();
         let mut frame = queue().frame;
         fx.set_missile_release_frame(frame.clone());
-        let initial_target = |actor: Option<u64>, _: u16| {
+        let initial_target = |actor: Option<u64>, _: Endpoint| {
             actor.map(|_| Mat4::from_translation(Vec3::new(10., 2., 0.)))
         };
         fx.sync(&snapshot, &[], 0.02, &|_| 0., &initial_target, None);
@@ -368,7 +354,7 @@ mod tests {
             targets.push(flight.source.target_actor.unwrap());
             assert_eq!(instance.transform.w_axis.truncate(), Vec3::new(1., 3., 0.));
             assert_eq!(flight.target_position, Vec2::new(10., 0.));
-            assert_eq!(flight.last_target_y, Some(2.));
+            assert_eq!(flight.source.last_target, Vec3::new(10., 2., 0.));
             assert!((flight.remaining - 0.3).abs() < 1e-6);
         }
         assert_eq!(

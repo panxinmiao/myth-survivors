@@ -353,7 +353,7 @@ mod tests {
         );
         let mut s = snapshot();
         let ground = |_: Vec2| 0.;
-        let bone = |_: Option<u64>, _: u16| Some(Mat4::from_translation(Vec3::new(2., 7., 3.)));
+        let bone = |_: Option<u64>, _: Endpoint| Some(Mat4::from_translation(Vec3::new(2., 7., 3.)));
         fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone, None);
         assert_eq!(
             fx.instances
@@ -470,7 +470,7 @@ mod tests {
     fn installed_beam_and_grid_use_actual_source_models_and_no_state_aura() {
         let mut fx = BenillaEffects::load(Path::new(r"Data")).unwrap();
         let ground = |_: Vec2| 0.;
-        let bone = |_: Option<u64>, _: u16| Some(Mat4::from_translation(Vec3::new(2., 2., 3.)));
+        let bone = |_: Option<u64>, _: Endpoint| Some(Mat4::from_translation(Vec3::new(2., 2., 3.)));
         for (spell, path) in [
             (16396, "dragonflamebreath180.m2"),
             (26029, "cthuneeyeattack.m2"),

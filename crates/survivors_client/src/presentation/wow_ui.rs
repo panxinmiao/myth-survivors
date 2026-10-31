@@ -19,10 +19,10 @@ use benilla_ui::script::{
 use benilla_ui::script::{ExtractedQuad, QuadContent};
 use menilla_assets::ui::CHARACTER_PREVIEW_TEXTURE;
 #[cfg(test)]
-use menilla_assets::ui::{Draw, TexturePixels, MINIMAP_COMPOSITE_TEXTURE};
+use menilla_assets::ui::{Draw, MINIMAP_COMPOSITE_TEXTURE, TexturePixels};
 use menilla_world::ui::{StockUi, UiHost};
 use myth::egui::egui;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -121,6 +121,17 @@ pub struct WowUi {
 }
 
 impl WowUi {
+    pub fn script(&self) -> &UiScript {
+        &self.backend.script
+    }
+    pub fn prepare_combat_text(
+        &mut self,
+        text: &mut crate::presentation::combat_text::CombatText,
+        view_projection: &myth::math::Mat4,
+    ) {
+        self.backend
+            .prepare_combat_text(&mut text.backend, view_projection);
+    }
     pub fn cvar(&self, name: &str) -> Option<String> {
         self.backend.script.cvar(name)
     }
@@ -756,11 +767,7 @@ fn player_state(s: Option<&Snapshot>) -> UnitState {
 }
 fn display_health(hp: f32) -> u32 {
     // Core health is fractional; reserve the stock integer zero for death.
-    if hp > 0. {
-        hp.ceil().max(1.) as u32
-    } else {
-        0
-    }
+    if hp > 0. { hp.ceil().max(1.) as u32 } else { 0 }
 }
 #[cfg(test)]
 fn character_preview_rect(pane: [f32; 4]) -> [f32; 4] {
@@ -794,8 +801,8 @@ mod target_tests {
     #[ignore = "reads installed original FrameXML and local fonts"]
     fn source_hud_keeps_living_health_and_core_resource_labels_across_all_classes_and_forms() {
         use survivors_core::{
-            talents_for_class, ClassId, Command, Config, RegionId, Simulation, TalentProfile,
-            TalentProfileSnapshot,
+            ClassId, Command, Config, RegionId, Simulation, TalentProfile, TalentProfileSnapshot,
+            talents_for_class,
         };
         fn entered(class: ClassId, form: Option<&str>) -> Snapshot {
             let mut simulation =
@@ -980,50 +987,53 @@ mod target_tests {
         let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
         let mage = Simulation::new(42).snapshot();
         ui.update(&mage, 0., (1600, 900));
-        assert!(ui
-            .backend
-            .script
-            .eval::<bool>(
-                r#"
+        assert!(
+            ui.backend
+                .script
+                .eval::<bool>(
+                    r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             return UnitPowerType('player')==0 and b>r
               and MinimapZoneText:GetText()=='艾尔文森林'
               and PlayerFrameManaBarText:GetText()==string.format('%s 100 / 100',MANA)
         "#
-            )
-            .unwrap());
+                )
+                .unwrap()
+        );
         let mut warrior = Simulation::with_config(
             42,
             Config::for_content(ClassId::Warrior, RegionId::Duskwood),
         )
         .snapshot();
         ui.update(&warrior, 0., (1600, 900));
-        assert!(ui
-            .backend
-            .script
-            .eval::<bool>(
-                r#"
+        assert!(
+            ui.backend
+                .script
+                .eval::<bool>(
+                    r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             local _,class=UnitClass('player')
             return UnitPowerType('player')==1 and class=='WARRIOR' and r>b
               and GetZoneText()=='暮色森林' and MinimapZoneText:GetText()=='暮色森林'
               and PlayerFrameManaBarText:GetText()==string.format('%s 0 / 100',RAGE)
         "#
-            )
-            .unwrap());
+                )
+                .unwrap()
+        );
         // No health, XP or level change: rage alone must invalidate the bars.
         warrior.hero.power = 37.;
         ui.update(&warrior, 0., (1600, 900));
-        assert!(ui
-            .backend
-            .script
-            .eval::<bool>(
-                r#"
+        assert!(
+            ui.backend
+                .script
+                .eval::<bool>(
+                    r#"
             return UnitMana('player')==37 and PlayerFrameManaBar:GetValue()==37
               and PlayerFrameManaBarText:GetText()==string.format('%s 37 / 100',RAGE)
         "#
-            )
-            .unwrap());
+                )
+                .unwrap()
+        );
         for slot in [0, 2, 8] {
             let id =
                 survivors_core::GearId::from_parts_for_class(ClassId::Warrior, slot, 0).unwrap();
@@ -1033,17 +1043,18 @@ mod target_tests {
             );
         }
         ui.update(&mage, 0., (1600, 900));
-        assert!(ui
-            .backend
-            .script
-            .eval::<bool>(
-                r#"
+        assert!(
+            ui.backend
+                .script
+                .eval::<bool>(
+                    r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             return UnitPowerType('player')==0 and b>r
               and MinimapZoneText:GetText()=='艾尔文森林'
         "#
-            )
-            .unwrap());
+                )
+                .unwrap()
+        );
         assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
 
@@ -1067,11 +1078,12 @@ mod target_tests {
         ui.update(&state, 0., (1600, 900));
         ui.select_target(Some(id));
         ui.update(&state, 0., (1600, 900));
-        assert!(ui
-            .backend
-            .script
-            .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
-            .unwrap());
+        assert!(
+            ui.backend
+                .script
+                .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
+                .unwrap()
+        );
         assert_eq!(
             ui.backend
                 .script
@@ -1097,11 +1109,12 @@ mod target_tests {
         );
         state.enemies.clear();
         ui.update(&state, 0., (1600, 900));
-        assert!(ui
-            .backend
-            .script
-            .eval::<bool>("return not TargetFrame:IsShown()")
-            .unwrap());
+        assert!(
+            ui.backend
+                .script
+                .eval::<bool>("return not TargetFrame:IsShown()")
+                .unwrap()
+        );
         assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
 }

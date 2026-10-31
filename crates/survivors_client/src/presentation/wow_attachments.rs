@@ -1,13 +1,13 @@
 //! Read the source attachment lookup and address the same baked M2 bones Myth poses.
 use anyhow::{Context, Result};
 use benilla_formats::parse_m2_skeleton;
-use menilla_assets::source_attachments::{self, AttachmentPoints};
+use menilla_assets::source_attachments::{Endpoint, SourceEndpoints};
 use myth::prelude::*;
 use serde_json::Value;
 use std::{cell::Cell, collections::BTreeMap};
 
 pub struct AttachmentLibrary {
-    models: BTreeMap<String, AttachmentPoints>,
+    models: BTreeMap<String, SourceEndpoints>,
     exact: Cell<u64>,
     fallback: Cell<u64>,
     root: Cell<u64>,
@@ -43,7 +43,7 @@ impl AttachmentLibrary {
         if model["source_missing"].as_bool() == Some(true) {
             // Explicit geometry proxy for a client-referenced missing file;
             // its attachment fallback is the unit root, not another rig.
-            self.models.insert(role.to_owned(), BTreeMap::new());
+            self.models.insert(role.to_owned(), SourceEndpoints::default());
             return Ok(());
         }
         let path = model["source_m2"]
@@ -51,15 +51,21 @@ impl AttachmentLibrary {
             .context("actor source M2 path missing")?;
         let bytes = source.read_actor_source_bytes(path)?;
         let skeleton = parse_m2_skeleton(&bytes)?;
-        let points = source_attachments::read(&bytes, &skeleton)?;
+        let points = SourceEndpoints::read(&bytes, &skeleton)?;
         self.models.insert(role.to_owned(), points);
         Ok(())
     }
 
-    pub fn sample(&self, scene: &Scene, root: NodeHandle, role: &str, tag: u16) -> Option<Mat4> {
-        let frame = source_attachments::sample(scene, root, self.models.get(role), tag)?;
+    pub fn sample_endpoint(
+        &self,
+        scene: &Scene,
+        root: NodeHandle,
+        role: &str,
+        request: Endpoint,
+    ) -> Option<Mat4> {
+        let frame = self.models.get(role)?.sample(scene, root, request)?;
         let counter = match frame.tag {
-            Some(selected) if selected == tag => &self.exact,
+            Some(selected) if request == Endpoint::Spell(selected) => &self.exact,
             Some(_) => &self.fallback,
             None => &self.root,
         };

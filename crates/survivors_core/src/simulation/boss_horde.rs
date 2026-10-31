@@ -680,6 +680,20 @@ fn content_phases(id: BossId) -> Vec<PhaseAction> {
     }
 }
 
+impl BossId {
+    /// Cold presentation dependencies of the existing phase actions. This does
+    /// not execute a phase or infer an item template from its display identity.
+    pub fn equipment_displays(self) -> Vec<[u32; 2]> {
+        content_phases(self)
+            .into_iter()
+            .filter_map(|phase| match phase.action {
+                Action::Replace { main, off, .. } => Some([main, off]),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 impl Simulation {
     fn begin_encounter_cast(
         &self,

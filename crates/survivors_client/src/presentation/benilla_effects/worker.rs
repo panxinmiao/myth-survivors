@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 struct Header {
     chains: chains::ChainBeams,
+    shake_data: ShakeData,
     world_objects: world_objects::WorldObjects,
     texture_paths: Vec<String>,
     model_count: usize,
@@ -51,7 +52,7 @@ impl WorkerPart {
 impl BenillaEffects {
     pub(crate) fn into_worker_parts(self) -> Result<Vec<WorkerPart>> {
         anyhow::ensure!(
-            self.instances.is_empty(),
+            self.instances.is_empty() && self.kit_plays == 0,
             "Only cold effect assets can cross the loading Worker"
         );
         anyhow::ensure!(
@@ -64,6 +65,7 @@ impl BenillaEffects {
             key: String::new(),
             data: PartData::Header(Header {
                 chains: self.chains,
+                shake_data: self.shake_data,
                 world_objects: self.world_objects,
                 texture_paths: self.texture_paths,
                 model_count: self.models.len(),
@@ -225,6 +227,7 @@ impl WorkerReceiver {
         );
         let mut out = BenillaEffects::empty();
         out.chains = header.chains;
+        out.shake_data = header.shake_data;
         out.world_objects = header.world_objects;
         out.textures = self.textures;
         out.texture_paths = header.texture_paths;
@@ -261,6 +264,7 @@ mod tests {
         let mut original = BenillaEffects::empty();
         original.spells[0].source = serde_json::json!({"id":133,"name":"火球术"});
         original.model_report = serde_json::json!({"models":[],"source":"owned MPQ"});
+        original.shake_data.groups.insert(4, [15, 14, 15]);
         let mut receiver = WorkerReceiver::default();
         for part in original.into_worker_parts().unwrap() {
             let (kind, _, bytes) = part.encode().unwrap();
@@ -276,6 +280,8 @@ mod tests {
             serde_json::json!({"models":[],"source":"owned MPQ"})
         );
         assert_eq!(decoded.textures[0].rgba, [255; 4]);
+        assert_eq!(decoded.shake_data.groups.get(&4), Some(&[15, 14, 15]));
+        assert!(decoded.camera_shakes.is_empty());
         assert!(decoded.instances.is_empty());
         assert_eq!(decoded.run_id, u64::MAX);
     }

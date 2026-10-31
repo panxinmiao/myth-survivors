@@ -91,6 +91,9 @@ impl BenillaView {
         let attachments = AttachmentLibrary::load(&package.source, &package.manifest)?;
         let mut ui = WowUi::new(data, size)?;
         ui.set_map_region(&package.manifest["region"]);
+        let mut combat_text = crate::presentation::combat_text::CombatText::default();
+        combat_text.set_spell_catalog(package.source.spell_visuals()?);
+        combat_text.set_source_ui(ui.script());
         Ok(Self {
             effects,
             pass,
@@ -104,7 +107,7 @@ impl BenillaView {
             telegraph_texture_count,
             attachments,
             ui,
-            combat_text: Default::default(),
+            combat_text,
             pending: Vec::new(),
         })
     }
@@ -112,7 +115,7 @@ impl BenillaView {
     pub fn clear_run(&mut self) {
         self.effects.clear_run();
         self.native_effects.clear_hosts();
-        self.combat_text = Default::default();
+        self.combat_text.clear_run();
         self.pending.clear();
         self.ui.select_target(None);
     }
@@ -194,20 +197,19 @@ impl BenillaView {
 
     /// Native calls this during render, after Myth advanced its animation and world matrices.
     /// Headless calls it after each manual Engine::update, through the same API.
-    pub fn after_animation(&mut self, engine: &Engine, world: &mut WowWorld) {
+    pub fn after_animation(&mut self, engine: &mut Engine, world: &mut WowWorld) {
         world.after_animation(engine);
-        let (eye, target, vp) = world.view_frame(engine);
+        let (base_eye, body_yaw, now, suspended) = world.source_camera_shake_frame();
+        self.effects.set_presentation_time(now);
+        let (eye, target, _) = world.view_frame(engine);
         self.effects.set_view(eye, target);
         self.effects
             .set_missile_release_frame(world.hero_missile_release_frame(engine));
+        self.combat_text.set_source_ui(self.ui.script());
         for (snapshot, events, dt) in self.pending.drain(..) {
-            self.combat_text.sync(
-                &snapshot,
-                &events,
-                dt,
-                &|actor, tag| world.attachment_frame(engine, &self.attachments, actor, tag),
-                &|p| world.ground(p),
-            );
+            self.combat_text.sync(&snapshot, &events, dt, &|actor| {
+                world.combat_text_anchor(engine, &self.attachments, actor)
+            });
             self.effects.sync(
                 &snapshot,
                 &events,
@@ -217,6 +219,12 @@ impl BenillaView {
                 Some(world.source_scene()),
             );
         }
+        let offset = self
+            .effects
+            .camera_shake_offset(base_eye, body_yaw, suspended);
+        world.apply_source_camera_shake(engine, offset);
+        let (eye, target, vp) = world.view_frame(engine);
+        self.effects.set_view(eye, target);
         self.ui.set_facing(world.hero_facing());
         let mut frame = world.telegraph_frame(self.telegraph_texture_base);
         frame
@@ -230,6 +238,19 @@ impl BenillaView {
             Some(world.source_scene()),
             light.as_ref(),
         );
+        let trail_units = world.source_kit_owners().into_iter().filter_map(|owner| {
+            Some(menilla_world::effects::weapon_trail::UnitFrame {
+                owner,
+                animation_start_serial: world.source_animation_start_serial(owner)?,
+                props: world.source_equipped_props(engine, owner),
+                visible: world.source_body_visible(engine, owner),
+                ambient: world.source_body_ambient(owner).unwrap_or([0.; 3]),
+            })
+        });
+        let trails =
+            self.effects
+                .weapon_trail_frame((now * 1000.) as u32, trail_units, eye, target);
+        merge_native_frame(&mut near, trails, 0);
         for assets in world.take_native_effect_assets() {
             let textures = self
                 .native_effects
@@ -267,6 +288,7 @@ impl BenillaView {
             .set_source_light(light.as_ref().map(|l| &l.header), eye, target);
         self.far_pass.set_frame(far, vp.to_cols_array_2d());
         self.pass.set_frame(frame, vp.to_cols_array_2d());
+        self.ui.prepare_combat_text(&mut self.combat_text, &vp);
         self.ui.prepare_render(engine);
     }
 
@@ -276,34 +298,6 @@ impl BenillaView {
 
     pub fn stats(&self) -> serde_json::Value {
         serde_json::json!({"pin":"03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3","effects":self.effects.stats(),"native_model_effects":self.native_effects.stats(),"combat_text":self.combat_text.stats(),"gpu":self.pass.stats(),"far_gpu":self.far_pass.stats(),"ui":self.ui.stats(),"attachments":self.attachments.stats(),"pose_timing":"after Myth animation, before frame composition","composition":"source sky -> far effects -> liquids -> near effects -> weather/drift/glare -> FFX -> UI"})
-    }
-    pub fn draw_combat_text(
-        &mut self,
-        ctx: &myth::egui::egui::Context,
-        engine: &Engine,
-        world: &WowWorld,
-    ) {
-        let (eye, target, _) = world.view_frame(engine);
-        let scale = ctx.pixels_per_point();
-        let hud = self
-            .ui
-            .pointer_regions()
-            .into_iter()
-            .map(|r| myth::egui::egui::Rect::from_min_max(r.min / scale, r.max / scale))
-            .collect::<Vec<_>>();
-        self.combat_text.draw(
-            ctx,
-            &menilla_world::runtime::camera::CameraPose {
-                eye,
-                target,
-                fov_y_degrees: menilla_world::runtime::camera::FOV_Y_DEGREES,
-                rotation: Quat::IDENTITY,
-                pivot: target,
-                clipped: false,
-            },
-            ctx.content_rect(),
-            &hud,
-        );
     }
 }
 

@@ -8,6 +8,7 @@ description = "Offline Myth Survivors asset packing and GLB diagnostics"
 [dependencies]
 menilla-world.workspace = true
 survivors_client = { path = "../survivors_client" }
+survivors_core.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 image.workspace = true

@@ -901,6 +901,9 @@ impl WowAudio {
             cue.volume_mult,
         );
     }
+    pub(crate) fn take_victim_impacts(&mut self) -> Vec<combat::VictimImpact> {
+        self.melee.take_impacts()
+    }
     pub(crate) fn npc_animation_events(
         &mut self,
         snapshot: &Snapshot,

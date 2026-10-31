@@ -1,519 +1,423 @@
-//! SpellChainEffects ribbons ported from pinned benilla 7a403d0506fc4958f9aedb1f358d8032e3720240.
-//! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
-//!
-//! Sources: `benilla-app/src/entities/chain_beam.rs` and
-//! `benilla-formats/src/spell_visual/chain_effects.rs`. `vis_chain.rs` concerns
-//! visibility inheritance and is not the chain-spell renderer. All art and shape
-//! parameters come from the actual SpellVisualKit/SpellChainEffects DBC rows.
-//! Core MissileVisual events identify the chosen hop order. Their .08-second
-//! damage staggering is deliberately independent of DBC visual bolt staggering.
-
-use anyhow::{Context, Result};
-use benilla_formats::{ChainEffect, ChainProc};
-use menilla_assets::effects::{FxBatch, FxBlend, FxFrame};
-use menilla_assets::spell_visual::{SourceSpellCatalog, SpellVisualStage};
-use menilla_world::effects::kernel::chain::{advance_scroll, advect, push_strand, subdivide};
+//! Game's explicit unit/GO/channel bindings to the shared source chain runtime.
+use anyhow::Result;
+use menilla_assets::{
+    effects::FxFrame,
+    source_attachments::Endpoint,
+    spell_visual::{SourceSpellCatalog, SpellVisualDefinition, SpellVisualStage},
+};
+use menilla_world::effects::chain::{ChainBinding, ChainPlay, ChainRuntime};
 use myth::prelude::{Mat4, Vec3};
-use serde_json::{json, Value};
-use survivors_core::{EntityId, Event, Phase, SkillId, Snapshot, Vec2};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
+use survivors_core::{Event, Phase, SkillId, Snapshot, SpellBehavior, Vec2};
 
 const MAX_CHAINS: usize = 128;
-const CHAIN_ATTACH_FALLBACK: u16 = 34;
+type Unit = Option<u64>;
+type Key = (u32, Unit);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Binding {
-    effect: ChainEffect,
-    proc: ChainProc,
-    texture: usize,
-    dest_tag: Option<u16>,
     spell_id: u32,
     visual_id: u32,
+    stage: SpellVisualStage,
     kit_id: u32,
+    source: ChainBinding,
 }
 
-struct Bolt {
-    target: EntityId,
-    from: Option<Vec3>,
-    to: Option<Vec3>,
-    start: f32,
-    end: f32,
-    strands: Vec<Vec<Vec3>>,
-}
-
-struct Beam {
-    bolts: Vec<Bolt>,
-    start: f32,
-    expiry: f32,
-    phase: f32,
-    rng: u32,
-    sampled_step: u64,
-}
-
-/// Presentation-only runtime. This owns neither combat state nor gameplay RNG.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ChainBeams {
-    binding: Option<Binding>,
+    bindings: Vec<Binding>,
+    channeled_spells: BTreeSet<u32>,
     #[serde(skip)]
-    beams: Vec<Beam>,
+    runtime: ChainRuntime<Unit>,
     #[serde(skip)]
     run_id: Option<u64>,
     #[serde(skip)]
-    age: f32,
+    groups: BTreeMap<Key, VecDeque<Vec<Unit>>>,
     #[serde(skip)]
-    step: u64,
+    targets: BTreeMap<Key, Vec<Unit>>,
     #[serde(skip)]
-    scratch: Vec<Vec3>,
+    current: BTreeMap<Key, Vec<Unit>>,
+    #[serde(skip)]
+    channels: BTreeMap<Key, Vec<Unit>>,
+    #[serde(skip)]
+    serial: u32,
+    #[serde(skip)]
+    unresolved_plays: u64,
 }
 
 impl ChainBeams {
-    /// Resolve the source spell's cast CharProc and let the existing FX asset
-    /// loader provide the original decoded BLP texture's shared stream index.
+    /// Only cold source definitions cross the existing loading Worker.
     pub(super) fn load(
         catalog: &SourceSpellCatalog,
+        definitions: impl IntoIterator<Item = Arc<SpellVisualDefinition>>,
         load_texture: &mut dyn FnMut(&str) -> Result<usize>,
     ) -> Result<Self> {
-        let spell_id = SkillId::ChainLightning.definition().spell_id;
-        let definition = catalog.resolve(spell_id, None)?;
-        let kit = definition
-            .kit(SpellVisualStage::Cast)
-            .context("chain lightning cast SpellVisualKit.dbc row")?;
-        let proc = kit
-            .chain_proc()
-            .context("chain lightning cast chain CharProc")?;
-        let effect = catalog
-            .visuals()
-            .chain_effect(proc.effect_id)
-            .context("chain lightning SpellChainEffects.dbc row")?
-            .clone();
-        anyhow::ensure!(
-            !proc.flag && proc.beams > 0,
-            "chain lightning requires a timed cast chain"
-        );
-        anyhow::ensure!(
-            !effect.texture.is_empty(),
-            "chain lightning source chain texture is empty"
-        );
-        let texture = load_texture(&effect.texture)?;
-        let dest_tag = definition.missile_attach;
-        Ok(Self {
-            binding: Some(Binding {
-                effect,
-                proc,
-                texture,
-                dest_tag,
-                spell_id,
-                visual_id: definition.visual_id,
-                kit_id: kit.id,
-            }),
-            ..Self::default()
-        })
+        let mut out = Self::default();
+        for definition in definitions {
+            if definition.channeled {
+                out.channeled_spells.insert(definition.spell_id);
+            }
+            for stage in [
+                SpellVisualStage::Precast,
+                SpellVisualStage::Cast,
+                SpellVisualStage::Impact,
+                SpellVisualStage::State,
+                SpellVisualStage::Channel,
+            ] {
+                let Some(kit) = definition.kit(stage) else {
+                    continue;
+                };
+                for proc in kit.char_procs().filter_map(|proc| proc.as_chain()) {
+                    let Some(effect) = catalog.visuals().chain_effect(proc.effect_id) else {
+                        continue;
+                    };
+                    if effect.texture.is_empty() {
+                        continue;
+                    }
+                    let texture = load_texture(&effect.texture)?;
+                    out.bindings.push(Binding {
+                        spell_id: definition.spell_id,
+                        visual_id: definition.visual_id,
+                        stage,
+                        kit_id: kit.id,
+                        source: ChainBinding {
+                            effect: effect.clone(),
+                            proc,
+                            texture,
+                            dest_tag: definition.missile_attach,
+                        },
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn supports(&self, skill: SkillId) -> bool {
-        skill == SkillId::ChainLightning && self.binding.is_some()
-    }
-
-    pub(super) fn clear_run(&mut self) {
-        self.beams.clear();
-        self.run_id = None;
-        self.age = 0.;
-        self.step = 0;
-        self.scratch.clear();
-    }
-
-    pub(super) fn source(&self) -> Value {
-        self.binding.as_ref().map_or(Value::Null, |b| {
-            json!({
-                "spell_id":b.spell_id,"visual_id":b.visual_id,"cast_kit":b.kit_id,
-                "effect_id":b.proc.effect_id,"beams":b.proc.beams,"texture":b.effect.texture,
-                "avg_seg_len":b.effect.avg_seg_len,"half_width":b.effect.half_width,
-                "noise_scale":b.effect.noise_scale,"scroll_period_s":b.effect.scroll_period_s,
-                "bolt_life_ms":b.effect.bolt_life_ms,"bolt_stagger_ms":b.effect.bolt_stagger_ms,
-                "dest_tag":b.dest_tag,"active_chains":self.beams.len(),
-                "runtime":"benilla-app/entities/chain_beam.rs"
+        skill.definition().behavior == SpellBehavior::Chain
+            && self.bindings.iter().any(|binding| {
+                binding.spell_id == skill.definition().spell_id
+                    && binding.stage == SpellVisualStage::Cast
             })
-        })
+    }
+    pub(super) fn clear_run(&mut self) {
+        self.runtime.clear();
+        self.groups.clear();
+        self.targets.clear();
+        self.current.clear();
+        self.channels.clear();
+        self.run_id = None;
+        self.serial = 0;
+        self.unresolved_plays = 0;
+    }
+    pub(super) fn source(&self) -> Value {
+        json!({"runtime":"menilla-world::effects::chain::ChainRuntime",
+            "active_chains":self.runtime.len(),"unresolved_target_plays":self.unresolved_plays,
+            "bindings":self.bindings.iter().map(|binding| json!({
+                "spell_id":binding.spell_id,"visual_id":binding.visual_id,"kit_id":binding.kit_id,
+                "stage":format!("{:?}",binding.stage),"effect_id":binding.source.proc.effect_id,
+                "persistent":binding.source.proc.flag,"texture":binding.source.effect.texture
+            })).collect::<Vec<_>>()})
     }
 
+    /// Prepare authority facts before ordered play_kit calls. No rendering state
+    /// or chain is created here, and delayed damage never supplies bolt timing.
     pub(super) fn sync(
         &mut self,
         snapshot: &Snapshot,
         events: &[Event],
         dt: f32,
-        ground: &dyn Fn(Vec2) -> f32,
-        attachments: &dyn Fn(Option<u64>, u16) -> Option<Mat4>,
+        _ground: &dyn Fn(Vec2) -> f32,
+        _attachments: &dyn Fn(Unit, Endpoint) -> Option<Mat4>,
     ) {
         if self.run_id != Some(snapshot.run_id) {
             self.clear_run();
             self.run_id = Some(snapshot.run_id);
         }
-        let Some(binding) = &self.binding else { return };
-        let dt = if snapshot.phase == Phase::Playing && dt.is_finite() {
-            dt.clamp(0., 0.1)
-        } else {
-            0.
-        };
-        self.age += dt;
-        if dt > 0. {
-            self.step = self.step.wrapping_add(1);
-        }
+        self.groups.clear();
+        self.targets.clear();
+        self.channels.clear();
+        self.current.clear();
         if snapshot.phase == Phase::Menu || snapshot.hero.hp <= 0. {
-            self.beams.clear();
+            self.runtime.clear();
             return;
         }
-        // Each new core chain starts at duration zero. Events are ordered by the
-        // core, so multiple complete casts in one client frame remain distinct.
-        let mut cast: Option<usize> = None;
-        let life = binding.effect.bolt_life_ms as f32 / 1000.;
-        let stagger = binding.effect.bolt_stagger_ms.min(u16::MAX as u32) as f32 / 1000.;
-        for event in events {
-            let Event::MissileVisual {
-                id,
-                skill: SkillId::ChainLightning,
-                target,
-                duration,
-                ..
-            } = event
-            else {
-                continue;
-            };
-            if *duration <= 0. || cast.is_none() {
-                if self.beams.len() == MAX_CHAINS {
-                    self.beams.remove(0);
-                }
-                self.beams.push(Beam {
-                    bolts: Vec::new(),
-                    start: self.age,
-                    expiry: self.age,
-                    phase: 0.,
-                    rng: (0x9E37_79B9 ^ binding.spell_id.wrapping_mul(2654435761) ^ *id as u32)
-                        .max(1),
-                    sampled_step: u64::MAX,
-                });
-                cast = Some(self.beams.len() - 1);
+        self.runtime.advance(if snapshot.phase == Phase::Playing {
+            dt
+        } else {
+            0.
+        });
+        // These channeled Game spells are authoritative target DoTs. Their
+        // actual rows, rather than a visual timeout, own the Hold teardown.
+        for dot in &snapshot.dot_effects {
+            let spell_id = dot.skill.definition().spell_id;
+            if dot.remaining > 0. && self.channeled_spells.contains(&spell_id) {
+                self.channels
+                    .entry((spell_id, None))
+                    .or_default()
+                    .push(Some(dot.target));
             }
-            let beam = &mut self.beams[cast.expect("cast created above")];
-            let start = beam.start + beam.bolts.len() as f32 * stagger;
-            beam.bolts.push(Bolt {
-                target: *target,
-                from: None,
-                to: None,
-                start,
-                end: start + life,
-                strands: vec![Vec::new(); binding.proc.beams as usize],
-            });
-            beam.expiry = beam.start + beam.bolts.len() as f32 * life;
         }
-        self.beams.retain(|beam| self.age < beam.expiry);
-        let endpoint = |actor: Option<EntityId>| -> Option<Vec3> {
-            if let Some(id) = actor {
-                // The original resolver first uses SpellVisual field9, then
-                // literal attachment34, finally the unit's base position.
-                // A corpse may still resolve through the actor library after
-                // it leaves the combat snapshot; do not hide that valid end.
-                binding
-                    .dest_tag
-                    .and_then(|tag| attachments(Some(id), tag))
-                    .or_else(|| attachments(Some(id), CHAIN_ATTACH_FALLBACK))
-                    .map(|m| m.w_axis.truncate())
-                    .or_else(|| {
-                        let enemy = snapshot.enemies.iter().find(|enemy| enemy.id == id)?;
-                        Some(Vec3::new(
-                            enemy.position.x,
-                            ground(enemy.position),
-                            enemy.position.z,
-                        ))
-                    })
-            } else {
-                // Adapter limitation: this client exposes attachment IDs, not
-                // M2 event-marker $CSL. Use the existing left spell attachment
-                // 22 until that marker is exposed. The original fallback is
-                // 0.75 * posed model height; this established avatar fallback
-                // is 1.2 yards. Neither point participates in combat range.
-                attachments(None, 0x16)
-                    .map(|m| m.w_axis.truncate())
-                    .or_else(|| {
-                        Some(Vec3::new(
-                            snapshot.hero.position.x,
-                            ground(snapshot.hero.position) + 1.2,
-                            snapshot.hero.position.z,
-                        ))
-                    })
+        self.runtime.retain_channels(|caster, spell, target| {
+            self.channels
+                .get(&(spell, caster))
+                .is_some_and(|targets| targets.contains(&target))
+        });
+
+        let mut casts = BTreeMap::<Key, usize>::new();
+        let mut missiles = BTreeMap::<Key, Vec<Unit>>::new();
+        for event in events {
+            match event {
+                Event::Cast { skill, .. } => {
+                    *casts
+                        .entry((skill.definition().spell_id, None))
+                        .or_default() += 1;
+                }
+                Event::MissileVisual {
+                    skill,
+                    target,
+                    duration,
+                    ..
+                } => {
+                    let key = (skill.definition().spell_id, None);
+                    if skill.definition().behavior == SpellBehavior::Chain {
+                        let groups = self.groups.entry(key).or_default();
+                        if *duration <= 0. || groups.is_empty() {
+                            groups.push_back(Vec::new());
+                        }
+                        groups.back_mut().unwrap().push(Some(*target));
+                    } else {
+                        missiles.entry(key).or_default().push(Some(*target));
+                    }
+                }
+                Event::DotApplied { skill, target, .. } => {
+                    self.groups
+                        .entry((skill.definition().spell_id, None))
+                        .or_default()
+                        .push_back(vec![Some(*target)]);
+                }
+                Event::Hit { skill, target, .. } => {
+                    self.targets
+                        .entry((skill.definition().spell_id, None))
+                        .or_default()
+                        .push(Some(*target));
+                }
+                Event::SummonMissile {
+                    summon,
+                    spell_id,
+                    target,
+                    ..
+                } => {
+                    self.groups
+                        .entry((*spell_id, Some(*summon)))
+                        .or_default()
+                        .push_back(vec![Some(*target)]);
+                }
+                Event::SummonHit {
+                    summon,
+                    spell_id,
+                    target,
+                    ..
+                } => {
+                    self.targets
+                        .entry((*spell_id, Some(*summon)))
+                        .or_default()
+                        .push(Some(*target));
+                }
+                Event::EnemyHazardHit {
+                    owner,
+                    spell_id,
+                    target,
+                    ..
+                } => {
+                    self.targets
+                        .entry((*spell_id, Some(*owner)))
+                        .or_default()
+                        .push(Some(*target));
+                }
+                Event::RacialHit {
+                    spell_id, target, ..
+                }
+                | Event::AmuletHit {
+                    spell_id, target, ..
+                } => {
+                    self.targets
+                        .entry((*spell_id, None))
+                        .or_default()
+                        .push(Some(*target));
+                }
+                _ => {}
             }
-        };
-        for beam in &mut self.beams {
-            beam.phase = advance_scroll(beam.phase, dt, binding.effect.scroll_period_s).0;
-            let mut previous = None;
-            for bolt in &mut beam.bolts {
-                bolt.from = endpoint(previous);
-                bolt.to = endpoint(Some(bolt.target));
-                previous = Some(bolt.target);
+        }
+        for (key, targets) in missiles {
+            let count = casts.get(&key).copied().unwrap_or(0);
+            if count == 1 {
+                self.groups.entry(key).or_default().push_back(targets);
+            } else if count == targets.len() {
+                self.groups
+                    .entry(key)
+                    .or_default()
+                    .extend(targets.into_iter().map(|target| vec![target]));
             }
+        }
+        // Multiple casts without GO target identities cannot safely partition
+        // their later contacts. Leave that target fact unavailable, never infer
+        // a cast's unit from its target coordinates or nearest enemy.
+        self.targets
+            .retain(|key, _| casts.get(key).is_none_or(|count| *count <= 1));
+        for targets in self.targets.values_mut() {
+            let mut seen = BTreeSet::new();
+            targets.retain(|target| seen.insert(*target));
         }
     }
 
-    pub(super) fn frame(&mut self, eye: Vec3, target: Vec3) -> FxFrame {
-        let mut frame = FxFrame::default();
-        let Some(binding) = &self.binding else {
-            return frame;
+    pub(super) fn play_kit(
+        &mut self,
+        spell_id: u32,
+        stage: SpellVisualStage,
+        owner: Unit,
+        kit_id: u32,
+    ) {
+        let key = (spell_id, owner);
+        let targets = if stage == SpellVisualStage::Cast {
+            self.groups
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front)
+                .or_else(|| self.targets.remove(&key))
+                .or_else(|| self.channels.get(&key).cloned())
+        } else if stage == SpellVisualStage::Precast {
+            self.groups.get(&key).and_then(VecDeque::front).cloned()
+        } else {
+            self.current
+                .get(&key)
+                .cloned()
+                .or_else(|| self.channels.get(&key).cloned())
         };
-        let forward = (target - eye).normalize_or(Vec3::NEG_Z);
-        for beam in &mut self.beams {
-            let mut batch = FxBatch {
-                texture: binding.texture,
-                blend: FxBlend::Add,
-                wrap_u: true,
-                wrap_v: true,
-                ..FxBatch::default()
-            };
-            let scroll = advance_scroll(beam.phase, 0., binding.effect.scroll_period_s).1;
-            for bolt in &mut beam.bolts {
-                if !(bolt.start <= self.age && self.age < bolt.end) {
-                    bolt.strands.iter_mut().for_each(Vec::clear);
-                    continue;
-                }
-                let (Some(a), Some(b)) = (bolt.from, bolt.to) else {
-                    bolt.strands.iter_mut().for_each(Vec::clear);
+        let Some(targets) = targets.filter(|targets| !targets.is_empty()) else {
+            if self
+                .bindings
+                .iter()
+                .any(|b| b.spell_id == spell_id && b.stage == stage && b.kit_id == kit_id)
+            {
+                self.unresolved_plays += 1;
+            }
+            return;
+        };
+        self.current.insert(key, targets.clone());
+        for binding in self
+            .bindings
+            .iter()
+            .filter(|b| b.spell_id == spell_id && b.stage == stage && b.kit_id == kit_id)
+        {
+            let mut play_targets = targets.clone();
+            if binding.source.proc.flag {
+                let Some(active) = self.channels.get(&key) else {
                     continue;
                 };
-                for points in &mut bolt.strands {
-                    // A second render of the same sync (or a paused game) must
-                    // not reroll jitter. Moving endpoints still track exactly.
-                    if points.is_empty() || beam.sampled_step != self.step {
-                        subdivide(a, b, &binding.effect, &mut beam.rng, &mut self.scratch);
-                        advect(points, &self.scratch);
-                    } else if points.len() > 1 {
-                        points[0] = a;
-                        let last = points.len() - 1;
-                        points[last] = b;
-                    }
-                    push_strand(
-                        &mut batch,
-                        points,
-                        binding.effect.half_width,
-                        scroll,
-                        forward,
-                    );
-                }
+                play_targets.retain(|target| active.contains(target));
             }
-            beam.sampled_step = self.step;
-            if !batch.indices.is_empty() {
-                frame.batches.push(batch);
+            if self.runtime.len() == MAX_CHAINS {
+                self.runtime.drop_oldest();
             }
+            self.serial = self.serial.wrapping_add(1);
+            self.runtime.play(ChainPlay {
+                spell_id,
+                caster: owner,
+                targets: play_targets,
+                binding: binding.source.clone(),
+                seed: 0x9E37_79B9 ^ spell_id.wrapping_mul(2654435761) ^ self.serial,
+            });
         }
-        frame
+    }
+    pub(super) fn sample_endpoints(
+        &mut self,
+        attachments: &dyn Fn(Unit, Endpoint) -> Option<Mat4>,
+    ) {
+        self.runtime.sample_endpoints(&|owner, endpoint| {
+            attachments(owner, endpoint).map(|m| m.w_axis.truncate())
+        });
+    }
+    pub(super) fn frame(&mut self, eye: Vec3, target: Vec3) -> FxFrame {
+        self.runtime.frame(eye, target)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use benilla_formats::{ChainEffect, ChainProc};
+    use survivors_core::{DotEffectSnapshot, Simulation};
 
-    fn source_effect() -> ChainEffect {
-        ChainEffect {
-            avg_seg_len: 2.78,
-            half_width: 0.5,
-            noise_scale: 0.04,
-            scroll_period_s: 1.,
-            bolt_life_ms: 1000,
-            bolt_stagger_ms: 300,
-            texture: "Textures\\SpellChainEffects\\Lightning.blp".into(),
-        }
-    }
-
-    fn runtime() -> ChainBeams {
-        ChainBeams {
-            binding: Some(Binding {
-                effect: source_effect(),
+    #[test]
+    fn a_non_lightning_kit_uses_confirmed_dot_unit_and_ends_with_that_authority_row() {
+        let spell_id = SkillId::DrainLife.definition().spell_id;
+        let mut chain = ChainBeams::default();
+        chain.channeled_spells.insert(spell_id);
+        chain.bindings.push(Binding {
+            spell_id,
+            visual_id: 1,
+            stage: SpellVisualStage::Cast,
+            kit_id: 7,
+            source: ChainBinding {
+                effect: ChainEffect {
+                    avg_seg_len: 2.,
+                    half_width: 0.5,
+                    noise_scale: 0.04,
+                    scroll_period_s: -0.5,
+                    bolt_life_ms: 1,
+                    bolt_stagger_ms: 300,
+                    texture: "fixture.blp".into(),
+                },
                 proc: ChainProc {
                     effect_id: 1,
                     beams: 1,
-                    flag: false,
+                    flag: true,
                     ty: 12,
                 },
-                texture: 7,
+                texture: 0,
                 dest_tag: Some(34),
-                spell_id: 421,
-                visual_id: 36,
-                kit_id: 321,
-            }),
-            ..ChainBeams::default()
-        }
-    }
-
-    fn fixture() -> (Snapshot, Vec<Event>) {
-        let base = survivors_core::Simulation::new(1).snapshot();
-        let (mut snapshot, _) = super::super::preview_step(&base, SkillId::Fireball, 0.);
+            },
+        });
+        let mut snapshot = Simulation::new(1).snapshot();
         snapshot.phase = Phase::Playing;
-        let enemy = snapshot.enemies[0].clone();
-        snapshot.enemies.clear();
-        let mut events = Vec::new();
-        let mut origin = snapshot.hero.position;
-        for i in 0..3 {
-            let mut enemy = enemy.clone();
-            enemy.id = 100 + i;
-            enemy.position = Vec2::new(5. + i as f32 * 5., 0.);
-            events.push(Event::MissileVisual {
-                id: 200 + i,
-                skill: SkillId::ChainLightning,
-                origin,
-                target: enemy.id,
-                target_position: enemy.position,
-                duration: i as f32 * 0.08,
-            });
-            origin = enemy.position;
-            snapshot.enemies.push(enemy);
-        }
-        (snapshot, events)
-    }
-
-    #[test]
-    fn chain_uses_dbc_visual_stagger_tracks_live_units_and_freezes_when_paused() {
-        let mut runtime = runtime();
-        let (mut snapshot, events) = fixture();
-        let ground = |_: Vec2| 0.;
-        let attachments = |_: Option<u64>, _: u16| None;
-        runtime.sync(&snapshot, &events, 0., &ground, &attachments);
-        assert_eq!(runtime.beams.len(), 1);
-        assert_eq!(runtime.beams[0].bolts.len(), 3);
-        // Core damage's .08/.16 delays must not replace 300/600ms source art.
-        assert_eq!(runtime.beams[0].bolts[1].start, 0.3);
-        assert_eq!(runtime.beams[0].bolts[2].start, 0.6);
-        let eye = Vec3::new(0., 5., 10.);
-        let frame = runtime.frame(eye, Vec3::ZERO);
-        assert_eq!(frame.batches.len(), 1);
-        assert_eq!(frame.batches[0].texture, 7);
-        assert_eq!(frame.batches[0].blend, FxBlend::Add);
-        assert!(frame.batches[0].wrap_u && frame.batches[0].two_sided);
-        assert!(!frame.batches[0].depth_write);
-        assert!(runtime.beams[0].bolts[1].strands[0].is_empty());
-        for _ in 0..3 {
-            runtime.sync(&snapshot, &[], 0.1, &ground, &attachments);
-        }
-        runtime.sync(&snapshot, &[], 0.01, &ground, &attachments);
-        runtime.frame(eye, Vec3::ZERO);
-        assert!(!runtime.beams[0].bolts[1].strands[0].is_empty());
-        assert!(runtime.beams[0].bolts[2].strands[0].is_empty());
-        snapshot.enemies[0].position = Vec2::new(6., 1.);
-        snapshot.phase = Phase::Paused;
-        runtime.sync(&snapshot, &[], 10., &ground, &attachments);
-        runtime.frame(eye, Vec3::ZERO);
-        let frozen = runtime.beams[0].bolts[0].strands[0].clone();
-        assert_eq!(frozen.last().copied(), Some(Vec3::new(6., 0., 1.)));
-        runtime.sync(&snapshot, &[], 10., &ground, &attachments);
-        runtime.frame(eye, Vec3::ZERO);
-        assert_eq!(runtime.beams[0].bolts[0].strands[0], frozen);
-        snapshot.run_id += 1;
-        runtime.sync(&snapshot, &[], 0.1, &ground, &attachments);
-        assert!(runtime.beams.is_empty());
-    }
-
-    #[test]
-    fn missing_endpoint_hides_its_hops_without_retargeting_and_corpse_attachment_stays_valid() {
-        let mut runtime = runtime();
-        let (mut snapshot, events) = fixture();
-        let ground = |_: Vec2| 0.;
-        let no_attachments = |_: Option<u64>, _: u16| None;
-        runtime.sync(&snapshot, &events, 0., &ground, &no_attachments);
-        for _ in 0..7 {
-            runtime.sync(&snapshot, &[], 0.1, &ground, &no_attachments);
-        }
-        snapshot.enemies.remove(0);
-        runtime.sync(&snapshot, &[], 0., &ground, &no_attachments);
-        runtime.frame(Vec3::Z * 10., Vec3::ZERO);
-        let beam = &runtime.beams[0];
-        assert!(beam.bolts[0].strands[0].is_empty());
-        assert!(beam.bolts[1].strands[0].is_empty());
-        assert!(!beam.bolts[2].strands[0].is_empty());
-        let corpse = |id: Option<u64>, _: u16| {
-            (id == Some(100)).then_some(Mat4::from_translation(Vec3::X * 5.))
+        snapshot.dot_effects.push(DotEffectSnapshot {
+            skill: SkillId::DrainLife,
+            target: 7,
+            remaining: 3.,
+            stacks: 1,
+        });
+        let events = [Event::DotApplied {
+            skill: SkillId::DrainLife,
+            target: 7,
+            position: Vec2::ZERO,
+        }];
+        let endpoints = |owner, _| {
+            Some(Mat4::from_translation(if owner == Some(7) {
+                Vec3::new(10., 2., 0.)
+            } else {
+                Vec3::Y
+            }))
         };
-        runtime.sync(&snapshot, &[], 0., &ground, &corpse);
-        runtime.frame(Vec3::Z * 10., Vec3::ZERO);
-        assert!(!runtime.beams[0].bolts[0].strands[0].is_empty());
-        assert!(!runtime.beams[0].bolts[1].strands[0].is_empty());
-        for _ in 0..30 {
-            runtime.sync(&snapshot, &[], 0.1, &ground, &corpse);
-        }
-        assert!(runtime.beams.is_empty());
-    }
-
-    #[test]
-    fn source_ribbon_has_jittered_interior_pinned_ends_and_unmodified_white_texture_tint() {
-        let mut points = Vec::new();
-        subdivide(
-            Vec3::ZERO,
-            Vec3::X * 30.,
-            &source_effect(),
-            &mut 5,
-            &mut points,
-        );
-        assert_eq!(points.len(), 13);
-        assert_eq!(points[0], Vec3::ZERO);
-        assert_eq!(points[12], Vec3::X * 30.);
-        assert!(points[1..12].iter().any(|p| p.y.abs() > 0.01));
-        for (i, p) in points.iter().enumerate() {
-            let offset = *p - Vec3::X * (30. * i as f32 / 12.);
-            assert!(offset.abs().max_element() <= 30. * 0.04 + 1e-5);
-        }
-        let mut batch = FxBatch::default();
-        push_strand(&mut batch, &points, 0.5, -0.2, Vec3::NEG_Z);
-        assert_eq!(batch.vertices.len(), 48);
-        assert_eq!(batch.indices.len(), 72);
-        assert!(batch.vertices.iter().all(|v| v.color == [1.; 4]));
-        assert_eq!(batch.vertices[0].position, Vec3::ZERO.to_array());
-        assert_eq!(batch.vertices[0].uv, [-0.2, 0.5]);
-        assert_eq!(batch.vertices[46].position, (Vec3::X * 30.).to_array());
-        assert_eq!(batch.vertices[46].uv, [0.8, 0.5]);
-    }
-
-    #[test]
-    fn source_advection_preserves_endpoints_and_exact_three_quarter_history() {
-        let mut points = vec![Vec3::ZERO, Vec3::Y, Vec3::X];
-        let fresh = [Vec3::X, Vec3::Z, Vec3::Y];
-        advect(&mut points, &fresh);
+        chain.sync(&snapshot, &events, 0., &|_| 0., &endpoints);
+        chain.play_kit(spell_id, SpellVisualStage::Cast, None, 7);
+        chain.sample_endpoints(&endpoints);
+        assert_eq!(chain.runtime.len(), 1);
+        assert!(!chain.frame(Vec3::Z * 10., Vec3::ZERO).batches.is_empty());
+        chain.sync(&snapshot, &[], 0.1, &|_| 0., &endpoints);
         assert_eq!(
-            points,
-            vec![Vec3::X, Vec3::Y * 0.75 + Vec3::Z * 0.25, Vec3::Y]
+            chain.runtime.len(),
+            1,
+            "the 1ms art lifetime cannot expire a persistent proc"
         );
-        advect(&mut points, &[Vec3::ZERO, Vec3::X]);
-        assert_eq!(points, vec![Vec3::ZERO, Vec3::X]);
-    }
-
-    #[test]
-    fn source_scroll_sign_and_spindle_width_survive_myth_batch_conversion() {
-        assert_eq!(advance_scroll(0., 0.25, 1.), (0.25, -0.25));
-        assert_eq!(advance_scroll(0., 0.25, -0.5), (0.25, 0.5));
-        assert_eq!(advance_scroll(5., 3., 0.), (0., 0.));
-        let mut batch = FxBatch::default();
-        push_strand(
-            &mut batch,
-            &[Vec3::ZERO, Vec3::X, Vec3::X * 2.],
-            0.5,
-            0.,
-            Vec3::NEG_Z,
-        );
-        assert_eq!(
-            Vec3::from(batch.vertices[2].position).distance(Vec3::from(batch.vertices[1].position)),
-            1.
-        );
-        assert_eq!(batch.vertices[0].position, batch.vertices[3].position);
-        assert_eq!(batch.vertices[5].position, batch.vertices[6].position);
-        let mut along_camera = FxBatch::default();
-        push_strand(
-            &mut along_camera,
-            &[Vec3::ZERO, Vec3::NEG_Z, Vec3::NEG_Z * 2.],
-            0.5,
-            0.,
-            Vec3::NEG_Z,
-        );
-        assert!(along_camera
-            .vertices
-            .iter()
-            .all(|v| Vec3::from(v.position).is_finite()));
-        assert_eq!(
-            along_camera.vertices[1].position,
-            along_camera.vertices[2].position
+        snapshot.dot_effects.clear();
+        chain.sync(&snapshot, &[], 0., &|_| 0., &endpoints);
+        assert!(
+            chain.runtime.is_empty(),
+            "teardown follows actual dot removal, while the unit still resolves"
         );
     }
 }

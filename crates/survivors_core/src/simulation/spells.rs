@@ -171,10 +171,13 @@ impl Simulation {
         );
         snapshot
     }
-    pub(super) fn receive_damage(&mut self, amount: f32, source: EntityId) {
+    pub(super) fn receive_damage(&mut self, amount: f32, source: EntityId) -> DamageTakenOutcome {
         // Original status12 filters before shield consumption and hurt procs.
         if self.racial_immune() {
-            return;
+            return DamageTakenOutcome {
+                immune: true,
+                ..Default::default()
+            };
         }
         let cap = if self.talents.warrior_rank(39) > 0 {
             0.7
@@ -210,6 +213,11 @@ impl Simulation {
             // This branch grants no invulnerability window and rolls no critical.
             self.hp = self.max_hp() * 0.5;
             self.revival_pulse();
+        }
+        DamageTakenOutcome {
+            damage: damage - absorbed,
+            absorbed,
+            immune: false,
         }
     }
     fn revival_pulse(&mut self) {

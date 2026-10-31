@@ -10,7 +10,7 @@ use menilla_world::sound::combat::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use survivors_core::{ClassId, Event, Phase, Snapshot};
+use survivors_core::{ClassId, EnemyAttackKind, Event, Phase, Snapshot};
 
 // Weapon fields come from the exact-SHA all-class equipment generator.
 const MISS_1H: u32 = 7080;
@@ -73,7 +73,7 @@ pub(super) use combat::Cue;
 struct Attack {
     instance: Option<u64>,
     swing: u32,
-    contacts: Vec<(WeaponRoute, CreatureSounds, bool, [f32; 3])>,
+    contacts: Vec<(u64, WeaponRoute, CreatureSounds, bool, [f32; 3])>,
     swung: bool,
     contacted: bool,
 }
@@ -88,6 +88,7 @@ pub(super) struct Melee {
     player_voice: CreatureSounds,
     npc_markers: u64,
     npc_cues: u64,
+    impacts: Vec<combat::VictimImpact>,
 }
 struct NpcAttack {
     route: WeaponRoute,
@@ -97,6 +98,8 @@ struct NpcAttack {
     instance: Option<u64>,
     swung: bool,
     contacted: bool,
+    /// Confirmed Core direct-contact result; legacy EnemyAttack is not enough.
+    wound: bool,
 }
 impl Melee {
     pub fn new(chain: &mut bf::Chain) -> Result<Self> {
@@ -114,6 +117,7 @@ impl Melee {
             player_voice: Default::default(),
             npc_markers: 0,
             npc_cues: 0,
+            impacts: Vec::new(),
         }
     }
     pub fn reset(&mut self) {
@@ -121,6 +125,7 @@ impl Melee {
         self.attacks.clear();
         self.npc.clear();
         self.start_cues.clear();
+        self.impacts.clear();
     }
     pub fn kit_ids(&self) -> Vec<u32> {
         let mut kits = vec![MISS_1H, MISS_2H];
@@ -199,9 +204,11 @@ impl Melee {
                     instance: None,
                     swung: false,
                     contacted: false,
+                    wound: false,
                 },
             );
         }
+        self.npc_results(events);
         self.npc
             .retain(|id, _| snapshot.enemies.iter().any(|e| e.id == *id));
         for event in events {
@@ -238,6 +245,7 @@ impl Melee {
                     .map(|hit| {
                         // Same source fallback as benilla: absent CSD takes flesh.
                         (
+                            hit.target,
                             WeaponRoute {
                                 swing: routes.swing[quality],
                                 impact: routes.impact[quality],
@@ -265,6 +273,24 @@ impl Melee {
         // This is a bounded association cache, not an audio timing mechanism.
         while self.attacks.len() > 128 {
             self.attacks.pop_first();
+        }
+    }
+    fn npc_results(&mut self, events: &[Event]) {
+        // The original EnemyAttack continues to create the one audio context.
+        // Its same-action resolved receipt supplies contact eligibility only,
+        // never a second voice/exertion/swing or a substitute hit clock.
+        for event in events {
+            if let Event::EnemyAttackResolved {
+                id, kind, outcome, ..
+            } = event
+            {
+                if let Some(attack) = self.npc.get_mut(id) {
+                    attack.wound = *kind == EnemyAttackKind::Melee
+                        && !outcome.immune
+                        && outcome.damage.is_finite()
+                        && outcome.damage > 0.;
+                }
+            }
         }
     }
     pub fn event(
@@ -302,7 +328,14 @@ impl Melee {
             attack.contacted = true;
             self.contacts += attack.contacts.len() as u64;
             let mut cues = Vec::new();
-            for (route, victim, critical, at) in std::mem::take(&mut attack.contacts) {
+            for (target, route, victim, critical, at) in std::mem::take(&mut attack.contacts) {
+                self.impacts.push(combat::VictimImpact {
+                    victim: target,
+                    critical: Some(critical),
+                    kind: combat::ImpactKind::Melee,
+                    source_hand: None,
+                    source_position: position,
+                });
                 if let Some(cue) = combat::impact(
                     route,
                     self.player_voice,
@@ -358,6 +391,9 @@ impl Melee {
             rng,
         )
     }
+    pub fn take_impacts(&mut self) -> Vec<combat::VictimImpact> {
+        std::mem::take(&mut self.impacts)
+    }
     pub fn hero_injury(&self, snapshot: &Snapshot, damage: f32, rng: &mut u32) -> Option<Cue> {
         if damage <= 0. {
             return None;
@@ -412,6 +448,16 @@ impl Melee {
         ) && !attack.contacted
         {
             attack.contacted = true;
+            if std::mem::take(&mut attack.wound) {
+                self.impacts.push(combat::VictimImpact {
+                    victim: 0,
+                    // Core's NPC direct attacks have no critical roll.
+                    critical: Some(false),
+                    kind: combat::ImpactKind::Melee,
+                    source_hand: None,
+                    source_position: event.position,
+                });
+            }
             if attack.damage <= 0. {
                 return vec![];
             }
@@ -439,7 +485,8 @@ impl Melee {
             "class_routes":self.routes.classes.keys().collect::<Vec<_>>(),
             "weapon_fields":"SHA-bound class_weapon(class,hand,quality); forms use unarmed routing",
             "limits":["Player confirmed direct melee and NPC actual EnemyAttack; no synthetic periodic contacts",
-                "Current core has confirmed hits and absent contacts; no parry/block/immune outcome model",
+                "NPC wound requires same-action EnemyAttackResolved Melee, positive post-absorb damage and nonimmune; source AH/CAH only",
+                "Core has no parry/block/offhand/critical NPC result model; none is inferred",
                 "This ports benilla routing, not proof original Survivors dispatched every attack identically"]})
     }
 }
@@ -502,13 +549,29 @@ mod tests {
         assert_eq!(m.swung, 0);
         assert_eq!(m.contacts, 0);
         assert!(m.event(&s, 1, 7, *b"$FSD", [0.; 3], &mut 42).is_empty());
+        assert!(m.take_impacts().is_empty());
         assert_eq!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42).len(), 1);
         m.ingest(&s, &[e], &HashMap::new(), &mut 42);
         assert!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42).is_empty());
         let hit = m.event(&s, 1, 7, *b"$CAH", [0.; 3], &mut 42);
+        let impacts = m.take_impacts();
+        assert_eq!(
+            impacts.iter().map(|i| i.victim).collect::<Vec<_>>(),
+            vec![9, 10]
+        );
+        assert_eq!(
+            impacts.iter().map(|i| i.critical).collect::<Vec<_>>(),
+            vec![Some(false), Some(true)]
+        );
+        assert!(
+            impacts
+                .iter()
+                .all(|i| i.source_hand.is_none() && i.source_position == [0.; 3])
+        );
         assert_eq!(hit.iter().map(|v| v.kit).collect::<Vec<_>>(), vec![30, 31]);
         assert_eq!(hit[0].position[0], 0.);
         assert!(m.event(&s, 1, 7, *b"$CAH", [0.; 3], &mut 42).is_empty());
+        assert!(m.take_impacts().is_empty());
     }
     #[test]
     fn gear_is_captured_per_attack_and_run_pause_instance_guards_hold() {
@@ -557,6 +620,7 @@ mod tests {
                 instance: None,
                 swung: false,
                 contacted: false,
+                wound: false,
             },
         );
         assert_eq!(m.npc_event(&s, event.clone())[0].kit, 20);
@@ -579,6 +643,113 @@ mod tests {
         assert!(m.npc_event(&s, contact).is_empty());
         m.reset();
         assert!(m.npc_event(&s, event).is_empty());
+    }
+
+    #[test]
+    fn npc_direct_result_waits_for_real_contact_and_other_outcomes_do_not_wound() {
+        use survivors_core::DamageTakenOutcome;
+        let s = fixture();
+        let mut m = Melee::with_routes(routes());
+        m.run = Some(s.run_id);
+        let attack = || NpcAttack {
+            route: WeaponRoute {
+                swing: [20, 21],
+                impact: [[30; 10]; 2],
+                miss: 7080,
+            },
+            voice: CreatureSounds::default(),
+            slot: 0,
+            damage: 12.,
+            instance: None,
+            swung: false,
+            contacted: false,
+            wound: false,
+        };
+        let marker = CombatAnimationEvent {
+            attacker: 7,
+            instance: 1,
+            ident: *b"$CSS",
+            position: [1., 2., 3.],
+        };
+        m.npc.insert(7, attack());
+        let result = |kind, outcome| Event::EnemyAttackResolved {
+            id: 7,
+            position: Vec2::ZERO,
+            kind,
+            outcome,
+        };
+        m.npc_results(&[
+            Event::EnemyAttack {
+                id: 7,
+                position: Vec2::ZERO,
+                damage: 12.,
+            },
+            result(
+                EnemyAttackKind::Melee,
+                DamageTakenOutcome {
+                    damage: 8.,
+                    absorbed: 4.,
+                    immune: false,
+                },
+            ),
+        ]);
+        assert!(
+            m.take_start_cues().is_empty(),
+            "receipt is not a second audio attack"
+        );
+        assert_eq!(m.npc_event(&s, marker.clone())[0].kit, 20);
+        assert!(m.take_impacts().is_empty(), "whoosh is not actual contact");
+        let contact = CombatAnimationEvent {
+            ident: *b"$CAH",
+            ..marker
+        };
+        m.npc_event(&s, contact.clone());
+        let impacts = m.take_impacts();
+        assert_eq!(impacts.len(), 1);
+        assert_eq!(
+            (impacts[0].victim, impacts[0].critical, impacts[0].kind),
+            (0, Some(false), combat::ImpactKind::Melee)
+        );
+        assert_eq!(impacts[0].source_position, [1., 2., 3.]);
+        assert!(impacts[0].source_hand.is_none());
+        m.npc_event(&s, contact.clone());
+        assert!(
+            m.take_impacts().is_empty(),
+            "same contact cannot replay the receipt"
+        );
+        // These are distinct actual Core result kinds, rather than HP-difference
+        // inference or an invented NPC critical/defense outcome.
+        for (kind, outcome) in [
+            (
+                EnemyAttackKind::Ranged { spell_id: 133 },
+                DamageTakenOutcome {
+                    damage: 12.,
+                    absorbed: 0.,
+                    immune: false,
+                },
+            ),
+            (
+                EnemyAttackKind::Melee,
+                DamageTakenOutcome {
+                    damage: 0.,
+                    absorbed: 0.,
+                    immune: true,
+                },
+            ),
+            (
+                EnemyAttackKind::Melee,
+                DamageTakenOutcome {
+                    damage: 0.,
+                    absorbed: 12.,
+                    immune: false,
+                },
+            ),
+        ] {
+            m.npc.insert(7, attack());
+            m.npc_results(&[result(kind, outcome)]);
+            m.npc_event(&s, contact.clone());
+            assert!(m.take_impacts().is_empty());
+        }
     }
     #[test]
     fn no_contact_is_miss_whoosh_only_and_no_cast_or_dot_invents_a_hit() {
