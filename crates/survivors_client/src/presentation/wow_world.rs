@@ -1,8 +1,9 @@
 //! Myth view of the authoritative survivors snapshot using local WoW imports.
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
-mod interaction;
 mod environment;
+mod interaction;
 mod lighting;
+mod live_doodads;
 mod markers;
 mod movement;
 use movement::SampledMovement;
@@ -283,6 +284,7 @@ pub struct WowWorld {
     enemy_assets: BTreeMap<String, ModelAsset>,
     terrain: Vec<TerrainView>,
     statics: Vec<StaticView>,
+    live_doodads: live_doodads::LiveDoodads,
     cutaway_leaves: Vec<CutawayLeaf>,
     hero: Option<Actor>,
     talent_pet: Option<Actor>,
@@ -344,7 +346,10 @@ impl WowWorld {
             // each sequence is validated by for_appearance before reuse.
             .then(|| {
                 self.motion_source
-                    .rebind(&package.manifest["models"]["mage"], super::wow_actor_pose::cast_alias(class_id))
+                    .rebind(
+                        &package.manifest["models"]["mage"],
+                        super::wow_actor_pose::cast_alias(class_id),
+                    )
                     .ok()
             })
             .flatten()
@@ -403,7 +408,10 @@ impl WowWorld {
         let motion_source = match prepared_pose {
             Some(source) => source,
             None => super::wow_actor_pose::source_from_metadata(
-                &package.manifest["models"]["mage"], &mage_asset.decoded, snapshot.class_id)?,
+                &package.manifest["models"]["mage"],
+                &mage_asset.decoded,
+                snapshot.class_id,
+            )?,
         };
         drop(_motion_timing);
         let _static_timing =
@@ -494,8 +502,10 @@ impl WowWorld {
             scene.set_background_color(0., 0., 0.);
         } else {
             scene.background.set_mode(BackgroundMode::gradient(
-                menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_top).extend(1.),
-                menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_bottom).extend(1.),
+                menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_top)
+                    .extend(1.),
+                menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_bottom)
+                    .extend(1.),
             ));
         }
         scene.environment.set_ambient_light(region_lighting.ambient);
@@ -551,11 +561,14 @@ impl WowWorld {
             interaction::InteractionFeedback::load(&package.source, &package.manifest)?;
         drop(_interaction_timing);
         let source_scene = menilla_world::runtime::scene_state::SourceSceneState::new(
-            package.environment.clone(), &package.manifest["region"], &package.models,
+            package.environment.clone(),
+            &package.manifest["region"],
+            &package.models,
         );
         let mut source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
         source_renderer.register_effect_statics(&package.manifest["region"]);
-        let environment = environment::WorldEnvironment::new(engine, &package, source_renderer.bindings())?;
+        let environment =
+            environment::WorldEnvironment::new(engine, &package, source_renderer.bindings())?;
         let terrain = package
             .terrain
             .iter()
@@ -593,6 +606,7 @@ impl WowWorld {
             enemy_assets,
             terrain,
             statics,
+            live_doodads: Default::default(),
             cutaway_leaves: Vec::new(),
             hero: None,
             talent_pet: None,
@@ -672,7 +686,10 @@ impl WowWorld {
         let motion = match &rig {
             Some(rig) => rig.pose(),
             None => super::wow_actor_pose::source_from_metadata(
-                &appearance.model, &appearance.decoded, self.class_id)?,
+                &appearance.model,
+                &appearance.decoded,
+                self.class_id,
+            )?,
         };
         let lease = menilla_assets::publish_appearance(&engine.assets, appearance)?;
         let mut model = model_asset_from_value(
@@ -815,6 +832,7 @@ impl WowWorld {
         let animate = matches!(snapshot.phase, Phase::Playing | Phase::Won | Phase::Lost);
         let visual_dt = if animate { dt } else { 0. };
         self.native_effect_deltas = (visual_dt, dt);
+        self.live_doodads.advance(dt);
         self.clock += visual_dt;
         self.material_clock.advance(visual_dt);
         let assets = engine.assets.clone();
@@ -880,13 +898,43 @@ impl WowWorld {
                         &prop.source,
                     );
                     let root = scene.instantiate(prefab.as_ref());
+                    scene
+                        .edit_node(root)
+                        .set_position_vec(prop.position)
+                        .set_rotation(prop.rotation)
+                        .set_scale(prop.scale);
+                    let live = self
+                        .package
+                        .models
+                        .get(&prop.asset_key)
+                        .is_some_and(|model| model.metadata["placed_model_live"] == true);
+                    if live {
+                        let decoded = &self.package.models[&prop.asset_key];
+                        let instance = prop
+                            .source_instance
+                            .and_then(|index| {
+                                self.package.manifest["region"]["instances"].get(index)
+                            })
+                            .unwrap_or(&Value::Null);
+                        let world = Affine3A::from_scale_rotation_translation(
+                            Vec3::splat(prop.scale),
+                            prop.rotation,
+                            prop.position,
+                        );
+                        if let Err(error) = self
+                            .live_doodads
+                            .attach(scene, root, decoded, instance, world, prop.scale)
+                        {
+                            self.load_error = Some(error.to_string());
+                        }
+                    }
                     if let Some(decoded) = self.package.models.get(&prop.asset_key) {
                         if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                             scene,
                             &assets,
                             root,
                             decoded,
-                            &self.material_clock,
+                            if live { self.live_doodads.clock() } else { &self.material_clock },
                             menilla_assets::material_animation::ModelAnimationKind::PlacedDoodad,
                             (decoded.metadata["source_model_lighting_version"].as_u64() == Some(1) || decoded.meshes.iter().any(|m| m.wmo_batch.is_some()))
                                 .then(|| self.source_renderer.bindings()),
@@ -894,25 +942,30 @@ impl WowWorld {
                             self.load_error = Some(error.to_string());
                         }
                     }
+                    if live {
+                        self.live_doodads.bind_materials(scene, root);
+                    }
                     if let Some(decoded) = self.package.models.get(&prop.asset_key) {
-                        if decoded.metadata["source_model_lighting_version"].as_u64() == Some(1) || decoded.meshes.iter().any(|m| m.wmo_batch.is_some()) {
-                            let instance = prop.source_instance.and_then(|index| {
+                        if decoded.metadata["source_model_lighting_version"].as_u64() == Some(1)
+                            || decoded.meshes.iter().any(|m| m.wmo_batch.is_some())
+                        {
+                            let instance = prop
+                                .source_instance
+                                .and_then(|index| {
                                     self.package.manifest["region"]["instances"].get(index)
                                 })
                                 .unwrap_or(&Value::Null);
-                            self.source_renderer.register_static(scene, root, decoded, instance);
+                            self.source_renderer
+                                .register_static(scene, root, decoded, instance);
                         }
                     }
-                    if let Err(error) =
-                        menilla_assets::billboard::attach(scene, root, self.camera)
-                    {
-                        self.load_error = Some(error.to_string());
+                    if !live || !self.live_doodads.owns_pose(root) {
+                        if let Err(error) =
+                            menilla_assets::billboard::attach(scene, root, self.camera)
+                        {
+                            self.load_error = Some(error.to_string());
+                        }
                     }
-                    scene
-                        .edit_node(root)
-                        .set_position_vec(prop.position)
-                        .set_rotation(prop.rotation)
-                        .set_scale(prop.scale);
                     // Preserve complete source trees. A local faded alternative
                     // is used only if a leaf mesh occludes the hero-camera ray.
                     if is_canopy_source(&prop.source) {
@@ -983,26 +1036,34 @@ impl WowWorld {
                 .get(pending.model.prefab)
                 .expect("checked pending mage asset");
             let root = scene.instantiate(prefab.as_ref());
-            if let Err(error) =
-                menilla_assets::billboard::attach(scene, root, self.camera)
-            {
+            if let Err(error) = menilla_assets::billboard::attach(scene, root, self.camera) {
                 self.load_error = Some(error.to_string());
             }
             let installed = check_clips(scene, root, &pending.model.clips).and_then(|_| {
-                install_actor_animation(scene, root, self.camera, &pending.model.decoded, &pending.motion)
-                    .map_err(|e| e.to_string())
+                install_actor_animation(
+                    scene,
+                    root,
+                    self.camera,
+                    &pending.model.decoded,
+                    &pending.motion,
+                )
+                .map_err(|e| e.to_string())
             });
             match installed {
                 Ok((pose, driver)) => {
-                    if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
-                        scene,
-                        &assets,
-                        root,
-                        &pending.model.decoded,
-                        &self.material_clock,
-                        menilla_assets::material_animation::ModelAnimationKind::Unit,
-                            self.package.region_ready().then(|| self.source_renderer.bindings()),
-                    ) {
+                    if let Err(error) =
+                        menilla_world::runtime::wow_material_animation::install_with_lighting(
+                            scene,
+                            &assets,
+                            root,
+                            &pending.model.decoded,
+                            &self.material_clock,
+                            menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package
+                                .region_ready()
+                                .then(|| self.source_renderer.bindings()),
+                        )
+                    {
                         self.load_error = Some(error.to_string());
                     }
                     let position =
@@ -1050,9 +1111,7 @@ impl WowWorld {
         if self.hero.is_none() {
             if let Some(prefab) = assets.prefabs.get(self.mage_asset.prefab) {
                 let root = scene.instantiate(prefab.as_ref());
-                if let Err(error) =
-                    menilla_assets::billboard::attach(scene, root, self.camera)
-                {
+                if let Err(error) = menilla_assets::billboard::attach(scene, root, self.camera) {
                     self.load_error = Some(error.to_string());
                 }
                 if let Err(error) = check_clips(scene, root, &self.mage_asset.clips) {
@@ -1082,19 +1141,29 @@ impl WowWorld {
         }
         if self.hero_pose.is_none() {
             if let Some(hero) = &self.hero {
-                match install_actor_animation(scene, hero.root, self.camera, &self.mage_asset.decoded, &self.motion_source) {
+                match install_actor_animation(
+                    scene,
+                    hero.root,
+                    self.camera,
+                    &self.mage_asset.decoded,
+                    &self.motion_source,
+                ) {
                     Ok((handle, driver)) => {
                         self.hero_pose = Some(handle);
                         self.hero_animation = Some(driver);
-                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
-                            scene,
-                            &assets,
-                            hero.root,
-                            &self.mage_asset.decoded,
-                            &self.material_clock,
-                            menilla_assets::material_animation::ModelAnimationKind::Unit,
-                            self.package.region_ready().then(|| self.source_renderer.bindings()),
-                        ) {
+                        if let Err(error) =
+                            menilla_world::runtime::wow_material_animation::install_with_lighting(
+                                scene,
+                                &assets,
+                                hero.root,
+                                &self.mage_asset.decoded,
+                                &self.material_clock,
+                                menilla_assets::material_animation::ModelAnimationKind::Unit,
+                                self.package
+                                    .region_ready()
+                                    .then(|| self.source_renderer.bindings()),
+                            )
+                        {
                             self.load_error = Some(error.to_string());
                         }
                     }
@@ -1129,10 +1198,17 @@ impl WowWorld {
                 _ => None,
             });
         let requested_animation = cast_request.and_then(|(_, melee, skill)| {
-            if melee.is_some() { None } else if skill == survivors_core::SkillId::AutoShot {
-                self.motion_source.clips.get("ranged").map(|clip| clip.anim_id)
+            if melee.is_some() {
+                None
+            } else if skill == survivors_core::SkillId::AutoShot {
+                self.motion_source
+                    .clips
+                    .get("ranged")
+                    .map(|clip| clip.anim_id)
             } else {
-                self.spell_release_animations.get(&skill.definition().spell_id).copied()
+                self.spell_release_animations
+                    .get(&skill.definition().spell_id)
+                    .copied()
             }
         });
         for event in events {
@@ -1205,9 +1281,20 @@ impl WowWorld {
                         actor.position =
                             grounded(&self.package, position, model.min_y, actor.scale);
                         scene.edit_node(actor.root).set_position_vec(actor.position);
-                        if let Err(error) = sync_unit_animation(scene, &mut actor, model, self.camera,
-                            f64::from(self.clock), visual_dt, MovementState::default(), None, None,
-                            None, true, &mut self.animation_rng) {
+                        if let Err(error) = sync_unit_animation(
+                            scene,
+                            &mut actor,
+                            model,
+                            self.camera,
+                            f64::from(self.clock),
+                            visual_dt,
+                            MovementState::default(),
+                            None,
+                            None,
+                            None,
+                            true,
+                            &mut self.animation_rng,
+                        ) {
                             self.load_error = Some(format!("source death animation: {error}"));
                         }
                         self.corpses.insert(id, Corpse { actor, age: 0. });
@@ -1218,7 +1305,8 @@ impl WowWorld {
             }
         }
         if let Some(hero) = &mut self.hero {
-            self.hero_locomotion.update(snapshot.hero.locomotion, snapshot.hero.jump, visual_dt);
+            self.hero_locomotion
+                .update(snapshot.hero.locomotion, snapshot.hero.jump, visual_dt);
             // Core remains the sole movement authority. Source animation consumes
             // its current flags and vertical velocity before Myth advances clocks.
             self.hero_jump.observe(snapshot.hero.jump);
@@ -1238,7 +1326,10 @@ impl WowWorld {
                     walk_speed: snapshot.hero.speed * (2.5 / 7.),
                     dead: snapshot.hero.hp <= 0.,
                     engaged: cast_request.is_some(),
-                    wielded: super::wow_actor_pose::wielded(snapshot, &self.mage_asset.decoded.metadata),
+                    wielded: super::wow_actor_pose::wielded(
+                        snapshot,
+                        &self.mage_asset.decoded.metadata,
+                    ),
                     cast_hold: None,
                     melee_tick,
                     melee_request: false,
@@ -1247,9 +1338,17 @@ impl WowWorld {
                 };
                 match driver.sync(scene, frame, &mut self.animation_rng) {
                     Ok(update) => {
-                        pose.source_frame(&update, visual_dt, f64::from(self.clock),
-                            snapshot.hero.hp > 0., requested.is_some() || melee_tick.is_some(), melee_tick);
-                        if let Some(clip) = update.base_clip { hero.clip = clip; }
+                        pose.source_frame(
+                            &update,
+                            visual_dt,
+                            f64::from(self.clock),
+                            snapshot.hero.hp > 0.,
+                            requested.is_some() || melee_tick.is_some(),
+                            melee_tick,
+                        );
+                        if let Some(clip) = update.base_clip {
+                            hero.clip = clip;
+                        }
                     }
                     Err(error) => self.load_error = Some(format!("source hero animation: {error}")),
                 }
@@ -1257,7 +1356,9 @@ impl WowWorld {
             }
             let position = hero_position(&snapshot.hero, self.mage_asset.min_y, hero.scale);
             hero.position = position;
-            scene.edit_node(hero.root).set_position_vec(position)
+            scene
+                .edit_node(hero.root)
+                .set_position_vec(position)
                 .set_rotation(Quat::from_rotation_y(hero.facing));
             freeze(scene, hero.root, !animate);
             self.position_samples += 1;
@@ -1295,19 +1396,22 @@ impl WowWorld {
             if !self.enemies.contains_key(&enemy.id) {
                 if let Some(prefab) = assets.prefabs.get(model.prefab) {
                     let root = scene.instantiate(prefab.as_ref());
-                    if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
-                        scene,
-                        &assets,
-                        root,
-                        &model.decoded,
-                        &self.material_clock,
-                        menilla_assets::material_animation::ModelAnimationKind::Unit,
-                            self.package.region_ready().then(|| self.source_renderer.bindings()),
-                    ) {
+                    if let Err(error) =
+                        menilla_world::runtime::wow_material_animation::install_with_lighting(
+                            scene,
+                            &assets,
+                            root,
+                            &model.decoded,
+                            &self.material_clock,
+                            menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package
+                                .region_ready()
+                                .then(|| self.source_renderer.bindings()),
+                        )
+                    {
                         self.load_error = Some(error.to_string());
                     }
-                    if let Err(error) =
-                        menilla_assets::billboard::attach(scene, root, self.camera)
+                    if let Err(error) = menilla_assets::billboard::attach(scene, root, self.camera)
                     {
                         self.load_error = Some(error.to_string());
                     }
@@ -1396,13 +1500,35 @@ impl WowWorld {
                 // belongs on the source upper lane while the gait keeps its rate.
                 let source_moving = moving && enemy.root_remaining <= 0.;
                 let speed = if source_moving { velocity.length() } else { 0. };
-                let cast_clip = if model.clips.contains_key("cast") { "cast" } else { "attack" };
-                if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
-                    f64::from(self.clock), visual_dt, MovementState { speed,
-                        flags: if source_moving { FORWARD } else { 0 }, ..Default::default() },
+                let cast_clip = if model.clips.contains_key("cast") {
+                    "cast"
+                } else {
+                    "attack"
+                };
+                if let Err(error) = sync_unit_animation(
+                    scene,
+                    actor,
+                    model,
+                    self.camera,
+                    f64::from(self.clock),
+                    visual_dt,
+                    MovementState {
+                        speed,
+                        flags: if source_moving { FORWARD } else { 0 },
+                        ..Default::default()
+                    },
                     casting.then_some(cast_clip).filter(|_| !charging),
-                    if cast_started { Some(cast_clip) } else if attacked { Some("attack") } else { None },
-                    None, false, &mut self.animation_rng) {
+                    if cast_started {
+                        Some(cast_clip)
+                    } else if attacked {
+                        Some("attack")
+                    } else {
+                        None
+                    },
+                    None,
+                    false,
+                    &mut self.animation_rng,
+                ) {
                     self.load_error = Some(format!("source creature animation: {error}"));
                 }
                 freeze(
@@ -1443,19 +1569,22 @@ impl WowWorld {
             if !self.summons.contains_key(&summon.id) {
                 if let Some(prefab) = assets.prefabs.get(model.prefab) {
                     let root = scene.instantiate(prefab.as_ref());
-                    if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
-                        scene,
-                        &assets,
-                        root,
-                        &model.decoded,
-                        &self.material_clock,
-                        menilla_assets::material_animation::ModelAnimationKind::Unit,
-                            self.package.region_ready().then(|| self.source_renderer.bindings()),
-                    ) {
+                    if let Err(error) =
+                        menilla_world::runtime::wow_material_animation::install_with_lighting(
+                            scene,
+                            &assets,
+                            root,
+                            &model.decoded,
+                            &self.material_clock,
+                            menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package
+                                .region_ready()
+                                .then(|| self.source_renderer.bindings()),
+                        )
+                    {
                         self.load_error = Some(error.to_string());
                     }
-                    if let Err(error) =
-                        menilla_assets::billboard::attach(scene, root, self.camera)
+                    if let Err(error) = menilla_assets::billboard::attach(scene, root, self.camera)
                     {
                         self.load_error = Some(error.to_string());
                     }
@@ -1492,10 +1621,24 @@ impl WowWorld {
                     .set_rotation(Quat::from_rotation_y(summon.facing));
                 let velocity = actor.movement.observe(summon.position, snapshot.elapsed);
                 let speed = velocity.length();
-                if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
-                    f64::from(self.clock), visual_dt, MovementState { speed,
-                        flags: if speed > 0.001 { FORWARD } else { 0 }, ..Default::default() },
-                    None, attack.then_some("attack"), None, false, &mut self.animation_rng) {
+                if let Err(error) = sync_unit_animation(
+                    scene,
+                    actor,
+                    model,
+                    self.camera,
+                    f64::from(self.clock),
+                    visual_dt,
+                    MovementState {
+                        speed,
+                        flags: if speed > 0.001 { FORWARD } else { 0 },
+                        ..Default::default()
+                    },
+                    None,
+                    attack.then_some("attack"),
+                    None,
+                    false,
+                    &mut self.animation_rng,
+                ) {
                     self.load_error = Some(format!("source summon animation: {error}"));
                 }
                 freeze(scene, actor.root, !animate);
@@ -1519,21 +1662,28 @@ impl WowWorld {
                 if self.hero_form.is_none() {
                     if let Some(prefab) = assets.prefabs.get(model.prefab) {
                         let root = scene.instantiate(prefab.as_ref());
-                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
-                            scene,
-                            &assets,
-                            root,
-                            &model.decoded,
-                            &self.material_clock,
-                            menilla_assets::material_animation::ModelAnimationKind::Unit,
-                            self.package.region_ready().then(|| self.source_renderer.bindings()),
-                        ) {
+                        if let Err(error) =
+                            menilla_world::runtime::wow_material_animation::install_with_lighting(
+                                scene,
+                                &assets,
+                                root,
+                                &model.decoded,
+                                &self.material_clock,
+                                menilla_assets::material_animation::ModelAnimationKind::Unit,
+                                self.package
+                                    .region_ready()
+                                    .then(|| self.source_renderer.bindings()),
+                            )
+                        {
                             self.load_error = Some(error.to_string());
                         }
                         self.hero_form = Some(Actor {
                             role,
                             root,
-                            movement: SampledMovement::new(snapshot.hero.position, snapshot.elapsed),
+                            movement: SampledMovement::new(
+                                snapshot.hero.position,
+                                snapshot.elapsed,
+                            ),
                             position: Vec3::ZERO,
                             facing: self.hero_locomotion.body_yaw,
                             clip: String::new(),
@@ -1547,20 +1697,34 @@ impl WowWorld {
                         .iter()
                         .any(|event| matches!(event, Event::MeleeAttackStarted { .. }));
                     let attack_id = events.iter().rev().find_map(|event| match event {
-                        Event::MeleeAttackStarted { attack_id, .. } => Some(*attack_id), _ => None });
+                        Event::MeleeAttackStarted { attack_id, .. } => Some(*attack_id),
+                        _ => None,
+                    });
                     actor.position = hero_position(&snapshot.hero, model.min_y, actor.scale);
                     scene
                         .edit_node(actor.root)
                         .set_position_vec(actor.position)
                         .set_rotation(Quat::from_rotation_y(self.hero_locomotion.body_yaw))
                         .set_scale(actor.scale);
-                    if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
-                        f64::from(self.clock), visual_dt, MovementState {
+                    if let Err(error) = sync_unit_animation(
+                        scene,
+                        actor,
+                        model,
+                        self.camera,
+                        f64::from(self.clock),
+                        visual_dt,
+                        MovementState {
                             speed: self.hero_locomotion.speed,
                             vertical_speed: snapshot.hero.jump.vertical_speed,
-                            flags: self.hero_locomotion.flags, ..Default::default() },
-                        None, attack.then_some("attack"), attack_id, snapshot.hero.hp <= 0.,
-                        &mut self.animation_rng) {
+                            flags: self.hero_locomotion.flags,
+                            ..Default::default()
+                        },
+                        None,
+                        attack.then_some("attack"),
+                        attack_id,
+                        snapshot.hero.hp <= 0.,
+                        &mut self.animation_rng,
+                    ) {
                         self.load_error = Some(format!("source form animation: {error}"));
                     }
                     freeze(scene, actor.root, !animate);
@@ -1572,15 +1736,19 @@ impl WowWorld {
                 if self.talent_pet.is_none() {
                     if let Some(prefab) = assets.prefabs.get(model.prefab) {
                         let root = scene.instantiate(prefab.as_ref());
-                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
-                            scene,
-                            &assets,
-                            root,
-                            &model.decoded,
-                            &self.material_clock,
-                            menilla_assets::material_animation::ModelAnimationKind::Unit,
-                            self.package.region_ready().then(|| self.source_renderer.bindings()),
-                        ) {
+                        if let Err(error) =
+                            menilla_world::runtime::wow_material_animation::install_with_lighting(
+                                scene,
+                                &assets,
+                                root,
+                                &model.decoded,
+                                &self.material_clock,
+                                menilla_assets::material_animation::ModelAnimationKind::Unit,
+                                self.package
+                                    .region_ready()
+                                    .then(|| self.source_renderer.bindings()),
+                            )
+                        {
                             self.load_error = Some(error.to_string());
                         }
                         if let Err(error) =
@@ -1612,10 +1780,24 @@ impl WowWorld {
                         .set_position_vec(actor.position)
                         .set_scale(pet.scale)
                         .set_rotation(Quat::from_rotation_y(pet.facing));
-                    if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
-                        f64::from(self.clock), visual_dt, MovementState { speed,
-                            flags: if speed > 0.001 { FORWARD } else { 0 }, ..Default::default() },
-                        None, cast.then_some("attack"), None, false, &mut self.animation_rng) {
+                    if let Err(error) = sync_unit_animation(
+                        scene,
+                        actor,
+                        model,
+                        self.camera,
+                        f64::from(self.clock),
+                        visual_dt,
+                        MovementState {
+                            speed,
+                            flags: if speed > 0.001 { FORWARD } else { 0 },
+                            ..Default::default()
+                        },
+                        None,
+                        cast.then_some("attack"),
+                        None,
+                        false,
+                        &mut self.animation_rng,
+                    ) {
                         self.load_error = Some(format!("source pet animation: {error}"));
                     }
                     freeze(scene, actor.root, !animate);
@@ -1626,10 +1808,24 @@ impl WowWorld {
         }
         for corpse in self.corpses.values_mut() {
             corpse.age += visual_dt;
-            let model = self.enemy_assets.get(&corpse.actor.role).unwrap_or(&self.monster_asset);
-            if let Err(error) = sync_unit_animation(scene, &mut corpse.actor, model, self.camera,
-                f64::from(self.clock), visual_dt, MovementState::default(), None, None, None,
-                true, &mut self.animation_rng) {
+            let model = self
+                .enemy_assets
+                .get(&corpse.actor.role)
+                .unwrap_or(&self.monster_asset);
+            if let Err(error) = sync_unit_animation(
+                scene,
+                &mut corpse.actor,
+                model,
+                self.camera,
+                f64::from(self.clock),
+                visual_dt,
+                MovementState::default(),
+                None,
+                None,
+                None,
+                true,
+                &mut self.animation_rng,
+            ) {
                 self.load_error = Some(format!("source corpse animation: {error}"));
             }
             freeze(scene, corpse.actor.root, !animate);
@@ -1706,11 +1902,26 @@ impl WowWorld {
             self.camera_eye = eye;
             self.camera_fov_y = pose.fov_y_degrees;
             for prop in &mut self.statics {
-                let visible = prop.position.distance(eye) <= menilla_world::runtime::scene_state::SOURCE_VIEW_DISTANCE + prop.radius;
+                if prop
+                    .node
+                    .is_some_and(|root| self.live_doodads.contains(root))
+                {
+                    continue;
+                }
+                let visible = prop.position.distance(eye)
+                    <= menilla_world::runtime::scene_state::SOURCE_VIEW_DISTANCE + prop.radius;
                 if visible != prop.visible {
                     if let Some(root) = prop.node {
-                        if let Some(inputs) = menilla_world::runtime::wow_material_animation::visibility_inputs(scene, root) {
-                            let count = self.package.models.get(&prop.asset_key).map_or(0, |m| m.meshes.len());
+                        if let Some(inputs) =
+                            menilla_world::runtime::wow_material_animation::visibility_inputs(
+                                scene, root,
+                            )
+                        {
+                            let count = self
+                                .package
+                                .models
+                                .get(&prop.asset_key)
+                                .map_or(0, |m| m.meshes.len());
                             inputs.publish(scene, &(0..count).map(|i| (i, visible)).collect());
                         }
                         set_subtree_visible(scene, root, visible);
@@ -1731,28 +1942,77 @@ impl WowWorld {
         // prefab materials stay immutable across worlds, previews and portraits.
         if let Some(hero) = &self.hero {
             if !self.source_renderer.contains_entity(hero.root) {
-                self.source_renderer.register_entity(scene, hero.root, &self.mage_asset.decoded, true);
+                self.source_renderer.register_entity(
+                    scene,
+                    hero.root,
+                    &self.mage_asset.decoded,
+                    true,
+                );
             }
         }
-        for actor in self.enemies.values().chain(self.summons.values())
-            .chain(self.talent_pet.iter()).chain(self.hero_form.iter())
-            .chain(self.corpses.values().map(|c| &c.actor)) {
+        for actor in self
+            .enemies
+            .values()
+            .chain(self.summons.values())
+            .chain(self.talent_pet.iter())
+            .chain(self.hero_form.iter())
+            .chain(self.corpses.values().map(|c| &c.actor))
+        {
             if !self.source_renderer.contains_entity(actor.root) {
-                let model = self.enemy_assets.get(&actor.role).unwrap_or(&self.monster_asset);
-                self.source_renderer.register_entity(scene, actor.root, &model.decoded, true);
+                let model = self
+                    .enemy_assets
+                    .get(&actor.role)
+                    .unwrap_or(&self.monster_asset);
+                self.source_renderer
+                    .register_entity(scene, actor.root, &model.decoded, true);
             }
         }
-        let origin = array3(&self.package.manifest["region"]["center_wow"]).map(menilla_assets::wow_to_myth).unwrap_or(Vec3::ZERO);
+        let origin = array3(&self.package.manifest["region"]["center_wow"])
+            .map(menilla_assets::wow_to_myth)
+            .unwrap_or(Vec3::ZERO);
         let facing = Quat::from_rotation_y(self.hero_locomotion.body_yaw) * Vec3::NEG_Z;
-        self.environment.begin_frame(dt,
-            Vec3::new(snapshot.hero.position.x, snapshot.hero.ground_y + snapshot.hero.jump.height, snapshot.hero.position.z) + origin,
-            facing, snapshot.hero.locomotion.speed);
+        self.environment.begin_frame(
+            dt,
+            Vec3::new(
+                snapshot.hero.position.x,
+                snapshot.hero.ground_y + snapshot.hero.jump.height,
+                snapshot.hero.position.z,
+            ) + origin,
+            facing,
+            snapshot.hero.locomotion.speed,
+        );
         let (minute, sky_density) = self.environment.light_inputs();
-        self.source_scene.sync_environment(scene.camera(self.camera), scene.node(self.camera).map(|node| &node.transform), dt,
-            self.inspection.is_some(), self.package.lighting_catalog.as_deref(), minute, sky_density);
-        self.source_renderer.sync(scene, &self.source_scene, visual_dt);
+        self.source_scene.sync_environment(
+            scene.camera(self.camera),
+            scene.node(self.camera).map(|node| &node.transform),
+            dt,
+            self.inspection.is_some(),
+            self.package.lighting_catalog.as_deref(),
+            minute,
+            sky_density,
+        );
+        let doodad_camera = Affine3A::from_mat4(
+            Mat4::look_at_rh(self.camera_eye, self.camera_target, Vec3::Y).inverse(),
+        );
+        if let Err(error) = self
+            .live_doodads
+            .sync(scene, &self.source_scene, doodad_camera, dt)
+        {
+            self.load_error = Some(error.to_string());
+        }
+        for prop in &mut self.statics {
+            if let Some(root) = prop.node.filter(|root| self.live_doodads.contains(*root)) {
+                prop.visible = scene.node(root).is_some_and(|node| node.visible);
+            }
+        }
+        self.source_renderer
+            .sync(scene, &self.source_scene, visual_dt);
         self.source_scene.publish_terrain(scene);
-        self.environment.sync(scene, &self.source_scene, self.package.lighting_catalog.as_deref());
+        self.environment.sync(
+            scene,
+            &self.source_scene,
+            self.package.lighting_catalog.as_deref(),
+        );
         for tile in &self.terrain {
             if let Some(material) = tile
                 .published
@@ -1807,7 +2067,9 @@ impl WowWorld {
             if let Some(mesh) = scene.mesh_mut(leaf.node) {
                 mesh.cast_shadows = leaf.original_cast_shadows;
             }
-            menilla_world::runtime::wow_material_animation::set_batch_camera_fade(scene, leaf.root, leaf.batch, 1.);
+            menilla_world::runtime::wow_material_animation::set_batch_camera_fade(
+                scene, leaf.root, leaf.batch, 1.,
+            );
             leaf.faded = false;
         }
         for root in self.terrain.iter().filter_map(|t| t.node) {
@@ -1845,7 +2107,9 @@ impl WowWorld {
             &model.decoded,
             &self.material_clock,
             menilla_assets::material_animation::ModelAnimationKind::Unit,
-                            self.package.region_ready().then(|| self.source_renderer.bindings()),
+            self.package
+                .region_ready()
+                .then(|| self.source_renderer.bindings()),
         )?;
         if let Err(error) = menilla_assets::billboard::attach(scene, root, self.camera) {
             self.load_error = Some(error.to_string());
@@ -1883,7 +2147,13 @@ impl WowWorld {
             .set_time(time.clamp(0., duration))
             .pause();
         menilla_world::runtime::actor_pose::offworld::install_fixed(
-            scene, root, &model.decoded, &actual, time.clamp(0., duration), f64::from(time))?;
+            scene,
+            root,
+            &model.decoded,
+            &actual,
+            time.clamp(0., duration),
+            f64::from(time),
+        )?;
         if role == "portrait" {
             for prop in &self.statics {
                 if let Some(node) = prop.node {
@@ -1946,11 +2216,19 @@ impl WowWorld {
             .map(|prop| prop.source.as_str())
             .collect();
         let mut source_environment = self.source_scene.diagnostics();
-        source_environment["lighting_used_by_renderer"] = json!(self.source_renderer.is_published());
+        source_environment["lighting_used_by_renderer"] =
+            json!(self.source_renderer.is_published());
         source_environment["render_consumers"] = json!([
-            "source_terrain", "source_sky", "source_weather", "source_liquids",
-            "model_materials", "entity_room_lighting", "point_lights"]);
-        source_environment["renderer_remaining"] = json!("placed doodad animation and complete world effect consumers are separate nodes");
+            "source_terrain",
+            "source_sky",
+            "source_weather",
+            "source_liquids",
+            "model_materials",
+            "entity_room_lighting",
+            "point_lights"
+        ]);
+        source_environment["renderer_remaining"] =
+            json!("source audio consumption remains a separate node");
         json!({
             "terrain_loaded":self.package.region_ready() && if self.terrain.is_empty() {
                 self.statics.first().is_some_and(|s|s.node.is_some())
@@ -1980,7 +2258,7 @@ impl WowWorld {
             "actor_pose":self.hero_pose.as_ref().map(|pose|pose.stats()),
             "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.aim,"body_yaw":self.hero_locomotion.body_yaw,"yaw_gap":self.hero_locomotion.yaw_gap,"animation_flags":self.hero_locomotion.flags,"achieved_speed":self.hero_locomotion.speed,"airborne_direction_flags":self.hero_locomotion.airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
             "jump":{"enabled":true,"airborne":self.hero_jump.last.airborne,"falling_far":self.hero_jump.last.falling_far,"launch_speed":self.hero_jump.last.launch_speed,"launch_y":self.hero_jump.last.launch_y,"height":self.hero_jump.last.height,"vertical_speed":self.hero_jump.last.vertical_speed,"elapsed":self.hero_jump.last.elapsed,"sequence":self.hero_jump.sequence,"takeoffs":self.hero_jump.takeoffs,"landings":self.hero_jump.landings,"driver":"menilla source creature actions","authority":"survivors_core ground_y + jump.height"},
-            "source_render":self.source_renderer.diagnostics(),"source_environment":source_environment,
+            "source_render":self.source_renderer.diagnostics(),"source_doodads":self.live_doodads.stats(),"source_environment":source_environment,
             "source_atmosphere":self.environment.diagnostics(),
             "last_sampled_animation_readback":self.pose_readback,"ground_position_samples":self.position_samples,"max_ground_position_error":self.max_ground_error,
             "models":{"mage":{"display_id":self.package.manifest["models"]["mage"]["display_id"],"scale":self.mage_asset.scale},"monster":{"display_id":self.package.manifest["models"]["monster"]["display_id"],"base_scale":self.monster_asset.scale,"radius_scale":"core radius / 0.45 clamped 0.75..2.2"}},"inspection":self.inspection_role,"load_error":self.load_error
@@ -1989,7 +2267,8 @@ impl WowWorld {
 
     pub fn after_animation(&mut self, engine: &Engine) {
         if let Some(scene) = engine.scene_manager.active_scene() {
-            self.source_renderer.refresh_after_animation(scene, &self.source_scene);
+            self.source_renderer
+                .refresh_after_animation(scene, &self.source_scene);
         }
     }
 
@@ -2038,7 +2317,11 @@ impl WowWorld {
             .as_ref()
             .map(|pose| pose.drain_cast_events())
             .unwrap_or_default();
-        if let Some((pose, _)) = self.hero_form.as_ref().and_then(|actor| actor.source_animation.as_ref()) {
+        if let Some((pose, _)) = self
+            .hero_form
+            .as_ref()
+            .and_then(|actor| actor.source_animation.as_ref())
+        {
             return pose.drain_cast_events();
         }
         human
@@ -2137,19 +2420,41 @@ impl WowWorld {
         self.source_renderer.effect_frame()
     }
 
-    pub(crate) fn native_emitter_frames(&self, engine: &Engine) -> Vec<menilla_world::effects::NativeEmitterFrame> {
-        engine.scene_manager.active_scene().map_or_else(Vec::new, |scene| self.source_renderer.native_emitter_frames(scene))
+    pub(crate) fn native_emitter_frames(
+        &self,
+        engine: &Engine,
+    ) -> Vec<menilla_world::effects::NativeEmitterFrame> {
+        engine
+            .scene_manager
+            .active_scene()
+            .map_or_else(Vec::new, |scene| {
+                self.source_renderer.native_emitter_frames(scene)
+            })
     }
 
-    pub(crate) fn native_effect_deltas(&self) -> (f32, f32) { self.native_effect_deltas }
+    pub(crate) fn take_native_effect_deltas(&mut self) -> (f32, f32) {
+        // Repeated zero-delta render/readback frames must not consume a prior update twice.
+        std::mem::take(&mut self.native_effect_deltas)
+    }
 
-    pub(crate) fn queue_native_effect_assets(&mut self, assets: Arc<menilla_world::effects::native::NativeEffectAssets>) {
-        if self.native_effect_assets_seen.iter().any(|seen| Arc::ptr_eq(seen, &assets)) { return; }
+    pub(crate) fn queue_native_effect_assets(
+        &mut self,
+        assets: Arc<menilla_world::effects::native::NativeEffectAssets>,
+    ) {
+        if self
+            .native_effect_assets_seen
+            .iter()
+            .any(|seen| Arc::ptr_eq(seen, &assets))
+        {
+            return;
+        }
         self.native_effect_assets_seen.push(assets.clone());
         self.native_effect_assets.push(assets);
     }
 
-    pub(crate) fn take_native_effect_assets(&mut self) -> Vec<Arc<menilla_world::effects::native::NativeEffectAssets>> {
+    pub(crate) fn take_native_effect_assets(
+        &mut self,
+    ) -> Vec<Arc<menilla_world::effects::native::NativeEffectAssets>> {
         std::mem::take(&mut self.native_effect_assets)
     }
 
@@ -2177,10 +2482,7 @@ impl WowWorld {
         markers::WorldMarkers::textures()
     }
     /// No simulation or projection work occurs during render submission.
-    pub fn telegraph_frame(
-        &self,
-        texture_base: usize,
-    ) -> menilla_assets::effects::FxFrame {
+    pub fn telegraph_frame(&self, texture_base: usize) -> menilla_assets::effects::FxFrame {
         self.markers.frame(texture_base)
     }
 
@@ -2274,7 +2576,10 @@ fn update_canopy_occlusion(
                 mesh.cast_shadows = !faded && leaf.original_cast_shadows;
             }
             menilla_world::runtime::wow_material_animation::set_batch_camera_fade(
-                scene, leaf.root, leaf.batch, if faded { CANOPY_OPACITY } else { 1. },
+                scene,
+                leaf.root,
+                leaf.batch,
+                if faded { CANOPY_OPACITY } else { 1. },
             );
             leaf.faded = faded;
         }
@@ -2483,29 +2788,75 @@ fn facing(delta: CoreVec2, previous: f32) -> f32 {
 
 /// Shared animation consumes source facts and reads only real action clocks.
 fn sync_unit_animation(
-    scene: &mut Scene, actor: &mut Actor, model: &ModelAsset, camera: NodeHandle,
-    now: f64, dt: f32, movement: MovementState, hold: Option<&str>, request: Option<&str>,
-    attack: Option<u64>, dead: bool, rng: &mut AnimRng,
+    scene: &mut Scene,
+    actor: &mut Actor,
+    model: &ModelAsset,
+    camera: NodeHandle,
+    now: f64,
+    dt: f32,
+    movement: MovementState,
+    hold: Option<&str>,
+    request: Option<&str>,
+    attack: Option<u64>,
+    dead: bool,
+    rng: &mut AnimRng,
 ) -> anyhow::Result<()> {
-    if model.decoded.bones.is_empty() { return Ok(()); }
+    if model.decoded.bones.is_empty() {
+        return Ok(());
+    }
     if actor.source_animation.is_none() {
-        let source = super::wow_actor_pose::source_from_model(&model.decoded, survivors_core::ClassId::Mage)?;
-        actor.source_animation = Some(install_actor_animation(scene, actor.root, camera, &model.decoded, &source)?);
+        let source = super::wow_actor_pose::source_from_model(
+            &model.decoded,
+            survivors_core::ClassId::Mage,
+        )?;
+        actor.source_animation = Some(install_actor_animation(
+            scene,
+            actor.root,
+            camera,
+            &model.decoded,
+            &source,
+        )?);
     }
     let animation_id = |semantic: &str| -> Option<u16> {
-        let canonical = model.clips.get(semantic).map(String::as_str).unwrap_or(semantic);
-        model.decoded.metadata["validation"]["animations"].as_array()?.iter()
+        let canonical = model
+            .clips
+            .get(semantic)
+            .map(String::as_str)
+            .unwrap_or(semantic);
+        model.decoded.metadata["validation"]["animations"]
+            .as_array()?
+            .iter()
             .find(|row| row["name"].as_str() == Some(canonical))?["animation_id"]
-            .as_u64().and_then(|id| id.try_into().ok())
+            .as_u64()
+            .and_then(|id| id.try_into().ok())
     };
-    let (pose, driver) = actor.source_animation.as_mut().expect("installed source animation");
+    let (pose, driver) = actor
+        .source_animation
+        .as_mut()
+        .expect("installed source animation");
     let request = request.and_then(animation_id);
-    let update = driver.sync(scene, CreatureFrame { entity: 0, movement,
-        model_scale: actor.scale, walk_speed: 2.5, dead, engaged: hold.is_some() || request.is_some(),
-        wielded: Wielded::default(), cast_hold: hold.and_then(animation_id), melee_tick: None,
-        melee_request: false, cast_request: request, dt }, rng)?;
+    let update = driver.sync(
+        scene,
+        CreatureFrame {
+            entity: 0,
+            movement,
+            model_scale: actor.scale,
+            walk_speed: 2.5,
+            dead,
+            engaged: hold.is_some() || request.is_some(),
+            wielded: Wielded::default(),
+            cast_hold: hold.and_then(animation_id),
+            melee_tick: None,
+            melee_request: false,
+            cast_request: request,
+            dt,
+        },
+        rng,
+    )?;
     pose.source_frame(&update, dt, now, !dead, request.is_some(), attack);
-    if let Some(clip) = update.base_clip { actor.clip = clip; }
+    if let Some(clip) = update.base_clip {
+        actor.clip = clip;
+    }
     Ok(())
 }
 
@@ -2519,8 +2870,13 @@ fn install_actor_animation(
     // Retire generic palette writers before the sole source-local pose writer.
     menilla_assets::billboard::claim_source_pose_palette(scene, root)?;
     let driver = SourceCreatureAnimation::attach(scene, root, model)?;
-    let pose = source.install_with_camera(scene, root,
-        Some(menilla_world::runtime::actor_pose::CameraFrame::Node(camera)))?;
+    let pose = source.install_with_camera(
+        scene,
+        root,
+        Some(menilla_world::runtime::actor_pose::CameraFrame::Node(
+            camera,
+        )),
+    )?;
     pose.enable_source_driver(model)?;
     Ok((pose, driver))
 }
@@ -2779,6 +3135,4 @@ mod tests {
         body.update(input, jump, 1. / 60.);
         assert_eq!(body.airborne_dirs, FORWARD);
     }
-
-
 }

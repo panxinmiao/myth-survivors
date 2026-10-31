@@ -56,7 +56,7 @@ struct NativePrefabCache {
 /// Loader-thread cold dependencies for actual native emitter snapshots. Source
 /// models and attachments share one definition per path, independently of actor
 /// instances or placement count. No renderer performs an MPQ/HTTP recovery.
-pub(super) fn load_native_effects<'a>(
+pub(crate) fn load_native_effects<'a>(
     source: &WowSource,
     models: impl IntoIterator<Item = &'a DecodedModel>,
 ) -> Result<Arc<menilla_world::effects::native::NativeEffectAssets>> {

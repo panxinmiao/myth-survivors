@@ -230,8 +230,11 @@ fn prepare(request_json: &str) -> Result<()> {
                 false,
             ));
             output.push_back(Payload::AppearanceRig(ready.rig));
-            output.extend(super::native_effect_assets::parts(&ready.native_effects)?
-                .into_iter().map(Payload::NativeEffects));
+            output.extend(
+                super::native_effect_assets::parts(&ready.native_effects)?
+                    .into_iter()
+                    .map(Payload::NativeEffects),
+            );
             output.push_back(Payload::Appearance(header));
         }
         _ => return Err(anyhow!("Unknown asset worker request")),

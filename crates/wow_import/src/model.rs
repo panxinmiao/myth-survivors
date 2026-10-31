@@ -1573,7 +1573,9 @@ pub fn decode_placed_model(chain: &mut Chain, source: &str) -> Result<DecodedMod
     let mut model = menilla_assets::decode_model(chain, &source_m2, &[], true)?;
     // The canonical typed source_rig already owns skeleton and curves. Keep only
     // the small lookup directory in metadata, never a second JSON curve payload.
-    if let Some(animation) = model.metadata.as_object_mut()
+    if let Some(animation) = model
+        .metadata
+        .as_object_mut()
         .and_then(|metadata| metadata.remove("source_doodad_animation"))
     {
         model.metadata["source_doodad_playable_lookup"] = animation["playable_lookup"].clone();

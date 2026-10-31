@@ -1,15 +1,13 @@
 //! Serial source decoding; browsers use isolated, cancellable asset Workers.
 use crate::presentation::wow_actor_pose::PreparedAppearanceRig;
-use myth_wow_assets::{
-    CharacterAppearanceRequest, NativeAppearance, WowSource,
-};
+#[cfg(test)]
+use myth_wow_assets::MageAppearanceRequest;
+use myth_wow_assets::{CharacterAppearanceRequest, NativeAppearance, WowSource};
 use std::sync::{
     mpsc::{self, Receiver, Sender},
     Arc,
 };
 use survivors_core::ClassId;
-#[cfg(test)]
-use myth_wow_assets::MageAppearanceRequest;
 #[cfg(test)]
 use survivors_core::GearId;
 

@@ -28,10 +28,10 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             }
         }
     }
-    // A ready capture can exercise actual, legally restored class talents and
+    // Run/ready captures can exercise actual, legally restored class talents and
     // forms without inventing a second presentation-only player state. Only an
     // explicit isolated profile directory is read, and captures never save it.
-    if options.capture_ui.as_deref() == Some("ready") {
+    if options.capture_ui.is_none() || options.capture_ui.as_deref() == Some("ready") {
         if let Some(directory) = &options.profile_directory {
             let loaded = equipment_profile::ProfileStore::in_directory(directory)
                 .load_for_class(options.selection.class_id)?;
@@ -126,6 +126,10 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             options.selection.class_id,
             &appearance,
         )?;
+        world.queue_native_effect_assets(wow_assets::load_native_effects(
+            &options.package.as_ref().unwrap().source,
+            [appearance.decoded.as_ref()],
+        )?);
         world.queue_appearance_with_rig(&engine, &appearance, &rig)?;
         if let Some(portrait) = &mut player_portrait {
             portrait.queue_appearance_with_rig(&engine, &appearance, &rig)?;
@@ -298,6 +302,10 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 options.selection.class_id,
                 &world_appearance,
             )?;
+            world.queue_native_effect_assets(wow_assets::load_native_effects(
+                source,
+                [world_appearance.decoded.as_ref()],
+            )?);
             world.queue_appearance_with_rig(&engine, &world_appearance, &rig)?;
             if let Some(portrait) = &mut player_portrait {
                 portrait.queue_appearance_with_rig(&engine, &world_appearance, &rig)?;
@@ -1056,7 +1064,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             "native_assets":options.package.as_ref().map(|p|p.manifest["source"].clone()),
             "native_loading":options.package.as_ref().map(|p|p.manifest["native_loading"].clone()),
             "loading_ui_fixture":loading_preview.as_ref().map(|_| "Actual loading UI renderer, original BLPs; synthetic 4/9 ADT layer loading progress for visual inspection only"),
-            "appearance_fixture":serde_json::json!({"show_helmet":capture_show_helmet,"equipped_display_ids":state.gear.equipped.map(|id| id.map_or(0, |v| v.definition().display_id)),"read_only_profile":options.capture_ui.as_deref()==Some("armory-profile") || (options.capture_ui.as_deref()==Some("ready") && options.profile_directory.is_some())}),
+            "appearance_fixture":serde_json::json!({"show_helmet":capture_show_helmet,"equipped_display_ids":state.gear.equipped.map(|id| id.map_or(0, |v| v.definition().display_id)),"read_only_profile":options.profile_directory.is_some() && (options.capture_ui.is_none() || matches!(options.capture_ui.as_deref(),Some("armory-profile" | "ready")))}),
             "fixture":if matches!(options.capture_ui.as_deref(),Some("guardian"|"bosscast"|"castfx")) {Some("presentation-only guardian HP, position and awake fixture; optional cloned cast/hazard timer and source event; no gameplay damage; actual source target portrait and FrameXML".to_owned())} else if options.capture_ui.as_deref()==Some("buffs") {Some("presentation-only shield156 and Perception6/10sec snapshot; original BuffFrame reads same native feed".to_owned())} else if options.capture_ui.as_deref()==Some("equipment") {Some("presentation-only frozen original equipment offer; real core UI command transactions tested separately".to_owned())} else if matches!(options.capture_ui.as_deref(), Some("markers"|"decals")) {Some("presentation-only synthetic four hazard shapes and three pickup kinds; no rule mutation or native interaction acceptance".to_owned())} else if options.fall_lab {Some("explicit 20-yard triangle platform above imported ground; real core contacts, no snapshot edits".to_owned())} else {options.effect.map(|s|format!("presentation-only synthetic {s:?}; no rule mutation"))},
             "world_feedback_fixture":match options.capture_ui.as_deref() {
                 Some("feedback")=>Some("presentation-only three original rune models, two timed buffs, one new and one duplicate GearLooted notification; no rule or profile mutation"),

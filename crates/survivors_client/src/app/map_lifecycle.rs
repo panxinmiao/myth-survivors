@@ -25,6 +25,7 @@ impl Game {
         self.world_appearance.as_ref().is_some_and(|appearance| {
             appearance.key == key && self.world.mage_appearance_key() == Some(key.as_str())
         }) && self.world_appearance_rig.is_some()
+            && self.world_appearance_effects.is_some()
     }
 
     pub(super) fn select_appearance(
@@ -67,6 +68,7 @@ impl Game {
         self.survivors_ui.set_appearance(&self.saved_appearance);
         self.world_appearance = None;
         self.world_appearance_rig = None;
+        self.world_appearance_effects = None;
         self.profile_warning = None;
         Ok(())
     }
@@ -105,6 +107,9 @@ impl Game {
                 if let Some(audio) = &mut self.audio {
                     audio.install_appearance_rig(&ready.rig);
                 }
+                self.world
+                    .queue_native_effect_assets(ready.native_effects.clone());
+                self.world_appearance_effects = Some(ready.native_effects);
                 self.world_appearance = Some(ready.world);
                 self.world_appearance_rig = Some(ready.rig);
             }
@@ -233,6 +238,7 @@ impl Game {
         if class_changed {
             self.world_appearance = None;
             self.world_appearance_rig = None;
+            self.world_appearance_effects = None;
         }
         self.appearance
             .request_for_identity(selection.class_id, self.appearance_request());
@@ -393,6 +399,9 @@ impl Game {
                 }
                 return Err(error.to_string());
             }
+        }
+        if let Some(assets) = &self.world_appearance_effects {
+            world.queue_native_effect_assets(assets.clone());
         }
         let _timing = crate::presentation::loading_metrics::Stage::new("install_presentation", "");
         self.player_portrait

@@ -233,6 +233,7 @@ impl AppHandler for Box<Game> {
             map_ready_frames: 0,
             world_appearance: None,
             world_appearance_rig: None,
+            world_appearance_effects: None,
             first_frame_logged: false,
             menu_drawn: false,
             menu_frame_logged: false,

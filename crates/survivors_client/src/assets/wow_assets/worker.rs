@@ -175,8 +175,13 @@ impl WowPackage {
                     .context("region lighting catalog missing")?,
             ),
         });
-        output.extend(crate::assets::native_effect_assets::parts(&self.native_effects)?
-            .into_iter().map(|part| PackagePart { data: Part::NativeEffects(part) }));
+        output.extend(
+            crate::assets::native_effect_assets::parts(&self.native_effects)?
+                .into_iter()
+                .map(|part| PackagePart {
+                    data: Part::NativeEffects(part),
+                }),
+        );
         Ok((output, self.models))
     }
 }

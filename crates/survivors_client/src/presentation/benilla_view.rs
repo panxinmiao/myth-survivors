@@ -58,6 +58,7 @@ pub(crate) struct RetainedEffects {
     telegraph_texture_base: usize,
     selection_texture_base: usize,
     native_texture_base: usize,
+    native_texture_count: usize,
 }
 
 impl BenillaView {
@@ -127,7 +128,11 @@ impl BenillaView {
         let native_texture_base = textures.len();
         textures.extend(self.native_textures.iter().cloned());
         RetainedEffects {
-            native_texture_base: std::mem::replace(&mut self.native_texture_base, native_texture_base),
+            native_texture_count: self.native_textures.len(),
+            native_texture_base: std::mem::replace(
+                &mut self.native_texture_base,
+                native_texture_base,
+            ),
             effects: std::mem::replace(&mut self.effects, effects),
             far_pass: std::mem::replace(&mut self.far_pass, WowEffectPass::new(textures.clone())),
             pass: std::mem::replace(&mut self.pass, WowEffectPass::new(textures)),
@@ -149,6 +154,18 @@ impl BenillaView {
         self.telegraph_texture_base = previous.telegraph_texture_base;
         self.selection_texture_base = previous.selection_texture_base;
         self.native_texture_base = previous.native_texture_base;
+        // Assets accepted during map publication remain resident after rollback.
+        self.pass.extend_textures(
+            self.native_textures[previous.native_texture_count..]
+                .iter()
+                .cloned(),
+        );
+        self.far_pass.extend_textures(
+            self.native_textures[previous.native_texture_count..]
+                .iter()
+                .cloned(),
+        );
+        self.native_effects.clear_hosts();
     }
     pub fn install_region(&mut self, package: &WowPackage, attachments: AttachmentLibrary) {
         self.clear_run();
@@ -213,7 +230,9 @@ impl BenillaView {
             light.as_ref(),
         );
         for assets in world.take_native_effect_assets() {
-            let textures = self.native_effects.ingest_assets(&assets)
+            let textures = self
+                .native_effects
+                .ingest_assets(&assets)
                 .expect("validated native model effect assets");
             self.pass.extend_textures(textures.iter().cloned());
             self.far_pass.extend_textures(textures.iter().cloned());
@@ -222,11 +241,21 @@ impl BenillaView {
         let forward = (target - eye).normalize_or(Vec3::NEG_Z);
         let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
-        let (dt, free_dt) = world.native_effect_deltas();
-        self.native_effects.sync_frames(
-            &world.native_emitter_frames(engine), dt, free_dt, world.source_scene(),
-            light.as_ref(), eye, target, right, up, &|p| world.source_effect_ground(p),
-        ).expect("prepared native model effect frame");
+        let (dt, free_dt) = world.take_native_effect_deltas();
+        self.native_effects
+            .sync_frames(
+                &world.native_emitter_frames(engine),
+                dt,
+                free_dt,
+                world.source_scene(),
+                light.as_ref(),
+                eye,
+                target,
+                right,
+                up,
+                &|p| world.source_effect_ground(p),
+            )
+            .expect("prepared native model effect frame");
         let (native_far, native_near) = self.native_effects.take_frames();
         merge_native_frame(&mut far, native_far, self.native_texture_base);
         merge_native_frame(&mut near, native_near, self.native_texture_base);
@@ -278,15 +307,21 @@ impl BenillaView {
 fn merge_native_frame(frame: &mut FxFrame, mut native: FxFrame, texture_base: usize) {
     for batch in &mut native.batches {
         batch.texture += texture_base;
-        if let Some(texture) = batch.lighting.as_mut().and_then(|light| light.texture1.as_mut()) {
+        if let Some(texture) = batch
+            .lighting
+            .as_mut()
+            .and_then(|light| light.texture1.as_mut())
+        {
             *texture += texture_base;
         }
     }
     frame.batches.extend(native.batches);
-    frame.batches.sort_by(|a, b| match (a.owner_sort_key, b.owner_sort_key) {
-        (Some(a), Some(b)) => a.total_cmp(&b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
+    frame
+        .batches
+        .sort_by(|a, b| match (a.owner_sort_key, b.owner_sort_key) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
 }
