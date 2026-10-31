@@ -1,5 +1,5 @@
 //! Explicit acceptance fixtures. Real commands and triangle contacts, never snapshot edits.
-use crate::presentation::camera::{follow_command as c, CameraFollowInput, CameraInput};
+use menilla_world::runtime::camera::{follow_command as c, CameraFollowInput, CameraInput};
 use survivors_core::{Command, Config, MovementInput, Phase, Simulation};
 
 pub fn configure_fall_lab(config: &mut Config) {
@@ -145,7 +145,7 @@ fn drag_step(time: f32, start: f32, end: f32, degrees: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::camera::CameraRig;
+    use menilla_world::runtime::camera::CameraRig;
     use myth::prelude::Vec3;
     use survivors_core::{Vec2, FIXED_DT};
 
@@ -168,9 +168,16 @@ mod tests {
             rig.set_follow_input(follow);
             sim.step(FIXED_DT);
             let state = sim.snapshot();
-            rig.update(
-                Vec3::new(state.hero.position.x, 0., state.hero.position.z),
+            rig.update_subject(
+                menilla_world::runtime::camera::CameraSubject {
+                    feet: Vec3::new(state.hero.position.x, 0., state.hero.position.z),
+                    pivot_height: Some(1.9),
+                    movement: menilla_world::runtime::camera::SubjectState::default(),
+                    nearclip: 0.05,
+                    surface_y: None,
+                },
                 FIXED_DT,
+                &menilla_world::runtime::camera::EmptyCollision,
             );
             let camera = rig.stats();
             frames.push((

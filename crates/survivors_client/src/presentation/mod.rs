@@ -2,7 +2,6 @@
 pub(crate) mod battlefield_boundary;
 pub(crate) mod benilla_effects;
 pub(crate) mod benilla_view;
-pub(crate) mod camera;
 pub(crate) mod character_preview;
 pub(crate) mod class_presentation;
 pub(crate) mod combat_text;

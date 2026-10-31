@@ -7,21 +7,20 @@
 mod character;
 mod fonts;
 mod gpu;
+#[cfg(test)]
 mod minimap;
 mod status;
 
 use benilla_formats::Chain;
-use benilla_ui::{
-    script::{
-        ActionSlot, ActionState, BlendMode, CallHost, CallTail, ExtractedQuad, QuadContent,
-        ScriptCall, ScriptValue, TexCoords, UiScript, UnitState,
-    },
-    widget::{ModelFileFacts, SequenceFacts},
+use benilla_ui::script::{
+    ActionSlot, ActionState, CallHost, CallTail, ScriptCall, ScriptValue, UiScript, UnitState,
 };
-use menilla_assets::ui::{
-    source_text, Draw, TexturePixels, CHARACTER_PREVIEW_TEXTURE, COOLDOWN, FONT_ATLAS_TEXTURE,
-    FULL_UV, MINIMAP_COMPOSITE_TEXTURE, PLAYER_PORTRAIT_TEXTURE, TARGET_PORTRAIT_TEXTURE,
-};
+#[cfg(test)]
+use benilla_ui::script::{ExtractedQuad, QuadContent};
+use menilla_assets::ui::CHARACTER_PREVIEW_TEXTURE;
+#[cfg(test)]
+use menilla_assets::ui::{Draw, TexturePixels, MINIMAP_COMPOSITE_TEXTURE};
+use menilla_world::ui::{StockUi, UiHost};
 use myth::egui::egui;
 use serde_json::{json, Value};
 use std::{
@@ -29,9 +28,10 @@ use std::{
     error::Error,
     path::Path,
     rc::Rc,
+    sync::Arc,
 };
 use survivors_core::{Phase, SkillId, Snapshot};
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, WindowEvent};
 
 type UiResult<T> = Result<T, Box<dyn Error>>;
 const PIN: &str = "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3";
@@ -82,6 +82,12 @@ impl CallHost for OfflineHost {
     }
 }
 
+impl UiHost for OfflineHost {
+    fn diagnostics(&self) -> Value {
+        json!({"calls":self.action_uses,"unavailable_requests":self.unavailable})
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PlayerStatusKey {
     health: u32,
@@ -97,42 +103,14 @@ struct PlayerStatusKey {
 /// Original FrameXML owns the frames, scripts, textures and anchors. This host
 /// supplies their game data and converts their extracted draw list to Myth.
 pub struct WowUi {
-    script: UiScript,
-    host: OfflineHost,
-    chain: Chain,
-    size: (u32, u32),
-    textures: Vec<TexturePixels>,
-    texture_ids: HashMap<String, usize>,
-    missing: HashSet<String>,
-    font_atlas: source_text::UiFontAtlas,
-    font_seam: f32,
-    draws: Vec<Draw>,
-    pointer_regions: Vec<egui::Rect>,
-    pointer: (f32, f32),
-    captured: bool,
-    player_portrait_ready: bool,
+    backend: StockUi<OfflineHost>,
     selected_target: Option<u64>,
     last_target: Option<u64>,
     target_run: Option<u64>,
     guardian_bar: Option<u64>,
     status: status::StatusFeed,
-    target_portrait_ready: bool,
-    character_rect: Option<egui::Rect>,
     inventory: benilla_ui::script::InventorySlots,
     gear_icons: HashMap<u32, String>,
-    minimap_catalog: benilla_formats::MinimapTranslate,
-    minimap_tiles: HashMap<String, Option<usize>>,
-    minimap_directory: String,
-    minimap_interior: minimap::Interior,
-    minimap_draws: Vec<Draw>,
-    minimap_feet: myth::prelude::Vec3,
-    player: survivors_core::Vec2,
-    map_markers: Vec<(survivors_core::Vec2, u32, [f32; 4])>,
-    map_origin: [f32; 2],
-    facing: f32,
-    loaded_files: usize,
-    loaded_frames: usize,
-    errors: Vec<String>,
     last_status: Option<PlayerStatusKey>,
     last_region: Option<survivors_core::RegionId>,
     last_racial: Option<survivors_core::RaceId>,
@@ -140,129 +118,70 @@ pub struct WowUi {
     last_spells: Vec<String>,
     active_phase: Phase,
     action_uses: u64,
-    render: gpu::RenderData,
 }
 
 impl WowUi {
+    pub fn cvar(&self, name: &str) -> Option<String> {
+        self.backend.script.cvar(name)
+    }
     pub fn set_player_sex(&mut self, sex: u8) {
         self.player_sex = sex.min(1);
     }
     pub fn take_sounds(&mut self) -> Vec<benilla_ui::script::SoundRequest> {
-        self.script.take_sounds()
+        self.backend.script.take_sounds()
     }
 
     pub fn take_music(&mut self) -> Vec<benilla_ui::script::MusicRequest> {
-        self.script.take_music()
+        self.backend.script.take_music()
     }
 
     pub fn new(data: &Path, size: (u32, u32)) -> UiResult<Self> {
-        let chain = Chain::open(data)?;
-        let mut script = UiScript::new()?;
-        let mut host = OfflineHost::default();
-        script.set_locale(chain.locale().index());
-        script.set_window_size(size.0 as f32, size.1 as f32);
-        let font_seam = size.1 as f32 / 768.;
+        let chain = Arc::new(Chain::open(data)?);
         let font_atlas = fonts::load(data)?;
-        script.set_text_measurer(Box::new(source_text::AtlasMeasurer::new(
-            font_atlas.engine(),
-            font_seam,
-        )));
-        // Pinned reference data, not an invented API shim. Only read-only defaults
-        // are needed by the stock scripts in this offline host.
-        script.register_cvars(include_str!("wow_ui/cvars.tsv").lines().skip(1).filter_map(
-            |line| {
-                let f: Vec<_> = line.split('\t').collect();
-                (f.len() > 4).then(|| (f[1], f[3]))
+        let mut backend = StockUi::load_with_host(
+            chain,
+            size.0 as f32,
+            size.1 as f32,
+            OfflineHost::default(),
+            font_atlas,
+            |script, _host| {
+                script.register_cvars([
+                    ("cameraDistanceMax", "15"),
+                    ("cameraYawMoveSpeed", "180"),
+                    ("realmName", "Myth"),
+                    ("autoSelfCast", "1"),
+                    ("uiScale", "1"),
+                    ("useUiScale", "0"),
+                ]);
+                script.set_unit("player", Some(player_state(None)));
+                Ok(())
             },
-        ));
-        script.register_cvars([
-            ("cameraDistanceMax", "15"),
-            ("cameraYawMoveSpeed", "180"),
-            ("cameraPitchMoveSpeed", "180"),
-            ("realmName", "Myth"),
-            ("autoSelfCast", "1"),
-            ("uiScale", "1"),
-            ("useUiScale", "0"),
-        ]);
-        script.set_unit("player", Some(player_state(None)));
-        script.set_model_facts(
-            COOLDOWN,
-            ModelFileFacts {
-                sequences: vec![
-                    SequenceFacts {
-                        anim_id: 0,
-                        duration_ms: 1000,
-                        looping: false,
-                    },
-                    SequenceFacts {
-                        anim_id: 1,
-                        duration_ms: 1000,
-                        looping: false,
-                    },
-                ],
-                bbox: ([0.; 3], [0.; 3]),
-                cameras: 0,
-            },
-        );
-        let toc = chain.read(r"Interface\FrameXML\FrameXML.toc")?;
-        let toc = benilla_ui::toc::Toc::parse(&benilla_ui::source::decode(&toc));
-        let mut errors = Vec::new();
-        let mut frames = 0;
-        let mut files = 0;
-        for file in toc.files {
-            let path = format!("Interface\\FrameXML\\{file}");
-            let bytes = chain.read(&path)?;
-            script.set_instruction_budget(50_000_000);
-            if path.to_ascii_lowercase().ends_with(".lua") {
-                if let Err(e) = script.hosted(&mut host, |s| {
-                    s.run_chunk_named(&bytes, &format!("@{path}"))
-                }) {
-                    errors.push(format!("{path}: {e}"));
-                }
-            } else if path.to_ascii_lowercase().ends_with(".xml") {
-                let doc = benilla_ui::framexml::parse(&benilla_ui::source::decode(&bytes))?;
-                let report = script.hosted(&mut host, |s| {
-                    benilla_ui::loader::load_in(s, &doc, &path.replace('\\', "/"), &|p| {
-                        chain.read(&p.replace('/', "\\")).ok()
-                    })
-                });
-                frames += report.frames;
-                errors.extend(report.errors.into_iter().map(|e| format!("{path}: {e}")));
-                errors.extend(
-                    report
-                        .missing_files
-                        .into_iter()
-                        .map(|p| format!("missing FrameXML dependency {p}")),
+            |script, host| {
+                // Game content is the only addon; the shared host loads stock files.
+                script.hosted(host, |s| {
+                    s.run_chunk_named(include_bytes!("wow_ui/survivors.lua"), "@MythSurvivors.lua")
+                })?;
+                let racial = survivors_core::HUMAN_PERCEPTION;
+                script.set_action(
+                    8,
+                    Some(ActionSlot {
+                        texture: Some(format!("Interface\\Icons\\{}", racial.icon)),
+                        action: racial.spell_id,
+                        ..Default::default()
+                    }),
                 );
-            }
-            files += 1;
-        }
-        script.clear_instruction_budget();
-        // A game-specific addon layer, after unmodified stock FrameXML. Gameplay
-        // absent from Survivors stays hidden; its verbs are never replaced/stubbed.
-        script.hosted(&mut host, |s| {
-            s.run_chunk_named(include_bytes!("wow_ui/survivors.lua"), "@MythSurvivors.lua")
-        })?;
-        let racial = survivors_core::HUMAN_PERCEPTION;
-        script.set_action(
-            8,
-            Some(ActionSlot {
-                texture: Some(format!("Interface\\Icons\\{}", racial.icon)),
-                action: racial.spell_id,
-                ..Default::default()
-            }),
-        );
-        script.hosted(&mut host, |s| {
-            for event in ["VARIABLES_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD"] {
-                s.fire_event(event, vec![]);
-            }
-            // Stock CooldownFrame uses start<=0 as its inactive sentinel. Reserve
-            // a positive UI-uptime epoch so a run's first real cast also sweeps.
-            // The gameplay clock and displayed timer remain core-owned.
+                Ok(())
+            },
+        )?;
+        // Stock cooldown's inactive sentinel is zero. Gameplay time stays core-owned.
+        backend.script.hosted(&mut backend.host, |s| {
             s.tick(1.);
             s.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(8)]);
         });
-        errors.extend(script.take_errors());
+        backend.errors.extend(backend.script.take_errors());
+        backend.map_origin = [-9396., -633.];
+        backend.minimap_directory = "Azeroth".into();
+        backend.character_reserved_fraction = 0.23;
         let item_displays =
             benilla_formats::load_item_display_catalog(&mut { Chain::open(data)? })?;
         let mut gear_icons = HashMap::new();
@@ -287,47 +206,14 @@ impl WowUi {
             }
         }
         let mut ui = Self {
-            script,
-            host,
-            chain,
-            size,
-            textures: vec![TexturePixels {
-                wrap: false,
-                width: 1,
-                height: 1,
-                rgba: vec![255; 4],
-            }],
-            texture_ids: HashMap::new(),
-            missing: HashSet::new(),
-            font_atlas,
-            font_seam,
-            draws: Vec::new(),
-            pointer_regions: Vec::new(),
-            pointer: (0., 0.),
-            captured: false,
-            player_portrait_ready: false,
+            backend,
             selected_target: None,
             last_target: None,
             target_run: None,
             guardian_bar: None,
             status: status::StatusFeed::new(data)?,
-            target_portrait_ready: false,
-            character_rect: None,
             inventory: Default::default(),
             gear_icons,
-            minimap_catalog: Default::default(),
-            minimap_tiles: HashMap::new(),
-            minimap_directory: "Azeroth".into(),
-            minimap_interior: Default::default(),
-            minimap_draws: Vec::new(),
-            minimap_feet: myth::prelude::Vec3::ZERO,
-            player: survivors_core::Vec2::ZERO,
-            map_markers: Vec::new(),
-            map_origin: [-9396., -633.],
-            facing: 0.,
-            loaded_files: files,
-            loaded_frames: frames,
-            errors,
             last_status: None,
             last_region: None,
             last_racial: None,
@@ -335,47 +221,28 @@ impl WowUi {
             last_spells: Vec::new(),
             active_phase: Phase::Menu,
             action_uses: 0,
-            render: Default::default(),
         };
-        ui.minimap_catalog = benilla_formats::load_minimap_translate(&mut ui.chain)?;
-        ui.script.resolve();
         ui.rebuild();
         println!(
-            "benilla_ui pin={PIN} files={} frames={} load_errors={} textures={}",
-            ui.loaded_files,
-            ui.loaded_frames,
-            ui.errors.len(),
-            ui.textures.len()
+            "benilla_ui pin={PIN} shared_host=menilla-world files={} frames={} load_errors={} textures={}",
+            ui.backend.loaded_files,
+            ui.backend.loaded_frames,
+            ui.backend.errors.len(),
+            ui.backend.textures.len()
         );
-        for error in &ui.errors {
-            eprintln!("benilla_ui: {error}");
-        }
         Ok(ui)
     }
 
     #[cfg(test)]
     pub fn set_map_origin(&mut self, wow_x: f32, wow_y: f32) {
-        self.map_origin = [wow_x, wow_y];
+        self.backend.map_origin = [wow_x, wow_y];
     }
     pub fn set_map_region(&mut self, region: &Value) {
-        self.map_origin = [
-            region["center_wow"][0].as_f64().unwrap_or(0.) as f32,
-            region["center_wow"][1].as_f64().unwrap_or(0.) as f32,
-        ];
-        self.minimap_directory = region["map_directory"].as_str().unwrap_or("").into();
-        self.minimap_tiles.clear();
-        self.minimap_draws.clear();
-        self.minimap_interior = match minimap::Interior::parse(region) {
-            Ok(interior) => interior,
-            Err(error) => {
-                self.errors.push(format!("minimap region: {error:#}"));
-                Default::default()
-            }
-        };
-        self.script.set_minimap_inside(false);
+        self.backend.set_map_region(region);
+        self.backend.script.set_minimap_inside(false);
     }
     pub fn set_facing(&mut self, radians: f32) {
-        self.facing = radians;
+        self.backend.facing = radians;
     }
     fn set_action_slots(&mut self, snapshot: &Snapshot) {
         let descriptions: Vec<_> = snapshot
@@ -403,7 +270,7 @@ impl WowUi {
         }
         for i in 0..survivors_core::MAX_SPELL_SLOTS {
             let binding = snapshot.skills.get(i).map(|skill| spell_binding(skill.id));
-            self.script.set_action(
+            self.backend.script.set_action(
                 (i + 1) as u32,
                 binding.map(|(id, icon, _)| ActionSlot {
                     texture: Some(format!("Interface\\Icons\\{icon}")),
@@ -411,7 +278,7 @@ impl WowUi {
                     ..Default::default()
                 }),
             );
-            self.script.set_action_state((i + 1) as u32, None);
+            self.backend.script.set_action_state((i + 1) as u32, None);
             let name = binding.map_or("", |(_, _, name)| name);
             let description = descriptions.get(i).map_or("", String::as_str);
             let command = format!(
@@ -420,11 +287,11 @@ impl WowUi {
                 serde_json::to_string(name).expect("spell name"),
                 serde_json::to_string(description).expect("spell description")
             );
-            if let Err(e) = self.script.run(&command) {
-                self.errors.push(e.to_string());
+            if let Err(e) = self.backend.script.run(&command) {
+                self.backend.errors.push(e.to_string());
             }
         }
-        self.script.hosted(&mut self.host, |s| {
+        self.backend.script.hosted(&mut self.backend.host, |s| {
             s.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(0)])
         });
         self.last_spells = signature;
@@ -434,23 +301,24 @@ impl WowUi {
     }
     pub fn select_target(&mut self, target: Option<u64>) {
         if self.selected_target != target {
-            self.target_portrait_ready = false;
+            self.backend.target_portrait_ready = false;
         }
         self.selected_target = target;
     }
     pub fn set_target_portrait_ready(&mut self, ready: bool) {
-        if self.target_portrait_ready != ready {
-            self.target_portrait_ready = ready;
+        if self.backend.target_portrait_ready != ready {
+            self.backend.target_portrait_ready = ready;
             self.rebuild();
         }
     }
     pub fn set_player_portrait_ready(&mut self, ready: bool) {
-        if self.player_portrait_ready != ready {
-            self.player_portrait_ready = ready;
+        if self.backend.player_portrait_ready != ready {
+            self.backend.player_portrait_ready = ready;
             self.rebuild();
         }
     }
     pub fn update(&mut self, s: &Snapshot, dt: f32, size: (u32, u32)) {
+        self.backend.begin_frame();
         if self.target_run != Some(s.run_id) || s.phase == Phase::Menu {
             self.selected_target = None;
             self.target_run = Some(s.run_id);
@@ -489,64 +357,57 @@ impl WowUi {
         } else {
             "MythSurvivorsGuardian(nil,0,1)".into()
         };
-        self.script.hosted(&mut self.host, |script| {
-            script.set_unit_relations(Some(Rc::new(CombatRelations {
-                target: target.map(|e| e.id + 100),
-            })));
-            script.set_unit(
-                "target",
-                target.map(|e| enemy_state(e, s.hero.level, s.region_id)),
-            );
-            if changed {
-                script.fire_event("PLAYER_TARGET_CHANGED", vec![]);
-            }
-            if target.is_some() {
-                for event in [
-                    "UNIT_HEALTH",
-                    "UNIT_MAXHEALTH",
-                    "UNIT_LEVEL",
-                    "UNIT_FACTION",
-                ] {
-                    script.fire_event(event, vec![ScriptValue::Str("target".into())]);
+        self.backend
+            .script
+            .hosted(&mut self.backend.host, |script| {
+                script.set_unit_relations(Some(Rc::new(CombatRelations {
+                    target: target.map(|e| e.id + 100),
+                })));
+                script.set_unit(
+                    "target",
+                    target.map(|e| enemy_state(e, s.hero.level, s.region_id)),
+                );
+                if changed {
+                    script.fire_event("PLAYER_TARGET_CHANGED", vec![]);
                 }
-            }
-            if let Err(e) = script.run(&guardian_command) {
-                self.errors.push(e.to_string());
-            }
-        });
+                if target.is_some() {
+                    for event in [
+                        "UNIT_HEALTH",
+                        "UNIT_MAXHEALTH",
+                        "UNIT_LEVEL",
+                        "UNIT_FACTION",
+                    ] {
+                        script.fire_event(event, vec![ScriptValue::Str("target".into())]);
+                    }
+                }
+                if let Err(e) = script.run(&guardian_command) {
+                    self.backend.errors.push(e.to_string());
+                }
+            });
         if self.active_phase == Phase::Playing && s.phase != Phase::Playing {
-            self.script
-                .hosted(&mut self.host, |script| script.pointer_left_window());
-            self.captured = false;
+            self.backend.suspend_input();
         }
-        if self.size != size {
-            self.font_seam = size.1 as f32 / 768.;
-            self.script
-                .set_text_measurer(Box::new(source_text::AtlasMeasurer::new(
-                    self.font_atlas.engine(),
-                    self.font_seam,
-                )));
-            self.script.invalidate_text_measures();
+        if self.backend.size != size {
+            self.backend.resize(size.0, size.1);
         }
-        self.size = size;
         self.active_phase = s.phase;
-        self.player = s.hero.position;
-        self.minimap_feet = myth::prelude::Vec3::new(
-            s.hero.position.x,
-            s.hero.ground_y + s.hero.jump.height,
-            s.hero.position.z,
+        self.backend.set_minimap_view(
+            [s.hero.position.x, s.hero.position.z],
+            s.hero.locomotion.facing,
+            myth::prelude::Vec3::new(
+                s.hero.position.x,
+                s.hero.ground_y + s.hero.jump.height,
+                s.hero.position.z,
+            ),
+            s.hero.ground_y,
         );
-        let minimap_inside = self
-            .minimap_interior
-            .update(self.minimap_feet, s.hero.ground_y);
-        self.script.set_minimap_inside(minimap_inside);
-        self.map_markers = s
+        self.backend.map_markers = s
             .guardians
             .lairs
             .iter()
             .map(|lair| {
                 (
-                    lair.position,
+                    myth::math::Vec2::new(lair.position.x, lair.position.z),
                     6,
                     match lair.status {
                         survivors_core::GuardianStatus::Awake => [1., 1., 1., 1.],
@@ -556,779 +417,221 @@ impl WowUi {
                 )
             })
             .collect();
-        self.facing = s.hero.locomotion.facing;
+        self.backend.facing = s.hero.locomotion.facing;
         self.set_action_slots(s);
-        self.script.hosted(&mut self.host, |script| {
-            script.set_window_size(size.0 as f32, size.1 as f32);
-            script.set_minimap_player(Some((
-                self.map_origin[0] - s.hero.position.z,
-                self.map_origin[1] - s.hero.position.x,
-            )));
-            script.set_minimap_player_facing(self.facing);
-            let mut player = player_state(Some(s));
-            player.sex = self.player_sex + 2;
-            script.set_unit("player", Some(player));
-            script.set_player_xp(s.hero.xp as u32, s.hero.xp_to_next as u32);
-            if self.last_region != Some(s.region_id) {
-                let name = s.region_id.name_zh();
-                script.set_zone_texts(benilla_ui::script::ZoneTexts {
-                    zone: name.into(),
-                    real_zone: name.into(),
-                    minimap: name.into(),
-                    ..Default::default()
-                });
-                script.fire_event("MINIMAP_ZONE_CHANGED", vec![]);
-                script.fire_event("ZONE_CHANGED_NEW_AREA", vec![]);
-                self.last_region = Some(s.region_id);
-            }
-            let now = script.now();
-            let racial = s.racial;
-            if self.last_racial != Some(s.race_id) {
-                script.set_action(
-                    8,
-                    Some(ActionSlot {
-                        texture: Some(format!("Interface\\Icons\\{}", racial.definition.icon)),
-                        action: racial.definition.spell_id,
+        self.backend
+            .script
+            .hosted(&mut self.backend.host, |script| {
+                script.set_window_size(size.0 as f32, size.1 as f32);
+                script.set_minimap_player(Some((
+                    self.backend.map_origin[0] - s.hero.position.z,
+                    self.backend.map_origin[1] - s.hero.position.x,
+                )));
+                script.set_minimap_player_facing(self.backend.facing);
+                let mut player = player_state(Some(s));
+                player.sex = self.player_sex + 2;
+                script.set_unit("player", Some(player));
+                script.set_player_xp(s.hero.xp as u32, s.hero.xp_to_next as u32);
+                if self.last_region != Some(s.region_id) {
+                    let name = s.region_id.name_zh();
+                    script.set_zone_texts(benilla_ui::script::ZoneTexts {
+                        zone: name.into(),
+                        real_zone: name.into(),
+                        minimap: name.into(),
                         ..Default::default()
-                    }),
-                );
-                script.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(8)]);
-                self.last_racial = Some(s.race_id);
-            }
-            script.set_action_state(
-                8,
-                Some(ActionState {
-                    usable: true,
-                    spell: Some(racial.definition.spell_id),
-                    cooldown: Some((
-                        ((now - f64::from(racial.cooldown - racial.cooldown_remaining)) * 1000.)
-                            as i64,
-                        (racial.cooldown * 1000.) as u32,
-                        racial.cast_sequence > 0 && racial.cooldown_remaining > 0.,
-                    )),
-                    ..Default::default()
-                }),
-            );
-            let description = crate::ui::messages::format(
-                "appearance.racial_tooltip",
-                &[
-                    ("cooldown", format!("{:.1}", racial.cooldown)),
-                    ("duration", format!("{:.1}", racial.duration)),
-                    (
-                        "description",
-                        crate::ui::content_text::race_description(s.race_id),
-                    ),
-                ],
-            );
-            if let Err(error) = script.run(&format!(
-                "MythSurvivorsSetRacialSlot({},{}); ActionButton8:SetChecked({})",
-                serde_json::to_string(survivors_i18n::text(&format!(
-                    "ability.{}.name",
-                    racial.definition.key
-                )))
-                .unwrap(),
-                serde_json::to_string(&description).unwrap(),
-                racial.active_remaining > 0.
-            )) {
-                self.errors.push(error.to_string());
-            }
-            for (index, skill) in s.skills.iter().enumerate() {
-                let start = now - f64::from(skill.cooldown - skill.cooldown_remaining);
+                    });
+                    script.fire_event("MINIMAP_ZONE_CHANGED", vec![]);
+                    script.fire_event("ZONE_CHANGED_NEW_AREA", vec![]);
+                    self.last_region = Some(s.region_id);
+                }
+                let now = script.now();
+                let racial = s.racial;
+                if self.last_racial != Some(s.race_id) {
+                    script.set_action(
+                        8,
+                        Some(ActionSlot {
+                            texture: Some(format!("Interface\\Icons\\{}", racial.definition.icon)),
+                            action: racial.definition.spell_id,
+                            ..Default::default()
+                        }),
+                    );
+                    script.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(8)]);
+                    self.last_racial = Some(s.race_id);
+                }
                 script.set_action_state(
-                    (index + 1) as u32,
+                    8,
                     Some(ActionState {
                         usable: true,
-                        spell: Some(spell_binding(skill.id).0),
+                        spell: Some(racial.definition.spell_id),
                         cooldown: Some((
-                            (start * 1000.) as i64,
-                            (skill.cooldown * 1000.) as u32,
-                            skill.cooldown_remaining > 0.,
+                            ((now - f64::from(racial.cooldown - racial.cooldown_remaining)) * 1000.)
+                                as i64,
+                            (racial.cooldown * 1000.) as u32,
+                            racial.cast_sequence > 0 && racial.cooldown_remaining > 0.,
                         )),
                         ..Default::default()
                     }),
                 );
-            }
-            let status = PlayerStatusKey {
-                health: display_health(s.hero.hp),
-                level: s.hero.level,
-                xp: s.hero.xp as u32,
-                xp_to_next: s.hero.xp_to_next as u32,
-                max_health: display_health(s.hero.max_hp),
-                power: s.hero.power.max(0.).round() as u32,
-                max_power: s.hero.max_power.max(1.).round() as u32,
-                power_type: s.hero.power_type,
-            };
-            if Some(status) != self.last_status {
-                for event in [
-                    "UNIT_HEALTH",
-                    "UNIT_MAXHEALTH",
-                    "UNIT_LEVEL",
-                    "UNIT_MANA",
-                    "UNIT_RAGE",
-                    "UNIT_ENERGY",
-                    "UNIT_MAXMANA",
-                    "UNIT_MAXRAGE",
-                    "UNIT_MAXENERGY",
-                    "UNIT_DISPLAYPOWER",
-                    "PLAYER_XP_UPDATE",
-                ] {
-                    script.fire_event(event, vec![ScriptValue::Str("player".into())]);
+                let description = crate::ui::messages::format(
+                    "appearance.racial_tooltip",
+                    &[
+                        ("cooldown", format!("{:.1}", racial.cooldown)),
+                        ("duration", format!("{:.1}", racial.duration)),
+                        (
+                            "description",
+                            crate::ui::content_text::race_description(s.race_id),
+                        ),
+                    ],
+                );
+                if let Err(error) = script.run(&format!(
+                    "MythSurvivorsSetRacialSlot({},{}); ActionButton8:SetChecked({})",
+                    serde_json::to_string(survivors_i18n::text(&format!(
+                        "ability.{}.name",
+                        racial.definition.key
+                    )))
+                    .unwrap(),
+                    serde_json::to_string(&description).unwrap(),
+                    racial.active_remaining > 0.
+                )) {
+                    self.backend.errors.push(error.to_string());
                 }
-                if let Err(e) = script.run("MythSurvivorsRefreshBars()") {
-                    self.errors.push(format!("MythSurvivorsRefreshBars: {e}"));
+                for (index, skill) in s.skills.iter().enumerate() {
+                    let start = now - f64::from(skill.cooldown - skill.cooldown_remaining);
+                    script.set_action_state(
+                        (index + 1) as u32,
+                        Some(ActionState {
+                            usable: true,
+                            spell: Some(spell_binding(skill.id).0),
+                            cooldown: Some((
+                                (start * 1000.) as i64,
+                                (skill.cooldown * 1000.) as u32,
+                                skill.cooldown_remaining > 0.,
+                            )),
+                            ..Default::default()
+                        }),
+                    );
                 }
-                self.last_status = Some(status);
-            }
-            script.fire_event("ACTIONBAR_UPDATE_COOLDOWN", vec![]);
-            script.tick(if s.phase == Phase::Playing && !s.waiting_for_movement {
-                dt.clamp(0., 0.25)
-            } else {
-                0.
+                let status = PlayerStatusKey {
+                    health: display_health(s.hero.hp),
+                    level: s.hero.level,
+                    xp: s.hero.xp as u32,
+                    xp_to_next: s.hero.xp_to_next as u32,
+                    max_health: display_health(s.hero.max_hp),
+                    power: s.hero.power.max(0.).round() as u32,
+                    max_power: s.hero.max_power.max(1.).round() as u32,
+                    power_type: s.hero.power_type,
+                };
+                if Some(status) != self.last_status {
+                    for event in [
+                        "UNIT_HEALTH",
+                        "UNIT_MAXHEALTH",
+                        "UNIT_LEVEL",
+                        "UNIT_MANA",
+                        "UNIT_RAGE",
+                        "UNIT_ENERGY",
+                        "UNIT_MAXMANA",
+                        "UNIT_MAXRAGE",
+                        "UNIT_MAXENERGY",
+                        "UNIT_DISPLAYPOWER",
+                        "PLAYER_XP_UPDATE",
+                    ] {
+                        script.fire_event(event, vec![ScriptValue::Str("player".into())]);
+                    }
+                    if let Err(e) = script.run("MythSurvivorsRefreshBars()") {
+                        self.backend
+                            .errors
+                            .push(format!("MythSurvivorsRefreshBars: {e}"));
+                    }
+                    self.last_status = Some(status);
+                }
+                script.fire_event("ACTIONBAR_UPDATE_COOLDOWN", vec![]);
+                script.tick(if s.phase == Phase::Playing && !s.waiting_for_movement {
+                    dt.clamp(0., 0.25)
+                } else {
+                    0.
+                });
             });
-        });
         self.status.sync(
-            &mut self.script,
-            &mut self.host,
+            &mut self.backend.script,
+            &mut self.backend.host,
             s,
             self.selected_target,
-            &mut self.errors,
+            &mut self.backend.errors,
         );
         self.sync_character(s);
-        self.action_uses = self.host.action_uses;
+        self.action_uses = self.backend.host.action_uses;
         // Automatic casts remain core-owned; action buttons expose icons, tooltips,
         // highlight and cooldown without inventing a second manual-cast path.
-        self.errors.extend(self.script.take_errors());
+        self.backend
+            .errors
+            .extend(self.backend.script.take_errors());
         self.rebuild();
     }
-    pub fn on_event(&mut self, event: &WindowEvent, _scale: f64) -> bool {
-        let enabled = matches!(self.active_phase, Phase::Menu | Phase::Playing);
-        if !enabled {
-            self.script
-                .hosted(&mut self.host, |s| s.pointer_left_window());
-            self.captured = false;
+    pub fn on_event(&mut self, event: &WindowEvent, scale: f64) -> bool {
+        if !matches!(self.active_phase, Phase::Menu | Phase::Playing) {
+            self.backend.suspend_input();
             return false;
         }
-        let seam = self.size.1 as f32 / 768.;
-        match event {
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && event.physical_key
-                        == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyN)
-                    && self.active_phase == Phase::Playing =>
+        if let WindowEvent::KeyboardInput { event, .. } = event {
+            if event.state == ElementState::Pressed
+                && !event.repeat
+                && self.active_phase == Phase::Playing
             {
-                if let Err(error) = self.script.run("MythSurvivorsPanelRequest='talents'") {
-                    self.errors.push(error.to_string());
+                use winit::keyboard::{KeyCode, PhysicalKey};
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::KeyN) => {
+                        if let Err(error) = self
+                            .backend
+                            .script
+                            .run("MythSurvivorsPanelRequest='talents'")
+                        {
+                            self.backend.errors.push(error.to_string());
+                        }
+                        return true;
+                    }
+                    PhysicalKey::Code(KeyCode::KeyC) => {
+                        self.toggle_character();
+                        return true;
+                    }
+                    _ => {}
                 }
-                true
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && event.physical_key
-                        == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC)
-                    && self.active_phase == Phase::Playing =>
-            {
-                self.toggle_character();
-                true
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = (position.x as f32 / seam, 768. - position.y as f32 / seam);
-                self.script.hosted(&mut self.host, |s| {
-                    s.mouse_move(self.pointer.0, self.pointer.1)
-                });
-                self.captured
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let name = match button {
-                    MouseButton::Left => "LeftButton",
-                    MouseButton::Right => "RightButton",
-                    _ => return false,
-                };
-                let p = egui::pos2(self.pointer.0 * seam, (768. - self.pointer.1) * seam);
-                if *state == ElementState::Pressed {
-                    self.captured = self.hit_test_pixel([p.x, p.y]);
-                }
-                let held = self.captured;
-                if held {
-                    self.script.hosted(&mut self.host, |s| {
-                        s.mouse_button(
-                            self.pointer.0,
-                            self.pointer.1,
-                            name,
-                            *state == ElementState::Pressed,
-                        )
-                    });
-                }
-                if *state == ElementState::Released {
-                    self.captured = false;
-                }
-                held
-            }
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
-                self.script
-                    .hosted(&mut self.host, |s| s.pointer_left_window());
-                self.captured = false;
-                false
-            }
-            _ => false,
         }
+        self.backend.on_event(event, scale)
     }
     /// Physical pixels; the caller divides by window DPI for egui logical rects.
     pub fn pointer_regions(&self) -> Vec<egui::Rect> {
-        self.pointer_regions.clone()
+        self.backend.pointer_regions()
     }
-    /// Stock FrameXML owns mouse admission, including modal dialogs and clips.
     pub fn hit_test_pixel(&self, pixel: [f32; 2]) -> bool {
-        let seam = self.size.1 as f32 / 768.;
-        if seam <= 0. || !pixel.iter().all(|value| value.is_finite()) {
-            return false;
-        }
-        self.script
-            .hit_test(pixel[0] / seam, 768. - pixel[1] / seam)
-            .is_some_and(|id| !self.script.is_world_frame(id))
+        self.backend.hit_test_pixel(pixel)
     }
-    pub fn stats(&self) -> Value {
-        json!({"backend":"benilla FrameXML/Lua on Myth GPU","pin":PIN,"stock_files":self.loaded_files,
-            "stock_frames":self.loaded_frames,"draw_quads":self.draws.len(),"textures":self.textures.len(),
-            "glyphs":self.font_atlas.stats()["glyph_cells"],"font_fallback":self.font_atlas.stats(),"missing_textures":self.missing,"script_errors":self.errors,
-            "portrait":"live native MPQ mage with source M2 camera","portrait_loaded":self.render.has_player_portrait() && self.player_portrait_ready,
-            "character_model":{"backend":"same-device retained texture in FrameXML painter order",
-                "registered":self.render.has_character_preview(),
-                "draw_quads":self.draws.iter().filter(|d|d.texture==CHARACTER_PREVIEW_TEXTURE).count(),
-                "source_size":[512,640],"reserved_stats_fraction":0.23},
-            "minimap_tiles":self.minimap_tiles.values().filter(|id|id.is_some()).count(),
-            "minimap":{"map_directory":self.minimap_directory,"interior":self.minimap_interior.evidence(),"composite_tiles":self.minimap_draws.len(),"world_xy":minimap::wow_position(self.map_origin,self.player),"grid":minimap::grid(minimap::wow_position(self.map_origin,self.player)),"required_tiles":minimap::tiles(minimap::wow_position(self.map_origin,self.player),self.script.minimap_radius_yd()),"missing_tiles":self.minimap_tiles.iter().filter(|(_,id)|id.is_none()).map(|(tile,_)|tile.clone()).collect::<Vec<_>>(),"radius_yards":self.script.minimap_radius_yd(),"north_up":true,"arrow_screen_direction":minimap::arrow_direction(self.facing),"source":"MPQ md5translate.trs + original minimap BLP; original outdoor zoom table"},"action_uses_observed":self.action_uses,
-            "action_bar":{"racial_slot":8,"character_button":true,"talent_button":true,"spell_slots":survivors_core::MAX_SPELL_SLOTS,"known_spells":self.last_spells.len(),"spells":self.last_spells,"art":"stock Dwarf 384px strip + original gryphons","xp":"original MainMenuExpBar; core XP"},
-            "unavailable_offline_host_calls":self.host.unavailable,
-            "status_feed":self.status.stats(),
-            "active_cooldown_models":self.script.visible_model_panes().iter().filter(|p|p.play.is_some_and(|h|h.anim_id==0)).count(),
-            "selected_target":self.selected_target,"guardian_bar":self.guardian_bar,"gamma_blending":true,"gameplay_authority":"survivors_core"})
-    }
-    fn push_texture(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> usize {
-        let id = self.textures.len();
-        self.textures.push(TexturePixels {
-            wrap: false,
-            width,
-            height,
-            rgba,
-        });
-        id
-    }
-    fn texture(&mut self, path: &str) -> Option<usize> {
-        let key = path.replace('/', "\\").to_lowercase();
-        if let Some(id) = self.texture_ids.get(&key) {
-            return Some(*id);
-        }
-        if self.missing.contains(&key) {
-            return None;
-        }
-        let bytes = self
-            .chain
-            .read(&key)
-            .or_else(|_| self.chain.read(&format!("{key}.blp")));
-        match bytes
-            .ok()
-            .and_then(|bytes| benilla_blp::decode(&bytes).ok())
-        {
-            Some(mut image) => {
-                let mip = image.mips.remove(0);
-                let id = self.push_texture(mip.width, mip.height, mip.rgba);
-                self.texture_ids.insert(key, id);
-                Some(id)
-            }
-            None => {
-                self.missing.insert(key);
-                None
-            }
-        }
+    pub fn prepare_render(&mut self, engine: &myth::prelude::Engine) {
+        self.backend.prepare_render(engine);
     }
     fn rebuild(&mut self) {
-        self.font_atlas.begin_frame(1.0);
-        self.draws.clear();
-        self.minimap_draws.clear();
-        self.pointer_regions.clear();
-        self.character_rect = None;
-        // The original picker has its own surface; combat widgets belong to
-        // the world and remain visible behind pause/upgrade dialogs only.
-        if self.active_phase == Phase::Menu {
-            return;
-        }
-        // Post-tick snapshot feeds can change anchors, text and status fills.
-        // benilla's extract() reads cached rects; its contract requires this
-        // drain after the final mutation, not only the drain inside tick().
-        self.script.resolve();
-        if let Some(req) = self.script.editbox_advances_request() {
-            let (cum, rows, pitch) =
-                source_text::editbox_advances(&mut self.font_atlas.lock(), self.font_seam, &req);
-            self.script
-                .set_editbox_advances(req.id, req.key, cum, rows, pitch);
-        }
-        let text_ui = self.script.focused_editbox_text_ui();
-        let mut link_spans = Vec::new();
-        let quads = self.script.extract();
-        for q in quads {
-            self.convert(q, text_ui.as_ref(), &mut link_spans);
-        }
-        self.script.set_link_spans(link_spans);
+        self.backend.set_visible(self.active_phase != Phase::Menu);
+        self.backend.rebuild();
     }
-    fn convert(
-        &mut self,
-        q: ExtractedQuad,
-        text_ui: Option<&benilla_ui::script::EditBoxTextUi>,
-        link_spans: &mut Vec<(
-            benilla_ui::widget::FrameHandle,
-            benilla_ui::layout::Rect,
-            String,
-            String,
-        )>,
-    ) {
-        let Some(rect) = q.rect else { return };
-        if q.alpha <= 0. || rect.width() <= 0. || rect.height() <= 0. {
-            return;
-        }
-        let seam = self.size.1 as f32 / 768.;
-        let r = [
-            rect.left * seam,
-            (768. - rect.top) * seam,
-            rect.right * seam,
-            (768. - rect.bottom) * seam,
-        ];
-        let clip = q
-            .clip
-            .map(|c| {
-                [
-                    c.left * seam,
-                    (768. - c.top) * seam,
-                    c.right * seam,
-                    (768. - c.bottom) * seam,
-                ]
-            })
-            .unwrap_or([0., 0., self.size.0 as f32, self.size.1 as f32]);
-        let owner = self.script.quad_owner_name(q.target).unwrap_or_default();
-        match q.content {
-            QuadContent::Frame => {
-                if matches!(
-                    owner.as_str(),
-                    "PlayerFrame"
-                        | "TargetFrame"
-                        | "MainMenuBar"
-                        | "MinimapCluster"
-                        | "CharacterFrame"
-                ) || owner.starts_with("BuffButton")
-                {
-                    self.pointer_regions.push(egui::Rect::from_min_max(
-                        egui::pos2(r[0], r[1]),
-                        egui::pos2(r[2], r[3]),
-                    ));
-                }
-            }
-            QuadContent::Texture {
-                path,
-                color,
-                gradient,
-                blend,
-                tex_coords,
-                circular,
-                portrait_unit,
-                desaturated,
-                ..
-            } => {
-                let texture = if let Some(unit) = portrait_unit {
-                    if unit == "target" {
-                        (self.render.has_target_portrait() && self.target_portrait_ready)
-                            .then_some(TARGET_PORTRAIT_TEXTURE)
-                    } else {
-                        (self.render.has_player_portrait() && self.player_portrait_ready)
-                            .then_some(PLAYER_PORTRAIT_TEXTURE)
-                    }
-                } else {
-                    path.as_ref().and_then(|p| self.texture(p)).or_else(|| {
-                        (path.is_none() && (color.is_some() || gradient.is_some())).then_some(0)
-                    })
-                };
-                let Some(texture) = texture else { return };
-                let mut colors = gradient.unwrap_or([color.unwrap_or([1.; 4]); 4]);
-                if gradient.is_some() {
-                    for c in &mut colors {
-                        for (v, t) in c.iter_mut().zip(color.unwrap_or([1.; 4])) {
-                            *v *= t;
-                        }
-                    }
-                }
-                for c in &mut colors {
-                    c[3] *= q.alpha;
-                }
-                let uv = match tex_coords {
-                    Some(TexCoords::Corners(c)) => c,
-                    Some(TexCoords::Rect([l, rr, t, b])) => [[l, t], [rr, t], [rr, b], [l, b]],
-                    None => FULL_UV,
-                };
-                self.quad(r, uv, colors, texture, blend, circular, desaturated, clip);
-            }
-            QuadContent::Text {
-                text: Some(text),
-                color,
-                font,
-                font_height,
-                text_height,
-                justify_h,
-                justify_v,
-                shadow,
-                outline,
-                monochrome,
-                spacing,
-                alpha_gradient,
-                world_seat,
-                edit_line,
-                non_space_wrap,
-                max_lines,
-                link_owner,
-            } => {
-                let dpi = 1.0;
-                let text_rect =
-                    source_text::Rect::new(r[0] / dpi, r[1] / dpi, r[2] / dpi, r[3] / dpi);
-                let text_clip = source_text::Rect::new(
-                    clip[0] / dpi,
-                    clip[1] / dpi,
-                    clip[2] / dpi,
-                    clip[3] / dpi,
-                );
-                let mut glyphs = Vec::new();
-                let text_seam = self.font_seam;
-                source_text::extract::emit(
-                    &mut self.font_atlas,
-                    &text,
-                    source_text::extract::TextStyle {
-                        color,
-                        font,
-                        font_height,
-                        text_height,
-                        justify_h,
-                        justify_v,
-                        shadow,
-                        outline,
-                        monochrome,
-                        spacing,
-                        alpha_gradient,
-                        world_seat,
-                        edit_line,
-                        non_space_wrap,
-                        max_lines,
-                        link_owner,
-                    },
-                    source_text::extract::TextHost {
-                        z: q.z,
-                        alpha: q.alpha,
-                        target: q.target,
-                        rect: text_rect,
-                        clip: Some(text_clip),
-                        ebox: text_ui,
-                        screen_h: self.size.1 as f32 / dpi,
-                        scale: text_seam,
-                        font_scale: q.scale,
-                        caret_pinned: false,
-                    },
-                    &mut glyphs,
-                    link_spans,
-                );
-                for glyph in glyphs {
-                    let p = glyph.rect;
-                    let c = glyph.clip.unwrap_or(text_clip);
-                    self.quad(
-                        [p.min.x * dpi, p.min.y * dpi, p.max.x * dpi, p.max.y * dpi],
-                        glyph.uv.corners,
-                        [glyph.color; 4],
-                        if glyph.texture.is_some() {
-                            FONT_ATLAS_TEXTURE
-                        } else {
-                            0
-                        },
-                        glyph.blend,
-                        false,
-                        false,
-                        [c.min.x * dpi, c.min.y * dpi, c.max.x * dpi, c.max.y * dpi],
-                    );
-                }
-            }
-            QuadContent::Minimap { .. } => self.minimap(r, clip, q.alpha),
-            QuadContent::ModelPane { .. } if owner == "CharacterModelFrame" => {
-                self.character_rect = Some(egui::Rect::from_min_max(
-                    egui::pos2(r[0], r[1]),
-                    egui::pos2(r[2], r[3]),
-                ));
-                if self.render.has_character_preview() {
-                    let preview = character_preview_rect(r);
-                    // Insert at the model's original position in the FrameXML
-                    // draw list. Its child controls and later tooltip strata
-                    // consequently remain above the live model.
-                    self.quad(
-                        preview,
-                        [
-                            [crate::presentation::character_preview::PORTRAIT_U_MIN, 0.],
-                            [crate::presentation::character_preview::PORTRAIT_U_MAX, 0.],
-                            [crate::presentation::character_preview::PORTRAIT_U_MAX, 1.],
-                            [crate::presentation::character_preview::PORTRAIT_U_MIN, 1.],
-                        ],
-                        [[1., 1., 1., q.alpha]; 4],
-                        CHARACTER_PREVIEW_TEXTURE,
-                        BlendMode::Blend,
-                        false,
-                        false,
-                        [
-                            clip[0].max(r[0]),
-                            clip[1].max(r[1]),
-                            clip[2].min(r[2]),
-                            clip[3].min(r[3]),
-                        ],
-                    );
-                }
-            }
-            QuadContent::ModelPane {
-                handle,
-                model: Some(model),
-                ..
-            } if model.eq_ignore_ascii_case(COOLDOWN) => {
-                if let Some(play) = self
-                    .script
-                    .visible_model_panes()
-                    .iter()
-                    .find(|p| p.handle == handle)
-                    .and_then(|p| p.play)
-                {
-                    if play.anim_id == 0 {
-                        self.cooldown(r, play.cursor_ms as f32 / 1000., q.alpha, clip);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn quad(
-        &mut self,
-        r: [f32; 4],
-        uv: [[f32; 2]; 4],
-        colors: [[f32; 4]; 4],
-        texture: usize,
-        blend: BlendMode,
-        circular: bool,
-        desaturated: bool,
-        clip: [f32; 4],
-    ) {
-        if r[0] >= clip[2] || r[2] <= clip[0] || r[1] >= clip[3] || r[3] <= clip[1] {
-            return;
-        }
-        self.draws.push(Draw {
-            corners: [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]],
-            uv,
-            colors,
-            texture,
-            blend,
-            circular,
-            desaturated,
-            clip,
-            circle_rect: None,
-        });
-    }
-    fn minimap(&mut self, r: [f32; 4], clip: [f32; 4], alpha: f32) {
-        let world = minimap::wow_position(self.map_origin, self.player);
-        let map = minimap::grid(world);
-        let radius = self.script.minimap_radius_yd().max(1.);
-        let tile_pixels = (r[2] - r[0]) * minimap::TILE_YARDS / (radius * 2.);
-        let cx = (r[0] + r[2]) * 0.5;
-        let cy = (r[1] + r[3]) * 0.5;
-        if self.minimap_interior.inside() {
-            // Source 256² composite, 1.5-radius target and middle two-thirds blit.
-            // Portal selection/room ordering happens before texture resolution.
-            for tile in self.minimap_interior.tiles(self.minimap_feet, radius) {
-                if !self.minimap_tiles.contains_key(&tile.key) {
-                    let path = self
-                        .minimap_catalog
-                        .get(&tile.key)
-                        .map(|hash| format!("textures\\Minimap\\{hash}"));
-                    let id = path.and_then(|path| self.texture(&path));
-                    self.minimap_tiles.insert(tile.key.clone(), id);
-                }
-                if let Some(texture) = self.minimap_tiles[&tile.key] {
-                    self.minimap_draws.push(Draw {
-                        corners: tile.corners,
-                        uv: FULL_UV,
-                        colors: [[1.; 4]; 4],
-                        texture,
-                        blend: BlendMode::AlphaKey,
-                        circular: false,
-                        desaturated: false,
-                        clip: [0., 0., 256., 256.],
-                        circle_rect: None,
-                    });
-                }
-            }
-            self.quad(
-                r,
-                [
-                    [1. / 6., 1. / 6.],
-                    [5. / 6., 1. / 6.],
-                    [5. / 6., 5. / 6.],
-                    [1. / 6., 5. / 6.],
-                ],
-                [[1., 1., 1., alpha]; 4],
-                MINIMAP_COMPOSITE_TEXTURE,
-                BlendMode::Blend,
-                true,
-                false,
-                clip,
-            );
-            if let Some(draw) = self.draws.last_mut() {
-                draw.circle_rect = Some(r);
-            }
-        } else {
-            for (x, y) in minimap::tiles(world, radius) {
-                let key = minimap::outdoor_key(&self.minimap_directory, x, y);
-                if !self.minimap_tiles.contains_key(&key) {
-                    let path = self
-                        .minimap_catalog
-                        .get(&key)
-                        .map(|file| format!("textures\\Minimap\\{file}"));
-                    let id = path.and_then(|path| self.texture(&path));
-                    self.minimap_tiles.insert(key.clone(), id);
-                }
-                let Some(id) = self.minimap_tiles[&key] else {
-                    continue;
-                };
-                let l = cx + (x as f32 - map[0]) * tile_pixels;
-                let t = cy + (y as f32 - map[1]) * tile_pixels;
-                // Crop each tile to the circle's bounding square; circle UVs are
-                // evaluated against the whole minimap, independent of tile seams.
-                let rr = [
-                    l.max(r[0]),
-                    t.max(r[1]),
-                    (l + tile_pixels).min(r[2]),
-                    (t + tile_pixels).min(r[3]),
-                ];
-                if rr[0] >= rr[2] || rr[1] >= rr[3] {
-                    continue;
-                }
-                let uv = [
-                    [(rr[0] - l) / tile_pixels, (rr[1] - t) / tile_pixels],
-                    [(rr[2] - l) / tile_pixels, (rr[1] - t) / tile_pixels],
-                    [(rr[2] - l) / tile_pixels, (rr[3] - t) / tile_pixels],
-                    [(rr[0] - l) / tile_pixels, (rr[3] - t) / tile_pixels],
-                ];
-                self.quad(
-                    rr,
-                    uv,
-                    [[1., 1., 1., alpha]; 4],
-                    id,
-                    BlendMode::Blend,
-                    false,
-                    false,
-                    clip,
-                );
-                if let Some(draw) = self.draws.last_mut() {
-                    draw.circular = true;
-                    draw.circle_rect = Some(r);
-                }
-            }
-        }
-        // Guardian lairs stay at their authoritative world position through
-        // combat, death and respawn. Marker art is the stock POI red flag atlas.
-        if let Some(texture) = self.texture(r"Interface\Minimap\POIIcons") {
-            for (position, cell, color) in self.map_markers.clone() {
-                let delta = position - self.player;
-                if delta.length_squared() > radius * radius {
-                    continue;
-                }
-                let pixels = (r[2] - r[0]) / (radius * 2.);
-                let (x, y) = (cx + delta.x * pixels, cy + delta.z * pixels);
-                let size = (r[2] - r[0]) * 0.055;
-                let (u, v) = ((cell % 8) as f32 / 8., (cell / 8) as f32 / 8.);
-                self.quad(
-                    [x - size, y - size, x + size, y + size],
-                    [
-                        [u, v],
-                        [u + 0.125, v],
-                        [u + 0.125, v + 0.125],
-                        [u, v + 0.125],
-                    ],
-                    [color; 4],
-                    texture,
-                    BlendMode::Blend,
-                    false,
-                    false,
-                    clip,
-                );
-                if let Some(draw) = self.draws.last_mut() {
-                    draw.circular = true;
-                    draw.circle_rect = Some(r);
-                }
-            }
-        }
-        // Match the stock circular minimap; every tile shares the same mask space.
-        let size = 5.;
-        // Myth positive yaw faces west, counter-clockwise on a north-up map.
-        let a = -self.facing;
-        let rotate = |x: f32, y: f32| {
-            [
-                cx + x * a.cos() - y * a.sin(),
-                cy + x * a.sin() + y * a.cos(),
-            ]
-        };
-        self.draws.push(Draw {
-            corners: [
-                rotate(0., -size),
-                rotate(size * 0.7, size),
-                rotate(0., size * 0.5),
-                rotate(-size * 0.7, size),
-            ],
-            uv: FULL_UV,
-            colors: [[1., 0.9, 0.3, alpha]; 4],
-            texture: 0,
-            blend: BlendMode::Blend,
-            circular: false,
-            desaturated: false,
-            clip,
-            circle_rect: None,
-        });
-    }
-    fn cooldown(&mut self, r: [f32; 4], progress: f32, alpha: f32, clip: [f32; 4]) {
-        // Stock model's sweep cursor, driven by its own Lua OnUpdateModel.
-        let remain = (1. - progress).clamp(0., 1.);
-        let center = [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
-        let radius = (r[2] - r[0]).max(r[3] - r[1]);
-        let count = (remain * 48.).ceil() as usize;
-        for i in 0..count {
-            let point = |v: f32| {
-                let angle = v * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                [
-                    center[0] + angle.cos() * radius,
-                    center[1] + angle.sin() * radius,
-                ]
-            };
-            self.draws.push(Draw {
-                corners: [
-                    center,
-                    point(i as f32 / 48.),
-                    point(((i + 1) as f32 / 48.).min(remain)),
-                    center,
-                ],
-                uv: FULL_UV,
-                colors: [[0., 0., 0., 0.65 * alpha]; 4],
-                texture: 0,
-                blend: BlendMode::Blend,
-                circular: false,
-                desaturated: false,
-                clip: [
-                    r[0].max(clip[0]),
-                    r[1].max(clip[1]),
-                    r[2].min(clip[2]),
-                    r[3].min(clip[3]),
-                ],
-                circle_rect: None,
-            });
-        }
+    pub fn stats(&self) -> Value {
+        json!({"backend":"benilla FrameXML/Lua on Myth GPU","pin":PIN,"stock_files":self.backend.loaded_files,
+            "stock_frames":self.backend.loaded_frames,"draw_quads":self.backend.draws.len(),"textures":self.backend.textures.len(),
+            "glyphs":self.backend.font_atlas.stats()["glyph_cells"],"font_fallback":self.backend.font_atlas.stats(),"missing_textures":self.backend.missing,"script_errors":self.backend.errors,
+            "portrait":"live native MPQ mage with source M2 camera","portrait_loaded":self.backend.render.has_player_portrait() && self.backend.player_portrait_ready,
+            "character_model":{"backend":"same-device retained texture in FrameXML painter order",
+                "registered":self.backend.render.has_character_preview(),
+                "draw_quads":self.backend.draws.iter().filter(|d|d.texture==CHARACTER_PREVIEW_TEXTURE).count(),
+                "source_size":[512,640],"reserved_stats_fraction":0.23},
+            "minimap_tiles":self.backend.minimap_tiles.values().filter(|id|id.is_some()).count(),
+            "minimap":{"map_directory":self.backend.minimap_directory,"interior":self.backend.minimap_interior.evidence(),"composite_tiles":self.backend.minimap_draws.len(),"world_xy":menilla_world::ui::minimap::wow_position(self.backend.map_origin,self.backend.player),"grid":menilla_world::ui::minimap::grid(menilla_world::ui::minimap::wow_position(self.backend.map_origin,self.backend.player)),"required_tiles":menilla_world::ui::minimap::tiles(menilla_world::ui::minimap::wow_position(self.backend.map_origin,self.backend.player),self.backend.script.minimap_radius_yd()),"missing_tiles":self.backend.minimap_tiles.iter().filter(|(_,id)|id.is_none()).map(|(tile,_)|tile.clone()).collect::<Vec<_>>(),"radius_yards":self.backend.script.minimap_radius_yd(),"north_up":true,"arrow_screen_direction":[-self.backend.facing.sin(),-self.backend.facing.cos()],"source":"MPQ md5translate.trs + original minimap BLP; original outdoor zoom table"},"action_uses_observed":self.action_uses,
+            "action_bar":{"racial_slot":8,"character_button":true,"talent_button":true,"spell_slots":survivors_core::MAX_SPELL_SLOTS,"known_spells":self.last_spells.len(),"spells":self.last_spells,"art":"stock Dwarf 384px strip + original gryphons","xp":"original MainMenuExpBar; core XP"},
+            "unavailable_offline_host_calls":self.backend.host.unavailable,
+            "status_feed":self.status.stats(),
+            "active_cooldown_models":self.backend.script.visible_model_panes().iter().filter(|p|p.play.is_some_and(|h|h.anim_id==0)).count(),
+            "selected_target":self.selected_target,"guardian_bar":self.guardian_bar,"gamma_blending":true,"gameplay_authority":"survivors_core"})
     }
 }
+
 fn enemy_names() -> &'static HashMap<(u8, u32), &'static str> {
     static NAMES: std::sync::OnceLock<HashMap<(u8, u32), &'static str>> =
         std::sync::OnceLock::new();
@@ -1459,16 +762,9 @@ fn display_health(hp: f32) -> u32 {
         0
     }
 }
-/// Contain the 512x640 live render above the stock paper-doll stat area.
+#[cfg(test)]
 fn character_preview_rect(pane: [f32; 4]) -> [f32; 4] {
-    let available_width = (pane[2] - pane[0]).max(0.);
-    let available_height = (pane[3] - pane[1]).max(0.) * 0.77;
-    let scale = (available_width / 512.).min(available_height / 640.);
-    let width = 512. * scale;
-    let height = 640. * scale;
-    let left = pane[0] + (available_width - width) * 0.5;
-    let top = pane[1] + (available_height - height) * 0.5;
-    [left, top, left + width, top + height]
+    menilla_world::ui::character_preview_rect(pane, 0.23)
 }
 
 #[cfg(test)]
@@ -1560,7 +856,7 @@ mod target_tests {
                     and PlayerFrameManaBarText:GetText()==string.format('%s %d / %d',info.prefix,{power},{max_power})
             "#
             );
-            let actual = ui.script.eval::<String>(r#"
+            let actual = ui.backend.script.eval::<String>(r#"
                 local h=PlayerFrameHealthBar local _,max=h:GetMinMaxValues()
                 local r,g,b=h:GetStatusBarColor()
                 return string.format('health unit=%s value=%s max=%s rgb=%s,%s,%s text=%s; power type=%s prefix=%s text=%s',
@@ -1569,18 +865,19 @@ mod target_tests {
                     tostring(PlayerFrameManaBar.prefix),tostring(PlayerFrameManaBarText:GetText()))
             "#).unwrap();
             assert!(
-                ui.script.eval::<bool>(&check).unwrap(),
+                ui.backend.script.eval::<bool>(&check).unwrap(),
                 "{}/{:?}: {actual}",
                 state.class_id.key(),
                 state.hero.form_spell_id
             );
-            assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+            assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
             // WowUi::update already ran resolve -> extract -> convert. Check
             // the source fill and the actual Myth draw list, not only Lua API
             // values (a zero-width or omitted quad would still look black).
-            let quads = ui.script.extract();
+            let quads = ui.backend.script.extract();
             let owned = |quad: &&ExtractedQuad| {
-                ui.script.quad_owner_name(quad.target).as_deref() == Some("PlayerFrameHealthBar")
+                ui.backend.script.quad_owner_name(quad.target).as_deref()
+                    == Some("PlayerFrameHealthBar")
             };
             let frame = quads
                 .iter()
@@ -1608,7 +905,7 @@ mod target_tests {
                 panic!("source health fill must retain its color");
             };
             assert!(color[1] > 0.5 && color[3] > 0.);
-            let seam = ui.size.1 as f32 / 768.;
+            let seam = ui.backend.size.1 as f32 / 768.;
             let corners = [
                 [rect.left * seam, (768. - rect.top) * seam],
                 [rect.right * seam, (768. - rect.top) * seam],
@@ -1616,7 +913,7 @@ mod target_tests {
                 [rect.left * seam, (768. - rect.bottom) * seam],
             ];
             assert!(
-                ui.draws.iter().any(|draw| {
+                ui.backend.draws.iter().any(|draw| {
                     draw.corners
                         .iter()
                         .flatten()
@@ -1684,6 +981,7 @@ mod target_tests {
         let mage = Simulation::new(42).snapshot();
         ui.update(&mage, 0., (1600, 900));
         assert!(ui
+            .backend
             .script
             .eval::<bool>(
                 r#"
@@ -1701,6 +999,7 @@ mod target_tests {
         .snapshot();
         ui.update(&warrior, 0., (1600, 900));
         assert!(ui
+            .backend
             .script
             .eval::<bool>(
                 r#"
@@ -1716,6 +1015,7 @@ mod target_tests {
         warrior.hero.power = 37.;
         ui.update(&warrior, 0., (1600, 900));
         assert!(ui
+            .backend
             .script
             .eval::<bool>(
                 r#"
@@ -1734,6 +1034,7 @@ mod target_tests {
         }
         ui.update(&mage, 0., (1600, 900));
         assert!(ui
+            .backend
             .script
             .eval::<bool>(
                 r#"
@@ -1743,7 +1044,7 @@ mod target_tests {
         "#
             )
             .unwrap());
-        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+        assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
 
     #[test]
@@ -1767,17 +1068,20 @@ mod target_tests {
         ui.select_target(Some(id));
         ui.update(&state, 0., (1600, 900));
         assert!(ui
+            .backend
             .script
             .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
             .unwrap());
         assert_eq!(
-            ui.script
+            ui.backend
+                .script
                 .eval::<String>("return UnitClassification('target')")
                 .unwrap(),
             "elite"
         );
         assert_eq!(
-            ui.script
+            ui.backend
+                .script
                 .eval::<String>("return TargetFrameTexture:GetTexture()")
                 .unwrap(),
             r"Interface\TargetingFrame\UI-TargetingFrame-Elite"
@@ -1785,7 +1089,8 @@ mod target_tests {
         state.enemies.first_mut().unwrap().hp = 7.5;
         ui.update(&state, 0., (1600, 900));
         assert_eq!(
-            ui.script
+            ui.backend
+                .script
                 .eval::<u32>("return UnitHealth('target')")
                 .unwrap(),
             8
@@ -1793,9 +1098,10 @@ mod target_tests {
         state.enemies.clear();
         ui.update(&state, 0., (1600, 900));
         assert!(ui
+            .backend
             .script
             .eval::<bool>("return not TargetFrame:IsShown()")
             .unwrap());
-        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+        assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
 }

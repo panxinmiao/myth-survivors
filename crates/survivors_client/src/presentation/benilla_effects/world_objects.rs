@@ -104,7 +104,8 @@ impl BenillaEffects {
                 .model_path(display)
                 .with_context(|| format!("missing battlefield GO display {display}"))?;
             let model = self.load_model(chain, path)?;
-            let raw = chain.read_file(&normalize_model(path))?;
+            let raw = chain
+                .read_file(&bf::m2_file_name(path).context("world object model path is not M2")?)?;
             let m2 = benilla_m2::parse_m2(&mut std::io::Cursor::new(&raw))?;
             let source = m2.model();
             // READY settled -> Closed (147). Its missing-animation arms match

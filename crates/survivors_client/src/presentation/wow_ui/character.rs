@@ -4,24 +4,24 @@ use benilla_ui::script::{InvSlotView, InventorySlots, ItemSpellLine, ItemTemplat
 
 impl WowUi {
     pub fn take_panel_request(&mut self) -> Option<String> {
-        match self.script.eval::<Option<String>>("local request=MythSurvivorsPanelRequest; MythSurvivorsPanelRequest=nil; return request") {
+        match self.backend.script.eval::<Option<String>>("local request=MythSurvivorsPanelRequest; MythSurvivorsPanelRequest=nil; return request") {
             Ok(value)=>value,
-            Err(error)=>{self.errors.push(error.to_string());None}
+            Err(error)=>{self.backend.errors.push(error.to_string());None}
         }
     }
     pub fn character_rect(&self) -> Option<egui::Rect> {
-        self.character_rect
+        self.backend.character_rect
     }
     pub fn character_facing(&self) -> f32 {
-        self.script.model_pane_facing("CharacterModelFrame")
+        self.backend.script.model_pane_facing("CharacterModelFrame")
     }
     pub fn toggle_character(&mut self) {
-        if let Err(e) = self.script.hosted(&mut self.host, |s| {
+        if let Err(e) = self.backend.script.hosted(&mut self.backend.host, |s| {
             s.run("ToggleCharacter('PaperDollFrame')")
         }) {
-            self.errors.push(e.to_string());
+            self.backend.errors.push(e.to_string());
         }
-        self.script.resolve();
+        self.backend.script.resolve();
         self.rebuild();
     }
     pub(super) fn sync_character(&mut self, state: &Snapshot) {
@@ -43,7 +43,7 @@ impl WowUi {
             };
             let quality = gear_quality(id.quality());
             let icon = self.gear_icons.get(&id.raw()).cloned();
-            self.script.set_item_template(
+            self.backend.script.set_item_template(
                 id.raw(),
                 ItemTemplateView {
                     name: name.clone(),
@@ -109,7 +109,7 @@ impl WowUi {
             };
             let icon = Some(format!("Interface\\Icons\\{}", def.icon));
             let quality = u32::from(item.quality.min(4)) + 1;
-            self.script.set_item_template(
+            self.backend.script.set_item_template(
                 item_id,
                 ItemTemplateView {
                     name: def.name_zh.into(),
@@ -138,7 +138,7 @@ impl WowUi {
             });
         }
         if self.inventory != slots {
-            self.script.hosted(&mut self.host, |s| {
+            self.backend.script.hosted(&mut self.backend.host, |s| {
                 s.set_inventory_slots(slots.clone());
                 s.fire_event(
                     "UNIT_INVENTORY_CHANGED",
@@ -205,10 +205,10 @@ impl WowUi {
             })
             .collect::<Vec<_>>()
             .join(",");
-        if let Err(e) = self.script.hosted(&mut self.host, |s| {
+        if let Err(e) = self.backend.script.hosted(&mut self.backend.host, |s| {
             s.run(&format!("MythSurvivorsCharacterStats({args})"))
         }) {
-            self.errors.push(e.to_string());
+            self.backend.errors.push(e.to_string());
         }
         let adventure = [
             ("生命偷取", format!("{:.1}%", bonus.lifesteal * 100.)),
@@ -231,10 +231,10 @@ impl WowUi {
             })
             .collect::<Vec<_>>()
             .join(",");
-        if let Err(e) = self.script.hosted(&mut self.host, |s| {
+        if let Err(e) = self.backend.script.hosted(&mut self.backend.host, |s| {
             s.run(&format!("MythSurvivorsAdventureStats({args})"))
         }) {
-            self.errors.push(e.to_string());
+            self.backend.errors.push(e.to_string());
         }
     }
 }
@@ -324,40 +324,45 @@ mod tests {
         ui.update(&state, 0., (1600, 900));
         for _ in 0..2 {
             ui.toggle_character();
-            assert!(ui.script.frame_visible("CharacterFrame"));
+            assert!(ui.backend.script.frame_visible("CharacterFrame"));
             for name in [
                 "CharacterStatFrame1",
                 "CharacterStatFrame2",
                 "CharacterAttackPowerFrame",
             ] {
                 let (x, y): (f32, f32) = ui
+                    .backend
                     .script
                     .eval(&format!("return {name}:GetCenter()"))
                     .unwrap();
-                ui.script.hosted(&mut ui.host, |s| s.mouse_move(x, y));
+                ui.backend
+                    .script
+                    .hosted(&mut ui.backend.host, |s| s.mouse_move(x, y));
                 ui.update(&state, 0., (1600, 900));
                 assert!(
-                    !ui.script.frame_visible("ScriptErrors"),
+                    !ui.backend.script.frame_visible("ScriptErrors"),
                     "{name}: {:?}",
-                    ui.errors
+                    ui.backend.errors
                 );
-                assert!(ui.script.frame_visible("GameTooltip"), "{name}");
-                assert!(ui.script.eval::<bool>(&format!(
+                assert!(ui.backend.script.frame_visible("GameTooltip"), "{name}");
+                assert!(ui.backend.script.eval::<bool>(&format!(
                     "return GameTooltipTextLeft1:GetText()=={name}Label:GetText()..' '..{name}StatText:GetText()"
                 )).unwrap(), "tooltip must describe its hovered row: {name}");
             }
             ui.toggle_character();
-            assert!(!ui.script.frame_visible("CharacterFrame"));
+            assert!(!ui.backend.script.frame_visible("CharacterFrame"));
         }
         // Exercise the real stock dialog's pointer route; errors stay visible
         // until dismissed, and dismissal must not generate another hover error.
-        ui.script
+        ui.backend
+            .script
             .run("message('Character panel dialog input probe')")
             .unwrap();
-        ui.script.resolve();
+        ui.backend.script.resolve();
         ui.rebuild();
-        assert!(ui.script.frame_visible("ScriptErrors"));
+        assert!(ui.backend.script.frame_visible("ScriptErrors"));
         let (x, y): (f32, f32) = ui
+            .backend
             .script
             .eval("return ScriptErrorsButton:GetCenter()")
             .unwrap();
@@ -380,13 +385,13 @@ mod tests {
                 &WindowEvent::MouseInput {
                     device_id,
                     state,
-                    button: MouseButton::Left,
+                    button: winit::event::MouseButton::Left,
                 },
                 1.
             ));
         }
         ui.update(&state, 0., (1600, 900));
-        assert!(!ui.script.frame_visible("ScriptErrors"));
-        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+        assert!(!ui.backend.script.frame_visible("ScriptErrors"));
+        assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
 }

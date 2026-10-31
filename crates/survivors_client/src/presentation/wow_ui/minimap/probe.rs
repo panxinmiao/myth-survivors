@@ -70,13 +70,13 @@ fn gamma(c: f32) -> f32 {
 }
 fn raster(ui: &WowUi) -> image::RgbaImage {
     let mut composite = vec![[0., 0., 0., 1.]; 256 * 256];
-    for draw in &ui.minimap_draws {
+    for draw in &ui.backend.minimap_draws {
         for y in 0..256 {
             for x in 0..256 {
                 let Some(uv) = uv(draw, [x as f32 + 0.5, y as f32 + 0.5]) else {
                     continue;
                 };
-                let rgba = texture(&ui.textures[draw.texture], uv);
+                let rgba = texture(&ui.backend.textures[draw.texture], uv);
                 if rgba[3] >= f32::from_bits(0x3f60_e0e2) {
                     composite[y * 256 + x] =
                         [linear(rgba[0]), linear(rgba[1]), linear(rgba[2]), 1.];
@@ -85,7 +85,7 @@ fn raster(ui: &WowUi) -> image::RgbaImage {
         }
     }
     let mut result = image::RgbaImage::new(256, 256);
-    for draw in &ui.draws {
+    for draw in &ui.backend.draws {
         for y in 0..256 {
             for x in 0..256 {
                 let point = [x as f32 + 0.5, y as f32 + 0.5];
@@ -103,7 +103,7 @@ fn raster(ui: &WowUi) -> image::RgbaImage {
                     let p = sample(256, 256, uv, |x, y| composite[(y * 256 + x) as usize]);
                     [gamma(p[0]), gamma(p[1]), gamma(p[2]), p[3]]
                 } else {
-                    texture(&ui.textures[draw.texture], uv)
+                    texture(&ui.backend.textures[draw.texture], uv)
                 };
                 if rgba[3] < 1. / 255. {
                     continue;
@@ -148,14 +148,18 @@ fn installed_twelve_maps_use_authored_outdoor_and_wmo_minimap_tiles() {
         let start: [f32; 2] = serde_json::from_value(region["start_local"].clone()).unwrap();
         let y = region["spawn_ground_wow_z"].as_f64().unwrap() as f32
             - region["center_wow"][2].as_f64().unwrap() as f32;
-        ui.player = survivors_core::Vec2::new(start[0], start[1]);
-        ui.minimap_feet = Vec3::new(start[0], y, start[1]);
-        let inside = ui.minimap_interior.update(ui.minimap_feet, y);
-        ui.script.set_minimap_inside(inside);
-        ui.script.run("Minimap:SetZoom(3)").unwrap();
-        ui.draws.clear();
-        ui.minimap_draws.clear();
-        ui.minimap([0., 0., 256., 256.], [0., 0., 256., 256.], 1.);
+        ui.backend.player = myth::math::Vec2::new(start[0], start[1]);
+        ui.backend.minimap_feet = Vec3::new(start[0], y, start[1]);
+        let inside = ui
+            .backend
+            .minimap_interior
+            .update(ui.backend.minimap_feet, y);
+        ui.backend.script.set_minimap_inside(inside);
+        ui.backend.script.run("Minimap:SetZoom(3)").unwrap();
+        ui.backend.draws.clear();
+        ui.backend.minimap_draws.clear();
+        ui.backend
+            .minimap([0., 0., 256., 256.], [0., 0., 256., 256.], 1.);
         let pixels = raster(&ui);
         let colored = pixels
             .pixels()
@@ -165,20 +169,26 @@ fn installed_twelve_maps_use_authored_outdoor_and_wmo_minimap_tiles() {
             .save(directory.join(format!("{}.png", identity.key())))
             .unwrap();
         let tiles = ui
+            .backend
             .minimap_tiles
             .iter()
             .map(|(key, id)| {
                 json!({"key":key,"loaded":id.is_some(),
-            "source":ui.minimap_catalog.get(key)})
+            "source":ui.backend.minimap_catalog.get(key)})
             })
             .collect::<Vec<_>>();
-        let source_count = ui.minimap_tiles.values().filter(|id| id.is_some()).count();
+        let source_count = ui
+            .backend
+            .minimap_tiles
+            .values()
+            .filter(|id| id.is_some())
+            .count();
         let expected_interior = !matches!(
             identity,
             RegionIdentity::ScarletMonastery | RegionIdentity::Naxxramas
         ) || inside;
-        reports.push(json!({"region":identity.key(),"map_directory":ui.minimap_directory,"inside":inside,
-            "source_tiles":tiles,"room":ui.minimap_interior.evidence(),"colored_pixels":colored,
+        reports.push(json!({"region":identity.key(),"map_directory":ui.backend.minimap_directory,"inside":inside,
+            "source_tiles":tiles,"room":ui.backend.minimap_interior.evidence(),"colored_pixels":colored,
             "passed":source_count>0&&colored>1000&&expected_interior,
             "evidence":"actual native region and source BLP, CPU equivalent of source 256-square composite; not GPU or native input"}));
     }

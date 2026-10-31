@@ -230,6 +230,9 @@ async function startupAssets(base) {
     candidates.push({...fallbackCjkFont, url: new URL(`./${fallbackCjkFont.name}`, import.meta.url).href});
   }
   for (const name of ['Fonts\\FRIZQT__.TTF', 'Wow.ini', ...requested]) add(name);
+  // Stock model panes now use their source M2s instead of local geometry.
+  // Seed these small UI dependencies before Window-thread FrameXML startup.
+  for (const [key, file] of files) if (/^interface\\(cooldown|minimap)\\.*\.(m2|mdx|blp)$/.test(key)) candidates.push(file);
   candidates.push(...commonAssets(files, 'catalog'));
   for (const [key, file] of files) if (/^interface\\.*\.(xml|lua|toc)$/.test(key)) candidates.push(file);
   const selected = selectAssets(candidates);

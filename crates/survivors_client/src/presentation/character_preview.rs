@@ -1,94 +1,34 @@
-//! Live character preview on the main device. Separate scene, no simulation writes.
+//! Game appearance selection for the shared Menilla character view.
 use crate::assets::wow_assets::WowPackage;
-use myth::resources::Input;
-use myth::{
-    prelude::*,
-    renderer::{renderer::FrameTime, view::ViewInstance, Renderer},
-};
+use menilla_world::presentation::preview::{ActorPreview, PreviewKind};
+use myth::prelude::*;
 use std::{error::Error, sync::Arc};
 
-// A wide transparent target gives rotating weapons room without making the
-// body smaller. Compact menu/FrameXML portraits crop the original central .8.
-const PREVIEW_ASPECT: f32 = 832. / 640.;
-const BODY_FRAMING_ASPECT: f32 = 512. / 640.;
-pub(crate) const PORTRAIT_U_MIN: f32 = (1. - BODY_FRAMING_ASPECT / PREVIEW_ASPECT) * 0.5;
-pub(crate) const PORTRAIT_U_MAX: f32 = 1. - PORTRAIT_U_MIN;
-const PREVIEW_FOV: f32 = 30.;
-// Leave breathing room for the live idle animation and the frame's edges.
-const PREVIEW_SAFE_NDC: f32 = 0.86;
+pub(crate) use menilla_world::presentation::preview::{
+    CHARACTER_U_MAX as PORTRAIT_U_MAX, CHARACTER_U_MIN as PORTRAIT_U_MIN,
+};
 
 pub struct CharacterPreview {
-    renderer: Renderer,
-    scene: Scene,
-    view: ViewInstance,
-    source_gamma: menilla_world::presentation::SourceGammaPresentation,
-    camera: Camera,
-    camera_world: Affine3A,
-    prefab: PrefabHandle,
-    _initial_lease: menilla_assets::PublishedModel,
-    root: Option<NodeHandle>,
-    idle: String,
-    frame: u64,
+    view: ActorPreview,
     pending: Option<(
         menilla_assets::PublishedModel,
-        String,
         Arc<menilla_assets::DecodedModel>,
     )>,
-    appearance_lease: Option<menilla_assets::PublishedModel>,
-    framing_model: Option<Arc<menilla_assets::DecodedModel>>,
-    material_model: Arc<menilla_assets::DecodedModel>,
-    material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
 }
 impl CharacterPreview {
     pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
-        let mut renderer = engine.renderer.create_offscreen_view(832, 640)?;
-        let mut source_gamma = menilla_world::presentation::SourceGammaPresentation::default();
-        source_gamma.prepare(&mut renderer);
-        let model = &package.manifest["models"]["mage"];
-        let key = model["asset_key"]
+        let key = package.manifest["models"]["mage"]["asset_key"]
             .as_str()
             .ok_or("mage preview asset key")?;
-        let framing_model = package
+        let decoded = package
             .models
             .get(key)
             .cloned()
             .ok_or("mage preview decoded model")?;
-        // This view has its own explicit fullbright policy, separate from world lights.
-        let initial_lease = menilla_assets::publish_model_scoped(&engine.assets, &framing_model)?;
-        let mut scene = Scene::new();
-        scene
-            .background
-            .set_mode(BackgroundMode::color_with_alpha(0., 0., 0., 0.));
-        scene.environment.set_ambient_light(Vec3::splat(0.7));
-        menilla_world::presentation::SourceGammaPresentation::configure_tone_mapping(&mut scene);
-        let light = scene.add_light(Light::new_directional(Vec3::new(1., 0.94, 0.82), 2.));
-        scene
-            .edit_node(light)
-            .set_position(-3., 5., -4.)
-            .look_at(Vec3::Y);
-        let mut camera = Camera::new_perspective(PREVIEW_FOV, PREVIEW_ASPECT, 0.05);
-        let camera_world = preview_framing(model);
-        camera.update_view_projection(&camera_world);
+        let resource = menilla_assets::publish_model_scoped(&engine.assets, &decoded)?;
         Ok(Self {
-            renderer,
-            scene,
-            view: ViewInstance::new(),
-            source_gamma,
-            camera,
-            camera_world,
-            prefab: initial_lease.handle,
-            _initial_lease: initial_lease,
-            root: None,
-            idle: model["clips"]["idle"]
-                .as_str()
-                .ok_or("mage preview idle")?
-                .into(),
-            frame: 0,
-            pending: None,
-            appearance_lease: None,
-            framing_model: Some(framing_model.clone()),
-            material_model: framing_model,
-            material_clock: menilla_world::runtime::wow_material_animation::SceneClock::local(),
+            view: ActorPreview::empty(engine, PreviewKind::CharacterPane)?,
+            pending: Some((resource, decoded)),
         })
     }
     pub fn queue_appearance(
@@ -96,261 +36,48 @@ impl CharacterPreview {
         engine: &Engine,
         appearance: &menilla_assets::NativeAppearance,
     ) -> Result<(), Box<dyn Error>> {
-        let idle = appearance.model["clips"]["idle"]
-            .as_str()
-            .ok_or("appearance preview idle")?
-            .to_owned();
-        let lease = menilla_assets::publish_appearance(&engine.assets, appearance)?;
-        self.pending = Some((lease, idle, appearance.decoded.clone()));
+        self.pending = Some((
+            menilla_assets::publish_appearance(&engine.assets, appearance)?,
+            appearance.decoded.clone(),
+        ));
         Ok(())
     }
+    pub fn set_context(&mut self, context: menilla_world::presentation::preview::PreviewContext) {
+        self.view.set_context(context);
+    }
     pub fn ready(&self) -> bool {
-        self.pending.is_none() && self.root.is_some()
+        self.pending.is_none() && self.view.ready()
     }
     pub fn texture_view(&self) -> wgpu::TextureView {
-        self.renderer
-            .headless_texture()
-            .expect("retained preview target")
-            .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(wgpu::TextureFormat::Rgba8Unorm),
-                ..Default::default()
-            })
+        self.view.texture_view()
     }
     pub fn render(&mut self, engine: &Engine, rotation: f32, dt: f32) {
-        if let Some((lease, idle, decoded)) = &self.pending {
-            if let Some(prefab) = engine.assets.prefabs.get(lease.handle) {
-                let root = self.scene.instantiate(prefab.as_ref());
-                if let Err(error) = menilla_world::runtime::actor_pose::offworld::install(
-                    &mut self.scene,
-                    root,
-                    decoded,
-                    idle,
-                    &self.material_clock,
-                ) {
-                    eprintln!("preview source pose: {error}");
-                }
-                if let Err(error) = menilla_world::runtime::wow_material_animation::install(
-                    &mut self.scene,
-                    &engine.assets,
-                    root,
-                    decoded,
-                    &self.material_clock,
-                    menilla_assets::material_animation::ModelAnimationKind::Unit,
-                ) {
-                    eprintln!("preview material animation: {error}");
-                }
-                if let Err(error) = menilla_assets::billboard::attach_fixed(
-                    &mut self.scene,
-                    root,
-                    self.camera_world,
-                ) {
-                    eprintln!("character preview palette: {error}");
-                }
-                if let Some(old) = self.root.replace(root) {
-                    self.scene.remove_node(old);
-                }
-                self.prefab = lease.handle;
-                self.idle = idle.clone();
-                self.appearance_lease = Some(lease.clone());
-                self.framing_model = Some(decoded.clone());
-                self.material_model = decoded.clone();
-                self.pending = None;
+        if let Some((resource, decoded)) = &self.pending {
+            match self
+                .view
+                .set_model(engine, resource, None, Some(decoded.clone()))
+            {
+                Ok(true) => self.pending = None,
+                Ok(false) => {}
+                Err(error) => eprintln!("character preview: {error:#}"),
             }
         }
-        if self.root.is_none() {
-            if let Some(prefab) = engine.assets.prefabs.get(self.prefab) {
-                let root = self.scene.instantiate(prefab.as_ref());
-                if let Err(error) = menilla_world::runtime::actor_pose::offworld::install(
-                    &mut self.scene,
-                    root,
-                    &self.material_model,
-                    &self.idle,
-                    &self.material_clock,
-                ) {
-                    eprintln!("preview source pose: {error}");
-                }
-                if let Err(error) = menilla_world::runtime::wow_material_animation::install(
-                    &mut self.scene,
-                    &engine.assets,
-                    root,
-                    &self.material_model,
-                    &self.material_clock,
-                    menilla_assets::material_animation::ModelAnimationKind::Unit,
-                ) {
-                    eprintln!("preview material animation: {error}");
-                }
-                if let Err(error) = menilla_assets::billboard::attach_fixed(
-                    &mut self.scene,
-                    root,
-                    self.camera_world,
-                ) {
-                    eprintln!("character preview palette: {error}");
-                }
-                self.root = Some(root);
-            }
+        if let Err(error) = self.view.render(engine, rotation, dt) {
+            eprintln!("character preview: {error:#}");
         }
-        if let Some(root) = self.root {
-            self.scene
-                .edit_node(root)
-                .set_rotation(Quat::from_rotation_y(rotation));
-        }
-        self.material_clock.advance(dt.clamp(0., 0.1));
-        self.scene.update(&Input::default(), dt.clamp(0., 0.1));
-        if let Some(root) = self.root {
-            if let Some(model) = self.framing_model.take() {
-                match posed_preview_points(&self.scene, root, &model) {
-                    Some(points) => {
-                        if let Some(camera) = frame_preview_points(&points) {
-                            self.camera_world = camera;
-                            self.camera.update_view_projection(&self.camera_world);
-                        }
-                    }
-                    None => {
-                        eprintln!("character preview: could not measure visible posed geometry")
-                    }
-                }
-            }
-        }
-        let publication = self.scene.publish_frame();
-        if let Some(composer) = self.renderer.begin_view(
-            &publication,
-            &mut self.view,
-            &self.camera.sample(),
-            &engine.assets,
-            FrameTime {
-                frame_count: self.frame,
-                ..Default::default()
-            },
-        ) {
-            let source_gamma = &self.source_gamma;
-            composer
-                .add_custom_pass(
-                    myth::renderer::graph::core::HookStage::BeforePostProcess,
-                    move |graph, bb| source_gamma.wire(graph, bb),
-                )
-                .render();
-        }
-        self.frame += 1;
     }
 }
 
-/// Measure the body geometry actually published for this outfit, after the source idle
-/// animation and exact billboard/parent-arm palette have run. The source idle
-/// metadata is an importer diagnostic, not the live renderer's framing bound.
-/// Indexed vertices only: hidden geosets have already been removed upstream,
-/// and unused vertices or skeleton pivots must not move the preview camera.
-/// Hand-held items are rendered normally but do not shrink the body to fit a
-/// long weapon's complete turn. Keep head/shoulder equipment in the body fit.
-fn posed_preview_points(
-    scene: &Scene,
-    root: NodeHandle,
-    model: &menilla_assets::DecodedModel,
-) -> Option<Vec<Vec3>> {
-    let root_inverse = scene.world_transform(root)?.inverse();
-    let mut palette = Vec::with_capacity(model.bones.len());
-    if !model.bones.is_empty() {
-        let rig = scene.animation_mixers.get(root)?.rig();
-        for bone in &model.bones {
-            let node = rig
-                .bones
-                .iter()
-                .copied()
-                .find(|&node| scene.name(node) == Some(bone.name.as_str()))?;
-            palette
-                .push(Mat4::from(root_inverse * scene.world_transform(node)?) * bone.inverse_bind);
-        }
-    }
-    let mut points = Vec::new();
-    for (batch, mesh) in model.meshes.iter().enumerate() {
-        let handheld = model.metadata["appearance"]["attachments"]
-            .as_array()
-            .is_some_and(|attachments| {
-                attachments.iter().any(|item| {
-                    let source = item["source_m2"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let start = item["mesh_start"].as_u64().unwrap_or(u64::MAX);
-                    let count = item["mesh_count"].as_u64().unwrap_or(0);
-                    (source.starts_with("item\\objectcomponents\\weapon\\")
-                        || source.starts_with("item\\objectcomponents\\shield\\"))
-                        && (start..start.saturating_add(count)).contains(&(batch as u64))
-                })
-            });
-        if handheld {
-            continue;
-        }
-        let mut seen = vec![false; mesh.positions.len()];
-        for &index in &mesh.indices {
-            let index = index as usize;
-            if *seen.get(index)? {
-                continue;
-            }
-            seen[index] = true;
-            let original = Vec3::from(*mesh.positions.get(index)?);
-            let point = if palette.is_empty() {
-                original
-            } else {
-                let joints = mesh.joints.get(index)?;
-                let weights = mesh.weights.get(index)?;
-                let mut point = Vec3::ZERO;
-                for lane in 0..4 {
-                    if weights[lane] > 0. {
-                        point += palette
-                            .get(joints[lane] as usize)?
-                            .transform_point3(original)
-                            * weights[lane];
-                    }
-                }
-                point
-            };
-            if !point.is_finite() {
-                return None;
-            }
-            points.push(point);
-        }
-    }
-    (!points.is_empty()).then_some(points)
-}
+#[cfg(test)]
+use menilla_world::presentation::preview::{frame_preview_points, posed_preview_points};
+#[cfg(test)]
+const PREVIEW_FOV: f32 = 30.;
+#[cfg(test)]
+const PREVIEW_SAFE_NDC: f32 = 0.86;
+#[cfg(test)]
+const PREVIEW_ASPECT: f32 = 832. / 640.;
 
-/// Keep the source body's vertical axis fixed on screen throughout a turn.
-/// Fit the body's full yaw sweep once per outfit: chasing a rotated AABB center
-/// makes an asymmetric weapon translate and zoom the body while dragging.
-fn frame_preview_points(points: &[Vec3]) -> Option<Affine3A> {
-    if points.is_empty() {
-        return None;
-    }
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for &point in points {
-        if !point.is_finite() {
-            return None;
-        }
-        min = min.min(point);
-        max = max.max(point);
-    }
-    if !min.is_finite() || !max.is_finite() {
-        return None;
-    }
-    // M2 character geometry rotates about its authored model origin. Do not
-    // move this axis toward the center of an equipped weapon's bounds.
-    let target = Vec3::new(0., (min.y + max.y) * 0.5, 0.);
-    let vertical = (PREVIEW_FOV.to_radians() * 0.5).tan() * PREVIEW_SAFE_NDC;
-    let horizontal = vertical * BODY_FRAMING_ASPECT;
-    let mut distance = 0.1f32;
-    for &point in points {
-        let radius = point.x.hypot(point.z);
-        // Exact maxima over yaw of |x| / tan(fov) - z and |y| / tan(fov) - z.
-        distance = distance
-            .max(radius * (1. + horizontal.recip().powi(2)).sqrt())
-            .max((point.y - target.y).abs() / vertical + radius)
-            .max(0.06 + radius);
-    }
-    Some(Affine3A::from_mat4(
-        Mat4::look_at_rh(target - Vec3::Z * distance, target, Vec3::Y).inverse(),
-    ))
-}
-
+#[cfg(test)]
 /// Temporary bootstrap camera, replaced from visible posed geometry before the
 /// first offscreen draw. Retained only for malformed/missing model diagnostics.
 fn preview_framing(model: &serde_json::Value) -> Affine3A {

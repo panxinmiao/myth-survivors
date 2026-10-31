@@ -1,5 +1,6 @@
 //! Myth view of the authoritative survivors snapshot using local WoW imports.
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
+mod camera;
 mod environment;
 mod interaction;
 mod lighting;
@@ -24,20 +25,15 @@ use survivors_core::{
     Vec2 as CoreVec2,
 };
 
-use crate::{
-    assets::wow_assets::WowPackage,
-    presentation::camera::{CameraInput, CameraRig},
-    presentation::wow_actor_pose::PreparedAppearanceRig,
-};
+use crate::{assets::wow_assets::WowPackage, presentation::wow_actor_pose::PreparedAppearanceRig};
 
 use menilla_assets::source_creature_animation::{AnimRng, MovementState, Wielded};
 use menilla_world::runtime::actor_pose::{ActorPoseHandle, ActorPoseSource};
+use menilla_world::runtime::camera::{CameraInput, CameraRig};
 use menilla_world::runtime::source_creature_animation::{CreatureFrame, SourceCreatureAnimation};
 
 const CORPSE_SECONDS: f32 = 5.0;
 const MAX_CORPSES: usize = 48;
-const CANOPY_OPACITY: f32 = 0.12;
-const CAMERA_FOCUS_HEIGHT: f32 = 1.9;
 
 fn enemy_role(boss: Option<BossId>, archetype_id: u32) -> String {
     boss.map_or_else(|| format!("enemy_{archetype_id}"), |id| id.key().to_owned())
@@ -250,14 +246,6 @@ struct Corpse {
     age: f32,
 }
 
-struct CutawayLeaf {
-    root: NodeHandle,
-    batch: usize,
-    node: NodeHandle,
-    original_cast_shadows: bool,
-    faded: bool,
-}
-
 /// The package owns the render/collision coordinate contract. This view never
 /// advances rules or writes through the simulation.
 pub struct WowWorld {
@@ -273,7 +261,7 @@ pub struct WowWorld {
     camera_eye: Vec3,
     camera_fov_y: f32,
     camera_rig: CameraRig,
-    camera_solids: Arc<Vec<[Vec3; 3]>>,
+    camera_collision: menilla_world::runtime::camera::collision::CollisionWorld,
     camera_collision_limited: bool,
     mage_asset: ModelAsset,
     pending_mage_appearance: Option<PendingMageAppearance>,
@@ -286,7 +274,6 @@ pub struct WowWorld {
     terrain: Vec<TerrainView>,
     statics: Vec<StaticView>,
     live_doodads: live_doodads::LiveDoodads,
-    cutaway_leaves: Vec<CutawayLeaf>,
     hero: Option<Actor>,
     talent_pet: Option<Actor>,
     summons: BTreeMap<u64, Actor>,
@@ -476,7 +463,7 @@ impl WowWorld {
         drop(_static_timing);
         let _collision_timing =
             crate::presentation::loading_metrics::Stage::new("scene_camera_collision", "");
-        let camera_solids = load_camera_solids(&package)?;
+        let camera_collision = camera::prepare_collision(&package)?;
         drop(_collision_timing);
         let _gpu_timing = crate::presentation::loading_metrics::Stage::new("scene_views", "");
         let region_lighting = lighting::RegionLighting::from_region(&package.manifest["region"]);
@@ -540,12 +527,13 @@ impl WowWorld {
         } else {
             0.
         };
-        let target = Vec3::new(
-            snapshot.hero.position.x,
-            ground + CAMERA_FOCUS_HEIGHT,
-            snapshot.hero.position.z,
+        let feet = Vec3::new(snapshot.hero.position.x, ground, snapshot.hero.position.z);
+        let pose = camera_rig.update_subject(
+            camera::subject(snapshot, feet, &mage_asset, 0.05, None),
+            0.,
+            &camera_collision,
         );
-        let pose = camera_rig.update(target, 0.);
+        let target = pose.target;
         scene
             .edit_node(camera)
             .set_position_vec(pose.eye)
@@ -595,7 +583,7 @@ impl WowWorld {
             camera_eye: pose.eye,
             camera_fov_y: pose.fov_y_degrees,
             camera_rig,
-            camera_solids,
+            camera_collision,
             camera_collision_limited: false,
             mage_asset,
             pending_mage_appearance: None,
@@ -608,7 +596,6 @@ impl WowWorld {
             terrain,
             statics,
             live_doodads: Default::default(),
-            cutaway_leaves: Vec::new(),
             hero: None,
             talent_pet: None,
             summons: BTreeMap::new(),
@@ -730,7 +717,7 @@ impl WowWorld {
         self.environment.wire(graph, bb, &self.source_gamma)
     }
 
-    pub fn camera_follow(&mut self, input: crate::presentation::camera::CameraFollowInput) {
+    pub fn camera_follow(&mut self, input: menilla_world::runtime::camera::CameraFollowInput) {
         self.camera_rig.set_follow_input(input);
     }
 
@@ -966,12 +953,6 @@ impl WowWorld {
                         {
                             self.load_error = Some(error.to_string());
                         }
-                    }
-                    // Preserve complete source trees. A local faded alternative
-                    // is used only if a leaf mesh occludes the hero-camera ray.
-                    if is_canopy_source(&prop.source) {
-                        self.cutaway_leaves
-                            .extend(cutaway_canopy(scene, &assets, root));
                     }
                     prop.node = Some(root);
                     // A map can contain hundreds of tree/building instances.
@@ -1883,22 +1864,39 @@ impl WowWorld {
             |p| self.package.ground.sample_visual(p),
             |min, max| self.package.ground.triangles_in_rect(min, max),
         );
+        // Register actual generational instances only once. Package models and
+        // prefab materials stay immutable across worlds, previews and portraits.
+        if let Some(hero) = &self.hero {
+            if !self.source_renderer.contains_entity(hero.root) {
+                self.source_renderer.register_entity(
+                    scene,
+                    hero.root,
+                    &self.mage_asset.decoded,
+                    true,
+                );
+            }
+        }
+        for actor in self
+            .enemies
+            .values()
+            .chain(self.summons.values())
+            .chain(self.talent_pet.iter())
+            .chain(self.hero_form.iter())
+            .chain(self.corpses.values().map(|c| &c.actor))
+        {
+            if !self.source_renderer.contains_entity(actor.root) {
+                let model = self
+                    .enemy_assets
+                    .get(&actor.role)
+                    .unwrap_or(&self.monster_asset);
+                self.source_renderer
+                    .register_entity(scene, actor.root, &model.decoded, true);
+            }
+        }
         if self.inspection.is_none() {
-            let target = self
-                .hero
-                .as_ref()
-                .map(|hero| hero.position + Vec3::Y * CAMERA_FOCUS_HEIGHT)
-                .unwrap_or(self.camera_target);
-            // Camera input and orbit smoothing remain usable during pause and
-            // menus; they never advance rules or alter the authoritative hero.
-            let pose = self.camera_rig.update(target, dt);
-            let eye = safe_camera_eye(
-                pose.target,
-                pose.eye,
-                |p| self.package.ground.sample(p),
-                &self.camera_solids,
-            );
-            self.camera_collision_limited = eye.distance(pose.eye) > 0.02;
+            let pose = self.update_camera(scene, snapshot, dt);
+            let eye = pose.eye;
+            self.camera_collision_limited = pose.clipped;
             self.camera_target = pose.target;
             self.camera_eye = eye;
             self.camera_fov_y = pose.fov_y_degrees;
@@ -1937,36 +1935,6 @@ impl WowWorld {
                 .edit_node(self.camera)
                 .set_position_vec(eye)
                 .look_at(pose.target);
-            update_canopy_occlusion(scene, &assets, &mut self.cutaway_leaves, pose.target, eye);
-        }
-        // Register actual generational instances only once. Package models and
-        // prefab materials stay immutable across worlds, previews and portraits.
-        if let Some(hero) = &self.hero {
-            if !self.source_renderer.contains_entity(hero.root) {
-                self.source_renderer.register_entity(
-                    scene,
-                    hero.root,
-                    &self.mage_asset.decoded,
-                    true,
-                );
-            }
-        }
-        for actor in self
-            .enemies
-            .values()
-            .chain(self.summons.values())
-            .chain(self.talent_pet.iter())
-            .chain(self.hero_form.iter())
-            .chain(self.corpses.values().map(|c| &c.actor))
-        {
-            if !self.source_renderer.contains_entity(actor.root) {
-                let model = self
-                    .enemy_assets
-                    .get(&actor.role)
-                    .unwrap_or(&self.monster_asset);
-                self.source_renderer
-                    .register_entity(scene, actor.root, &model.decoded, true);
-            }
         }
         let origin = array3(&self.package.manifest["region"]["center_wow"])
             .map(menilla_assets::wow_to_myth)
@@ -2064,15 +2032,6 @@ impl WowWorld {
             .scene_manager
             .active_scene_mut()
             .ok_or_else(|| invalid("scene unavailable"))?;
-        for leaf in &mut self.cutaway_leaves {
-            if let Some(mesh) = scene.mesh_mut(leaf.node) {
-                mesh.cast_shadows = leaf.original_cast_shadows;
-            }
-            menilla_world::runtime::wow_material_animation::set_batch_camera_fade(
-                scene, leaf.root, leaf.batch, 1.,
-            );
-            leaf.faded = false;
-        }
         for root in self.terrain.iter().filter_map(|t| t.node) {
             set_subtree_visible(scene, root, false);
         }
@@ -2210,12 +2169,6 @@ impl WowWorld {
     }
 
     pub fn stats(&self) -> Value {
-        let tree_sources: BTreeSet<_> = self
-            .statics
-            .iter()
-            .filter(|prop| is_canopy_source(&prop.source))
-            .map(|prop| prop.source.as_str())
-            .collect();
         let mut source_environment = self.source_scene.diagnostics();
         source_environment["lighting_used_by_renderer"] =
             json!(self.source_renderer.is_published());
@@ -2249,8 +2202,7 @@ impl WowWorld {
             "equipped_appearance":{"key":self.mage_appearance_key,"pending":self.pending_mage_appearance.as_ref().map(|p|&p.key),"error":self.mage_appearance_error,"body_anchor_y":self.mage_asset.min_y,"policy":"keep old actor until new prefab/clip/pose validation passes"},
             "static_instances_within_view_distance":self.statics.iter().filter(|prop|prop.visible).count(),
             "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"farclip":menilla_world::runtime::scene_state::SOURCE_VIEW_DISTANCE,"fog":"same-frame source lighting; no additional fullscreen haze","active":self.inspection.is_none()},
-            "foliage_cutaway":{"mode":"camera-to-hero occlusion only","enabled":self.inspection.is_none(),"leaf_meshes":self.cutaway_leaves.len(),"faded_leaf_meshes":self.cutaway_leaves.iter().filter(|leaf|leaf.faded).count(),"occluded_opacity":CANOPY_OPACITY,"unoccluded_opacity":1.0,"source_models":tree_sources,"opaque_trunks_preserved":true},
-            "camera":{"projection":"perspective","focus_height":CAMERA_FOCUS_HEIGHT,"inspection_override":self.inspection.is_some(),"fov_y_degrees":self.camera_fov_y,"rig":self.camera_rig.stats(),"target":self.camera_target.to_array(),"eye":self.camera_eye.to_array(),"collision_limited":self.camera_collision_limited,"source_collision_triangles":self.camera_solids.len()},
+            "camera":{"projection":"perspective","focus_height":self.camera_rig.stats()["pivot"][0],"inspection_override":self.inspection.is_some(),"fov_y_degrees":self.camera_fov_y,"rig":self.camera_rig.stats(),"target":self.camera_target.to_array(),"eye":self.camera_eye.to_array(),"collision_limited":self.camera_collision_limited,"source_collision_triangles":self.camera_collision.counts[0],"body_collision_triangles":self.camera_collision.counts[1],"water_collision_triangles":self.camera_collision.counts[2]},
             "hero_loaded":self.hero.is_some(),"talent_pet":self.talent_pet.as_ref().map(|actor|json!({"role":actor.role,"scale":actor.scale,"clip":actor.clip,"position":actor.position.to_array()})),"live_monsters":self.enemies.len(),"visible_corpses":self.corpses.len(),"corpses_created":self.corpses_created,"gems":self.gems.len(),"animation_transitions":self.transitions,
             "encounter_models":self.enemy_assets.iter().map(|(role,model)| json!({"role":role,"display_id":self.package.manifest["models"][role]["display_id"],"scale":model.scale,"source_missing":self.package.manifest["models"][role]["source_missing"],"presentation_fallback":self.package.manifest["models"][role]["presentation_fallback"]})).collect::<Vec<_>>(),
             "live_actor_models":self.enemies.iter().map(|(id,actor)| json!({"entity_id":id,"role":actor.role,"scale":actor.scale,"clip":actor.clip,"movement_speed":actor.movement.speed(),"source_animation_id":actor.source_animation.as_ref().and_then(|(_,driver)|driver.active_anim())})).collect::<Vec<_>>(),
@@ -2477,183 +2429,6 @@ fn set_subtree_visible(scene: &mut Scene, root: NodeHandle, visible: bool) {
         }
         scene.edit_node(node).set_visible(visible);
     }
-}
-
-fn is_canopy_source(source: &str) -> bool {
-    // The expanded local package contains canopy01..04, mid01 and the dead
-    // canopyless tree's alpha-cut branch cards. Restrict the rule to those
-    // actual Elwynn tree families; MASK banners/windows/lamps are not foliage.
-    let source = source.to_ascii_lowercase().replace('/', "\\");
-    let tree_directory = "world\\azeroth\\elwynn\\passivedoodads\\trees\\";
-    let file = source.rsplit('\\').next().unwrap_or("");
-    source.starts_with(tree_directory)
-        && (file.starts_with("elwynntreecanopy")
-            || file.starts_with("elwynntreemid")
-            || file.starts_with("canopylesstree"))
-}
-
-fn cutaway_canopy(scene: &mut Scene, assets: &AssetServer, root: NodeHandle) -> Vec<CutawayLeaf> {
-    let mut pending = vec![root];
-    let mut leaves = Vec::new();
-    while let Some(node) = pending.pop() {
-        if let Some(view) = scene.node(node) {
-            pending.extend_from_slice(view.children());
-        }
-        let Some(mesh) = scene.mesh(node) else {
-            continue;
-        };
-        let original_material = mesh.material;
-        let original_cast_shadows = mesh.cast_shadows;
-        let Some(material) = assets.materials.get(original_material) else {
-            continue;
-        };
-        // The imported source uses MASK for leaves and OPAQUE for trunk/branches.
-        // Never replace every mesh of a tree or edit its shared prefab material.
-        if material.settings().alpha_mode != AlphaMode::Mask {
-            continue;
-        }
-        let Some(batch) = menilla_world::runtime::source_batch_index(scene, node) else {
-            continue;
-        };
-        leaves.push(CutawayLeaf {
-            root,
-            batch,
-            node,
-            original_cast_shadows,
-            faded: false,
-        });
-    }
-    leaves
-}
-
-fn update_canopy_occlusion(
-    scene: &mut Scene,
-    assets: &AssetServer,
-    leaves: &mut [CutawayLeaf],
-    target: Vec3,
-    eye: Vec3,
-) {
-    for leaf in leaves {
-        if scene.node(leaf.node).is_none_or(|node| !node.visible) {
-            continue;
-        }
-        // Source leaf geometry has its real world-space height and extent. A
-        // low camera beneath the canopy keeps it fully opaque, unlike the old
-        // unconditional top-down cutaway. Bounding boxes are conservative at
-        // alpha-cut holes; only that individual leaf mesh receives a local clone.
-        let faded = scene
-            .subtree_world_bounds(leaf.node, assets)
-            .is_some_and(|bounds| segment_intersects_box(target, eye, bounds.min, bounds.max));
-        if faded != leaf.faded {
-            if let Some(mesh) = scene.mesh_mut(leaf.node) {
-                mesh.cast_shadows = !faded && leaf.original_cast_shadows;
-            }
-            menilla_world::runtime::wow_material_animation::set_batch_camera_fade(
-                scene,
-                leaf.root,
-                leaf.batch,
-                if faded { CANOPY_OPACITY } else { 1. },
-            );
-            leaf.faded = faded;
-        }
-    }
-}
-
-fn segment_intersects_box(start: Vec3, end: Vec3, min: Vec3, max: Vec3) -> bool {
-    let direction = end - start;
-    let mut lo = 0.0_f32;
-    let mut hi = 1.0_f32;
-    for axis in 0..3 {
-        if direction[axis].abs() < 1e-6 {
-            if start[axis] < min[axis] || start[axis] > max[axis] {
-                return false;
-            }
-        } else {
-            let a = (min[axis] - start[axis]) / direction[axis];
-            let b = (max[axis] - start[axis]) / direction[axis];
-            lo = lo.max(a.min(b));
-            hi = hi.min(a.max(b));
-            if lo > hi {
-                return false;
-            }
-        }
-    }
-    hi >= 0.0 && lo <= 1.0
-}
-
-fn load_camera_solids(package: &WowPackage) -> Result<Arc<Vec<[Vec3; 3]>>, Box<dyn Error>> {
-    package.camera_solids().map_err(Into::into)
-}
-
-/// Two-sided Moller-Trumbore intersection, returning segment fraction.
-fn segment_triangle(start: Vec3, end: Vec3, tri: &[Vec3; 3]) -> Option<f32> {
-    let delta = end - start;
-    let edge1 = tri[1] - tri[0];
-    let edge2 = tri[2] - tri[0];
-    let h = delta.cross(edge2);
-    let determinant = edge1.dot(h);
-    if determinant.abs() < 1e-7 {
-        return None;
-    }
-    let inverse = determinant.recip();
-    let s = start - tri[0];
-    let u = inverse * s.dot(h);
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let q = s.cross(edge1);
-    let v = inverse * delta.dot(q);
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    let t = inverse * edge2.dot(q);
-    (t > 0.001 && t <= 1.0).then_some(t)
-}
-
-fn safe_camera_eye(
-    target: Vec3,
-    desired: Vec3,
-    ground: impl Fn(CoreVec2) -> Option<f32>,
-    solids: &[[Vec3; 3]],
-) -> Vec3 {
-    let length = desired.distance(target);
-    if length < 1e-5 {
-        return desired;
-    }
-    // Use the original full collision triangles, not the planar gameplay AABBs.
-    // Retreat before a wall/tree instead of changing the player's requested pitch.
-    let solid_t = solids
-        .iter()
-        .filter_map(|tri| segment_triangle(target, desired, tri))
-        .fold(1.0_f32, f32::min);
-    let max_t = if solid_t < 1.0 {
-        (solid_t - 0.25 / length).max(0.005)
-    } else {
-        1.0
-    };
-    let clear = |t| {
-        let p = target.lerp(desired, t);
-        ground(CoreVec2::new(p.x, p.z)).is_some_and(|height| p.y >= height + 0.30)
-    };
-    let steps = ((length * max_t / 0.20).ceil() as usize).clamp(1, 512);
-    let mut previous = 0.0;
-    for step in 1..=steps {
-        let t = max_t * step as f32 / steps as f32;
-        if !clear(t) {
-            let (mut lo, mut hi) = (previous, t);
-            for _ in 0..8 {
-                let mid = (lo + hi) * 0.5;
-                if clear(mid) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            return target.lerp(desired, (lo - 0.10 / length).max(0.005));
-        }
-        previous = t;
-    }
-    target.lerp(desired, max_t)
 }
 
 fn invalid(message: &str) -> std::io::Error {
@@ -2916,88 +2691,6 @@ fn read_pose(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn expanded_tree_families_are_recognized_without_fading_other_mask_props() {
-        for tree in [
-            "elwynntreecanopy01",
-            "elwynntreecanopy03",
-            "elwynntreecanopy04",
-            "elwynntreemid01",
-            "canopylesstree01",
-        ] {
-            assert!(is_canopy_source(&format!(
-                "world/azeroth/elwynn/passivedoodads/trees/{tree}.mdx"
-            )));
-        }
-        assert!(is_canopy_source(
-            r"WORLD\AZEROTH\ELWYNN\PASSIVEDOODADS\TREES\ELWYNNTREECANOPY02.MDX"
-        ));
-        for prop in [
-            r"world\azeroth\elwynn\passivedoodads\lamppost\lamppost.mdx",
-            r"world\wmo\azeroth\buildings\goldshireinn\goldshireinn.wmo",
-            r"Creature\HighElf\HighElfMale_Mage.m2",
-        ] {
-            assert!(!is_canopy_source(prop));
-        }
-    }
-
-    #[test]
-    fn camera_terrain_collision_retracts_without_changing_the_requested_ray() {
-        let target = Vec3::new(0., 1.15, 0.);
-        let desired = Vec3::new(0., -1., 12.);
-        let eye = safe_camera_eye(target, desired, |_| Some(0.), &[]);
-        assert!(eye.y >= 0.30 && eye.z > 1.0 && eye.z < desired.z);
-        assert!((eye - target).cross(desired - target).length() < 1e-5);
-        let high = Vec3::new(0., 8., 12.);
-        assert_eq!(safe_camera_eye(target, high, |_| Some(0.), &[]), high);
-    }
-
-    #[test]
-    fn camera_respects_real_triangle_walls_and_missing_ground() {
-        let target = Vec3::new(0., 1.15, 0.);
-        let desired = Vec3::new(0., 2., 12.);
-        let wall = [[
-            Vec3::new(-3., -1., 5.),
-            Vec3::new(3., -1., 5.),
-            Vec3::new(0., 5., 5.),
-        ]];
-        let stopped = safe_camera_eye(target, desired, |_| Some(0.), &wall);
-        assert!(stopped.z > 4.5 && stopped.z < 5.0);
-        let edge = safe_camera_eye(target, desired, |p| (p.z < 7.).then_some(0.), &[]);
-        assert!(edge.z > 6.5 && edge.z < 7.0);
-    }
-
-    #[test]
-    fn canopy_cutaway_only_hits_between_camera_and_hero() {
-        let min = Vec3::new(-2., 5., 4.);
-        let max = Vec3::new(2., 11., 8.);
-        assert!(!segment_intersects_box(
-            Vec3::Y,
-            Vec3::new(0., 3., 12.),
-            min,
-            max
-        ));
-        assert!(segment_intersects_box(
-            Vec3::Y,
-            Vec3::new(0., 12., 12.),
-            min,
-            max
-        ));
-        assert!(!segment_intersects_box(
-            Vec3::Y,
-            Vec3::new(10., 12., 12.),
-            min,
-            max
-        ));
-        // A canopy behind the camera cannot trigger fade.
-        assert!(!segment_intersects_box(
-            Vec3::Y,
-            Vec3::new(0., 4., 3.),
-            min,
-            max
-        ));
-    }
 
     #[test]
     fn inspection_hides_child_mesh_nodes_without_hiding_other_actors() {

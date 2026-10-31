@@ -1,4 +1,5 @@
 //! Application composition and lifecycle; no gameplay authority.
+use menilla_world::runtime::camera;
 #[cfg(not(target_arch = "wasm32"))]
 mod capture;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,9 +21,9 @@ use crate::ui::messages::{format as message, text};
 use crate::{
     assets::appearance_runtime, assets::content_selection, assets::map_loading, assets::wow_assets,
     input::camera_controls, input::locomotion_controls, input::pointer_routing, input::wow_cursor,
-    presentation::benilla_view, presentation::camera, presentation::character_preview,
-    presentation::class_presentation, presentation::unit_portrait, presentation::wow_attachments,
-    presentation::wow_audio, presentation::wow_world, profile as equipment_profile, settings,
+    presentation::benilla_view, presentation::character_preview, presentation::class_presentation,
+    presentation::unit_portrait, presentation::wow_attachments, presentation::wow_audio,
+    presentation::wow_world, profile as equipment_profile, settings,
     settings::runtime as settings_runtime, ui, ui::survivors_ui, validation::locomotion_verify,
     validation::motion_verify, validation::verify,
 };

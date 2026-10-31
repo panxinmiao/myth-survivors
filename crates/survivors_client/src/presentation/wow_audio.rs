@@ -408,7 +408,7 @@ impl WowAudio {
             model_sounds: Default::default(),
             model_emitters: Default::default(),
             model_dt: 0.,
-            music: music::MusicController::new_with_source(data, source.supplemental_snapshot())?,
+            music: music::new_with_source(data, source.supplemental_snapshot())?,
             footsteps: footsteps::Footsteps::new(data, manifest)?,
             source,
             chain,

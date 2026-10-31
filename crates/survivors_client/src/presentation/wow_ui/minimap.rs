@@ -1,42 +1,13 @@
-//! North-up outdoor grid and authored WMO interior minimaps from pinned benilla.
-//! WoW +X is north/up; +Y is west/left. Myth local +X/+Z is east/south.
+//! Game fixture adapters for the shared source minimap host.
 use survivors_core::Vec2;
-mod interior;
-#[cfg(test)]
 mod probe;
-pub(super) use interior::Interior;
-
-pub(super) fn outdoor_key(map: &str, x: u32, y: u32) -> String {
-    format!("{}\\map{x}_{y}.blp", map.to_ascii_lowercase())
-}
-
-pub const TILE_YARDS: f32 = 1600. / 3.;
-
+pub use menilla_world::ui::minimap::{grid, outdoor_key, tiles, TILE_YARDS};
 pub fn wow_position(origin: [f32; 2], local: Vec2) -> [f32; 2] {
-    [origin[0] - local.z, origin[1] - local.x]
+    menilla_world::ui::minimap::wow_position(origin, myth::math::Vec2::new(local.x, local.z))
 }
-
-pub fn grid(world: [f32; 2]) -> [f32; 2] {
-    [32. - world[1] / TILE_YARDS, 32. - world[0] / TILE_YARDS]
+pub fn arrow_direction(yaw: f32) -> [f32; 2] {
+    [-yaw.sin(), -yaw.cos()]
 }
-
-pub fn tiles(world: [f32; 2], radius: f32) -> Vec<(u32, u32)> {
-    let nw = grid([world[0] + radius, world[1] + radius]);
-    let se = grid([world[0] - radius, world[1] - radius]);
-    let cell = |value: f32| value.floor().clamp(0., 63.) as u32;
-    let mut result = Vec::new();
-    for y in cell(nw[1])..=cell(se[1]) {
-        for x in cell(nw[0])..=cell(se[0]) {
-            result.push((x, y));
-        }
-    }
-    result
-}
-
-pub fn arrow_direction(myth_yaw: f32) -> [f32; 2] {
-    [-myth_yaw.sin(), -myth_yaw.cos()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,17 +92,19 @@ mod tests {
         )
         .unwrap();
         ui.set_map_origin(ORIGIN[0], ORIGIN[1]);
-        ui.script.run("Minimap:SetZoom(3)").unwrap();
-        let radius = ui.script.minimap_radius_yd();
-        ui.script
-            .hosted(&mut ui.host, |s| s.run("MinimapZoomIn:Click()"))
+        ui.backend.script.run("Minimap:SetZoom(3)").unwrap();
+        let radius = ui.backend.script.minimap_radius_yd();
+        ui.backend
+            .script
+            .hosted(&mut ui.backend.host, |s| s.run("MinimapZoomIn:Click()"))
             .unwrap();
-        let zoomed = ui.script.minimap_radius_yd();
+        let zoomed = ui.backend.script.minimap_radius_yd();
         assert!(zoomed < radius, "original + button must zoom in");
-        ui.script
-            .hosted(&mut ui.host, |s| s.run("MinimapZoomOut:Click()"))
+        ui.backend
+            .script
+            .hosted(&mut ui.backend.host, |s| s.run("MinimapZoomOut:Click()"))
             .unwrap();
-        assert!((ui.script.minimap_radius_yd() - radius).abs() < 0.001);
+        assert!((ui.backend.script.minimap_radius_yd() - radius).abs() < 0.001);
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../artifacts/content-restoration/minimap-fixtures");
         std::fs::create_dir_all(&directory).unwrap();
@@ -143,16 +116,17 @@ mod tests {
             ("east", Vec2::new(125., 0.), -std::f32::consts::FRAC_PI_2),
             ("west", Vec2::new(-125., 0.), std::f32::consts::FRAC_PI_2),
         ] {
-            ui.player = local;
-            ui.facing = yaw;
-            ui.draws.clear();
-            ui.minimap([0., 0., 256., 256.], [0., 0., 256., 256.], 1.);
+            ui.backend.player = myth::math::Vec2::new(local.x, local.z);
+            ui.backend.facing = yaw;
+            ui.backend.draws.clear();
+            ui.backend
+                .minimap([0., 0., 256., 256.], [0., 0., 256., 256.], 1.);
             let mut pixels = image::RgbaImage::new(256, 256);
-            // CPU rasterization of the same emitted tile/arrow quads. GPU and
+            // CPU rasterization of the same emitted tile quads. GPU and
             // native captures are separate evidence; this verifies source pixels,
             // tile coverage, pan axes, circular crop and original zoom handlers.
-            for draw in &ui.draws {
-                let texture = &ui.textures[draw.texture];
+            for draw in &ui.backend.draws {
+                let texture = &ui.backend.textures[draw.texture];
                 for y in 0..256 {
                     for x in 0..256 {
                         let point = [x as f32 + 0.5, y as f32 + 0.5];
@@ -209,7 +183,7 @@ mod tests {
                 "circle corner must stay clipped"
             );
             assert!(
-                ui.minimap_tiles.values().all(Option::is_some),
+                ui.backend.minimap_tiles.values().all(Option::is_some),
                 "required source minimap tile missing"
             );
             pixels.save(directory.join(format!("{name}.png"))).unwrap();

@@ -1,5 +1,5 @@
 //! Window input routing for presentation actions, separate from survivors rules.
-use crate::presentation::camera::{follow_command, CameraInput};
+use menilla_world::runtime::camera::{follow_command, CameraInput};
 use myth::egui::egui::{Pos2, Rect};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 

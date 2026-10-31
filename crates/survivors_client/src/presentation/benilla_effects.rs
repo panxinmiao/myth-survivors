@@ -20,11 +20,13 @@ use benilla_formats::{self as bf, Chain, ParticleEmitterDef};
 use benilla_formats::{RibbonEmitterDef, Skeleton};
 use menilla_assets::effects::{FxFrame, FxTexture};
 use menilla_world::effects::kernel::{
-    self, geometry, ground, mesh_batch, ribbon_batch, simulate_trail, Emitter, InstanceSource,
-    Mesh, Model, ObjectClock, Pool, Ribbon, Stage, Trail, MAX_POOL,
+    self, geometry, ground, mesh_batch, ribbon_batch, simulate_trail, InstanceSource, Model,
+    ObjectClock, Pool, Stage, Trail, MAX_POOL,
 };
 #[cfg(test)]
-use menilla_world::effects::kernel::{integrate_particle, sequence_time, Particle, ParticleStep};
+use menilla_world::effects::kernel::{
+    integrate_particle, sequence_time, Particle, ParticleStep, Ribbon,
+};
 use menilla_world::effects::{emit, lighting, pose, SourceEffectFrame};
 use myth::prelude::{Mat4, Quat, Vec3};
 use serde_json::{json, Value};
@@ -734,33 +736,14 @@ impl BenillaEffects {
         Ok(out)
     }
     fn load_texture(&mut self, chain: &mut Chain, path: Option<&str>) -> Result<usize> {
-        anyhow::ensure!(
-            self.textures.len() == self.texture_paths.len(),
-            "effect textures are already owned by the GPU pass"
-        );
-        let Some(path) = path else { return Ok(0) };
-        if let Some(i) = self
-            .texture_paths
-            .iter()
-            .position(|s| s.eq_ignore_ascii_case(path))
-        {
-            return Ok(i);
-        }
-        let bytes = self
-            .supplemental
-            .read(chain, path)
-            .with_context(|| format!("FX texture {path}"))?;
-        let mut image = benilla_blp::decode(&bytes).with_context(|| format!("decoding {path}"))?;
-        let level = image.mips.remove(0);
-        let id = self.textures.len();
-        self.textures.push(FxTexture {
-            width: level.width,
-            height: level.height,
-            rgba: level.rgba,
-            mipmaps: Vec::new(),
-        });
-        self.texture_paths.push(path.into());
-        Ok(id)
+        kernel::prepare::texture(
+            &|path| self.supplemental.read(chain, path),
+            &mut kernel::prepare::TextureTable {
+                textures: &mut self.textures,
+                paths: &mut self.texture_paths,
+            },
+            path,
+        )
     }
     fn load_model(&mut self, chain: &mut Chain, path: &str) -> Result<usize> {
         self.load_model_skin(chain, path, None)
@@ -771,7 +754,7 @@ impl BenillaEffects {
         path: &str,
         object_texture: Option<&str>,
     ) -> Result<usize> {
-        let path = normalize_model(path);
+        let path = bf::m2_file_name(path).context("FX model path is not M2")?;
         let cache_key = format!(
             "{}|{}",
             path.to_ascii_lowercase(),
@@ -780,109 +763,18 @@ impl BenillaEffects {
         if let Some(&i) = self.model_cache.get(&cache_key) {
             return Ok(i);
         }
-        let bytes = chain
-            .read_file(&path)
-            .with_context(|| format!("FX model {path}"))?;
-        let skeleton = bf::parse_m2_skeleton(&bytes)?;
-        let animations = bf::parse_m2_animations(&bytes);
-        let globals = bf::parse_m2_global_sequence_bones(&bytes);
-        let mut meshes = Vec::new();
-        for mut source in bf::load_m2_mesh(chain, &path)? {
-            if source.char_slot == Some(bf::CharSkinSlot::Object) {
-                source.texture = object_texture.map(str::to_owned);
-            }
-            let texture = self.load_texture(chain, source.texture.as_deref())?;
-            let ground_corners = source.ground_quad().map(|q| {
-                q.corners.map(|corner| {
-                    source
-                        .positions
-                        .iter()
-                        .position(|p| *p == corner)
-                        .expect("ground_quad retains source corners")
-                })
-            });
-            let stage1_texture = menilla_assets::model_material::accepted_stage1(&source)
-                .map(|stage| self.load_texture(chain, stage.texture.as_deref()))
-                .transpose()?;
-            meshes.push(Mesh {
-                source,
-                texture,
-                stage1_texture,
-                ground_corners,
-            });
-        }
-        let mut emitters = Vec::new();
-        for source in bf::parse_m2_particle_emitters(&bytes)? {
-            let texture = self.load_texture(chain, source.texture.as_deref())?;
-            let geometry = if let Some(path) = source.geometry_model.as_deref() {
-                let path = normalize_model(path);
-                let mut meshes = Vec::new();
-                for source in bf::load_m2_mesh(chain, &path)
-                    .with_context(|| format!("FX particle geometry {path}"))?
-                {
-                    let texture = self.load_texture(chain, source.texture.as_deref())?;
-                    let stage1_texture = menilla_assets::model_material::accepted_stage1(&source)
-                        .map(|stage| self.load_texture(chain, stage.texture.as_deref()))
-                        .transpose()?;
-                    meshes.push(Mesh {
-                        source,
-                        texture,
-                        stage1_texture,
-                        ground_corners: None,
-                    });
-                }
-                Some(geometry::Geometry { path, meshes })
-            } else {
-                None
-            };
-            let mut children = Vec::new();
-            if let Some(path) = &source.recursion_model {
-                let path = normalize_model(path);
-                let bytes = chain.read_file(&path)?;
-                for child in
-                    kernel::recursive::accepted_sources(bf::parse_m2_particle_emitters(&bytes)?)
-                {
-                    let texture = self.load_texture(chain, child.texture.as_deref())?;
-                    children.push(kernel::recursive::Definition {
-                        source: child,
-                        texture,
-                    });
-                }
-            }
-            emitters.push(Emitter {
-                source,
-                texture,
-                geometry,
-                children,
-            });
-        }
-        let mut ribbons = Vec::new();
-        for source in bf::parse_m2_ribbon_emitters(&bytes)? {
-            let texture = self.load_texture(chain, source.texture.as_deref())?;
-            ribbons.push(Ribbon { source, texture });
-        }
+        let model = kernel::prepare::model(
+            &|path| chain.read(path),
+            &|path| self.supplemental.read(chain, path),
+            &mut kernel::prepare::TextureTable {
+                textures: &mut self.textures,
+                paths: &mut self.texture_paths,
+            },
+            &path,
+            object_texture,
+        )?;
         let i = self.models.len();
-        let bounds = Some(bf::parse_m2_bounds(&bytes)?);
-        let owner_reach = meshes
-            .iter()
-            .map(|m| bf::m2_owner_reach(std::slice::from_ref(&m.source)))
-            .fold(0., f32::max);
-        let idle_seq = animations
-            .iter()
-            .find(|a| a.anim_id == 0)
-            .map(|a| a.seq_index);
-        self.models.push(Model {
-            path,
-            bounds,
-            owner_reach,
-            idle_seq,
-            meshes,
-            skeleton,
-            globals,
-            animations,
-            emitters,
-            ribbons,
-        });
+        self.models.push(model);
         self.model_cache.insert(cache_key, i);
         Ok(i)
     }
@@ -2147,14 +2039,6 @@ impl BenillaEffects {
 fn index(id: SkillId) -> usize {
     id.index()
 }
-fn normalize_model(path: &str) -> String {
-    let p = path.replace('/', "\\");
-    if p.to_ascii_lowercase().ends_with(".mdx") {
-        format!("{}.m2", &p[..p.len() - 4])
-    } else {
-        p
-    }
-}
 fn at(p: Vec2, ground: &dyn Fn(Vec2) -> f32) -> Vec3 {
     Vec3::new(p.x, ground(p), p.z)
 }
@@ -2490,7 +2374,11 @@ mod tests {
             .bindings
             .iter()
             .any(|b| {
-                b.stage == Stage::Missile && fx.models[b.model].path.contains("Fireball")
+                b.stage == Stage::Missile
+                    && fx.models[b.model]
+                        .path
+                        .to_ascii_lowercase()
+                        .contains("fireball")
             }));
         assert!(fx.spells[index(SkillId::FireBlast)]
             .bindings
@@ -2500,7 +2388,10 @@ mod tests {
             .bindings
             .iter()
             .any(|b| b.stage == Stage::Missile
-                && fx.models[b.model].path.contains("Arcane_Missile_Lvl2")));
+                && fx.models[b.model]
+                    .path
+                    .to_ascii_lowercase()
+                    .contains("arcane_missile_lvl2")));
         assert!(!fx.spells[index(SkillId::Flamestrike)].channeled);
         for skill in SkillId::RUNTIME {
             base.run_id += 1;

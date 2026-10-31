@@ -518,6 +518,7 @@ impl AppHandler for Box<Game> {
             self.phase_age = 0.0;
         }
         self.phase_age += frame.dt;
+        self.world.camera_cvars(|name| self.benilla.ui.cvar(name));
         let camera_action = if matches!(before.phase, Phase::Menu | Phase::Playing)
             && !self.settings_ui.is_open()
         {
@@ -982,6 +983,13 @@ impl AppHandler for Box<Game> {
         if let Some(audio) = &mut self.audio {
             audio.source_model_events(model_events, &model_owners);
         }
+        let preview_context = menilla_world::presentation::preview::PreviewContext::from_scene(
+            self.world.source_scene(),
+            |name| self.benilla.ui.cvar(name),
+        );
+        self.target_portrait.set_context(preview_context);
+        self.player_portrait.set_context(preview_context);
+        self.character_preview.set_context(preview_context);
         self.target_portrait.request(
             self.benilla
                 .ui

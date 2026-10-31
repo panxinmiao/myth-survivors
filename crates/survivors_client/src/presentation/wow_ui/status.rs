@@ -454,7 +454,7 @@ mod tests {
             },
         ];
         ui.update(&s, 0., (1600, 900));
-        assert!(ui.script.eval::<bool>("return BuffButton0:IsShown() and BuffButton1:IsShown() and not BuffButton2:IsShown()").unwrap());
+        assert!(ui.backend.script.eval::<bool>("return BuffButton0:IsShown() and BuffButton1:IsShown() and not BuffButton2:IsShown()").unwrap());
         for (index, buff) in s.runes.buffs.iter().enumerate() {
             let icon = ui
                 .status
@@ -466,55 +466,59 @@ mod tests {
                 .unwrap();
             let expected = icon.replace('/', "\\").to_lowercase();
             let actual = ui
+                .backend
                 .script
                 .eval::<String>(&format!("return GetPlayerBuffTexture({index})"))
                 .unwrap();
             assert_eq!(actual.replace('/', "\\").to_lowercase(), expected);
             assert_eq!(
-                ui.script
+                ui.backend
+                    .script
                     .eval::<f64>(&format!("return GetPlayerBuffTimeLeft({index})"))
                     .unwrap(),
                 f64::from(buff.remaining)
             );
         }
-        ui.script.run("GameTooltip:SetOwner(BuffButton0, 'ANCHOR_BOTTOMLEFT'); GameTooltip:SetPlayerBuff(0)").unwrap();
-        assert!(
-            ui.script
-                .eval::<String>("return GameTooltipTextLeft2:GetText()")
-                .unwrap()
-                .contains("60")
-        );
+        ui.backend.script.run("GameTooltip:SetOwner(BuffButton0, 'ANCHOR_BOTTOMLEFT'); GameTooltip:SetPlayerBuff(0)").unwrap();
+        assert!(ui
+            .backend
+            .script
+            .eval::<String>("return GameTooltipTextLeft2:GetText()")
+            .unwrap()
+            .contains("60"));
         s.phase = Phase::Paused;
         for _ in 0..4 {
             ui.update(&s, 0.25, (1600, 900));
         }
         assert_eq!(
-            ui.script
+            ui.backend
+                .script
                 .eval::<f64>("return GetPlayerBuffTimeLeft(0)")
                 .unwrap(),
             7.
         );
         s.runes.buffs.remove(0);
         ui.update(&s, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>("return BuffButton0:IsShown() and not BuffButton1:IsShown()")
-                .unwrap()
-        );
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>("return BuffButton0:IsShown() and not BuffButton1:IsShown()")
+            .unwrap());
         assert_eq!(
-            ui.script
+            ui.backend
+                .script
                 .eval::<f64>("return GetPlayerBuffTimeLeft(0)")
                 .unwrap(),
             11.
         );
         s.runes.buffs.clear();
         ui.update(&s, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>("return not BuffButton0:IsShown()")
-                .unwrap()
-        );
-        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>("return not BuffButton0:IsShown()")
+            .unwrap());
+        assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
     #[test]
     #[ignore = "reads installed original FrameXML and local fonts"]
@@ -527,11 +531,12 @@ mod tests {
         ui.update(&s, 0., (1600, 900));
         // Inspect the actual GPU draw list before Lua GetTop(), whose lazy
         // layout query would mask a missing host resolve-before-extract.
-        let icon = ui.texture_ids[&format!(
-            r"interface\icons\{}",
+        let icon = ui.backend.texture_ids[&format!(
+            r"0:interface\icons\{}",
             s.racial.definition.icon.to_lowercase()
         )];
         let top = ui
+            .backend
             .draws
             .iter()
             .filter(|draw| draw.texture == icon)
@@ -546,65 +551,69 @@ mod tests {
             (top - 13. * 900. / 768.).abs() < 0.01,
             "GPU buff top was {top}"
         );
-        assert!(ui.script.eval::<bool>("return BuffFrame:IsShown() and BuffButton0:IsShown() and BuffButton1:IsShown() and not BuffButton2:IsShown()").unwrap());
-        assert!(
-            ui.script
-                .eval::<bool>(
-                    "return not BuffButton0Duration:IsShown() and BuffButton1Duration:IsShown()"
-                )
-                .unwrap()
-        );
+        assert!(ui.backend.script.eval::<bool>("return BuffFrame:IsShown() and BuffButton0:IsShown() and BuffButton1:IsShown() and not BuffButton2:IsShown()").unwrap());
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>(
+                "return not BuffButton0Duration:IsShown() and BuffButton1Duration:IsShown()"
+            )
+            .unwrap());
         assert_eq!(
-            ui.script
+            ui.backend
+                .script
                 .eval::<f64>("return GetPlayerBuffTimeLeft(1)")
                 .unwrap(),
             6.
         );
         assert!(
-            (ui.script
+            (ui.backend
+                .script
                 .eval::<f64>("return BuffButton0:GetTop()")
                 .unwrap()
                 - 755.)
                 .abs()
                 < 0.01
         );
-        ui.script.hosted(&mut ui.host, |script| {
+        ui.backend.script.hosted(&mut ui.backend.host, |script| {
             script.fire_event("UNIT_LEVEL", vec![ScriptValue::Str("target".into())]);
             script.run("TemporaryEnchantFrame:ClearAllPoints(); TemporaryEnchantFrame:SetPoint('TOPRIGHT',UIParent,'TOPRIGHT',-175,-13)").unwrap();
         });
         // The source level-10 gate must not hide the cross-run talent entrance.
-        assert!(
-            !ui.script
-                .eval::<bool>("return TalentMicroButton:IsShown()")
-                .unwrap()
-        );
+        assert!(!ui
+            .backend
+            .script
+            .eval::<bool>("return TalentMicroButton:IsShown()")
+            .unwrap());
         ui.update(&s, 0., (1600, 900));
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>("return TalentMicroButton:IsShown()")
+            .unwrap());
         assert!(
-            ui.script
-                .eval::<bool>("return TalentMicroButton:IsShown()")
-                .unwrap()
-        );
-        assert!(
-            (ui.script
+            (ui.backend
+                .script
                 .eval::<f64>("return BuffButton0:GetTop()")
                 .unwrap()
                 - 755.)
                 .abs()
                 < 0.01
         );
-        ui.script.run("GameTooltip:SetOwner(BuffButton0, 'ANCHOR_BOTTOMLEFT'); GameTooltip:SetPlayerBuff(0)").unwrap();
-        assert!(
-            ui.script
-                .eval::<String>("return GameTooltipTextLeft2:GetText()")
-                .unwrap()
-                .contains("156")
-        );
+        ui.backend.script.run("GameTooltip:SetOwner(BuffButton0, 'ANCHOR_BOTTOMLEFT'); GameTooltip:SetPlayerBuff(0)").unwrap();
+        assert!(ui
+            .backend
+            .script
+            .eval::<String>("return GameTooltipTextLeft2:GetText()")
+            .unwrap()
+            .contains("156"));
         s.phase = Phase::Paused;
         for _ in 0..4 {
             ui.update(&s, 0.25, (1600, 900));
         }
         assert_eq!(
-            ui.script
+            ui.backend
+                .script
                 .eval::<f64>("return GetPlayerBuffTimeLeft(1)")
                 .unwrap(),
             6.
@@ -612,11 +621,11 @@ mod tests {
         s.hero.shield = 0.;
         s.racial.active_remaining = 0.;
         ui.update(&s, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>("return not BuffButton0:IsShown() and not BuffButton1:IsShown()")
-                .unwrap()
-        );
-        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>("return not BuffButton0:IsShown() and not BuffButton1:IsShown()")
+            .unwrap());
+        assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
 }

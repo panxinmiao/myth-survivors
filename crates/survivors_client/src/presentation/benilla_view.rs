@@ -182,6 +182,7 @@ impl BenillaView {
         Ok(())
     }
     pub(crate) fn prepare_actor_animations(&self, world: &mut WowWorld) {
+        world.camera_cvars(|name| self.ui.cvar(name));
         if world.needs_spell_release_animations() {
             world.set_spell_release_animations(self.effects.cast_animation_facts());
         }
@@ -266,6 +267,7 @@ impl BenillaView {
             .set_source_light(light.as_ref().map(|l| &l.header), eye, target);
         self.far_pass.set_frame(far, vp.to_cols_array_2d());
         self.pass.set_frame(frame, vp.to_cols_array_2d());
+        self.ui.prepare_render(engine);
     }
 
     pub(crate) fn frame_parts(&mut self) -> (&mut WowEffectPass, &mut WowEffectPass, &mut WowUi) {
@@ -291,10 +293,13 @@ impl BenillaView {
             .collect::<Vec<_>>();
         self.combat_text.draw(
             ctx,
-            &crate::presentation::camera::CameraPose {
+            &menilla_world::runtime::camera::CameraPose {
                 eye,
                 target,
-                fov_y_degrees: crate::presentation::camera::FOV_Y_DEGREES,
+                fov_y_degrees: menilla_world::runtime::camera::FOV_Y_DEGREES,
+                rotation: Quat::IDENTITY,
+                pivot: target,
+                clipped: false,
             },
             ctx.content_rect(),
             &hud,

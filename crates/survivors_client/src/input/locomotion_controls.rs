@@ -80,7 +80,7 @@ impl LocomotionControls {
     }
     /// Camera arming sees raw held bits, before opposing movement keys net out.
     pub fn camera_command(&self) -> u32 {
-        use crate::presentation::camera::follow_command as c;
+        use menilla_world::runtime::camera::follow_command as c;
         let mut bits = 0;
         for (action, bit) in [
             (Action::MoveForward, c::FORWARD),

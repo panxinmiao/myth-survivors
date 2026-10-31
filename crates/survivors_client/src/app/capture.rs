@@ -319,6 +319,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                     view.prepare_actor_animations(&mut world);
                 }
                 world.sync(&mut engine, &simulation.snapshot(), &[], 0.);
+                preview.set_context(
+                    menilla_world::presentation::preview::PreviewContext::from_scene(
+                        world.source_scene(),
+                        |name| benilla.as_ref().and_then(|b| b.ui.cvar(name)),
+                    ),
+                );
                 preview.render(&engine, 0.4, 1. / 60.);
                 if let Some(error) = world.mage_appearance_error() {
                     return Err(error.into());
@@ -410,6 +416,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         }
         if let Some(preview) = &mut character_preview {
             for _ in 0..4 {
+                preview.set_context(
+                    menilla_world::presentation::preview::PreviewContext::from_scene(
+                        world.source_scene(),
+                        |name| benilla.as_ref().and_then(|b| b.ui.cvar(name)),
+                    ),
+                );
                 preview.render(&engine, 0.4, 1. / 60.);
             }
         }
@@ -845,11 +857,23 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                     .selected_target()
                     .and_then(|id| world.enemy_portrait_role(id)),
             );
+            portrait.set_context(
+                menilla_world::presentation::preview::PreviewContext::from_scene(
+                    world.source_scene(),
+                    |name| view.ui.cvar(name),
+                ),
+            );
             portrait.render(&engine);
             view.ui.set_target_portrait_ready(portrait.ready());
         }
         if let (Some(portrait), Some(view)) = (&mut player_portrait, &mut benilla) {
             portrait.request(Some(class_presentation::player_portrait_role(&state)));
+            portrait.set_context(
+                menilla_world::presentation::preview::PreviewContext::from_scene(
+                    world.source_scene(),
+                    |name| view.ui.cvar(name),
+                ),
+            );
             portrait.render(&engine);
             view.ui.set_player_portrait_ready(portrait.ready());
         }
@@ -988,6 +1012,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             let rotation = survivors_ui
                 .as_ref()
                 .map_or(0.4, |ui| ui.preview_rotation());
+            preview.set_context(
+                menilla_world::presentation::preview::PreviewContext::from_scene(
+                    world.source_scene(),
+                    |name| benilla.as_ref().and_then(|b| b.ui.cvar(name)),
+                ),
+            );
             preview.render(&engine, rotation, 1. / 60.);
         }
         render_capture_frame(&mut engine, &mut world, &mut benilla, capture_ui.as_mut())?;

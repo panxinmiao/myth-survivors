@@ -1,8 +1,6 @@
 //! Live Myth/winit application of client preferences, outside gameplay authority.
-use crate::{
-    presentation::camera::CameraInput,
-    settings::{AudioSettings, CameraSettings, VideoSettings},
-};
+use crate::settings::{AudioSettings, CameraSettings, VideoSettings};
+use menilla_world::runtime::camera::CameraInput;
 use myth::prelude::*;
 
 /// An explicit launch argument overrides the saved language for this session.

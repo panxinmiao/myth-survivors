@@ -3,9 +3,9 @@
 //!
 //! Only resolved core damage events create numbers. Casts, projectiles and attack intentions
 //! never do: a four-missile volley retains four actual hits, and visuals cannot change damage.
-use crate::presentation::camera::CameraPose;
 use benilla_formats::Chain;
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+use menilla_world::runtime::camera::CameraPose;
 use myth::{
     egui::egui,
     prelude::{Mat4, Vec3},
@@ -412,7 +412,10 @@ mod tests {
         let camera = CameraPose {
             eye: Vec3::new(10.0, 3.0, 0.0),
             target: Vec3::new(0.0, 3.0, 0.0),
+            rotation: myth::prelude::Quat::IDENTITY,
+            pivot: Vec3::new(0.0, 3.0, 0.0),
             fov_y_degrees: 55.0,
+            clipped: false,
         };
         assert_eq!(
             project(&camera, viewport, camera.target),
