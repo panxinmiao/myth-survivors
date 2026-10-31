@@ -1,6 +1,6 @@
 //! Bounded Native PCM acceptance of a real placed-model clock and source kits.
 use super::*;
-use anyhow::{ensure, Context};
+use anyhow::{Context, ensure};
 use menilla_assets::source_creature_animation::AnimRng;
 use menilla_world::{
     runtime::source_doodads::{Doodads, Gate},
@@ -59,7 +59,9 @@ pub(super) fn verify(data: &Path, manifest: &Value, output: &Path) -> Result<Val
     );
     let mut rng = AnimRng::default();
     let mut audio = WowAudio::new(data, manifest, false)?;
-    let sound_files = expected.iter().filter_map(|id| audio.kits.get(*id))
+    let sound_files = expected
+        .iter()
+        .filter_map(|id| audio.kits.get(*id))
         .flat_map(|kit| kit.files.iter().map(|(path, _)| path.to_ascii_lowercase()))
         .collect::<HashSet<_>>();
     audio.music.set_automatic_enabled(&mut audio.engine, false);
@@ -135,10 +137,14 @@ pub(super) fn verify(data: &Path, manifest: &Value, output: &Path) -> Result<Val
         && mixer["live_emitters"] == 0;
     let alternating =
         observed == expected && mixer["loop_voices_started"].as_u64().unwrap_or(0) >= 2;
-    let relevant_failures = audio.failures.iter().filter(|(key, _)| {
-        key.as_str() == "source_model_events"
-            || sound_files.contains(&key.replace('/', "\\").to_ascii_lowercase())
-    }).collect::<BTreeMap<_, _>>();
+    let relevant_failures = audio
+        .failures
+        .iter()
+        .filter(|(key, _)| {
+            key.as_str() == "source_model_events"
+                || sound_files.contains(&key.replace('/', "\\").to_ascii_lowercase())
+        })
+        .collect::<BTreeMap<_, _>>();
     let passed = alternating
         && first_peak > 1e-5
         && second_peak > 1e-5

@@ -183,8 +183,8 @@ impl BenillaView {
     }
     pub(crate) fn prepare_actor_animations(&self, world: &mut WowWorld) {
         world.camera_cvars(|name| self.ui.cvar(name));
-        if world.needs_spell_release_animations() {
-            world.set_spell_release_animations(self.effects.cast_animation_facts());
+        if world.needs_spell_visual_definitions() {
+            world.set_spell_visual_definitions(self.effects.spell_visual_definitions());
         }
     }
     pub fn queue(&mut self, state: &Snapshot, events: &[Event], dt: f32, size: (u32, u32)) {

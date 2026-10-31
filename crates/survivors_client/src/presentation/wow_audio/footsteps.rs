@@ -8,7 +8,7 @@ use menilla_world::{
     runtime::source_footfall::{Display, FootfallFrame},
     sound::footsteps::FootstepData,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
 pub(super) use menilla_world::sound::footsteps::Cue as StepCue;

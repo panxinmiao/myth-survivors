@@ -7,6 +7,7 @@ mod lighting;
 mod live_doodads;
 mod markers;
 mod movement;
+mod npc_spells;
 use movement::SampledMovement;
 mod picking;
 mod source_sounds;
@@ -180,8 +181,10 @@ pub struct WowWorld {
     hero_pose: Option<ActorPoseHandle>,
     hero_animation: Option<SourceCreatureAnimation>,
     animation_rng: AnimRng,
-    spell_release_animations: BTreeMap<u32, u16>,
-    spell_release_animations_ready: bool,
+    spell_visual_definitions:
+        BTreeMap<u32, Arc<menilla_assets::spell_visual::SpellVisualDefinition>>,
+    spell_visual_definitions_ready: bool,
+    npc_spells: npc_spells::NpcSpells,
     hero_jump: JumpPresentation,
     hero_locomotion: BodyFacing,
     enemies: BTreeMap<u64, Actor>,
@@ -208,12 +211,15 @@ pub struct WowWorld {
 }
 
 impl WowWorld {
-    pub(crate) fn needs_spell_release_animations(&self) -> bool {
-        !self.spell_release_animations_ready
+    pub(crate) fn needs_spell_visual_definitions(&self) -> bool {
+        !self.spell_visual_definitions_ready || self.spell_visual_definitions.is_empty()
     }
-    pub(crate) fn set_spell_release_animations(&mut self, facts: BTreeMap<u32, u16>) {
-        self.spell_release_animations_ready = true;
-        self.spell_release_animations = facts;
+    pub(crate) fn set_spell_visual_definitions(
+        &mut self,
+        facts: BTreeMap<u32, Arc<menilla_assets::spell_visual::SpellVisualDefinition>>,
+    ) {
+        self.spell_visual_definitions_ready = true;
+        self.spell_visual_definitions = facts;
     }
 
     /// Menu and world use the same source body. Keep its immutable decoded
@@ -444,8 +450,10 @@ impl WowWorld {
         drop(_gpu_timing);
         let _interaction_timing =
             crate::presentation::loading_metrics::Stage::new("scene_interaction", "");
-        let interaction =
-            interaction::InteractionFeedback::load(&package.source, &package.manifest)?;
+        let interaction = interaction::InteractionFeedback::load(
+            &package.manifest,
+            package.environment.as_deref(),
+        )?;
         drop(_interaction_timing);
         let source_scene = menilla_world::runtime::scene_state::SourceSceneState::new(
             package.environment.clone(),
@@ -504,8 +512,9 @@ impl WowWorld {
             hero_pose: None,
             hero_animation: None,
             animation_rng: AnimRng::default(),
-            spell_release_animations: BTreeMap::new(),
-            spell_release_animations_ready: false,
+            spell_visual_definitions: BTreeMap::new(),
+            spell_visual_definitions_ready: false,
+            npc_spells: Default::default(),
             hero_jump: JumpPresentation::default(),
             hero_locomotion: BodyFacing::default(),
             enemies: BTreeMap::new(),
@@ -869,6 +878,7 @@ impl WowWorld {
             }
         }
         if self.run_id != snapshot.run_id {
+            self.npc_spells.clear();
             self.camera_rig.reset_source_follow();
             if let Some(actor) = self.talent_pet.take() {
                 scene.remove_node(actor.root);
@@ -1089,10 +1099,19 @@ impl WowWorld {
                     .get("ranged")
                     .map(|clip| clip.anim_id)
             } else {
-                self.spell_release_animations
-                    .get(&skill.definition().spell_id)
-                    .copied()
+                None
             }
+        });
+        let requested_kit_intent = cast_request.and_then(|(_, melee, skill)| {
+            if melee.is_some() || skill == survivors_core::SkillId::AutoShot {
+                return None;
+            }
+            self.spell_visual_definitions
+                .get(&skill.definition().spell_id)
+                .and_then(|definition| {
+                    definition.kit(menilla_assets::spell_visual::SpellVisualStage::Cast)
+                })
+                .and_then(|kit| kit.animation_intent())
         });
         for event in events {
             match *event {
@@ -1199,6 +1218,9 @@ impl WowWorld {
             if let (Some(driver), Some(pose)) = (&mut self.hero_animation, &self.hero_pose) {
                 let requested = requested_animation;
                 let melee_tick = cast_request.and_then(|request| request.1);
+                if let Some(intent) = requested_kit_intent {
+                    driver.queue_kit_intent(intent);
+                }
                 let frame = CreatureFrame {
                     entity: 0,
                     movement: MovementState {
@@ -1228,7 +1250,9 @@ impl WowWorld {
                             visual_dt,
                             f64::from(self.clock),
                             snapshot.hero.hp > 0.,
-                            requested.is_some() || melee_tick.is_some(),
+                            requested.is_some()
+                                || requested_kit_intent.is_some()
+                                || melee_tick.is_some(),
                             melee_tick,
                         );
                         if let Some(clip) = update.base_clip {
@@ -1254,6 +1278,7 @@ impl WowWorld {
             );
         }
         let live: BTreeSet<_> = snapshot.enemies.iter().map(|e| e.id).collect();
+        self.npc_spells.retain(&live);
         self.enemies.retain(|id, actor| {
             if live.contains(id) {
                 true
@@ -1343,34 +1368,15 @@ impl WowWorld {
                 let actual_movement = velocity.length_squared() > 1e-7;
                 let moving = actual_movement;
                 let close = enemy.position.distance(snapshot.hero.position) <= enemy.attack_range;
-                let boss_action_remaining = snapshot
-                    .boss_combat
-                    .iter()
-                    .any(|boss| boss.id == enemy.id && boss.casting_remaining > 0.)
-                    || snapshot
-                        .guardians
-                        .lairs
-                        .iter()
-                        .any(|l| l.entity_id == Some(enemy.id) && l.casting_remaining > 0.);
-                let cast_started = events.iter().any(|event| {
-                    matches!(event,
-                    Event::BossAction { id, kind: survivors_core::BossActionKind::Cast, .. }
-                    if *id == enemy.id)
-                        || matches!(event,Event::EnemyCastStarted{id,..}if *id==enemy.id)
-                });
-                // The source boss field also spans charge travel. Actual core
-                // displacement must own the gait during that travel, otherwise
-                // a held cast pose makes the charging boss visibly slide.
-                let charging = boss_action_remaining && actual_movement;
-                let casting = enemy.casting.is_some()
-                    || (boss_action_remaining && !actual_movement)
-                    || cast_started;
-                let attacked = events.iter().any(|event| {
-                    matches!(event,
-                        Event::EnemyAttack { id, .. } if *id == enemy.id)
-                        || matches!(event,
-                        Event::EnemyHazardTriggered { owner, .. } if *owner == enemy.id)
-                });
+                let spell_frame = self.npc_spells.frame(
+                    enemy,
+                    actor.root,
+                    snapshot,
+                    events,
+                    &self.spell_visual_definitions,
+                );
+                let casting = spell_frame.casting;
+                let attacked = spell_frame.melee;
                 if moving {
                     actor.facing = facing(velocity, actor.facing);
                 } else if close || casting || attacked {
@@ -1388,33 +1394,35 @@ impl WowWorld {
                 // must keep the gait active rather than slide in an idle pose.
                 let source_moving = moving;
                 let speed = if source_moving { velocity.length() } else { 0. };
-                let cast_clip = if model.clips.contains_key("cast") {
-                    "cast"
-                } else {
-                    "attack"
-                };
-                if let Err(error) = sync_unit_animation(
+                let model_scale = actor.scale;
+                if let Err(error) = sync_unit_source_frame(
                     scene,
                     actor,
                     model,
                     self.camera,
                     f64::from(self.clock),
-                    visual_dt,
-                    MovementState {
-                        speed,
-                        flags: if source_moving { FORWARD } else { 0 },
-                        ..Default::default()
-                    },
-                    casting.then_some(cast_clip).filter(|_| !charging),
-                    if cast_started {
-                        Some(cast_clip)
-                    } else if attacked {
-                        Some("attack")
-                    } else {
-                        None
+                    CreatureFrame {
+                        entity: enemy.id,
+                        movement: MovementState {
+                            speed,
+                            flags: if source_moving { FORWARD } else { 0 },
+                            ..Default::default()
+                        },
+                        model_scale,
+                        walk_speed: 2.5,
+                        dead: false,
+                        engaged: spell_frame.casting
+                            || spell_frame.melee
+                            || !spell_frame.intents.is_empty(),
+                        wielded: Wielded::default(),
+                        cast_hold: spell_frame.hold,
+                        melee_tick: None,
+                        melee_request: spell_frame.melee,
+                        cast_request: None,
+                        dt: visual_dt,
                     },
                     None,
-                    false,
+                    &spell_frame.intents,
                     &mut self.animation_rng,
                 ) {
                     self.load_error = Some(format!("source creature animation: {error}"));
@@ -1497,9 +1505,30 @@ impl WowWorld {
                 }
             }
             if let Some(actor) = self.summons.get_mut(&summon.id) {
-                let attack = events.iter().any(
-                    |event| matches!(event,Event::SummonAttack{summon:id,..} if *id==summon.id),
-                );
+                let attacks: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match *event {
+                        Event::SummonAttack {
+                            summon: id,
+                            spell_id,
+                            ..
+                        } if id == summon.id => Some(spell_id),
+                        _ => None,
+                    })
+                    .collect();
+                let melee = attacks.contains(&0);
+                let intents: Vec<_> = attacks
+                    .iter()
+                    .filter(|&&spell| spell != 0)
+                    .filter_map(|spell| {
+                        self.spell_visual_definitions
+                            .get(spell)
+                            .and_then(|definition| {
+                                definition.kit(menilla_assets::spell_visual::SpellVisualStage::Cast)
+                            })
+                            .and_then(|kit| kit.animation_intent())
+                    })
+                    .collect();
                 actor.position =
                     grounded(&self.package, summon.position, model.min_y, summon.scale);
                 scene
@@ -1509,22 +1538,33 @@ impl WowWorld {
                     .set_rotation(Quat::from_rotation_y(summon.facing));
                 let velocity = actor.movement.observe(summon.position, snapshot.elapsed);
                 let speed = velocity.length();
-                if let Err(error) = sync_unit_animation(
+                let frame = CreatureFrame {
+                    entity: summon.id,
+                    movement: MovementState {
+                        speed,
+                        flags: if speed > 0.001 { FORWARD } else { 0 },
+                        ..Default::default()
+                    },
+                    model_scale: summon.scale,
+                    walk_speed: 2.5,
+                    dead: false,
+                    engaged: !attacks.is_empty(),
+                    wielded: Wielded::default(),
+                    cast_hold: None,
+                    melee_tick: None,
+                    melee_request: melee,
+                    cast_request: None,
+                    dt: visual_dt,
+                };
+                if let Err(error) = sync_unit_source_frame(
                     scene,
                     actor,
                     model,
                     self.camera,
                     f64::from(self.clock),
-                    visual_dt,
-                    MovementState {
-                        speed,
-                        flags: if speed > 0.001 { FORWARD } else { 0 },
-                        ..Default::default()
-                    },
+                    frame,
                     None,
-                    attack.then_some("attack"),
-                    None,
-                    false,
+                    &intents,
                     &mut self.animation_rng,
                 ) {
                     self.load_error = Some(format!("source summon animation: {error}"));
@@ -2114,7 +2154,7 @@ impl WowWorld {
             "hero_loaded":self.hero.is_some(),"talent_pet":self.talent_pet.as_ref().map(|actor|json!({"role":actor.role,"scale":actor.scale,"clip":actor.clip,"position":actor.position.to_array()})),"live_monsters":self.enemies.len(),"visible_corpses":self.corpses.len(),"corpses_created":self.corpses_created,"gems":self.gems.len(),"animation_transitions":self.transitions,
             "encounter_models":self.enemy_assets.iter().map(|(role,model)| json!({"role":role,"display_id":self.package.manifest["models"][role]["display_id"],"scale":model.scale,"source_missing":self.package.manifest["models"][role]["source_missing"],"presentation_fallback":self.package.manifest["models"][role]["presentation_fallback"]})).collect::<Vec<_>>(),
             "live_actor_models":self.enemies.iter().map(|(id,actor)| json!({"entity_id":id,"role":actor.role,"scale":actor.scale,"clip":actor.clip,"movement_speed":actor.movement.speed(),"source_animation_id":actor.source_animation.as_ref().and_then(|(_,driver)|driver.active_anim())})).collect::<Vec<_>>(),
-            "boss_animation_policy":{"windup":"core boss_combat.casting_remaining and BossAction::Cast","release":"core EnemyHazardTriggered.owner and EnemyAttack.id","charge":"actual core displacement during action uses source Run","missing_cast_clip":"explicit Attack pose fallback","smite_phase_weapon_meshes":false,"qualification":"presentation only; current NPC packages do not contain changing held-weapon attachments"},
+            "boss_animation_policy":{"windup":"actual spell-id Precast/Channel positive animation from shared Menilla definition","release":"accepted instant Cast, EnemyHazardTriggered or remembered ranged EnemyAttack; no timer-generated GO","charge":"actual core displacement keeps source gait; Charge clears cast hold","missing_cast_clip":"no authored animation intent means no substitute attack","smite_phase_weapon_meshes":false,"qualification":"presentation only; current NPC packages do not contain changing held-weapon attachments"},
             "hero_animation_policy":{"moving":"source directional flags: backwards13, Walk/Run/Sprint; signed source moveSpeed rate","measured_speed":self.hero_locomotion.output().speed,"stationary":"full-body source cast only on accepted new stationary Cast","upper_body_overlay":true},
             "actor_pose":self.hero_pose.as_ref().map(|pose|pose.stats()),
             "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.output().aim,"body_yaw":self.hero_locomotion.output().body_yaw,"yaw_gap":self.hero_locomotion.output().yaw_gap,"animation_flags":self.hero_locomotion.output().flags,"achieved_speed":self.hero_locomotion.output().speed,"airborne_direction_flags":self.hero_locomotion.output().airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
@@ -2458,6 +2498,48 @@ fn sync_unit_animation(
     dead: bool,
     rng: &mut AnimRng,
 ) -> anyhow::Result<()> {
+    let animation_id = |semantic: &str| -> Option<u16> {
+        let canonical = model
+            .clips
+            .get(semantic)
+            .map(String::as_str)
+            .unwrap_or(semantic);
+        model.decoded.metadata["validation"]["animations"]
+            .as_array()?
+            .iter()
+            .find(|row| row["name"].as_str() == Some(canonical))?["animation_id"]
+            .as_u64()
+            .and_then(|id| id.try_into().ok())
+    };
+    let request = request.and_then(animation_id);
+    let frame = CreatureFrame {
+        entity: 0,
+        movement,
+        model_scale: actor.scale,
+        walk_speed: 2.5,
+        dead,
+        engaged: hold.is_some() || request.is_some(),
+        wielded: Wielded::default(),
+        cast_hold: hold.and_then(animation_id),
+        melee_tick: attack,
+        melee_request: request.is_some_and(|id| (16..=19).contains(&id) || id == 85),
+        cast_request: request.filter(|id| !((16..=19).contains(id) || *id == 85)),
+        dt,
+    };
+    sync_unit_source_frame(scene, actor, model, camera, now, frame, attack, &[], rng)
+}
+
+fn sync_unit_source_frame(
+    scene: &mut Scene,
+    actor: &mut Actor,
+    model: &ModelAsset,
+    camera: NodeHandle,
+    now: f64,
+    frame: CreatureFrame,
+    attack: Option<u64>,
+    intents: &[menilla_assets::spell_visual::AnimationIntent],
+    rng: &mut AnimRng,
+) -> anyhow::Result<()> {
     if model.decoded.bones.is_empty() {
         return Ok(());
     }
@@ -2474,43 +2556,23 @@ fn sync_unit_animation(
             &source,
         )?);
     }
-    let animation_id = |semantic: &str| -> Option<u16> {
-        let canonical = model
-            .clips
-            .get(semantic)
-            .map(String::as_str)
-            .unwrap_or(semantic);
-        model.decoded.metadata["validation"]["animations"]
-            .as_array()?
-            .iter()
-            .find(|row| row["name"].as_str() == Some(canonical))?["animation_id"]
-            .as_u64()
-            .and_then(|id| id.try_into().ok())
-    };
     let (pose, driver) = actor
         .source_animation
         .as_mut()
         .expect("installed source animation");
-    let request = request.and_then(animation_id);
-    let update = driver.sync(
-        scene,
-        CreatureFrame {
-            entity: 0,
-            movement,
-            model_scale: actor.scale,
-            walk_speed: 2.5,
-            dead,
-            engaged: hold.is_some() || request.is_some(),
-            wielded: Wielded::default(),
-            cast_hold: hold.and_then(animation_id),
-            melee_tick: None,
-            melee_request: false,
-            cast_request: request,
-            dt,
-        },
-        rng,
-    )?;
-    pose.source_frame(&update, dt, now, !dead, request.is_some(), attack);
+    for &intent in intents {
+        driver.queue_kit_intent(intent);
+    }
+    let (dt, alive, requested) = (
+        frame.dt,
+        !frame.dead,
+        frame.cast_request.is_some()
+            || frame.melee_request
+            || frame.melee_tick.is_some()
+            || !intents.is_empty(),
+    );
+    let update = driver.sync(scene, frame, rng)?;
+    pose.source_frame(&update, dt, now, alive, requested, attack);
     if let Some(clip) = update.base_clip {
         actor.clip = clip;
     }

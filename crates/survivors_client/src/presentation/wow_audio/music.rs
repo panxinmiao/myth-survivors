@@ -4,9 +4,9 @@ use benilla_formats::Chain;
 use menilla_world::sound::stream_source::StreamSource;
 use std::{path::Path, sync::Arc};
 
+pub(super) use menilla_world::sound::music::MusicController;
 #[cfg(target_arch = "wasm32")]
 pub(super) use menilla_world::sound::music::fetch_browser_audio;
-pub(super) use menilla_world::sound::music::MusicController;
 
 struct GameStreamSource(crate::assets::content::SupplementalSource);
 impl StreamSource for GameStreamSource {
@@ -28,7 +28,7 @@ pub(super) fn new_with_source(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use menilla_world::sound::music::{OpenResult, GLUE_THEME};
+    use menilla_world::sound::music::{GLUE_THEME, OpenResult};
     use myth_audio::{AudioEngine, Bus, Playback, PreparedStream};
     use serde_json::json;
     use std::{sync::mpsc, time::Duration};

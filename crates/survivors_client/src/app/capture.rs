@@ -6,6 +6,7 @@ mod hover_feedback;
 
 pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let guardian_return = options.capture_ui_motion.as_deref() == Some("return-home");
+    let npc_spell_capture = options.capture_ui.as_deref() == Some("castfx");
     let capture_show_helmet = options
         .profile_directory
         .as_ref()
@@ -498,6 +499,14 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         state.enemies = vec![enemy.clone()];
         if matches!(options.capture_ui.as_deref(), Some("bosscast" | "castfx")) {
             let fire = options.capture_ui.as_deref() == Some("castfx");
+            if fire {
+                state.enemies[0].casting = Some(survivors_core::EnemyCastSnapshot {
+                    spell_id: 133,
+                    remaining: 1.6,
+                    total: 1.6,
+                });
+                state.guardians.lairs[0].casting_remaining = 1.6;
+            }
             state.enemy_hazards = vec![survivors_core::EnemyHazardSnapshot {
                 id: 90_100,
                 owner: enemy.id,
@@ -781,6 +790,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     }
     let mut ui_interaction = serde_json::Value::Null;
     let mut ui_sequence = Vec::new();
+    let mut npc_marker_samples = Vec::new();
     let rotation_direction = match options.capture_ui_motion.as_deref() {
         Some("rotate-left") => Some(-1.),
         Some("rotate-right") => Some(1.),
@@ -846,10 +856,20 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 hazard.remaining = (initial.remaining - sample_time).max(0.);
                 hazard.active = initial.active || hazard.remaining == 0.;
             }
+            if npc_spell_capture {
+                let remaining = (1.6 - sample_time).max(0.);
+                state.guardians.lairs[0].casting_remaining = remaining;
+                state.enemies[0].casting =
+                    (remaining > 0.).then_some(survivors_core::EnemyCastSnapshot {
+                        spell_id: 133,
+                        remaining,
+                        total: 1.6,
+                    });
+            }
             if options.capture_ui.as_deref() == Some("decals") && sample_time >= 2.4 {
                 state.enemy_hazards.clear();
             }
-            let cast_events = if frame == 0 && options.capture_ui.as_deref() == Some("castfx") {
+            let cast_events = if frame == 0 && npc_spell_capture {
                 state
                     .enemies
                     .first()
@@ -862,18 +882,49 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                     })
                     .into_iter()
                     .collect::<Vec<_>>()
+            } else if frame == 96 && npc_spell_capture {
+                // Explicit fixture GO, distinct from the deadline. Production
+                // animation never turns an elapsed cast clock into a release.
+                let hazard = &state.enemy_hazards[0];
+                vec![survivors_core::Event::EnemyHazardTriggered {
+                    id: hazard.id,
+                    owner: hazard.owner,
+                    spell_id: hazard.spell_id,
+                    position: hazard.position,
+                    direction: hazard.direction,
+                    shape: hazard.shape,
+                    active_remaining: 0.,
+                }]
+            } else if frame == 192 && npc_spell_capture {
+                // An explicit presentation-only melee edge after the cast has
+                // settled exercises the live source Swing marker drain too.
+                let enemy = &state.enemies[0];
+                vec![survivors_core::Event::EnemyAttack {
+                    id: enemy.id,
+                    position: enemy.position,
+                    damage: 1.,
+                }]
             } else {
                 vec![]
             };
             if let Some(view) = &benilla {
                 view.prepare_actor_animations(&mut world);
             }
-            world.sync(&mut engine, &state, &cast_events, 0.);
+            world.sync(
+                &mut engine,
+                &state,
+                &cast_events,
+                if npc_spell_capture { 1. / 60. } else { 0. },
+            );
             if let Some(view) = &mut benilla {
                 view.queue(&state, &cast_events, survivors_core::FIXED_DT, options.size);
             }
         }
-        engine.update(if guardian_return { 1. / 60. } else { 0. });
+        engine.update(if guardian_return || npc_spell_capture {
+            1. / 60.
+        } else {
+            0.
+        });
         let selected = benilla.as_ref().and_then(|view| view.ui.selected_target());
         let hovered = if options.capture_ui.as_deref() == Some("guardian") {
             selected.map(wow_world::WorldHover::Enemy)
@@ -1051,8 +1102,17 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             preview.render(&engine, rotation, 1. / 60.);
         }
         render_capture_frame(&mut engine, &mut world, &mut benilla, capture_ui.as_mut())?;
+        if npc_spell_capture {
+            for event in world.drain_npc_combat_events(&engine) {
+                npc_marker_samples.push(serde_json::json!({
+                    "presentation_time":presentation_time,"attacker":event.attacker,
+                    "instance":event.instance,"ident":String::from_utf8_lossy(&event.ident),
+                    "position":event.position,
+                }));
+            }
+        }
         if frame % 3 == 0 {
-            if guardian_return {
+            if guardian_return || npc_spell_capture {
                 world.refresh_animation_readback(&engine);
             }
             if let Some(directory) = options
@@ -1126,6 +1186,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             "client":"myth-survivors","elapsed":state.elapsed,"inspect":options.inspect,"pose":options.pose,"pose_time":options.pose_time,
             "hero":[state.hero.position.x,state.hero.position.z],"scene":world.stats(),"picking_probe":picking_probe,
             "motion":motion_verify::snapshot(&state),"motion_scenario":options.motion_scenario,
+            "npc_live_combat_markers":npc_marker_samples,
             "benilla":benilla.as_ref().map(|b|b.stats()),"target_portrait":target_portrait.as_ref().map(|p|p.stats()),
             "player_portrait":player_portrait.as_ref().map(|p|p.stats()),
             "native_assets":options.package.as_ref().map(|p|p.manifest["source"].clone()),

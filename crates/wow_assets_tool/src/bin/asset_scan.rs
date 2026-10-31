@@ -6,12 +6,14 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use benilla_formats::Chain;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
 };
 use survivors_client::assets::content::model::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
+use wow_assets_tool::asset_source::{
+    canonical_destination, hash, stage, stage_path, DeclaredSoundSources, Resolved,
+};
 
 struct Options {
     reference: PathBuf,
@@ -47,8 +49,17 @@ fn main() -> Result<()> {
     // embedded in this DBC are relative to DirectoryBase and need its parser.
     let sound_kits = benilla_formats::load_sound_kit_catalog(&mut reference)?;
     let wow = Chain::open(&wow_path)?;
+    let sound_sources = DeclaredSoundSources::open(&wow_path)?;
     let recovery = SupplementalSource::from_path(&reference, Some(&wow_path))?;
     let mut requests = BTreeMap::<String, Request>::new();
+    let combat_audio =
+        wow_assets_tool::combat_audio::collect_with_sound_kits(&mut reference, &sound_kits)?;
+    for (path, owners) in &combat_audio.files {
+        let required = wow_assets_tool::combat_audio::known_source_omission(path, owners).is_none();
+        for owner in owners {
+            request(&mut requests, path, required, owner);
+        }
+    }
     let listed = reference.list()?;
     for entry in &listed {
         if !entry.name.starts_with('(') {
@@ -103,12 +114,15 @@ fn main() -> Result<()> {
             continue;
         }
         let model_sound = requests.get(&path).is_some_and(|request| {
-            request
-                .owners
-                .iter()
-                .any(|owner| owner.starts_with("m2-soundkit:"))
+            request.owners.iter().any(|owner| {
+                owner.starts_with("m2-soundkit:") || owner.starts_with("combat-soundkit:")
+            })
         });
-        let result = resolve(&reference, &wow, &recovery, &path, model_sound);
+        let result = if model_sound && path.starts_with("sound\\") {
+            sound_sources.resolve(&reference, &path)
+        } else {
+            resolve(&reference, &wow, &recovery, &path)
+        };
         let resolved = match result {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
@@ -193,11 +207,18 @@ fn main() -> Result<()> {
     }
     let mut missing_required = Vec::new();
     let mut missing_optional = Vec::new();
+    let mut source_omissions = Vec::new();
     for (path, mut value) in missing {
         let request = requests.get(&path).context("missing request ownership")?;
         value["path"] = json!(path);
         value["required"] = json!(request.required);
         value["owners"] = json!(request.owners);
+        if let Some(reason) =
+            wow_assets_tool::combat_audio::known_source_omission(&path, &request.owners)
+        {
+            value["source_omission"] = json!({"kit":8550,"reason":reason});
+            source_omissions.push(value.clone());
+        }
         if request.required {
             missing_required.push(value);
         } else {
@@ -219,7 +240,7 @@ fn main() -> Result<()> {
         "coverage":{"kind":"conservative-reference-superset","listed_reference_files":listed.len(),
             "seed_paths":seed_count,"visited_paths":seen.len(),
             "required_roots":"effective reference listfile entries, existing source literals and explicit requests",
-            "additional_paths":"audited supplemental allowlist, recursive embedded paths, and exact SoundEntries files referenced by bundled M2 sound markers",
+            "additional_paths":"audited supplemental allowlist, recursive embedded paths, exact M2 marker SoundEntries and Game creature/weapon combat catalog closure",
             "limitations":["Not a minimal or schema-complete closure; listfiles can omit names.",
                 "Embedded-path discovery cannot resolve every dynamic DBC/XML/Lua name construction.",
                 "Explicit runtime read requests and isolated standalone game verification are required before release.",
@@ -228,7 +249,10 @@ fn main() -> Result<()> {
             "missing_required":missing_required.len(),"missing_optional":missing_optional.len(),"errors":errors.len()},
         "files":files.into_values().collect::<Vec<_>>(),"missing_required":missing_required,
         "missing_optional":missing_optional,"errors":errors,"tombstoned":tombstoned,
-        "model_sound_kit_gaps":model_sound_kit_gaps});
+        "model_sound_kit_gaps":model_sound_kit_gaps,
+        "combat_sound_kit_gaps":combat_audio.missing_kit_rows,
+        "source_omissions":source_omissions,
+        "combat_sound_kits":combat_audio.kits.len()});
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -242,21 +266,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-struct Resolved {
-    bytes: Vec<u8>,
-    kind: &'static str,
-    selection: &'static str,
-    archive: PathBuf,
-    reference_hash: Option<String>,
-    wow_hash: Option<String>,
-}
-
 fn resolve(
     reference: &Chain,
     wow: &Chain,
     recovery: &SupplementalSource,
     path: &str,
-    model_sound: bool,
 ) -> Result<Option<Resolved>> {
     if reference.contains(path) {
         let reference_bytes = reference.read(path)?;
@@ -309,69 +323,7 @@ fn resolve(
             reference_hash: None,
         }));
     }
-    // This is a build-time exact dependency of an already selected source M2,
-    // not a runtime fallback or permission to copy the source sound archive.
-    // Reference content and delete markers have already won above.
-    if model_sound && wow.contains(path) {
-        let bytes = wow.read(path)?;
-        return Ok(Some(Resolved {
-            wow_hash: Some(hash(&bytes)),
-            bytes,
-            kind: "wow_model_sound_dependency",
-            selection: "source_m2_soundkit_exact_addition",
-            archive: wow
-                .find_file_archive(path)
-                .context("model sound dependency provenance absent")?
-                .to_owned(),
-            reference_hash: None,
-        }));
-    }
     Ok(None)
-}
-
-fn canonical_destination(path: &Path) -> Result<PathBuf> {
-    let mut ancestor = std::path::absolute(path)?;
-    let mut names = Vec::new();
-    while !ancestor.exists() {
-        names.push(
-            ancestor
-                .file_name()
-                .context("output has no existing ancestor")?
-                .to_owned(),
-        );
-        ensure!(ancestor.pop(), "output has no existing ancestor");
-    }
-    let mut destination = std::fs::canonicalize(ancestor)?;
-    for name in names.into_iter().rev() {
-        ensure!(
-            name != "." && name != "..",
-            "output must not contain parent traversal"
-        );
-        destination.push(name);
-    }
-    Ok(destination)
-}
-
-fn stage(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    ensure!(
-        canonical_destination(path)?.starts_with(root),
-        "stage path escapes output root: {}",
-        path.display()
-    );
-    if path.exists() {
-        ensure!(
-            std::fs::read(path)? == bytes,
-            "staging has different bytes: {}; use a fresh staging directory",
-            path.display()
-        );
-        return Ok(());
-    }
-    std::fs::create_dir_all(path.parent().context("stage parent absent")?)?;
-    std::fs::write(path, bytes).with_context(|| format!("staging {}", path.display()))
-}
-
-fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn normalize(path: &str) -> Option<String> {
@@ -389,11 +341,6 @@ fn normalize(path: &str) -> Option<String> {
         return None;
     }
     Some(parts.join("\\").to_ascii_lowercase())
-}
-
-fn stage_path(root: &Path, path: &str) -> PathBuf {
-    path.split('\\')
-        .fold(root.to_owned(), |path, part| path.join(part))
 }
 
 fn request(requests: &mut BTreeMap<String, Request>, name: &str, required: bool, owner: &str) {

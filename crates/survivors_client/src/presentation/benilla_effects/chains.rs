@@ -9,10 +9,9 @@
 //! damage staggering is deliberately independent of DBC visual bolt staggering.
 
 use anyhow::{Context, Result};
-use benilla_formats::{
-    ChainEffect, ChainProc, SpellCatalog, SpellVisualCatalog, MISSILE_ATTACH_TABLE,
-};
+use benilla_formats::{ChainEffect, ChainProc};
 use menilla_assets::effects::{FxBatch, FxBlend, FxFrame};
+use menilla_assets::spell_visual::{SourceSpellCatalog, SpellVisualStage};
 use menilla_world::effects::kernel::chain::{advance_scroll, advect, push_strand, subdivide};
 use myth::prelude::{Mat4, Vec3};
 use serde_json::{json, Value};
@@ -26,7 +25,7 @@ struct Binding {
     effect: ChainEffect,
     proc: ChainProc,
     texture: usize,
-    dest_tag: u16,
+    dest_tag: Option<u16>,
     spell_id: u32,
     visual_id: u32,
     kit_id: u32,
@@ -70,24 +69,19 @@ impl ChainBeams {
     /// Resolve the source spell's cast CharProc and let the existing FX asset
     /// loader provide the original decoded BLP texture's shared stream index.
     pub(super) fn load(
-        spells: &SpellCatalog,
-        visuals: &SpellVisualCatalog,
+        catalog: &SourceSpellCatalog,
         load_texture: &mut dyn FnMut(&str) -> Result<usize>,
     ) -> Result<Self> {
         let spell_id = SkillId::ChainLightning.definition().spell_id;
-        let spell = spells
-            .get(spell_id)
-            .context("chain lightning Spell.dbc row")?;
-        let stages = visuals
-            .stages(spell.visual)
-            .context("chain lightning SpellVisual.dbc row")?;
-        let kit = visuals
-            .kit(stages.cast)
+        let definition = catalog.resolve(spell_id, None)?;
+        let kit = definition
+            .kit(SpellVisualStage::Cast)
             .context("chain lightning cast SpellVisualKit.dbc row")?;
         let proc = kit
             .chain_proc()
             .context("chain lightning cast chain CharProc")?;
-        let effect = visuals
+        let effect = catalog
+            .visuals()
             .chain_effect(proc.effect_id)
             .context("chain lightning SpellChainEffects.dbc row")?
             .clone();
@@ -100,10 +94,7 @@ impl ChainBeams {
             "chain lightning source chain texture is empty"
         );
         let texture = load_texture(&effect.texture)?;
-        let dest_tag = MISSILE_ATTACH_TABLE
-            .get(stages.missile_attach as usize)
-            .copied()
-            .unwrap_or(CHAIN_ATTACH_FALLBACK);
+        let dest_tag = definition.missile_attach;
         Ok(Self {
             binding: Some(Binding {
                 effect,
@@ -111,8 +102,8 @@ impl ChainBeams {
                 texture,
                 dest_tag,
                 spell_id,
-                visual_id: spell.visual,
-                kit_id: stages.cast,
+                visual_id: definition.visual_id,
+                kit_id: kit.id,
             }),
             ..Self::default()
         })
@@ -220,7 +211,9 @@ impl ChainBeams {
                 // literal attachment34, finally the unit's base position.
                 // A corpse may still resolve through the actor library after
                 // it leaves the combat snapshot; do not hide that valid end.
-                attachments(Some(id), binding.dest_tag)
+                binding
+                    .dest_tag
+                    .and_then(|tag| attachments(Some(id), tag))
                     .or_else(|| attachments(Some(id), CHAIN_ATTACH_FALLBACK))
                     .map(|m| m.w_axis.truncate())
                     .or_else(|| {
@@ -339,7 +332,7 @@ mod tests {
                     ty: 12,
                 },
                 texture: 7,
-                dest_tag: 34,
+                dest_tag: Some(34),
                 spell_id: 421,
                 visual_id: 36,
                 kit_id: 321,

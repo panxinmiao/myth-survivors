@@ -22,6 +22,7 @@ pub use menilla_assets::NativeAppearance;
 
 struct SourceState {
     chain: Chain,
+    spells: Option<Arc<menilla_assets::spell_visual::SourceSpellCatalog>>,
     actors: ModelCache,
     statics: BTreeMap<String, Arc<DecodedModel>>,
     pickups: Option<BTreeMap<String, Arc<DecodedModel>>>,
@@ -56,6 +57,7 @@ impl WowSource {
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,
+                spells: None,
                 actors: ModelCache::new(ACTOR_CACHE_CAPACITY),
                 statics: BTreeMap::new(),
                 pickups: None,
@@ -143,6 +145,7 @@ impl WowSource {
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,
+                spells: None,
                 actors: ModelCache::new(ACTOR_CACHE_CAPACITY),
                 statics: BTreeMap::new(),
                 pickups: None,
@@ -160,6 +163,24 @@ impl WowSource {
             .lock()
             .map_err(|_| anyhow!("MPQ source lock poisoned"))?
             .chain)
+    }
+    /// One immutable Menilla catalog per source session. Cold FX and audio
+    /// preparation share its definitions; a new MPQ session gets a fresh cache.
+    pub(crate) fn spell_visuals(
+        &self,
+    ) -> Result<Arc<menilla_assets::spell_visual::SourceSpellCatalog>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        if let Some(catalog) = &state.spells {
+            return Ok(catalog.clone());
+        }
+        let catalog = Arc::new(menilla_assets::spell_visual::SourceSpellCatalog::load(
+            &mut state.chain,
+        )?);
+        state.spells = Some(catalog.clone());
+        Ok(catalog)
     }
     pub fn read_actor_source_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let state = self

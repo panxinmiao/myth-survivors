@@ -959,6 +959,7 @@ impl AppHandler for Box<Game> {
         self.benilla.after_animation(engine, &mut self.world);
         // Always drain; disabling audio must not queue stale attacks for later.
         let cast_events = self.world.drain_hero_cast_events(engine);
+        let npc_combat_events = self.world.drain_npc_combat_events(engine);
         let model_events = self.world.drain_source_sound_events(engine);
         let model_owners = self.world.source_sound_owners(engine);
         let footfalls = self.world.drain_hero_footfalls(engine);
@@ -978,6 +979,7 @@ impl AppHandler for Box<Game> {
                     );
                 }
             }
+            audio.npc_animation_events(&snapshot, npc_combat_events);
             audio.source_footfall_events(&snapshot, footfalls);
         }
         if let Some(audio) = &mut self.audio {

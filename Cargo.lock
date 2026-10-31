@@ -5230,6 +5230,7 @@ dependencies = [
  "glam 0.32.1",
  "image",
  "menilla-assets",
+ "menilla-world",
  "serde_json",
  "sha2",
  "survivors_client",

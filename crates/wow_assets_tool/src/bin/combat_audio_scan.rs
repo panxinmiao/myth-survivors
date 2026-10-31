@@ -1,0 +1,159 @@
+//! Read-only standalone closure, with optional exact missing-file staging.
+//! Never opens an output MPQ or changes the accepted bundle/installations.
+use anyhow::{bail, ensure, Context, Result};
+use benilla_formats::Chain;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use wow_assets_tool::asset_source::{
+    canonical_destination, hash, stage, stage_path, DeclaredSoundSources,
+};
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    ensure!(args.len() >= 3, "usage: combat_audio_scan BUNDLE.mpq REPORT.json REQUIRED_PATHS.txt [--stage-missing DIR --reference DATA --wow DATA]");
+    let mut staging = None;
+    let mut reference = None;
+    let mut wow = None;
+    let mut index = 3;
+    while index < args.len() {
+        let flag = args[index].to_string_lossy();
+        let value = PathBuf::from(args.get(index + 1).context("option needs a path")?);
+        match flag.as_ref() {
+            "--stage-missing" => staging = Some(value),
+            "--reference" => reference = Some(value),
+            "--wow" => wow = Some(value),
+            _ => bail!("unknown option: {flag}"),
+        }
+        index += 2;
+    }
+    ensure!(
+        staging.is_some() == reference.is_some() && staging.is_some() == wow.is_some(),
+        "staging requires --stage-missing, --reference and --wow together"
+    );
+    let bundle_path = std::fs::canonicalize(&args[0])?;
+    for output in [&args[1], &args[2]] {
+        ensure!(
+            canonical_destination(Path::new(output))? != bundle_path,
+            "report would overwrite accepted bundle"
+        );
+    }
+    let mut bundle = Chain::open(&bundle_path)?;
+    let marker_bytes = bundle.read(r"Myth\AssetBundle.json")?;
+    let marker: Value = serde_json::from_slice(&marker_bytes)?;
+    ensure!(
+        marker["format"] == "myth-survivors-mpq-v1"
+            && marker["schema_version"] == 1
+            && marker["external_fallback"] == false,
+        "unsupported bundle marker or external fallback enabled"
+    );
+    let inventory_bytes = bundle.read(r"Myth\AssetInventory.json")?;
+    let inventory_hash = hash(&inventory_bytes);
+    ensure!(
+        marker["inventory_sha256"].as_str() == Some(inventory_hash.as_str()),
+        "accepted bundle inventory SHA mismatch"
+    );
+    let inventory: Value = serde_json::from_slice(&inventory_bytes)?;
+    let members = inventory["files"]
+        .as_array()
+        .context("bundle inventory lacks files")?;
+    ensure!(
+        marker["files"].as_u64() == Some(members.len() as u64),
+        "accepted bundle inventory count mismatch"
+    );
+    let closure = wow_assets_tool::combat_audio::collect(&mut bundle)?;
+    let mut missing = Vec::new();
+    let mut present = 0;
+    for (path, owners) in &closure.files {
+        match bundle.read(path) {
+            Ok(bytes) if !bytes.is_empty() => present += 1,
+            result => missing.push(json!({"path":path,"owners":owners,
+                "error":result.err().map(|error| error.to_string()).unwrap_or_else(|| "empty member".into())})),
+        }
+    }
+    let mut report = json!({"bundle":bundle_path,"reader":"production benilla_formats::Chain (single MPQ)",
+        "external_fallback":false,"kit_count":closure.kits.len(),"kits":closure.kits,
+        "required_files":closure.files.len(),"present":present,"missing_files":missing,
+        "source_kit_rows_absent":closure.missing_kit_rows,
+        "base_inventory":inventory,"base_marker":marker,"base_inventory_sha256":inventory_hash,
+        "files":[],"errors":[],"missing_required":[],
+        "qualification":"Game actors, supported player bodies/forms and primary weapon combat routes; source kit-row holes remain silent, never substituted"});
+    if let (Some(staging), Some(reference), Some(wow)) = (staging, reference, wow) {
+        let reference_path = std::fs::canonicalize(reference)?;
+        let wow_path = std::fs::canonicalize(wow)?;
+        let staging = canonical_destination(&staging)?;
+        for source in [&reference_path, &wow_path] {
+            ensure!(
+                !staging.starts_with(source),
+                "staging must be outside source installations"
+            );
+            for output in [&args[1], &args[2]] {
+                ensure!(
+                    !canonical_destination(Path::new(output))?.starts_with(source),
+                    "report must be outside source installations"
+                );
+            }
+        }
+        std::fs::create_dir_all(&staging)?;
+        stage(
+            &staging,
+            &staging.join("base-inventory.json"),
+            &inventory_bytes,
+        )?;
+        stage(&staging, &staging.join("base-marker.json"), &marker_bytes)?;
+        let original = Chain::open(&reference_path)?;
+        let sounds = DeclaredSoundSources::open(&wow_path)?;
+        for row in &missing {
+            let path = row["path"].as_str().context("missing exact sound path")?;
+            match sounds.resolve(&original, path) {
+                Ok(Some(resolved)) => {
+                    let destination = stage_path(&staging.join("files"), path);
+                    match stage(&staging, &destination, &resolved.bytes) {
+                        Ok(()) => report["files"].as_array_mut().unwrap().push(json!({
+                            "path":path,"bytes":resolved.bytes.len(),"sha256":hash(&resolved.bytes),
+                            "staged_path":destination,"owners":row["owners"],"dependencies":[],
+                            "source":{"kind":resolved.kind,"archive":resolved.archive,"selection":resolved.selection,
+                                "reference_sha256":resolved.reference_hash,"wow_sha256":resolved.wow_hash}})),
+                        Err(error) => report["errors"].as_array_mut().unwrap().push(json!({"path":path,"error":format!("{error:#}")})),
+                    }
+                }
+                Ok(None) => report["missing_required"].as_array_mut().unwrap().push(json!({
+                    "path":path,"owners":row["owners"],"reason":if original.find_file_archive(path).is_some() {
+                        "reference_delete_marker_or_unreadable_reference_entry"
+                    } else { "exact_path_absent_from_reference_and_named_sound_MPQ_patch_MPQ" }})),
+                Err(error) => report["errors"].as_array_mut().unwrap().push(json!({"path":path,"error":format!("{error:#}")})),
+            }
+        }
+        report["staging"] = json!(staging);
+        report["sources"] = json!({"reference":reference_path,"wow":wow_path});
+        report["policy"] = json!("Reference bytes and delete markers win; missing exact declared SoundEntries files may be recovered only from named sound.MPQ then named patch.MPQ. No MPQ write or runtime fallback.");
+    }
+    for output in [&args[1], &args[2]] {
+        if let Some(parent) = Path::new(output)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&args[1], serde_json::to_vec_pretty(&report)?)?;
+    let required = missing
+        .iter()
+        .map(|row| row["path"].as_str().context("missing exact path"))
+        .collect::<Result<Vec<_>>>()?;
+    std::fs::write(
+        &args[2],
+        required.join("\n") + if required.is_empty() { "" } else { "\n" },
+    )?;
+    println!(
+        "{}",
+        json!({"required_files":closure.files.len(),"present":present,"missing_files":missing.len(),
+        "staged":report["files"].as_array().unwrap().len(),"errors":report["errors"].as_array().unwrap().len(),
+        "missing_required":report["missing_required"].as_array().unwrap().len(),"source_kit_rows_absent":closure.missing_kit_rows})
+    );
+    ensure!(
+        report["errors"].as_array().unwrap().is_empty()
+            && report["missing_required"].as_array().unwrap().is_empty(),
+        "exact sound staging has missing/invalid inputs; inspect report"
+    );
+    Ok(())
+}

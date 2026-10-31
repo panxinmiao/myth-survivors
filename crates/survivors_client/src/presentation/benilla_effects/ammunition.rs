@@ -9,7 +9,7 @@ pub(super) use release::{enqueue, launch, ReleaseQueue};
 pub(super) fn load(
     fx: &mut BenillaEffects,
     chain: &mut Chain,
-    visuals: &bf::SpellVisualCatalog,
+    catalog: &SourceSpellCatalog,
 ) -> Result<()> {
     let items = bf::load_item_display_catalog(chain)?;
     let mut ammo = BTreeMap::new();
@@ -42,22 +42,22 @@ pub(super) fn load(
         } else {
             5996
         };
-        let mut spell = Spell::default();
-        if let Some(stages) = visuals.stages(row.spell_visual) {
-            for (stage, kit) in [(Stage::Cast, stages.cast), (Stage::Impact, stages.impact)] {
-                if let Some(kit) = visuals.kit(kit) {
-                    for (attachment, effect) in kit.effects() {
-                        if let Some(path) = visuals.effect_path(effect) {
-                            let model = fx.load_model(chain, path)?;
-                            spell.bindings.push(Binding {
-                                stage,
-                                model,
-                                attachment,
-                            });
-                        }
-                    }
-                }
-            }
+        let definition = catalog.resolve(75, Some(row.spell_visual))?;
+        let mut spell = Spell {
+            definition: Some(definition.clone()),
+            ..Default::default()
+        };
+        for binding in definition
+            .bindings
+            .iter()
+            .filter(|binding| matches!(binding.stage, Stage::Cast | Stage::Impact))
+        {
+            let model = fx.load_model(chain, &binding.path)?;
+            spell.bindings.push(Binding {
+                stage: binding.stage,
+                model,
+                attachment: binding.attachment,
+            });
         }
         spell.bindings.push(Binding {
             stage: Stage::Missile,

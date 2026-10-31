@@ -15,17 +15,19 @@ mod model_sounds;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_sounds_probe;
 mod music;
+use menilla_world::sound::combat;
 use menilla_world::sound::rooms;
-use menilla_world::sound::variation::{choose_variation, draw31};
+#[cfg(test)]
+use menilla_world::sound::variation::choose_variation;
 
 use crate::assets::content::WowSource;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use anyhow::Context;
 use anyhow::Result;
-use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
+use benilla_formats::{self as bf, Chain, SoundKitCatalog, sound_kit_flags};
 use benilla_ui::script::{MusicRequest, SoundRequest};
 use myth_audio::{AudioConfig, AudioEngine, Bus, ClipId, Playback, VoiceId};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
@@ -67,12 +69,22 @@ struct SpellSounds {
     area: Option<u32>,
 }
 
-#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
-struct CreatureSounds {
-    aggro: u32,
-    death: u32,
-    impact_type: u32,
+impl SpellSounds {
+    fn from_definition(definition: &menilla_assets::spell_visual::SpellVisualDefinition) -> Self {
+        let s = definition.sounds;
+        Self {
+            channeled: definition.channeled,
+            precast: s.precast,
+            cast: s.cast,
+            impact: s.impact,
+            state: s.state,
+            channel: s.channel,
+            missile: s.missile,
+            area: s.area,
+        }
+    }
 }
+type CreatureSounds = combat::CreatureSounds;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum LoopKey {
@@ -104,6 +116,7 @@ enum VoiceLane {
     File,
     Footstep,
     ModelPool,
+    Combat(u8),
 }
 
 struct MissileFlight {
@@ -168,14 +181,7 @@ fn creature_bindings(
                 .as_u64()
                 .or_else(|| entry["original_boss_id"].as_u64())?;
             let voice = voices.for_display(entry["display_id"].as_u64()? as u32)?;
-            Some((
-                id as u32,
-                CreatureSounds {
-                    aggro: voice.aggro,
-                    death: voice.death,
-                    impact_type: voice.impact_type,
-                },
-            ))
+            Some((id as u32, CreatureSounds::from_voice(voice)))
         })
         .collect()
 }
@@ -199,6 +205,8 @@ pub(crate) struct WowAudio {
     // Original-only chain retained for existing source diagnostics/music tests.
     chain: Chain,
     melee: melee::Melee,
+    voice_catalog: bf::CreatureVoiceCatalog,
+    player_display: u32,
     kits: SoundKitCatalog,
     areas: bf::AreaSoundCatalog,
     spells: HashMap<u32, SpellSounds>,
@@ -239,6 +247,14 @@ impl WowAudio {
         rig: &crate::presentation::wow_actor_pose::PreparedAppearanceRig,
     ) {
         self.footsteps.install_body(rig.footsteps());
+        self.player_display = rig.footsteps().display_id;
+        if let Some(voice) = self.voice_catalog.for_display(self.player_display) {
+            let voice = CreatureSounds::from_voice(voice);
+            self.melee.set_player_voice(voice);
+            for kit in voice.kit_ids() {
+                self.preload_kit(kit);
+            }
+        }
         self.preload_model_sounds(rig.sound_kit_ids());
         for kit in self.footsteps.kit_ids() {
             self.preload_kit(kit);
@@ -298,7 +314,7 @@ impl WowAudio {
         let mut kits: HashSet<_> = prepared
             .creatures
             .values()
-            .flat_map(|voice| [voice.aggro, voice.death])
+            .flat_map(|voice| voice.kit_ids())
             .collect();
         kits.insert(prepared.ambience);
         kits.extend(prepared.footsteps.kit_ids());
@@ -330,8 +346,7 @@ impl WowAudio {
         let data = source.data.as_path();
         let mut chain = bf::open_chain(data)?;
         let kits = bf::load_sound_kit_catalog(&mut chain)?;
-        let spell_table = bf::load_spell_catalog(&mut chain)?;
-        let visuals = bf::load_spell_visual_catalog(&mut chain)?;
+        let definitions = source.spell_visuals()?;
         let voice_table = bf::load_creature_voice_catalog(&mut chain)?;
         let zones = bf::load_area_sound_catalog(&mut chain)?;
         let mut spells = HashMap::new();
@@ -348,24 +363,8 @@ impl WowAudio {
             .chain([6524, 15284, 20549, 20600, 15237, 12654, 9634, 768, 15473])
             .chain(survivors_core::RuneKind::ALL.map(|kind| kind.definition().spell_id))
         {
-            if let Some(stages) = spell_table.get(id).and_then(|s| visuals.stages(s.visual)) {
-                let sound = |kit| visuals.kit(kit).and_then(|k| k.sound);
-                spells.insert(
-                    id,
-                    SpellSounds {
-                        channeled: spell_table
-                            .get(id)
-                            .is_some_and(|spell| spell.tooltip_channeled()),
-                        precast: sound(stages.precast),
-                        cast: sound(stages.cast),
-                        impact: sound(stages.impact),
-                        state: sound(stages.state),
-                        channel: sound(stages.channel),
-                        missile: stages.missile_sound,
-                        area: sound(stages.area_kit),
-                    },
-                );
-            }
+            let definition = definitions.resolve(id, None)?;
+            spells.insert(id, SpellSounds::from_definition(&definition));
         }
         let items = bf::load_item_display_catalog(&mut chain)?;
         let mut auto_shot_weapons = HashMap::new();
@@ -373,22 +372,11 @@ impl WowAudio {
             let Some(weapon) = crate::assets::content::class_weapon(3, 0, quality) else {
                 continue;
             };
-            let Some(stages) = items
-                .get(weapon.display_id)
-                .and_then(|item| visuals.stages(item.spell_visual))
-            else {
+            let Some(item) = items.get(weapon.display_id) else {
                 continue;
             };
-            let sound = |kit| visuals.kit(kit).and_then(|k| k.sound);
-            auto_shot_weapons.insert(
-                weapon.display_id,
-                SpellSounds {
-                    cast: sound(stages.cast),
-                    impact: sound(stages.impact),
-                    missile: stages.missile_sound,
-                    ..Default::default()
-                },
-            );
+            let definition = definitions.resolve(75, Some(item.spell_visual))?;
+            auto_shot_weapons.insert(weapon.display_id, SpellSounds::from_definition(&definition));
         }
         let creatures = creature_bindings(manifest, &voice_table);
         let area_id = manifest_area(manifest);
@@ -402,7 +390,13 @@ impl WowAudio {
         } else {
             AudioEngine::silent(AudioConfig::default())
         };
-        let melee = melee::Melee::new(&mut chain)?;
+        let mut melee = melee::Melee::new(&mut chain)?;
+        let player_display = manifest["models"]["mage"]["display_id"]
+            .as_u64()
+            .unwrap_or(0) as u32;
+        if let Some(voice) = voice_table.for_display(player_display) {
+            melee.set_player_voice(CreatureSounds::from_voice(voice));
+        }
         let mut out = Self {
             engine,
             model_sounds: Default::default(),
@@ -413,6 +407,8 @@ impl WowAudio {
             source,
             chain,
             melee,
+            voice_catalog: voice_table,
+            player_display,
             kits,
             areas: zones,
             spells,
@@ -463,11 +459,14 @@ impl WowAudio {
             );
         }
         for s in out.creatures.values() {
-            ids.extend([s.aggro, s.death]);
+            ids.extend(s.kit_ids());
         }
         ids.insert(ambience);
         ids.extend(out.footsteps.kit_ids());
         ids.extend(out.melee.kit_ids());
+        if let Some(voice) = out.voice_catalog.for_display(out.player_display) {
+            ids.extend(CreatureSounds::from_voice(voice).kit_ids());
+        }
         for name in UI_NAMES {
             if let Some(kit) = out.kits.interface_sound(name) {
                 ids.insert(kit.id);
@@ -593,66 +592,57 @@ impl WowAudio {
         looped: bool,
         lane: VoiceLane,
     ) -> Option<VoiceId> {
+        self.play_kit_scaled(id, position, bus, owner, looped, lane, 1.)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn play_kit_scaled(
+        &mut self,
+        id: u32,
+        position: Option<[f32; 3]>,
+        bus: Bus,
+        owner: Option<u64>,
+        looped: bool,
+        lane: VoiceLane,
+        volume_mult: f32,
+    ) -> Option<VoiceId> {
         if id == 0 {
             return None;
         }
         self.channels.retain(|s| self.engine.is_playing(s.voice));
-        let kit = self.kits.get(id)?;
-        if kit.files.is_empty() {
-            return None;
-        }
-        if let Some(p) = position {
-            let distance_squared: f32 = p
-                .iter()
-                .zip(self.listener)
-                .map(|(a, b)| (a - b) * (a - b))
-                .sum();
-            if kit.distance_cutoff > 0. && distance_squared >= kit.distance_cutoff.powi(2) {
-                return None;
-            }
-        }
-        let remaining = self.pools.entry(id).or_default();
-        let weights: Vec<_> = kit.files.iter().map(|(_, w)| *w).collect();
-        let index = choose_variation(remaining, &weights, &mut self.rng);
-        let (path, _) = &kit.files[index];
-        let key = sound_path_key(path);
+        let selected = menilla_world::sound::kit::select(
+            self.kits.get(id)?,
+            self.pools.entry(id).or_default(),
+            &mut self.rng,
+            menilla_world::sound::kit::PlayRequest {
+                position,
+                listener: self.listener,
+                force_loop: looped,
+                dedupe_exempt: lane == VoiceLane::ModelPool,
+                volume_mult,
+                ..Default::default()
+            },
+        )?;
         if (lane == VoiceLane::Footstep
             && self.channels.iter().filter(|s| s.lane == lane).count() >= FOOTSTEP_VOICES)
-            || (lane != VoiceLane::ModelPool
-                && kit.flags & sound_kit_flags::NO_DUPLICATES != 0
-                && self.channels.iter().any(|s| s.path == key))
+            || (matches!(lane,VoiceLane::Combat(bus) if self.channels.iter().filter(|s|s.lane==lane).count()>=combat::bus_cap(bus)))
+            || selected.duplicate_blocked(self.channels.iter().map(|s| s.path.as_str()))
         {
             self.rejected += 1;
             return None;
         }
-        let (path, mut volume, flags, min_distance, max_distance) = (
-            path.clone(),
-            kit.volume,
-            kit.flags,
-            kit.min_distance,
-            kit.distance_cutoff,
-        );
-        let looped = looped || flags & sound_kit_flags::LOOPING != 0;
+        let path = selected.path.clone();
         let clip = self.clip(&path)?;
-        if flags & sound_kit_flags::VARY_VOLUME != 0 {
-            volume = (volume + (draw31(&mut self.rng) as f32 - 15.) * 0.01).clamp(0., 1.);
-        }
-        let playback_rate = if flags & sound_kit_flags::VARY_PITCH != 0 {
-            let frequency = 22050 * (85 + draw31(&mut self.rng)) / 100;
-            let rate = self.engine.clip_info(clip).map_or(22050, |c| c.sample_rate);
-            (frequency as f32 / rate.max(1) as f32).clamp(0.25, 4.)
-        } else {
-            1.
-        };
+        let parameters = selected.playback(self.engine.clip_info(clip)?.sample_rate, &mut self.rng);
+        let volume = parameters.volume;
         let playback = Playback {
             bus,
             owner,
             volume,
-            looped,
-            position,
-            min_distance: min_distance.max(1.),
-            max_distance: max_distance.max(min_distance + 1.),
-            playback_rate,
+            position: parameters.position,
+            min_distance: parameters.min_distance,
+            max_distance: parameters.max_distance,
+            playback_rate: parameters.playback_rate,
+            looped: parameters.looped,
         };
         match self.engine.play(clip, playback) {
             Ok(voice) => {
@@ -882,12 +872,45 @@ impl WowAudio {
         if self.run != Some(snapshot.run_id) {
             return;
         }
-        for cue in self
-            .melee
-            .event(snapshot, attack_id, instance, ident, position)
-        {
+        for cue in self.melee.event(
+            snapshot,
+            attack_id,
+            instance,
+            ident,
+            position,
+            &mut self.rng,
+        ) {
             // Impact one-shots must survive EnemyDied owner cleanup.
-            self.play_kit(cue.kit, Some(cue.position), Bus::Sfx, None, false);
+            self.play_combat_cue(cue);
+        }
+    }
+
+    fn play_combat_cue(&mut self, cue: combat::Cue) {
+        let lane = if cue.bus == 0 {
+            VoiceLane::Default
+        } else {
+            VoiceLane::Combat(cue.bus)
+        };
+        self.play_kit_scaled(
+            cue.kit,
+            Some(cue.position),
+            Bus::Sfx,
+            None,
+            false,
+            lane,
+            cue.volume_mult,
+        );
+    }
+    pub(crate) fn npc_animation_events(
+        &mut self,
+        snapshot: &Snapshot,
+        events: impl IntoIterator<Item = combat::CombatAnimationEvent>,
+    ) {
+        for event in events {
+            let cues = self.melee.npc_event(snapshot, event);
+            for cue in cues {
+                self.play_combat_cue(cue);
+            }
         }
     }
 
@@ -931,7 +954,20 @@ impl WowAudio {
         }
         self.now = snapshot.elapsed;
         self.hazard_lifecycle.retain(snapshot);
-        self.melee.ingest(snapshot, events, &self.creatures);
+        let display =
+            crate::presentation::class_presentation::form_display(snapshot.hero.form_spell_id)
+                .unwrap_or(self.player_display);
+        self.melee.set_player_voice(
+            self.voice_catalog
+                .for_display(display)
+                .map(CreatureSounds::from_voice)
+                .unwrap_or_default(),
+        );
+        self.melee
+            .ingest(snapshot, events, &self.creatures, &mut self.rng);
+        for cue in self.melee.take_start_cues() {
+            self.play_combat_cue(cue);
+        }
         self.listener = listener;
         self.engine.set_listener(listener, orientation);
         let ended = matches!(snapshot.phase, Phase::Menu | Phase::Won | Phase::Lost);
@@ -1209,6 +1245,30 @@ impl WowAudio {
             }
         }
         for event in events {
+            // Actual non-melee damage facts own their injury vocal. Direct melee's
+            // same-tick Hit is already associated with its source contact marker.
+            if snapshot.phase != Phase::Menu {
+                let injury=match *event {
+                    Event::Hit{target,position,damage,critical,skill} if !events.iter().any(|e|
+                        matches!(e,Event::MeleeAttackResolved{skill:melee,hits,..} if *melee==skill && hits.iter().any(|h|h.target==target)))=>Some((target,position,damage,critical)),
+                    Event::RacialHit{target,position,damage,critical,..} | Event::SummonHit{target,position,damage,critical,..}=>Some((target,position,damage,critical)),
+                    _=>None,
+                };
+                if let Some((target, position, damage, critical)) = injury {
+                    if let Some(cue) = self.melee.npc_injury(
+                        snapshot,
+                        events,
+                        &self.creatures,
+                        target,
+                        point(position),
+                        damage,
+                        critical,
+                        &mut self.rng,
+                    ) {
+                        self.play_combat_cue(cue);
+                    }
+                }
+            }
             match *event {
                 Event::SummonMissile {
                     id,
@@ -1416,6 +1476,11 @@ impl WowAudio {
                         .map_or(hero, |e| point(e.position));
                     self.play_kit(sound, Some(position), Bus::Sfx, Some(id), false);
                 }
+                Event::HeroHurt { damage, .. } if !ended => {
+                    if let Some(cue) = self.melee.hero_injury(snapshot, damage, &mut self.rng) {
+                        self.play_combat_cue(cue);
+                    }
+                }
                 Event::EnemyDied {
                     id,
                     archetype_id,
@@ -1559,6 +1624,7 @@ pub(crate) fn verify(
     let snapshot = sim.snapshot();
     let immutable = snapshot.clone();
     let source_behavior = verify_source_behavior(&mut audio, &snapshot, output)?;
+    let combat_behavior = verify_combat_behavior(&mut audio, package, output)?;
     let model_source_events = model_sounds_probe::verify(data, manifest, output)?;
     let rune_audio = verify_rune_audio(&mut audio, region, output)?;
     // Isolate every route: a background bed must not make a missing spell pass.
@@ -1848,7 +1914,7 @@ pub(crate) fn verify(
     let report = json!({"supported_routes_passed":supported_routes_passed,
         "region_id":region.key(),"fixture_class":"per-spell source owning class",
         "spell_route_scope":"104 synthetic Cast/Hit routes plus ground-area audio; not every talent proc, actual rule execution or human listening",
-        "source_behavior":source_behavior,"model_source_events":model_source_events,"rune_audio":rune_audio,"missing_path_audit":source_file_audit,
+        "source_behavior":source_behavior,"combat_behavior":combat_behavior,"model_source_events":model_source_events,"rune_audio":rune_audio,"missing_path_audit":source_file_audit,
         "source_audio_environment_fixture":source_environment_fixture,
         "full_source_coverage":full_source_coverage,"source_coverage_scope":"original archives plus exact pinned supplemental dependencies","missing_source_files":missing_source_files,
         "read_or_decode_failures":read_or_decode_failures,
@@ -1952,7 +2018,7 @@ fn verify_rune_audio(
     region: survivors_core::RegionId,
     output: &Path,
 ) -> Result<Value> {
-    use survivors_core::{Config, RuneKind, Simulation, FIXED_DT};
+    use survivors_core::{Config, FIXED_DT, RuneKind, Simulation};
     let ambience = audio.ambience;
     audio.ambience = 0;
     let mut seen = HashSet::new();
@@ -2356,6 +2422,124 @@ fn verify_source_behavior(
     Ok(report)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_combat_behavior(
+    audio: &mut WowAudio,
+    package: &crate::assets::wow_assets::WowPackage,
+    output: &Path,
+) -> Result<Value> {
+    // Extend the existing offline sound observer: obtain a real core contact, then
+    // inject only identifiers actually authored on that NPC's original attack track.
+    let mut config = package.config.clone();
+    config.class_id = survivors_core::ClassId::Warrior;
+    let mut sim = survivors_core::Simulation::with_config(73, config);
+    sim.command(Command::Start)?;
+    sim.command(Command::Move(Vec2::new(1., 0.)))?;
+    let mut accepted = None;
+    for tick in 0..3600 {
+        sim.step(survivors_core::FIXED_DT);
+        if tick == 0 {
+            sim.command(Command::Move(Vec2::ZERO))?;
+        }
+        let events = sim.drain_events();
+        let snapshot = sim.snapshot();
+        if let Some(id) = events.iter().find_map(|e| match e {
+            Event::EnemyAttack { id, damage, .. } if *damage > 0. => Some(*id),
+            _ => None,
+        }) {
+            if snapshot.phase == Phase::Playing && snapshot.enemies.iter().any(|e| e.id == id) {
+                accepted = Some((snapshot, events, id));
+                break;
+            }
+        }
+        if sim.snapshot().phase != Phase::Playing {
+            break;
+        }
+    }
+    let (snapshot, events, attacker) =
+        accepted.context("combat observer needs a real surviving NPC attack")?;
+    let hash = sim.state_hash();
+    let enemy = snapshot.enemies.iter().find(|e| e.id == attacker).unwrap();
+    let role = enemy.boss_id.map_or_else(
+        || format!("enemy_{}", enemy.archetype_id),
+        |b| b.key().to_owned(),
+    );
+    let row = &package.manifest["models"][&role];
+    let key = row["asset_key"]
+        .as_str()
+        .context("NPC combat source model key")?;
+    let model = package
+        .models
+        .get(key)
+        .context("NPC combat prepared source model")?;
+    let canonical = row["clips"]["attack"].as_str().unwrap_or("attack");
+    let rig = model.source_rig.as_ref().context("NPC source combat rig")?;
+    let sequence = rig
+        .names
+        .iter()
+        .find(|(_, name)| name.as_str() == canonical)
+        .map(|(s, _)| *s);
+    let clip = rig
+        .animations
+        .iter()
+        .find(|c| Some(c.seq_index) == sequence)
+        .or_else(|| rig.animations.iter().find(|c| c.anim_id == 16))
+        .context("NPC authored attack sequence")?;
+    let mut ids = clip
+        .events
+        .iter()
+        .map(|e| e.ident)
+        .filter(|e| matches!(e, b"$CSS" | b"$AH0" | b"$AH1" | b"$AH2" | b"$AH3" | b"$CAH"))
+        .collect::<Vec<_>>();
+    ids.dedup();
+    anyhow::ensure!(
+        !ids.is_empty(),
+        "NPC attack has no authored combat sound markers"
+    );
+    let at = [
+        enemy.position.x,
+        snapshot.hero.ground_y + 1.,
+        enemy.position.z,
+    ];
+    audio.sync(&snapshot, &events, 0., at, [0., 0., 0., 1.]);
+    audio.engine.stop_all();
+    audio.channels.clear();
+    audio.engine.render_offline_frames(2400)?;
+    let markers = ids
+        .iter()
+        .map(|&ident| combat::CombatAnimationEvent {
+            attacker,
+            instance: 1,
+            ident,
+            position: at,
+        })
+        .collect::<Vec<_>>();
+    let before = audio.engine.stats().played;
+    audio.npc_animation_events(&snapshot, markers.clone());
+    let played = audio.engine.stats().played - before;
+    let pcm = audio.engine.render_offline_frames(48000)?;
+    let after = audio.engine.stats().played;
+    audio.npc_animation_events(&snapshot, markers);
+    let no_replay = audio.engine.stats().played == after;
+    write_wav(&output.join("npc-combat-markers.wav"), &pcm)?;
+    let report = json!({"passed":played>0&&peak(&pcm)>0.0001&&no_replay&&sim.state_hash()==hash,
+        "attacker":attacker,"role":role,"source_m2":row["source_m2"],"sequence":clip.seq_index,
+        "authored_markers":ids.iter().map(|id|String::from_utf8_lossy(id).to_string()).collect::<Vec<_>>(),
+        "real_core_events":format!("{events:?}"),"marker_voices":played,"pcm_peak":peak(&pcm),
+        "duplicate_marker_did_not_replay":no_replay,"core_unchanged":sim.state_hash()==hash,
+        "coverage":"real Core EnemyAttack/result + original attack marker identifiers injected into shared cue binding + Kira offline PCM; live M2 crossings/bone points are separate native runtime coverage",
+        "human_listening_verified":false});
+    std::fs::write(
+        output.join("combat-audio.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    anyhow::ensure!(
+        report["passed"] == true,
+        "source combat audio observer failed: {report}"
+    );
+    Ok(report)
+}
+
 #[cfg(any(not(target_arch = "wasm32"), test))]
 fn peak(frames: &[[f32; 2]]) -> f32 {
     frames.iter().flatten().map(|v| v.abs()).fold(0., f32::max)
@@ -2390,7 +2574,7 @@ mod tests {
 
     #[test]
     fn audio_verification_uses_explicit_selected_region_rules() {
-        use survivors_core::{ClassId, Config, RegionId, Simulation, FIXED_DT};
+        use survivors_core::{ClassId, Config, FIXED_DT, RegionId, Simulation};
         for region in RegionId::ALL {
             let manifest = json!({"region":{"region_id":region.key()}});
             let selected = verification_region(&manifest).unwrap();
@@ -2403,11 +2587,13 @@ mod tests {
             assert_eq!(snapshot.region_id, region);
             assert!(!snapshot.guardians.lairs.is_empty());
             let entries = region.guardian_entries();
-            assert!(snapshot
-                .guardians
-                .lairs
-                .iter()
-                .all(|lair| entries.contains(&lair.archetype_id)));
+            assert!(
+                snapshot
+                    .guardians
+                    .lairs
+                    .iter()
+                    .all(|lair| entries.contains(&lair.archetype_id))
+            );
         }
         assert!(verification_region(&json!({"region":{"region_id":"unavailable"}})).is_err());
         assert!(verification_region(&json!({"region":{}})).is_err());
@@ -2416,7 +2602,7 @@ mod tests {
     #[test]
     #[ignore = "requires original local MPQs; validates two-map creature/ambience replacement without restarting transport"]
     fn installed_region_switch_replaces_creatures_and_ambience() {
-        use crate::assets::content::native_region::{region_source_metadata_for, RegionIdentity};
+        use crate::assets::content::native_region::{RegionIdentity, region_source_metadata_for};
         let data = std::env::var_os("MYTH_WOW_DATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(r"Data"));

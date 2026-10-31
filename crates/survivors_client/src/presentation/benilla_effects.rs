@@ -19,6 +19,7 @@ use benilla_formats::{self as bf, Chain, ParticleEmitterDef};
 #[cfg(test)]
 use benilla_formats::{RibbonEmitterDef, Skeleton};
 use menilla_assets::effects::{FxFrame, FxTexture};
+use menilla_assets::spell_visual::{SourceSpellCatalog, SpellVisualDefinition};
 use menilla_world::effects::kernel::{
     self, geometry, ground, mesh_batch, ribbon_batch, simulate_trail, InstanceSource, Model,
     ObjectClock, Pool, Stage, Trail, MAX_POOL,
@@ -33,20 +34,12 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 use survivors_core::{Event, Phase, SkillId, Snapshot, Vec2};
 
 const MAX_INSTANCES: usize = 384;
 const MAX_PARTICLES: usize = 8192;
-const SHARDS: [&str; 7] = [
-    "Spells\\Blizzard_Impact_Base.mdx",
-    "Spells\\RainOfFire_Impact_Base.mdx",
-    "Spells\\CallLightning_Impact.mdx",
-    "Spells\\FlamestrikeSmall_Impact_Base.mdx",
-    "Spells\\DeathAndDecay_Area_Base.mdx",
-    "Spells\\ArcaneShot_Area.mdx",
-    "Spells\\StarShards_Impact_Base.mdx",
-];
 
 /// An explicitly synthetic presentation fixture. No Simulation is advanced or mutated.
 /// Call at exact `frame / 60` times, beginning at zero; the ordinary sync/frame path renders it.
@@ -392,8 +385,7 @@ struct Spell {
     source: Value,
     bindings: Vec<Binding>,
     shard: Option<(usize, f32)>,
-    source_radius: f32,
-    channeled: bool,
+    definition: Option<Arc<SpellVisualDefinition>>,
 }
 struct Instance {
     tint: [f32; 4],
@@ -562,39 +554,40 @@ impl BenillaEffects {
     }
     #[cfg(test)]
     pub fn load(data_dir: &Path) -> Result<Self> {
-        let chain = Chain::open(data_dir)?;
+        let mut chain = Chain::open(data_dir)?;
         let supplemental = crate::assets::content::SupplementalSource::from_environment(&chain)?;
-        Self::load_snapshot(data_dir, supplemental)
+        let catalog = Arc::new(SourceSpellCatalog::load(&mut chain)?);
+        Self::load_snapshot(data_dir, supplemental, catalog)
     }
-    /// Already decoded SpellVisualKit release facts; no render-thread MPQ read.
-    pub(crate) fn cast_animation_facts(&self) -> BTreeMap<u32, u16> {
+    /// Shared immutable source facts, including the cold Worker definition.
+    /// No DBC read or second spell decoder runs on the render thread.
+    pub(crate) fn spell_visual_definitions(&self) -> BTreeMap<u32, Arc<SpellVisualDefinition>> {
         self.spells
             .iter()
-            .filter_map(|spell| {
-                Some((
-                    spell.source["spell_id"].as_u64()?.try_into().ok()?,
-                    spell.source["cast_animation"].as_u64()?.try_into().ok()?,
-                ))
-            })
+            .chain(self.boss_spells.values())
+            .filter_map(|spell| spell.definition.clone())
+            .map(|definition| (definition.spell_id, definition))
             .collect()
     }
     pub fn load_with_source(
         data_dir: &Path,
         source: &crate::assets::content::WowSource,
     ) -> Result<Self> {
-        Self::load_snapshot(data_dir, source.supplemental_snapshot())
+        Self::load_snapshot(
+            data_dir,
+            source.supplemental_snapshot(),
+            source.spell_visuals()?,
+        )
     }
     fn load_snapshot(
         data_dir: &Path,
         supplemental: crate::assets::content::SupplementalSource,
+        catalog: Arc<SourceSpellCatalog>,
     ) -> Result<Self> {
         let mut chain = Chain::open(data_dir)?;
-        let catalog = bf::load_spell_catalog(&mut chain)?;
-        let radii = bf::load_spell_radii(&mut chain)?;
-        let visuals = bf::load_spell_visual_catalog(&mut chain)?;
         let mut out = Self::empty();
         out.supplemental = supplemental;
-        out.chains = chains::ChainBeams::load(&catalog, &visuals, &mut |path| {
+        out.chains = chains::ChainBeams::load(&catalog, &mut |path| {
             out.load_texture(&mut chain, Some(path))
         })?;
         for (skill, id) in SkillId::RUNTIME
@@ -635,77 +628,23 @@ impl BenillaEffects {
                 (None, 15473),
             ])
         {
-            let mut visual = Spell::default();
-            let spell = catalog
-                .get(id)
-                .with_context(|| format!("missing spell {id}"))?;
-            visual.channeled = spell.tooltip_channeled();
-            visual.source_radius = spell
-                .effect_radius_index
-                .iter()
-                .filter_map(|i| radii.get(*i).map(|r| r.radius))
-                .fold(0., f32::max);
-            // Some native weapon abilities intentionally have no SpellVisual.
-            // Their feedback is the actor's melee animation and combat text.
-            if spell.visual == 0 {
-                visual.source = json!({"spell_id":id,"visual_id":0,"native_visual":"none"});
-                if let Some(skill) = skill {
-                    out.spells[index(skill)] = visual;
-                } else {
-                    out.boss_spells.insert(id, visual);
-                }
-                continue;
+            let definition = catalog.resolve(id, None)?;
+            let mut visual = Spell {
+                source: definition.source_metadata(),
+                definition: Some(definition.clone()),
+                ..Default::default()
+            };
+            for binding in &definition.bindings {
+                let model = out.load_model(&mut chain, &binding.path)?;
+                visual.bindings.push(Binding {
+                    stage: binding.stage,
+                    model,
+                    attachment: binding.attachment,
+                });
             }
-            let stages = visuals
-                .stages(spell.visual)
-                .with_context(|| format!("missing SpellVisual {} for spell {id}", spell.visual))?;
-            visual.source = json!({"spell_id":id,"visual_id":spell.visual,
-                "dbc_speed":spell.speed,"missile_effect_id":stages.missile_model,
-                "missile_path":visuals.effect_path(stages.missile_model),
-                "cast_kit":stages.cast,"impact_kit":stages.impact,
-                "cast_animation":visuals.kit(stages.cast).and_then(bf::VisualKit::positive_anim)});
-            for (stage, kit_id) in [
-                (Stage::Precast, stages.precast),
-                (Stage::Cast, stages.cast),
-                (Stage::Impact, stages.impact),
-                (Stage::State, stages.state),
-                (Stage::Channel, stages.channel),
-            ] {
-                if let Some(kit) = visuals.kit(kit_id) {
-                    for (attachment, effect) in kit.effects() {
-                        if let Some(path) = visuals.effect_path(effect) {
-                            let model = out.load_model(&mut chain, path)?;
-                            visual.bindings.push(Binding {
-                                stage,
-                                model,
-                                attachment,
-                            });
-                        }
-                    }
-                }
-            }
-            for (stage, effect) in [
-                (Stage::Missile, stages.missile_model),
-                (Stage::Area, stages.area_effect),
-            ] {
-                if let Some(path) = visuals.effect_path(effect) {
-                    let model = out.load_model(&mut chain, path)?;
-                    visual.bindings.push(Binding {
-                        stage,
-                        model,
-                        attachment: u16::MAX,
-                    });
-                }
-            }
-            if let Some(proc) = visuals
-                .kit(stages.area_kit)
-                .and_then(|k| k.char_procs().find(|p| p.ty == 9))
-            {
-                let path = SHARDS
-                    .get(proc.small_int(0) as usize)
-                    .context("unknown shard index")?;
-                let model = out.load_model(&mut chain, path)?;
-                visual.shard = Some((model, proc.params[1]));
+            if let Some(shard) = &definition.shard {
+                let model = out.load_model(&mut chain, &shard.path)?;
+                visual.shard = Some((model, shard.rate));
             }
             if let Some(skill) = skill {
                 out.spells[index(skill)] = visual;
@@ -713,7 +652,7 @@ impl BenillaEffects {
                 out.boss_spells.insert(id, visual);
             }
         }
-        ammunition::load(&mut out, &mut chain, &visuals)?;
+        ammunition::load(&mut out, &mut chain, &catalog)?;
         out.load_world_objects(&mut chain)?;
         out.model_report=json!(out.models.iter().map(|m|json!({
             "source":m.path,"meshes":m.meshes.len(),"bones":m.skeleton.bones.len(),
@@ -790,7 +729,7 @@ impl BenillaEffects {
         self.target = target;
     }
     pub fn stats(&self) -> Value {
-        json!({"procedural_chains":self.chains.source(),"world_objects":self.world_objects.report(&self.instances),"backend":"Menilla source FX kernel and authored-gamma world stream","source_models":self.model_report,"source_spells":self.spells.iter().map(|s|&s.source).collect::<Vec<_>>(),"ground_projection":{"last_frame_batches":self.projected_batches,"last_frame_triangles":self.projected_triangles,"qualification":"source ground_quad on world/base attachment only","receiver":"original ADT triangles clipped to posed source rectangle and vertical slab","raster_bias":32768},"boss_visual_spells":self.boss_spells.keys().collect::<Vec<_>>(),"boss_casts":self.boss_casts,"source_spell_radii":self.spells.iter().map(|s|s.source_radius).collect::<Vec<_>>(),"textures":self.texture_paths,"active_instances":self.instances.len(),"active_missiles":self.instances.iter().filter(|i|i.projectile.is_some()&&i.decay_age.is_none()).map(|i|json!({"projectile":i.projectile,"source":self.models[i.model].path,"position":[i.transform.w_axis.x,i.transform.w_axis.y,i.transform.w_axis.z]})).collect::<Vec<_>>(),"active_geometry_particles":self.instances.iter().flat_map(|i|self.models[i.model].emitters.iter().zip(&i.pools)).filter(|(e,_)|e.geometry.is_some()).map(|(_,p)|p.particles.len()).sum::<usize>(),"active_particles":self.instances.iter().flat_map(|i|&i.pools).map(kernel::recursive::live_count).sum::<usize>(),"spawned_particles":self.spawned_particles,"spawned_instances":self.spawned_instances,"ribbon_edges":self.ribbon_edges,"attachment_samples":self.attachment_samples,"missing_attachment_samples":self.attachment_misses,"missile_height_attachment_samples":self.missile_height_samples,"missile_height_fallbacks":self.missile_height_fallbacks,"missile_contract":"Arcane: exact-target immediate GO volley, independent .12-index delayed core damage; other spells: core XZ/lifetime. Source 0x16 launch to 0x0f target; missing target uses ground+0.9","dropped_visuals":self.dropped,"casts":SkillId::RUNTIME.into_iter().map(|id|(id.definition().key,self.casts[id.index()])).collect::<BTreeMap<_,_>>(),"limits":{"instances":MAX_INSTANCES,"particles":MAX_PARTICLES,"per_emitter":MAX_POOL,"geometry_draws_per_emitter":geometry::MAX_DRAW_PARTICLES},"clock_contract":"instant core Cast emits release; no invented precast duration or delayed damage","source_subsets":{"bone_animation":true,"uv_animation":true,"ribbons":true,"raw_atlas":true,"additive_blend":true,"geometry_particles":true,"geometry_lighting":true,"geometry_environment_uv":true,"geometry_second_texture_stage":true,"recursive_emitters":true,"sound":false}})
+        json!({"procedural_chains":self.chains.source(),"world_objects":self.world_objects.report(&self.instances),"backend":"Menilla source FX kernel and authored-gamma world stream","source_models":self.model_report,"source_spells":self.spells.iter().map(|s|&s.source).collect::<Vec<_>>(),"ground_projection":{"last_frame_batches":self.projected_batches,"last_frame_triangles":self.projected_triangles,"qualification":"source ground_quad on world/base attachment only","receiver":"original ADT triangles clipped to posed source rectangle and vertical slab","raster_bias":32768},"boss_visual_spells":self.boss_spells.keys().collect::<Vec<_>>(),"boss_casts":self.boss_casts,"source_spell_radii":self.spells.iter().map(|s|s.definition.as_deref().map_or(0.,|d|d.source_radius)).collect::<Vec<_>>(),"textures":self.texture_paths,"active_instances":self.instances.len(),"active_missiles":self.instances.iter().filter(|i|i.projectile.is_some()&&i.decay_age.is_none()).map(|i|json!({"projectile":i.projectile,"source":self.models[i.model].path,"position":[i.transform.w_axis.x,i.transform.w_axis.y,i.transform.w_axis.z]})).collect::<Vec<_>>(),"active_geometry_particles":self.instances.iter().flat_map(|i|self.models[i.model].emitters.iter().zip(&i.pools)).filter(|(e,_)|e.geometry.is_some()).map(|(_,p)|p.particles.len()).sum::<usize>(),"active_particles":self.instances.iter().flat_map(|i|&i.pools).map(kernel::recursive::live_count).sum::<usize>(),"spawned_particles":self.spawned_particles,"spawned_instances":self.spawned_instances,"ribbon_edges":self.ribbon_edges,"attachment_samples":self.attachment_samples,"missing_attachment_samples":self.attachment_misses,"missile_height_attachment_samples":self.missile_height_samples,"missile_height_fallbacks":self.missile_height_fallbacks,"missile_contract":"Arcane: exact-target immediate GO volley, independent .12-index delayed core damage; other spells: core XZ/lifetime. Source 0x16 launch to 0x0f target; missing target uses ground+0.9","dropped_visuals":self.dropped,"casts":SkillId::RUNTIME.into_iter().map(|id|(id.definition().key,self.casts[id.index()])).collect::<BTreeMap<_,_>>(),"limits":{"instances":MAX_INSTANCES,"particles":MAX_PARTICLES,"per_emitter":MAX_POOL,"geometry_draws_per_emitter":geometry::MAX_DRAW_PARTICLES},"clock_contract":"instant core Cast emits release; no invented precast duration or delayed damage","source_subsets":{"bone_animation":true,"uv_animation":true,"ribbons":true,"raw_atlas":true,"additive_blend":true,"geometry_particles":true,"geometry_lighting":true,"geometry_environment_uv":true,"geometry_second_texture_stage":true,"recursive_emitters":true,"sound":false}})
     }
     #[allow(clippy::too_many_arguments)] // Source instance placement and three independent lifetime owners.
     fn spawn(
@@ -1154,7 +1093,10 @@ impl BenillaEffects {
                     let mut m = placement(*origin, *target, ground);
                     // Keep the source's 10 yd Nova art proportional to the core's current
                     // collision radius (9 yd at rank one), including later radius upgrades.
-                    let source_radius = self.spells[index(*skill)].source_radius;
+                    let source_radius = self.spells[index(*skill)]
+                        .definition
+                        .as_deref()
+                        .map_or(0., |d| d.source_radius);
                     if matches!(
                         skill.definition().behavior,
                         survivors_core::SpellBehavior::SelfArea
@@ -1184,7 +1126,12 @@ impl BenillaEffects {
                             self.aura(*skill, Some(actor), m, true);
                         }
                     }
-                    if self.spells[index(*skill)].channeled && *duration > 0. {
+                    if self.spells[index(*skill)]
+                        .definition
+                        .as_deref()
+                        .is_some_and(|d| d.channeled)
+                        && *duration > 0.
+                    {
                         self.stage(*skill, Stage::Channel, m, *duration, Some(None), None, None);
                     }
                 }
@@ -1383,7 +1330,10 @@ impl BenillaEffects {
                     radius,
                 } => {
                     let mut m = Mat4::from_translation(at(*position, ground));
-                    let source = self.spells[index(*skill)].source_radius;
+                    let source = self.spells[index(*skill)]
+                        .definition
+                        .as_deref()
+                        .map_or(0., |d| d.source_radius);
                     if source > 0.0 && *radius > 0.0 {
                         m *= Mat4::from_scale(Vec3::splat(*radius / source));
                     }
@@ -1496,7 +1446,10 @@ impl BenillaEffects {
         for a in &snapshot.areas {
             if self.known_areas.insert(a.id) {
                 let mut transform = Mat4::from_translation(at(a.position, ground));
-                let source_radius = self.spells[index(a.skill)].source_radius;
+                let source_radius = self.spells[index(a.skill)]
+                    .definition
+                    .as_deref()
+                    .map_or(0., |d| d.source_radius);
                 // The fire footprint follows the authoritative upgraded damage radius.
                 // Blizzard shards already distribute using `a.radius` below.
                 if a.radius > 0. && source_radius > 0. && !matches!(a.skill, SkillId::Blizzard) {
@@ -2392,7 +2345,10 @@ mod tests {
                     .path
                     .to_ascii_lowercase()
                     .contains("arcane_missile_lvl2")));
-        assert!(!fx.spells[index(SkillId::Flamestrike)].channeled);
+        assert!(!fx.spells[index(SkillId::Flamestrike)]
+            .definition
+            .as_deref()
+            .is_some_and(|d| d.channeled));
         for skill in SkillId::RUNTIME {
             base.run_id += 1;
             let mut emitted = false;

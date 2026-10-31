@@ -1,19 +1,12 @@
 //! Pinned benilla target/{highlight,ring}.rs adapted to Myth scene materials
 //! and the existing terrain-decal effect lane. No rule or selection mutation.
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0.
-use super::markers::decal::{Geometry, Projector};
 use super::*;
 use benilla_formats::Chain;
-use menilla_assets::effects::{FxBatch, FxBlend, FxFrame, FxTexture};
-
-const RING_TEXTURE: &str = "Textures\\UnitSelectTexture.blp";
-
-#[derive(Clone, Copy, PartialEq)]
-struct RingKey {
-    feet: Vec3,
-    radius: f32,
-    angle: f32,
-}
+use menilla_assets::effects::{FxFrame, FxTexture};
+use menilla_world::runtime::source_target_ring::{
+    self as target_ring, RingSubject, SelectorInput, SourceTargetRing, RING_TEXTURE,
+};
 
 #[derive(Default)]
 pub(super) struct InteractionFeedback {
@@ -24,47 +17,35 @@ pub(super) struct InteractionFeedback {
     lit: Vec<(NodeHandle, MaterialHandle)>,
     animated_highlights: Vec<NodeHandle>,
     materials: Vec<(MaterialHandle, MaterialHandle)>,
-    ring_key: Option<RingKey>,
-    ring: Geometry,
+    ring: SourceTargetRing,
     hovered: Option<WorldHover>,
     selected: Option<u64>,
 }
 impl InteractionFeedback {
     pub fn load(
-        source: &crate::assets::content::WowSource,
         manifest: &Value,
+        environment: Option<&benilla_formats::environment::RegionEnvironment>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut footprints = BTreeMap::new();
         let mut footprint_fallbacks = Vec::new();
         if let Some(models) = manifest["models"].as_object() {
             for (role, model) in models {
-                let Some(path) = model["source_m2"].as_str() else {
-                    continue;
-                };
-                if model["source_missing"].as_bool() == Some(true) {
-                    // This import already declares a placeholder (the source
-                    // EggCreature M2 is absent). Preserve that explicit import
-                    // contract; do not make optional target feedback prevent
-                    // the entire otherwise-valid scene from booting.
-                    let extent = array3(&model["bounds"]["max"])
-                        .zip(array3(&model["bounds"]["min"]))
-                        .map(|(a, b)| Vec3::from(a) - Vec3::from(b));
-                    let radius = extent
-                        .map(|e| (0.5 * e.x.hypot(e.z)).sqrt())
-                        .filter(|r| *r > 0. && r.is_finite())
-                        .unwrap_or(benilla_formats::DEGENERATE_RING_FOOTPRINT);
-                    footprints.insert(role.clone(), radius);
+                if model["source_model_bounds"]["ring_footprint"]
+                    .as_f64()
+                    .is_none()
+                {
                     footprint_fallbacks.push(role.clone());
-                    continue;
                 }
-                let bytes = source.read_actor_source_bytes(path)?;
-                let bounds = benilla_formats::parse_m2_bounds(&bytes)?;
-                footprints.insert(role.clone(), bounds.ring_footprint);
+                footprints.insert(role.clone(), target_ring::model_footprint(model));
             }
         }
+        let origin = array3(&manifest["region"]["center_wow"])
+            .map(menilla_assets::wow_to_myth)
+            .unwrap_or(Vec3::ZERO);
         Ok(Self {
             footprints,
             footprint_fallbacks,
+            ring: SourceTargetRing::prepare(environment, origin)?,
             ..Default::default()
         })
     }
@@ -191,87 +172,57 @@ impl WowWorld {
         }
         self.interaction.hovered = hover;
         self.interaction.selected = selected;
-        let key = selected.and_then(|id| {
+        let subject = selected.and_then(|id| {
             let actor = self.enemies.get(&id)?;
-            let radius = self
+            let local_radius = self
                 .interaction
                 .footprints
                 .get(&actor.role)
                 .copied()
-                .unwrap_or(benilla_formats::DEGENERATE_RING_FOOTPRINT)
-                * actor.scale;
-            let feet = Vec3::new(
-                actor.position.x,
-                self.ground(CoreVec2::new(actor.position.x, actor.position.z)),
-                actor.position.z,
-            );
-            let forward = self.camera_target - self.camera_eye;
-            let angle = if forward.x * forward.x + forward.z * forward.z < 1e-6 {
-                self.interaction.ring_key.map_or(0., |k| k.angle)
-            } else {
-                -std::f32::consts::FRAC_PI_2 - forward.z.atan2(forward.x)
-            };
-            Some(RingKey {
+                .unwrap_or(benilla_formats::DEGENERATE_RING_FOOTPRINT);
+            let feet = engine
+                .scene_manager
+                .active_scene()
+                .and_then(|scene| {
+                    menilla_world::runtime::source_visibility::live_world(scene, actor.root)
+                })
+                .map_or(actor.position, |world| Vec3::from(world.translation));
+            Some(RingSubject {
                 feet,
-                radius,
-                angle,
+                local_radius,
+                scale_x: actor.scale,
+                mount: None,
+                // Survivors' enemy roster is hostile gameplay content. Source
+                // selector policy (including dead/player/party variants) is shared.
+                relation: SelectorInput::Npc {
+                    rank: 1,
+                    dead: snapshot
+                        .enemies
+                        .iter()
+                        .any(|enemy| enemy.id == id && enemy.hp <= 0.),
+                },
+                combat_flash: None,
             })
         });
-        if key != self.interaction.ring_key {
-            self.interaction.ring_key = key;
-            self.interaction.ring = Geometry::default();
-            if let Some(key) = key {
-                let extent = key.radius * std::f32::consts::SQRT_2;
-                let center = CoreVec2::new(key.feet.x, key.feet.z);
-                let receivers = self.ground_triangles(
-                    center - CoreVec2::new(extent, extent),
-                    center + CoreVec2::new(extent, extent),
-                );
-                ring_projector(key).project(&receivers, &mut self.interaction.ring);
-            }
-        }
+        self.interaction.ring.update(
+            subject,
+            self.camera_eye,
+            self.camera_target - self.camera_eye,
+        );
     }
 
     pub fn selection_textures(data: &Path) -> Result<Vec<FxTexture>, Box<dyn Error>> {
         let chain = Chain::open(data)?;
-        let decoded = benilla_blp::decode(&chain.read(RING_TEXTURE)?)?;
-        let base = decoded.mips.first().ok_or("empty selection texture")?;
-        Ok(vec![FxTexture {
-            width: base.width,
-            height: base.height,
-            rgba: base.rgba.clone(),
-            mipmaps: decoded
-                .mips
-                .iter()
-                .skip(1)
-                .map(|m| m.rgba.clone())
-                .collect(),
-        }])
+        Ok(vec![target_ring::texture(&chain)?])
     }
 
     pub fn selection_frame(&self, texture_base: usize) -> FxFrame {
-        if self.interaction.ring.vertices.is_empty() {
-            return FxFrame::default();
-        }
-        let mut vertices = self.interaction.ring.vertices.clone();
-        for v in &mut vertices {
-            v.color = [1., 0., 0., v.color[3]];
-        }
-        FxFrame {
-            batches: vec![FxBatch {
-                texture: texture_base,
-                blend: FxBlend::Add,
-                vertices,
-                indices: self.interaction.ring.indices.clone(),
-                depth_bias: 32768,
-                ..Default::default()
-            }],
-        }
+        self.interaction.ring.frame(texture_base)
     }
 
     pub fn interaction_stats(&self) -> Value {
         json!({"hovered":format!("{:?}", self.interaction.hovered),"selected":self.interaction.selected,
-            "lit_meshes":self.interaction.lit.len(),"source_highlight_roots":self.interaction.animated_highlights.len(),"ring_vertices":self.interaction.ring.vertices.len(),
+            "lit_meshes":self.interaction.lit.len(),"source_highlight_roots":self.interaction.animated_highlights.len(),"ring_vertices":self.interaction.ring.vertex_count(),
             "ring_texture":RING_TEXTURE,"ring_footprint_source":"original M2 Stand box via benilla parse_m2_bounds", "footprint_import_fallbacks":self.interaction.footprint_fallbacks,
             "picking":"current camera pose; shared Menilla source picking and occlusion",
             "highlight":"source bit31 after final material publication; committed scene ambient; per-instance body and attachments",
@@ -309,19 +260,6 @@ fn highlighted_physical(source: &PhysicalMaterial, ambient: Vec3) -> PhysicalMat
         highlighted.set_color((color.truncate() * (Vec3::ONE + ambient)).extend(color.w));
     }
     highlighted
-}
-
-fn ring_projector(key: RingKey) -> Projector {
-    let (sin, cos) = key.angle.sin_cos();
-    Projector {
-        origin: key.feet,
-        x: Vec3::new(cos, 0., -sin),
-        z: Vec3::new(sin, 0., cos),
-        bounds: [-key.radius, key.radius, -key.radius, key.radius],
-        vertical: 2. * key.radius,
-        clip: Vec::new(),
-        hole: Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -483,7 +421,7 @@ mod tests {
             .map(|(role, model)| (role, model.metadata.clone()))
             .collect();
         let manifest = serde_json::json!({"models":models});
-        let feedback = InteractionFeedback::load(&source, &manifest).unwrap();
+        let feedback = InteractionFeedback::load(&manifest, None).unwrap();
         assert!(feedback.footprints.len() >= 15);
         assert!(feedback
             .footprints
@@ -502,27 +440,55 @@ mod tests {
 
     #[test]
     fn selection_ring_projects_on_sloped_ground_and_keeps_camera_relative_uvs() {
-        let key = RingKey {
-            feet: Vec3::ZERO,
-            radius: 2.,
-            angle: 0.,
-        };
-        let triangles = [
-            [[-4., -1., -4.], [4., 1., -4.], [4., 1., 4.]],
-            [[-4., -1., -4.], [4., 1., 4.], [-4., -1., 4.]],
+        let triangles = vec![
+            [
+                Vec3::new(-4., -1., -4.),
+                Vec3::new(4., 1., -4.),
+                Vec3::new(4., 1., 4.),
+            ],
+            [
+                Vec3::new(-4., -1., -4.),
+                Vec3::new(4., 1., 4.),
+                Vec3::new(-4., -1., 4.),
+            ],
         ];
-        let mut geometry = Geometry::default();
-        ring_projector(key).project(&triangles, &mut geometry);
-        assert!(!geometry.vertices.is_empty());
-        for v in &geometry.vertices {
+        let receivers =
+            menilla_assets::source_blob_shadow::SourceDecalReceivers::from_surfaces(vec![
+                triangles,
+            ]);
+        let mut ring = SourceTargetRing::from_receivers(receivers, Vec3::ZERO);
+        let subject = RingSubject {
+            feet: Vec3::ZERO,
+            local_radius: 2.,
+            scale_x: 1.,
+            mount: None,
+            relation: SelectorInput::Npc {
+                rank: 1,
+                dead: false,
+            },
+            combat_flash: None,
+        };
+        ring.update(Some(subject), Vec3::new(0., 4., 10.), Vec3::NEG_Z);
+        let geometry = ring.frame(0);
+        assert!(!geometry.batches.is_empty());
+        for v in &geometry.batches[0].vertices {
             assert!((v.position[1] - v.position[0] * 0.25).abs() < 1e-5);
             assert!(v.position[0].abs() <= 2.001 && v.position[2].abs() <= 2.001);
             assert_eq!(v.color[3], 1.);
         }
-        let projector = ring_projector(RingKey {
-            angle: std::f32::consts::FRAC_PI_2,
-            ..key
-        });
-        assert!((projector.x + Vec3::Z).length() < 1e-5);
+        ring.update(Some(subject), Vec3::new(10., 4., 0.), Vec3::NEG_X);
+        let turned = ring.frame(0);
+        for old in &geometry.batches[0].vertices {
+            let vertex = turned.batches[0]
+                .vertices
+                .iter()
+                .find(|v| {
+                    (Vec3::from_array(v.position) - Vec3::from_array(old.position)).length_squared()
+                        < 1e-8
+                })
+                .unwrap();
+            assert!((vertex.uv[0] - (1. - old.uv[1])).abs() < 1e-5);
+            assert!((vertex.uv[1] - old.uv[0]).abs() < 1e-5);
+        }
     }
 }

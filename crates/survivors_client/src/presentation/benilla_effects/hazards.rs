@@ -110,7 +110,11 @@ impl BenillaEffects {
         }
         self.boss_stage(spell, Stage::Impact, frame, 0., None);
         if remaining <= 0. {
-            let source = self.boss_spells.get(&spell).map_or(0., |s| s.source_radius);
+            let source = self
+                .boss_spells
+                .get(&spell)
+                .and_then(|s| s.definition.as_deref())
+                .map_or(0., |d| d.source_radius);
             self.boss_stage(
                 spell,
                 Stage::Area,
@@ -132,8 +136,8 @@ impl BenillaEffects {
                 continue;
             };
             let bindings = spell.bindings.clone();
-            let source_radius = spell.source_radius;
-            let channeled = spell.channeled;
+            let source_radius = spell.definition.as_deref().map_or(0., |d| d.source_radius);
+            let channeled = spell.definition.as_deref().is_some_and(|d| d.channeled);
             let shard = spell.shard;
             for stage in [Stage::Cast, Stage::Channel, Stage::Area] {
                 if (stage == Stage::Cast && !holds_cast(hazard.shape))
@@ -340,7 +344,10 @@ mod tests {
                         attachment: 15,
                     })
                     .to_vec(),
-                channeled: true,
+                definition: Some(Arc::new(SpellVisualDefinition {
+                    channeled: true,
+                    ..Default::default()
+                })),
                 ..Default::default()
             },
         );
@@ -417,7 +424,10 @@ mod tests {
         fx.boss_spells.insert(
             2120,
             Spell {
-                source_radius: 5.,
+                definition: Some(Arc::new(SpellVisualDefinition {
+                    source_radius: 5.,
+                    ..Default::default()
+                })),
                 bindings: vec![Binding {
                     stage: Stage::Area,
                     model: 0,

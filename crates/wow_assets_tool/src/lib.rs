@@ -1,5 +1,7 @@
 //! Offline export diagnostics over the production Game/Menilla resource pipeline.
 //! The production client has no dependency on this crate.
+pub mod asset_source;
+pub mod combat_audio;
 mod model;
 mod wardrobe;
 

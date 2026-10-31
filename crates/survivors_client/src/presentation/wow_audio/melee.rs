@@ -5,7 +5,10 @@
 use super::CreatureSounds;
 use anyhow::Result;
 use benilla_formats as bf;
-use serde_json::{json, Value};
+use menilla_world::sound::combat::{
+    self, CombatAnimationEvent, CombatCatalog, WeaponFacts, WeaponRoute,
+};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use survivors_core::{ClassId, Event, Phase, Snapshot};
 
@@ -18,16 +21,13 @@ struct RouteSet {
     impact: [[[u32; 10]; 2]; 6],
     miss: [u32; 6],
 }
-#[derive(Clone)]
 struct Routes {
     classes: BTreeMap<u8, RouteSet>,
+    catalog: Option<CombatCatalog>,
 }
 impl Routes {
     fn load(chain: &mut bf::Chain) -> Result<Self> {
-        let swings = bf::load_weapon_swing_catalog(chain)?;
-        let impacts = bf::load_weapon_impact_catalog(chain)?;
-        let materials = bf::load_material_catalog(chain)?;
-        let subclasses = bf::load_item_sub_classes(chain)?;
+        let catalog = CombatCatalog::load(chain)?;
         let mut classes = BTreeMap::new();
         for raw in ClassId::ALL.into_iter().map(ClassId::raw).chain([0]) {
             let mut out = RouteSet {
@@ -37,28 +37,22 @@ impl Routes {
             };
             for q in 0..6 {
                 let weapon = crate::assets::content::class_weapon(raw, 0, q as u8);
-                let subclass = weapon
-                    .filter(|w| w.item_class == 2)
-                    .map_or(13, |w| w.subclass);
-                let material = weapon.map_or(0, |w| w.material);
-                out.miss[q] = if weapon.is_some_and(|w| w.inventory_type == 17) {
-                    MISS_2H
-                } else {
-                    MISS_1H
-                };
-                for critical in [false, true] {
-                    out.swing[q][usize::from(critical)] = subclasses
-                        .weapon_swing_size(2, subclass)
-                        .and_then(|weight| swings.kit(weight, critical))
-                        .unwrap_or(0);
-                }
-                if let Some(row) = impacts.get(subclass, materials.is_metal(material)) {
-                    out.impact[q] = [row.impact, row.crit];
-                }
+                let route = catalog.weapon(weapon.map(|w| WeaponFacts {
+                    class: w.item_class,
+                    subclass: w.subclass,
+                    material: w.material,
+                    disarmed: false,
+                }));
+                out.miss[q] = route.miss;
+                out.swing[q] = route.swing;
+                out.impact[q] = route.impact;
             }
             classes.insert(raw, out);
         }
-        Ok(Self { classes })
+        Ok(Self {
+            classes,
+            catalog: Some(catalog),
+        })
     }
     fn for_snapshot(&self, snapshot: &Snapshot) -> &RouteSet {
         let raw =
@@ -75,14 +69,11 @@ impl Routes {
     }
 }
 
-pub(super) struct Cue {
-    pub kit: u32,
-    pub position: [f32; 3],
-}
+pub(super) use combat::Cue;
 struct Attack {
     instance: Option<u64>,
     swing: u32,
-    contacts: Vec<Cue>,
+    contacts: Vec<(WeaponRoute, CreatureSounds, bool, [f32; 3])>,
     swung: bool,
     contacted: bool,
 }
@@ -92,6 +83,20 @@ pub(super) struct Melee {
     attacks: BTreeMap<u64, Attack>,
     swung: u64,
     contacts: u64,
+    npc: BTreeMap<u64, NpcAttack>,
+    start_cues: Vec<Cue>,
+    player_voice: CreatureSounds,
+    npc_markers: u64,
+    npc_cues: u64,
+}
+struct NpcAttack {
+    route: WeaponRoute,
+    voice: CreatureSounds,
+    slot: usize,
+    damage: f32,
+    instance: Option<u64>,
+    swung: bool,
+    contacted: bool,
 }
 impl Melee {
     pub fn new(chain: &mut bf::Chain) -> Result<Self> {
@@ -104,11 +109,18 @@ impl Melee {
             attacks: BTreeMap::new(),
             swung: 0,
             contacts: 0,
+            npc: BTreeMap::new(),
+            start_cues: Vec::new(),
+            player_voice: Default::default(),
+            npc_markers: 0,
+            npc_cues: 0,
         }
     }
     pub fn reset(&mut self) {
         self.run = None;
         self.attacks.clear();
+        self.npc.clear();
+        self.start_cues.clear();
     }
     pub fn kit_ids(&self) -> Vec<u32> {
         let mut kits = vec![MISS_1H, MISS_2H];
@@ -134,6 +146,7 @@ impl Melee {
         snapshot: &Snapshot,
         events: &[Event],
         creatures: &HashMap<u32, CreatureSounds>,
+        rng: &mut u32,
     ) {
         if self.run != Some(snapshot.run_id) {
             self.reset();
@@ -141,12 +154,56 @@ impl Melee {
         }
         if snapshot.phase == Phase::Menu {
             self.attacks.clear();
+            self.npc.clear();
+            self.start_cues.clear();
             return;
         }
         let quality = snapshot.gear.equipped[8]
             .filter(|item| item.class_id() == snapshot.class_id)
             .map_or(0, |item| item.quality().min(5) as usize);
-        let routes = self.routes.for_snapshot(snapshot);
+        let routes = self.routes.for_snapshot(snapshot).clone();
+        for event in events {
+            let Event::EnemyAttack {
+                id,
+                position,
+                damage,
+            } = event
+            else {
+                continue;
+            };
+            let Some(enemy) = snapshot.enemies.iter().find(|e| e.id == *id) else {
+                continue;
+            };
+            let voice = creatures
+                .get(&enemy.archetype_id)
+                .copied()
+                .unwrap_or_default();
+            let Some(catalog) = self.routes.catalog.as_ref() else {
+                continue;
+            };
+            let route = catalog.weapon(None);
+            let at = [position.x, snapshot.hero.ground_y + 1., position.z];
+            if *damage > 0. {
+                if let Some(cue) = combat::exertion(voice, false, false, at, rng) {
+                    self.start_cues.push(cue);
+                }
+            }
+            // Core supplies damage, not parry/block/immune/critical result flags.
+            self.npc.insert(
+                *id,
+                NpcAttack {
+                    route,
+                    voice,
+                    slot: catalog.player_impact_slot(None),
+                    damage: *damage,
+                    instance: None,
+                    swung: false,
+                    contacted: false,
+                },
+            );
+        }
+        self.npc
+            .retain(|id, _| snapshot.enemies.iter().any(|e| e.id == *id));
         for event in events {
             let Event::MeleeAttackResolved {
                 attack_id, hits, ..
@@ -154,6 +211,23 @@ impl Melee {
             else {
                 continue;
             };
+            if !self.attacks.contains_key(attack_id) {
+                if let Some(hit) = hits.first() {
+                    if let Some(cue) = combat::exertion(
+                        self.player_voice,
+                        true,
+                        hit.critical,
+                        [
+                            snapshot.hero.position.x,
+                            snapshot.hero.ground_y + 1.,
+                            snapshot.hero.position.z,
+                        ],
+                        rng,
+                    ) {
+                        self.start_cues.push(cue);
+                    }
+                }
+            }
             // Repeated host delivery must not rearm an already played attack.
             self.attacks.entry(*attack_id).or_insert_with(|| {
                 let swing = hits.first().map_or(routes.miss[quality], |hit| {
@@ -163,14 +237,19 @@ impl Melee {
                     .iter()
                     .map(|hit| {
                         // Same source fallback as benilla: absent CSD takes flesh.
-                        let material = creatures
-                            .get(&hit.creature_source_id)
-                            .map_or(0, |v| v.impact_type);
-                        Cue {
-                            kit: routes.impact[quality][usize::from(hit.critical)]
-                                [creature_slot(material)],
-                            position: [hit.position.x, snapshot.hero.ground_y + 1., hit.position.z],
-                        }
+                        (
+                            WeaponRoute {
+                                swing: routes.swing[quality],
+                                impact: routes.impact[quality],
+                                miss: routes.miss[quality],
+                            },
+                            creatures
+                                .get(&hit.creature_source_id)
+                                .copied()
+                                .unwrap_or_default(),
+                            hit.critical,
+                            [hit.position.x, snapshot.hero.ground_y + 1., hit.position.z],
+                        )
                     })
                     .collect();
                 Attack {
@@ -195,6 +274,7 @@ impl Melee {
         instance: u64,
         ident: [u8; 4],
         position: [f32; 3],
+        rng: &mut u32,
     ) -> Vec<Cue> {
         if self.run != Some(snapshot.run_id)
             || snapshot.phase != Phase::Playing
@@ -212,36 +292,160 @@ impl Melee {
         if ident == *b"$CSS" && !attack.swung {
             attack.swung = true;
             self.swung += 1;
-            return vec![Cue {
-                kit: attack.swing,
+            return vec![Cue::new(
+                attack.swing,
                 position,
-            }];
+                if attack.contacts.is_empty() { 0 } else { 6 },
+            )];
         }
         if matches!(&ident, b"$AH0" | b"$AH1" | b"$AH2" | b"$AH3" | b"$CAH") && !attack.contacted {
             attack.contacted = true;
             self.contacts += attack.contacts.len() as u64;
-            return std::mem::take(&mut attack.contacts);
+            let mut cues = Vec::new();
+            for (route, victim, critical, at) in std::mem::take(&mut attack.contacts) {
+                if let Some(cue) = combat::impact(
+                    route,
+                    self.player_voice,
+                    ident,
+                    combat::creature_impact_slot(victim.impact_type),
+                    critical,
+                    position,
+                ) {
+                    cues.push(cue);
+                }
+                if let Some(cue) = combat::injury(victim, false, false, critical, false, at, rng) {
+                    cues.push(cue);
+                }
+            }
+            return cues;
         }
         Vec::new()
     }
+    pub fn npc_injury(
+        &self,
+        snapshot: &Snapshot,
+        events: &[Event],
+        creatures: &HashMap<u32, CreatureSounds>,
+        target: u64,
+        position: [f32; 3],
+        damage: f32,
+        critical: bool,
+        rng: &mut u32,
+    ) -> Option<Cue> {
+        if damage <= 0. {
+            return None;
+        }
+        let source = snapshot
+            .enemies
+            .iter()
+            .find(|e| e.id == target)
+            .map(|e| e.archetype_id)
+            .or_else(|| {
+                events.iter().find_map(|e| match e {
+                    Event::EnemyDied {
+                        id, archetype_id, ..
+                    } if *id == target => Some(*archetype_id),
+                    _ => None,
+                })
+            })?;
+        combat::injury(
+            creatures.get(&source).copied().unwrap_or_default(),
+            false,
+            false,
+            critical,
+            false,
+            position,
+            rng,
+        )
+    }
+    pub fn hero_injury(&self, snapshot: &Snapshot, damage: f32, rng: &mut u32) -> Option<Cue> {
+        if damage <= 0. {
+            return None;
+        }
+        combat::injury(
+            self.player_voice,
+            true,
+            true,
+            false,
+            false,
+            [
+                snapshot.hero.position.x,
+                snapshot.hero.ground_y + 1.,
+                snapshot.hero.position.z,
+            ],
+            rng,
+        )
+    }
+    pub fn set_player_voice(&mut self, voice: CreatureSounds) {
+        self.player_voice = voice;
+    }
+    pub fn take_start_cues(&mut self) -> Vec<Cue> {
+        std::mem::take(&mut self.start_cues)
+    }
+    pub fn npc_event(&mut self, snapshot: &Snapshot, event: CombatAnimationEvent) -> Vec<Cue> {
+        if self.run != Some(snapshot.run_id)
+            || snapshot.phase != Phase::Playing
+            || snapshot.waiting_for_movement
+        {
+            return vec![];
+        }
+        self.npc_markers += 1;
+        let Some(attack) = self.npc.get_mut(&event.attacker) else {
+            return vec![];
+        };
+        if attack.instance.is_some_and(|old| old != event.instance) {
+            return vec![];
+        }
+        attack.instance = Some(event.instance);
+        if event.ident == *b"$CSS" && !attack.swung {
+            attack.swung = true;
+            self.swung += 1;
+            let cues = combat::swing(attack.route, attack.damage > 0., false, event.position)
+                .into_iter()
+                .collect::<Vec<_>>();
+            self.npc_cues += cues.len() as u64;
+            return cues;
+        }
+        if matches!(
+            &event.ident,
+            b"$AH0" | b"$AH1" | b"$AH2" | b"$AH3" | b"$CAH"
+        ) && !attack.contacted
+        {
+            attack.contacted = true;
+            if attack.damage <= 0. {
+                return vec![];
+            }
+            let mut cues = Vec::new();
+            if let Some(cue) = combat::impact(
+                attack.route,
+                attack.voice,
+                event.ident,
+                attack.slot,
+                false,
+                event.position,
+            ) {
+                cues.push(cue);
+            }
+            self.contacts += cues.len() as u64;
+            self.npc_cues += cues.len() as u64;
+            return cues;
+        }
+        vec![]
+    }
     pub fn evidence(&self) -> Value {
         json!({"source":"M2 $CSS/$AH + WeaponSwingSounds2/WeaponImpactSounds/ItemSubClass/Material/CreatureSoundData",
-            "clock":"accepted live full-body or masked upper-body attack animation", "attack_contexts":self.attacks.len(),
+            "clock":"accepted live full-body or masked upper-body attack animation", "attack_contexts":self.attacks.len(),"npc_attack_contexts":self.npc.len(),"npc_markers":self.npc_markers,"npc_cues":self.npc_cues,
             "swing_keys":self.swung,"contact_cues":self.contacts,"kit_ids":self.kit_ids(),
             "class_routes":self.routes.classes.keys().collect::<Vec<_>>(),
             "weapon_fields":"SHA-bound class_weapon(class,hand,quality); forms use unarmed routing",
-            "limits":["Player direct melee only; no invented periodic, exertion or injury vocal routes",
+            "limits":["Player confirmed direct melee and NPC actual EnemyAttack; no synthetic periodic contacts",
                 "Current core has confirmed hits and absent contacts; no parry/block/immune outcome model",
                 "This ports benilla routing, not proof original Survivors dispatched every attack identically"]})
     }
 }
+#[cfg(test)]
 fn creature_slot(kind: u32) -> usize {
-    match kind {
-        1 => bf::impact_slot::STONE,
-        2 => bf::impact_slot::WOOD,
-        3 => bf::impact_slot::ETHEREAL,
-        _ => bf::impact_slot::FLESH,
-    }
+    combat::creature_impact_slot(kind)
 }
 
 #[cfg(test)]
@@ -265,6 +469,7 @@ mod tests {
         row.impact[4] = [[40; 10], [41; 10]];
         Routes {
             classes: BTreeMap::from([(1, row)]),
+            catalog: None,
         }
     }
 
@@ -293,35 +498,87 @@ mod tests {
             hits.push(h);
         }
         let mut m = Melee::with_routes(routes());
-        m.ingest(&s, &[e.clone()], &HashMap::new());
+        m.ingest(&s, &[e.clone()], &HashMap::new(), &mut 42);
         assert_eq!(m.swung, 0);
         assert_eq!(m.contacts, 0);
-        assert!(m.event(&s, 1, 7, *b"$FSD", [0.; 3]).is_empty());
-        assert_eq!(m.event(&s, 1, 7, *b"$CSS", [0.; 3]).len(), 1);
-        m.ingest(&s, &[e], &HashMap::new());
-        assert!(m.event(&s, 1, 7, *b"$CSS", [0.; 3]).is_empty());
-        let hit = m.event(&s, 1, 7, *b"$AH0", [0.; 3]);
+        assert!(m.event(&s, 1, 7, *b"$FSD", [0.; 3], &mut 42).is_empty());
+        assert_eq!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42).len(), 1);
+        m.ingest(&s, &[e], &HashMap::new(), &mut 42);
+        assert!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42).is_empty());
+        let hit = m.event(&s, 1, 7, *b"$CAH", [0.; 3], &mut 42);
         assert_eq!(hit.iter().map(|v| v.kit).collect::<Vec<_>>(), vec![30, 31]);
-        assert_eq!(hit[0].position[0], 2.);
-        assert!(m.event(&s, 1, 7, *b"$CAH", [0.; 3]).is_empty());
+        assert_eq!(hit[0].position[0], 0.);
+        assert!(m.event(&s, 1, 7, *b"$CAH", [0.; 3], &mut 42).is_empty());
     }
     #[test]
     fn gear_is_captured_per_attack_and_run_pause_instance_guards_hold() {
         let mut s = fixture();
         let mut m = Melee::with_routes(routes());
-        m.ingest(&s, &[resolved(1, true)], &HashMap::new());
+        m.ingest(&s, &[resolved(1, true)], &HashMap::new(), &mut 42);
         s.gear.equipped[8] = GearId::from_parts_for_class(ClassId::Warrior, 8, 4);
-        m.ingest(&s, &[resolved(2, false)], &HashMap::new());
+        m.ingest(&s, &[resolved(2, false)], &HashMap::new(), &mut 42);
         s.phase = Phase::Paused;
-        assert!(m.event(&s, 1, 7, *b"$CSS", [0.; 3]).is_empty());
+        assert!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42).is_empty());
         s.phase = Phase::Playing;
-        assert_eq!(m.event(&s, 1, 7, *b"$CSS", [0.; 3])[0].kit, 21);
-        assert!(m.event(&s, 1, 8, *b"$AH0", [0.; 3]).is_empty());
-        assert_eq!(m.event(&s, 1, 7, *b"$AH0", [0.; 3])[0].kit, 31);
-        assert_eq!(m.event(&s, 2, 8, *b"$AH0", [0.; 3])[0].kit, 40);
+        assert_eq!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42)[0].kit, 21);
+        assert!(m.event(&s, 1, 8, *b"$CAH", [0.; 3], &mut 42).is_empty());
+        assert_eq!(m.event(&s, 1, 7, *b"$CAH", [0.; 3], &mut 42)[0].kit, 31);
+        assert_eq!(m.event(&s, 2, 8, *b"$CAH", [0.; 3], &mut 42)[0].kit, 40);
         s.run_id += 1;
-        m.ingest(&s, &[], &HashMap::new());
-        assert!(m.event(&s, 2, 8, *b"$CSS", [0.; 3]).is_empty());
+        m.ingest(&s, &[], &HashMap::new(), &mut 42);
+        assert!(m.event(&s, 2, 8, *b"$CSS", [0.; 3], &mut 42).is_empty());
+    }
+    #[test]
+    fn npc_markers_require_real_attack_context_and_never_replay_across_instances_or_reset() {
+        let s = fixture();
+        let mut m = Melee::with_routes(routes());
+        m.run = Some(s.run_id);
+        let event = CombatAnimationEvent {
+            attacker: 7,
+            instance: 1,
+            ident: *b"$CSS",
+            position: [1., 2., 3.],
+        };
+        assert!(m.npc_event(&s, event.clone()).is_empty());
+        m.npc.insert(
+            7,
+            NpcAttack {
+                route: WeaponRoute {
+                    swing: [20, 21],
+                    impact: [[30; 10]; 2],
+                    miss: 7080,
+                },
+                voice: CreatureSounds {
+                    custom_attack: [40, 0, 0, 0],
+                    ..Default::default()
+                },
+                slot: 0,
+                damage: 12.,
+                instance: None,
+                swung: false,
+                contacted: false,
+            },
+        );
+        assert_eq!(m.npc_event(&s, event.clone())[0].kit, 20);
+        assert!(m.npc_event(&s, event.clone()).is_empty());
+        let contact = CombatAnimationEvent {
+            ident: *b"$AH0",
+            ..event.clone()
+        };
+        assert!(
+            m.npc_event(
+                &s,
+                CombatAnimationEvent {
+                    instance: 2,
+                    ..contact.clone()
+                },
+            )
+            .is_empty()
+        );
+        assert_eq!(m.npc_event(&s, contact.clone())[0].kit, 40);
+        assert!(m.npc_event(&s, contact).is_empty());
+        m.reset();
+        assert!(m.npc_event(&s, event).is_empty());
     }
     #[test]
     fn no_contact_is_miss_whoosh_only_and_no_cast_or_dot_invents_a_hit() {
@@ -345,10 +602,14 @@ mod tests {
                 },
             ],
             &HashMap::new(),
+            &mut 42,
         );
-        assert_eq!(m.event(&s, 1, 2, *b"$CSS", [0.; 3])[0].kit, MISS_2H);
-        assert!(m.event(&s, 1, 2, *b"$AH0", [0.; 3]).is_empty());
-        assert!(m.event(&s, 2, 3, *b"$CSS", [0.; 3]).is_empty());
+        assert_eq!(
+            m.event(&s, 1, 2, *b"$CSS", [0.; 3], &mut 42)[0].kit,
+            MISS_2H,
+        );
+        assert!(m.event(&s, 1, 2, *b"$CAH", [0.; 3], &mut 42).is_empty());
+        assert!(m.event(&s, 2, 3, *b"$CSS", [0.; 3], &mut 42).is_empty());
         assert_eq!(
             [
                 creature_slot(0),
