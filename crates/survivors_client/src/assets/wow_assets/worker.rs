@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 const TRIANGLES_PER_PART: usize = 4096;
 const BIN_BYTES_PER_PART: usize = 256 * 1024;
+// Fixint bincode uses three u64 scalar fields plus one u64 slice length.
+#[cfg(target_arch = "wasm32")]
+const TERRAIN_FRAGMENT_BYTES: usize = BIN_BYTES_PER_PART - 4 * 8;
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -23,6 +26,7 @@ struct Header {
     bin_count: usize,
     gameplay_count: usize,
     camera_count: usize,
+    terrain_count: usize,
 }
 
 pub(crate) struct PackagePart {
@@ -35,6 +39,13 @@ enum Part {
     Gameplay(usize, Vec<[[f32; 3]; 3]>),
     Camera(usize, Vec<[Vec3; 3]>),
     #[cfg(target_arch = "wasm32")]
+    TerrainFragment {
+        tile: usize,
+        encoded: Arc<Vec<u8>>,
+        offset: usize,
+        end: usize,
+    },
+    #[cfg(target_arch = "wasm32")]
     Environment(Arc<benilla_formats::environment::RegionEnvironment>),
     #[cfg(target_arch = "wasm32")]
     Lighting(Arc<benilla_formats::LightCatalog>),
@@ -42,6 +53,17 @@ enum Part {
 impl PackagePart {
     pub(crate) fn encode(self) -> Result<(&'static str, String, Vec<u8>)> {
         Ok(match self.data {
+            #[cfg(target_arch = "wasm32")]
+            Part::TerrainFragment {
+                tile,
+                encoded,
+                offset,
+                end,
+            } => (
+                "package_terrain",
+                format!("{tile}:{offset}"),
+                wire::encode(&(tile, encoded.len(), offset, &encoded[offset..end]))?,
+            ),
             #[cfg(target_arch = "wasm32")]
             Part::Environment(environment) => (
                 "package_environment",
@@ -90,7 +112,26 @@ impl WowPackage {
         // The same parser backs native camera collision, so transfer preserves
         // every source M2/WMO triangle and its order, not projected gameplay boxes.
         let camera = camera_triangles(&self.collision)?;
-        let mut output = parts(self.manifest, self.ground, self.config, camera);
+        let mut output = parts(
+            self.manifest,
+            self.ground,
+            self.config,
+            camera,
+            self.terrain.len(),
+        );
+        for (index, tile) in self.terrain.into_iter().enumerate() {
+            let encoded = Arc::new(wire::encode(tile.as_ref())?);
+            for offset in (0..encoded.len()).step_by(TERRAIN_FRAGMENT_BYTES) {
+                output.push(PackagePart {
+                    data: Part::TerrainFragment {
+                        tile: index,
+                        end: (offset + TERRAIN_FRAGMENT_BYTES).min(encoded.len()),
+                        encoded: encoded.clone(),
+                        offset,
+                    },
+                });
+            }
+        }
         output.push(PackagePart {
             data: Part::Environment(self.environment.context("region environment missing")?),
         });
@@ -109,6 +150,7 @@ fn parts(
     mut ground: Ground,
     config: Config,
     camera: Vec<[Vec3; 3]>,
+    terrain_count: usize,
 ) -> Vec<PackagePart> {
     let ground_triangles = std::mem::take(&mut ground.triangles);
     let bins = std::mem::take(&mut ground.bins);
@@ -128,6 +170,7 @@ fn parts(
         bin_count: bins.len(),
         gameplay_count: config.ground_triangles.len(),
         camera_count: camera.len(),
+        terrain_count,
     };
     let mut result = vec![PackagePart {
         data: Part::Header(header),
@@ -180,6 +223,11 @@ fn append_parts<T>(
     }
 }
 
+struct TerrainAssembly {
+    expected_bytes: usize,
+    bytes: Vec<u8>,
+}
+
 #[derive(Default)]
 pub(crate) struct PackageReceiver {
     header: Option<Header>,
@@ -187,6 +235,8 @@ pub(crate) struct PackageReceiver {
     camera: Vec<[Vec3; 3]>,
     environment: Option<Arc<benilla_formats::environment::RegionEnvironment>>,
     lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
+    terrain: Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
+    terrain_pending: Option<TerrainAssembly>,
 }
 impl PackageReceiver {
     pub(crate) fn receive(&mut self, kind: &str, bytes: &[u8]) -> Result<()> {
@@ -217,6 +267,14 @@ impl PackageReceiver {
                         == Some(header.bin_count),
                 "worker spatial grid is invalid",
             )?;
+            require(
+                header.terrain_count <= 256
+                    && header.terrain_count
+                        == header.manifest["region"]["terrain_tiles"]
+                            .as_array()
+                            .map_or(0, Vec::len),
+                "worker source terrain count is invalid",
+            )?;
             header.ground.triangles = Vec::with_capacity(header.ground_count);
             header.ground.bins = Vec::with_capacity(header.bin_count);
             self.gameplay = Vec::with_capacity(header.gameplay_count);
@@ -229,6 +287,57 @@ impl PackageReceiver {
             .as_mut()
             .ok_or_else(|| invalid("worker package header missing"))?;
         match kind {
+            "package_terrain" => {
+                require(
+                    bytes.len() <= BIN_BYTES_PER_PART,
+                    "terrain fragment exceeds transfer budget",
+                )?;
+                let (index, total, offset, data): (usize, usize, usize, Vec<u8>) =
+                    wire::decode(bytes)?;
+                require(
+                    index == self.terrain.len() && index < header.terrain_count,
+                    "worker terrain tile is duplicate or out of order",
+                )?;
+                require(
+                    total > 0 && total <= wire::MAX_PAYLOAD && !data.is_empty(),
+                    "worker terrain byte count is invalid",
+                )?;
+                if self.terrain_pending.is_none() {
+                    require(offset == 0, "worker terrain first fragment is missing")?;
+                    self.terrain_pending = Some(TerrainAssembly {
+                        expected_bytes: total,
+                        bytes: Vec::with_capacity(total),
+                    });
+                }
+                let pending = self
+                    .terrain_pending
+                    .as_mut()
+                    .expect("created terrain assembly");
+                require(
+                    pending.expected_bytes == total
+                        && offset == pending.bytes.len()
+                        && offset
+                            .checked_add(data.len())
+                            .is_some_and(|end| end <= total),
+                    "worker terrain fragment is duplicate, out of order or too large",
+                )?;
+                pending.bytes.extend_from_slice(&data);
+                if pending.bytes.len() == pending.expected_bytes {
+                    let pending = self
+                        .terrain_pending
+                        .take()
+                        .expect("completed terrain assembly");
+                    let tile: benilla_formats::source_terrain::TerrainTile =
+                        wire::decode(&pending.bytes)?;
+                    require(tile.validate(), "worker source terrain tile is invalid")?;
+                    require(
+                        header.manifest["region"]["terrain_tiles"][index]["source_path"].as_str()
+                            == Some(tile.source_path.as_str()),
+                        "worker terrain source identity differs from header",
+                    )?;
+                    self.terrain.push(Arc::new(tile));
+                }
+            }
             "package_environment" => {
                 require(self.environment.is_none(), "duplicate worker environment")?;
                 let (version, environment): (u32, benilla_formats::environment::RegionEnvironment) =
@@ -292,7 +401,14 @@ impl PackageReceiver {
         }
         Ok(())
     }
-    fn complete(self) -> Result<(Header, Config, Arc<Vec<[Vec3; 3]>>)> {
+    fn complete(
+        self,
+    ) -> Result<(
+        Header,
+        Config,
+        Arc<Vec<[Vec3; 3]>>,
+        Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
+    )> {
         let header = self
             .header
             .ok_or_else(|| invalid("worker package missing"))?;
@@ -302,6 +418,10 @@ impl PackageReceiver {
                 && self.gameplay.len() == header.gameplay_count
                 && self.camera.len() == header.camera_count,
             "worker package geometry is incomplete",
+        )?;
+        require(
+            self.terrain_pending.is_none() && self.terrain.len() == header.terrain_count,
+            "worker source terrain is incomplete",
         )?;
         let region = RegionId::from_raw(header.region)
             .ok_or_else(|| invalid("worker region identity is invalid"))?;
@@ -320,7 +440,7 @@ impl PackageReceiver {
             ground_triangles: self.gameplay,
             ..Config::for_content(ClassId::Mage, region)
         };
-        Ok((header, config, Arc::new(self.camera)))
+        Ok((header, config, Arc::new(self.camera), self.terrain))
     }
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn finish(
@@ -338,7 +458,7 @@ impl PackageReceiver {
                 .take()
                 .context("worker lighting catalog missing")?,
         );
-        let (header, config, camera) = self.complete()?;
+        let (header, config, camera, terrain) = self.complete()?;
         Ok(WowPackage {
             manifest: header.manifest,
             // Source JSON is only consumed by native comparison tests. The Web
@@ -347,6 +467,7 @@ impl PackageReceiver {
             camera_solids: Some(camera),
             source,
             models,
+            terrain,
             environment,
             lighting_catalog,
             ground: header.ground,
@@ -405,7 +526,7 @@ mod tests {
         let camera_before = wire::encode(&camera).unwrap();
         let mut receiver = PackageReceiver::default();
         let mut camera_parts = 0;
-        for part in parts(manifest.clone(), ground, config, camera) {
+        for part in parts(manifest.clone(), ground, config, camera, 0) {
             let (kind, _, bytes) = part.encode().unwrap();
             assert!(bytes.len() <= BIN_BYTES_PER_PART);
             if kind == "package_camera" {
@@ -414,7 +535,8 @@ mod tests {
             receiver.receive(kind, &bytes).unwrap();
         }
         assert!(camera_parts > 1);
-        let (header, config, camera) = receiver.complete().unwrap();
+        let (header, config, camera, terrain) = receiver.complete().unwrap();
+        assert!(terrain.is_empty());
         assert_eq!(header.manifest, manifest);
         assert_eq!(wire::encode(&header.ground).unwrap(), ground_before);
         assert_eq!(
@@ -427,7 +549,7 @@ mod tests {
     #[test]
     fn missing_duplicate_out_of_order_and_invalid_geometry_are_rejected() {
         let (manifest, ground, config, camera) = fixture();
-        let encoded: Vec<_> = parts(manifest, ground, config, camera)
+        let encoded: Vec<_> = parts(manifest, ground, config, camera, 0)
             .into_iter()
             .map(|p| p.encode().unwrap())
             .collect();

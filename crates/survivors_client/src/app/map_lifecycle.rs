@@ -508,6 +508,7 @@ impl Game {
         if self.map_loading.installing {
             let snapshot = self.simulation.snapshot();
             self.world.sync(engine, &snapshot, &[], 0.);
+            self.map_loading.progress = Some(self.world.installation_progress());
             if let Some(error) = self
                 .world
                 .error(engine)

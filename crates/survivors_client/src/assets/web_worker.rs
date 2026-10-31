@@ -375,8 +375,6 @@ fn stage(v: &str) -> Option<&'static str> {
         "terrain_tiles",
         "terrain_mesh",
         "terrain_textures",
-        "terrain_near_atlas",
-        "terrain_far_atlas",
         "terrain_ground",
         "terrain_props",
         "terrain_buildings",
@@ -505,7 +503,8 @@ impl MapReceiver {
                 | "package_gameplay"
                 | "package_camera"
                 | "package_environment"
-                | "package_lighting"),
+                | "package_lighting"
+                | "package_terrain"),
             ) => self.package.receive(kind, &bytes(&event)?)?,
             Some(kind @ ("effects_header" | "effects_texture" | "effects_model")) => {
                 self.effects.receive(kind, &bytes(&event)?)?

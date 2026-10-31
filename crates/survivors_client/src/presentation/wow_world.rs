@@ -1,6 +1,5 @@
 //! Myth view of the authoritative survivors snapshot using local WoW imports.
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
-mod haze;
 mod interaction;
 mod lighting;
 mod markers;
@@ -26,9 +25,9 @@ use crate::{
     presentation::wow_actor_pose::PreparedAppearanceRig,
 };
 
+use menilla_assets::source_creature_animation::{AnimRng, MovementState, Wielded};
 use menilla_world::runtime::actor_pose::{ActorPoseHandle, ActorPoseSource};
 use menilla_world::runtime::source_creature_animation::{CreatureFrame, SourceCreatureAnimation};
-use menilla_assets::source_creature_animation::{AnimRng, MovementState, Wielded};
 
 const CORPSE_SECONDS: f32 = 5.0;
 const MAX_CORPSES: usize = 48;
@@ -211,6 +210,12 @@ impl JumpPresentation {
     }
 }
 
+struct TerrainView {
+    source: Arc<benilla_formats::source_terrain::TerrainTile>,
+    published: Option<menilla_assets::PublishedTerrainTile>,
+    node: Option<NodeHandle>,
+}
+
 struct StaticView {
     source_instance: Option<usize>,
     prefab: PrefabHandle,
@@ -255,7 +260,6 @@ pub struct WowWorld {
     pub class_id: survivors_core::ClassId,
     package: Arc<WowPackage>,
     camera: NodeHandle,
-    haze: myth::renderer::graph::core::TemplateFullscreenPass,
     source_gamma: menilla_world::presentation::SourceGammaPresentation,
     markers: markers::WorldMarkers,
     interaction: interaction::InteractionFeedback,
@@ -274,6 +278,7 @@ pub struct WowWorld {
     mage_appearance_error: Option<String>,
     monster_asset: ModelAsset,
     enemy_assets: BTreeMap<String, ModelAsset>,
+    terrain: Vec<TerrainView>,
     statics: Vec<StaticView>,
     cutaway_leaves: Vec<CutawayLeaf>,
     hero: Option<Actor>,
@@ -399,10 +404,12 @@ impl WowWorld {
             crate::presentation::loading_metrics::Stage::new("scene_static_handles", "");
         let region = &package.manifest["region"];
         let mut statics = Vec::new();
-        if package.region_ready() {
-            let terrain = region["asset_key"]
-                .as_str()
-                .ok_or_else(|| invalid("native terrain key missing"))?;
+        // Global-WMO maps retain their original source floor model. Outdoor
+        // ADT maps are published from typed source terrain, never model atlases.
+        if let Some(terrain) = region["asset_key"]
+            .as_str()
+            .filter(|_| package.region_ready())
+        {
             statics.push(StaticView {
                 source_instance: None,
                 prefab: load_prefab(engine, &package, terrain)?,
@@ -415,25 +422,6 @@ impl WowWorld {
                 radius: f32::INFINITY,
                 visible: true,
             });
-        }
-        if let Some(layers) = region["terrain_surroundings"].as_array() {
-            for layer in layers {
-                let path = layer["asset_key"]
-                    .as_str()
-                    .ok_or_else(|| invalid("surrounding terrain key missing"))?;
-                statics.push(StaticView {
-                    source_instance: None,
-                    prefab: load_prefab(engine, &package, path)?,
-                    asset_key: path.to_owned(),
-                    source: path.to_owned(),
-                    position: Vec3::ZERO,
-                    rotation: Quat::IDENTITY,
-                    scale: 1.,
-                    node: None,
-                    radius: f32::INFINITY,
-                    visible: true,
-                });
-            }
         }
         if let Some(instances) = region["instances"].as_array() {
             for (source_instance, instance) in instances.iter().enumerate() {
@@ -477,7 +465,6 @@ impl WowWorld {
         drop(_collision_timing);
         let _gpu_timing = crate::presentation::loading_metrics::Stage::new("scene_views", "");
         let region_lighting = lighting::RegionLighting::from_region(&package.manifest["region"]);
-        let haze = haze::create(engine, region_lighting);
         let mut source_gamma = menilla_world::presentation::SourceGammaPresentation::default();
         source_gamma.prepare(&mut engine.renderer);
         let chest = &package.manifest["pickups"]["cache"];
@@ -557,10 +544,19 @@ impl WowWorld {
             package.environment.clone(), &package.manifest["region"], &package.models,
         );
         let source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
+        let terrain = package
+            .terrain
+            .iter()
+            .cloned()
+            .map(|source| TerrainView {
+                source,
+                published: None,
+                node: None,
+            })
+            .collect();
         let mut world = Self {
             package,
             camera,
-            haze,
             source_gamma,
             markers,
             interaction,
@@ -579,6 +575,7 @@ impl WowWorld {
             mage_appearance_error: None,
             monster_asset,
             enemy_assets,
+            terrain,
             statics,
             cutaway_leaves: Vec::new(),
             hero: None,
@@ -686,18 +683,13 @@ impl WowWorld {
     pub fn markers_presentation_fixture(base: &Snapshot) -> (Snapshot, Vec<Event>) {
         markers::presentation_fixture(base)
     }
-    /// Source scene and distance haze share gamma arithmetic; decode once before
-    /// linear postprocessing. UI and near combat effects retain their own pass.
-    pub fn wire_haze<'a>(
+    /// Source model and terrain materials already contain the same source fog.
+    /// Decode their authored gamma once before linear presentation and UI.
+    pub fn wire_scene<'a>(
         &'a self,
         graph: &mut myth::renderer::graph::core::RenderGraph<'a>,
         bb: myth::renderer::graph::core::GraphBlackboard,
     ) -> myth::renderer::graph::core::GraphBlackboard {
-        let bb = if self.inspection.is_some() {
-            bb
-        } else {
-            haze::wire(&self.haze, graph, bb)
-        };
         self.source_gamma.wire(graph, bb)
     }
 
@@ -729,11 +721,24 @@ impl WowWorld {
         }
     }
 
+    pub(crate) fn installation_progress(&self) -> crate::assets::wow_assets::RegionLoadProgress {
+        crate::assets::wow_assets::RegionLoadProgress {
+            stage: "region_publish",
+            completed: self.terrain.iter().filter(|t| t.node.is_some()).count()
+                + self.statics.iter().filter(|s| s.node.is_some()).count(),
+            total: self.terrain.len() + self.statics.len(),
+        }
+    }
+
     pub fn ready(&self, engine: &Engine) -> bool {
         self.load_error.is_none()
             && self.markers.ready(&engine.assets)
             && self.hero.is_some()
             && self.hero_pose.is_some()
+            && self
+                .terrain
+                .iter()
+                .all(|t| t.node.is_some() && t.published.is_some())
             && self.statics.iter().all(|s| s.node.is_some())
             && engine.assets.prefabs.get(self.mage_asset.prefab).is_some()
             && engine
@@ -800,7 +805,53 @@ impl WowWorld {
         let static_started = web_time::Instant::now();
         #[cfg(target_arch = "wasm32")]
         let mut static_installed = 0;
+        let origin =
+            array3(&self.package.manifest["region"]["center_wow"]).map(menilla_assets::wow_to_myth);
+        for tile in &mut self.terrain {
+            if tile.node.is_some() {
+                continue;
+            }
+            let Some(origin) = origin else {
+                self.load_error = Some("source terrain origin missing".into());
+                break;
+            };
+            let _timing = crate::presentation::loading_metrics::Stage::new(
+                "terrain_publish",
+                &tile.source.source_path,
+            );
+            match menilla_assets::source_terrain::publish_tile(
+                &assets,
+                &tile.source,
+                origin,
+                self.source_renderer.bindings(),
+            ) {
+                Ok(published) => {
+                    let Some(prefab) = assets.prefabs.get(published.handle) else {
+                        self.load_error = Some("source terrain prefab was not published".into());
+                        break;
+                    };
+                    // publish_tile already subtracts this origin from positions.
+                    // An identity root preserves source chunk order and winding.
+                    let root = scene.instantiate(prefab.as_ref());
+                    self.source_scene.bind_terrain(scene, &assets, root);
+                    tile.node = Some(root);
+                    tile.published = Some(published);
+                }
+                Err(error) => {
+                    self.load_error = Some(format!("source terrain: {error}"));
+                    break;
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            if static_started.elapsed().as_secs_f64() >= 0.004 {
+                break;
+            }
+        }
         for prop in &mut self.statics {
+            #[cfg(target_arch = "wasm32")]
+            if static_started.elapsed().as_secs_f64() >= 0.004 {
+                break;
+            }
             if prop.node.is_none() {
                 if let Some(prefab) = assets.prefabs.get(prop.prefab) {
                     let _timing = crate::presentation::loading_metrics::Stage::new(
@@ -824,8 +875,9 @@ impl WowWorld {
                     }
                     if let Some(decoded) = self.package.models.get(&prop.asset_key) {
                         if decoded.metadata["source_model_lighting_version"].as_u64() == Some(1) || decoded.meshes.iter().any(|m| m.wmo_batch.is_some()) {
-                            let instance = prop.source_instance.and_then(|index|
-                                self.package.manifest["region"]["instances"].get(index))
+                            let instance = prop.source_instance.and_then(|index| {
+                                    self.package.manifest["region"]["instances"].get(index)
+                                })
                                 .unwrap_or(&Value::Null);
                             self.source_renderer.register_static(scene, root, decoded, instance);
                         }
@@ -1646,7 +1698,7 @@ impl WowWorld {
             self.camera_eye = eye;
             self.camera_fov_y = pose.fov_y_degrees;
             for prop in &mut self.statics {
-                let visible = prop.position.distance(eye) <= haze::OPAQUE + prop.radius;
+                let visible = prop.position.distance(eye) <= menilla_world::runtime::scene_state::SOURCE_VIEW_DISTANCE + prop.radius;
                 if visible != prop.visible {
                     if let Some(root) = prop.node {
                         if let Some(inputs) = menilla_world::runtime::wow_material_animation::visibility_inputs(scene, root) {
@@ -1685,6 +1737,22 @@ impl WowWorld {
         self.source_scene.sync(scene.camera(self.camera), scene.node(self.camera).map(|node| &node.transform), visual_dt,
             self.inspection.is_some(), self.package.lighting_catalog.as_deref());
         self.source_renderer.sync(scene, &self.source_scene, visual_dt);
+        self.source_scene.publish_terrain(scene);
+        for tile in &self.terrain {
+            if let Some(material) = tile
+                .published
+                .as_ref()
+                .and_then(|p| assets.materials.get(p.material))
+            {
+                if let Some(surface) =
+                    material.as_custom::<menilla_assets::source_terrain::SourceTerrainMaterial>()
+                {
+                    surface.set_enabled(u32::from(
+                        self.source_renderer.is_published() && self.inspection.is_none(),
+                    ));
+                }
+            }
+        }
         self.pose_readback = json!({"mage":self.hero.as_ref().map(|a|read_pose(scene,a.root,&a.clip,&self.mage_asset.clips)),"monster":self.enemies.values().next().map(|a|read_pose(scene,a.root,&a.clip,&self.enemy_assets.get(&a.role).unwrap_or(&self.monster_asset).clips)),"inspection":self.inspection.map(|root|read_pose(scene,root,"",&BTreeMap::new()))});
     }
 
@@ -1726,6 +1794,9 @@ impl WowWorld {
             }
             menilla_world::runtime::wow_material_animation::set_batch_camera_fade(scene, leaf.root, leaf.batch, 1.);
             leaf.faded = false;
+        }
+        for root in self.terrain.iter().filter_map(|t| t.node) {
+            set_subtree_visible(scene, root, false);
         }
         if let Some(old) = self.inspection.take() {
             scene.remove_node(old);
@@ -1853,7 +1924,6 @@ impl WowWorld {
     }
 
     pub fn stats(&self) -> Value {
-        let lighting = lighting::RegionLighting::from_region(&self.package.manifest["region"]);
         let tree_sources: BTreeSet<_> = self
             .statics
             .iter()
@@ -1862,17 +1932,29 @@ impl WowWorld {
             .collect();
         let mut source_environment = self.source_scene.diagnostics();
         source_environment["lighting_used_by_renderer"] = json!(self.source_renderer.is_published());
-        source_environment["render_consumers"] = json!(["model_materials", "entity_room_lighting", "point_lights"]);
-        source_environment["renderer_remaining"] = json!("terrain layers, sky/weather/liquids, and world effect consumers are separate nodes");
+        source_environment["render_consumers"] = json!([
+            "source_terrain",
+            "model_materials", "entity_room_lighting", "point_lights"]);
+        source_environment["renderer_remaining"] = json!("sky/weather/liquids and world effect consumers are separate nodes");
         json!({
-            "terrain_loaded":self.statics.first().is_some_and(|s|s.node.is_some()),
+            "terrain_loaded":self.package.region_ready() && if self.terrain.is_empty() {
+                self.statics.first().is_some_and(|s|s.node.is_some())
+            } else { self.terrain.iter().all(|t|t.node.is_some()) },
+            "source_terrain":{"tiles":self.terrain.len(),"published_tiles":self.terrain.iter().filter(|t|t.published.is_some()).count(),"instantiated_tiles":self.terrain.iter().filter(|t|t.node.is_some()).count(),
+                "chunks":self.terrain.iter().map(|t|t.source.chunks.len()).sum::<usize>(),
+                "layer_bytes":self.terrain.iter().map(|t|t.source.layer_array.bytes.len()).sum::<usize>(),
+                "alpha_bytes":self.terrain.iter().map(|t|t.source.alpha_array.bytes.len()).sum::<usize>(),
+                "shadow_bytes":self.terrain.iter().map(|t|t.source.shadow_array.bytes.len()).sum::<usize>(),
+                "source_light_enabled":self.source_renderer.is_published() && self.inspection.is_none(),
+                "atlas":false,"cpu_atlas_bakes":0,"mip_bias":0.,"texture_domain":"authored gamma, source mips",
+                "publication":"menilla-assets source_terrain"},
             "static_instances_loaded":self.statics.iter().filter(|s|s.node.is_some()).count(),
             "static_instances_requested":self.statics.len(),
             "encounter_markers":self.markers.stats(),
             "interaction_feedback":self.interaction_stats(),
             "equipped_appearance":{"key":self.mage_appearance_key,"pending":self.pending_mage_appearance.as_ref().map(|p|&p.key),"error":self.mage_appearance_error,"body_anchor_y":self.mage_asset.min_y,"policy":"keep old actor until new prefab/clip/pose validation passes"},
             "static_instances_within_view_distance":self.statics.iter().filter(|prop|prop.visible).count(),
-            "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"haze_start":lighting.fog_start,"haze_opaque":lighting.fog_end,"haze_linear_rgb":lighting.fog.to_array(),"source_lighting":self.package.manifest["region"]["source_lighting"],"active":self.inspection.is_none(),"qualification":"Myth distance visibility adapter; source ADT terrain beyond original battlefield"},
+            "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"farclip":menilla_world::runtime::scene_state::SOURCE_VIEW_DISTANCE,"fog":"same-frame source lighting; no additional fullscreen haze","active":self.inspection.is_none()},
             "foliage_cutaway":{"mode":"camera-to-hero occlusion only","enabled":self.inspection.is_none(),"leaf_meshes":self.cutaway_leaves.len(),"faded_leaf_meshes":self.cutaway_leaves.iter().filter(|leaf|leaf.faded).count(),"occluded_opacity":CANOPY_OPACITY,"unoccluded_opacity":1.0,"source_models":tree_sources,"opaque_trunks_preserved":true},
             "camera":{"projection":"perspective","focus_height":CAMERA_FOCUS_HEIGHT,"inspection_override":self.inspection.is_some(),"fov_y_degrees":self.camera_fov_y,"rig":self.camera_rig.stats(),"target":self.camera_target.to_array(),"eye":self.camera_eye.to_array(),"collision_limited":self.camera_collision_limited,"source_collision_triangles":self.camera_solids.len()},
             "hero_loaded":self.hero.is_some(),"talent_pet":self.talent_pet.as_ref().map(|actor|json!({"role":actor.role,"scale":actor.scale,"clip":actor.clip,"position":actor.position.to_array()})),"live_monsters":self.enemies.len(),"visible_corpses":self.corpses.len(),"corpses_created":self.corpses_created,"gems":self.gems.len(),"animation_transitions":self.transitions,

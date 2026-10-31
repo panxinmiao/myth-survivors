@@ -498,7 +498,7 @@ pub(super) fn decode(
         "region_id":identity.key(),"map_id":identity.map_id(),"area_id":identity.area_id(),"map_directory":identity.map_directory(),
         "loading_texture":identity.loading_texture(),"heading":identity.heading(),"center_wow":center,"original_spawn_wow":center,
         "spawn_ground_wow_z":spawn+center[2],"source_encounter":identity.source_record(),"start_local":[0.,0.],
-        "half_size":half,"render_half_size":half+80.,"terrain_surroundings":[],"adts":[],"chunks":[],"textures":[],
+        "half_size":half,"render_half_size":half+80.,"adts":[],"chunks":[],"textures":[],
         "instances":instances,"effect_doodads":effect_doodads,"wmo_rooms":wmo_rooms,"obstacles":blockers,"liquids":liquid_info,"playable_bounds":{"min":[-half,-half],"max":[half,half]},
         "gameplay_bounds":{"shape":"circle","origin":[0.,0.],"radius":identity.battlefield_radius(),"boundary_buffer":10.,"reentry_buffer":6.},
         "source_lighting":{"fog_end":a.fog_end,"fog_start_fraction":a.fog_start_frac,"fog_color":a.fog_color,
@@ -520,6 +520,7 @@ pub(super) fn decode(
         metadata,
         collision,
         models,
+        terrain: Vec::new(),
         environment: Arc::new(environment),
         lighting_catalog: Arc::new(lights),
     })

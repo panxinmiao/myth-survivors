@@ -11,8 +11,8 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
         mpsc::{self, Receiver, TryRecvError},
+        Arc,
     },
 };
 use web_time::Instant;
@@ -310,8 +310,6 @@ const STAGES: &[(&str, &str)] = &[
     ("terrain_tiles", "client.load.stage.terrain_tiles"),
     ("terrain_mesh", "client.load.stage.terrain_mesh"),
     ("terrain_textures", "client.load.stage.terrain_textures"),
-    ("terrain_near_atlas", "client.load.stage.terrain_near_atlas"),
-    ("terrain_far_atlas", "client.load.stage.terrain_far_atlas"),
     ("terrain_ground", "client.load.stage.terrain_ground"),
     ("terrain_props", "client.load.stage.terrain_props"),
     ("terrain_buildings", "client.load.stage.terrain_buildings"),
@@ -551,12 +549,11 @@ mod tests {
         gate.poll();
         assert!(gate.job.is_none());
         assert!(gate.active, "the error screen remains available");
-        assert!(
-            gate.error
-                .as_deref()
-                .unwrap()
-                .contains("地图加载线程已停止")
-        );
+        assert!(gate
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("地图加载线程已停止"));
         assert!(!gate.installing);
         assert!(gate.take_prepared().is_none());
         let error = gate.error.clone();

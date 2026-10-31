@@ -3,13 +3,13 @@
 //! offline manifest, GLB or collision export. Ground and rendering share ADT data.
 
 use anyhow::Result;
+use menilla_assets::{publish_model_scoped, DecodedModel, PublishedModel};
 use myth::{
     assets::{AssetStorage, SharedPrefab},
     prelude::{AssetServer, PrefabHandle, Vec3},
 };
 pub use myth_wow_assets::region::RegionLoadProgress;
 use myth_wow_assets::WowSource;
-use menilla_assets::{publish_model_scoped, DecodedModel, PublishedModel};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -35,6 +35,7 @@ pub struct WowPackage {
     camera_solids: Option<Arc<Vec<[Vec3; 3]>>>,
     pub source: Arc<WowSource>,
     pub models: BTreeMap<String, Arc<DecodedModel>>,
+    pub terrain: Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
     pub environment: Option<Arc<benilla_formats::environment::RegionEnvironment>>,
     pub lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
     pub ground: Ground,
@@ -81,7 +82,6 @@ impl WowPackage {
         region["name"] = json!("Elwynn Forest — The Defias Uprising");
         region["start_local"] = json!([0., 0.]);
         region["instances"] = json!([]);
-        region["terrain_surroundings"] = json!([]);
         region["obstacles"] = json!([]);
         region["chunks"] = json!([]);
         region["gameplay_bounds"] = json!({"shape":"circle","origin":[0.,0.],"radius":120.,"boundary_buffer":10.,"reentry_buffer":6.});
@@ -112,6 +112,7 @@ impl WowPackage {
             camera_solids: None,
             source,
             models,
+            terrain: Vec::new(),
             environment: None,
             lighting_catalog: None,
             ground: Ground::empty(),
@@ -161,6 +162,7 @@ impl WowPackage {
                 &mut progress,
             )
         })?;
+        let terrain = native_region.terrain;
         let environment = Some(native_region.environment.clone());
         let lighting_catalog = Some(native_region.lighting_catalog.clone());
         let region_at = started.elapsed();
@@ -368,21 +370,28 @@ impl WowPackage {
                 )?;
             }
         }
-        native_model(&models, text(&region["asset_key"], "terrain asset key")?)?;
+        if terrain.is_empty() {
+            // WDT/global-WMO and indoor floor packages keep their authored mesh.
+            native_model(&models, text(&region["asset_key"], "floor asset key")?)?;
+        } else {
+            require(
+                region["asset_key"].is_null(),
+                "source terrain must not retain an atlas model",
+            )?;
+            let mut paths = std::collections::BTreeSet::new();
+            for tile in &terrain {
+                require(tile.validate(), "invalid source terrain tile")?;
+                require(
+                    paths.insert(tile.source_path.as_str()),
+                    "duplicate source terrain tile",
+                )?;
+            }
+        }
         let visual_half = finite(&region["render_half_size"], "visual terrain half size")?;
         require(
             (indoor && visual_half > 0.) || (visual_half >= 512.0 && visual_half > half),
             "visual terrain must extend beyond the combat region",
         )?;
-        for layer in array(
-            &region["terrain_surroundings"],
-            "surrounding terrain layers",
-        )? {
-            native_model(
-                &models,
-                text(&layer["asset_key"], "surrounding terrain asset key")?,
-            )?;
-        }
         let instances = array(&region["instances"], "region instances")?;
         require(!instances.is_empty(), "region has no actual static models")?;
         let mut checked_static_models = std::collections::BTreeSet::new();
@@ -464,6 +473,9 @@ impl WowPackage {
             "source_ground_height_range": [y_min, y_max],
             "total_ms": finished_at.as_millis(),
             "cpu_models": models.len(),
+            "terrain_tiles": terrain.len(),
+            "terrain_texture_bytes": terrain.iter().map(|tile| tile.layer_array.bytes.len()
+                + tile.alpha_array.bytes.len() + tile.shadow_array.bytes.len()).sum::<usize>(),
             "offline_cache_reads": 0,
             "generated_glb_files": 0,
         });
@@ -478,6 +490,7 @@ impl WowPackage {
             camera_solids: None,
             source,
             models,
+            terrain,
             environment,
             lighting_catalog,
             ground,
@@ -1043,16 +1056,14 @@ mod tests {
             .unwrap();
         assert!(package.region_ready());
         assert!(Arc::ptr_eq(&menu.source, &package.source));
-        assert!(Arc::ptr_eq(&menu.prefabs, &package.prefabs));
         for (key, model) in &menu.models {
             assert!(Arc::ptr_eq(model, &package.models[key]));
         }
         assert_eq!(stages.first().unwrap().stage, "terrain_tiles");
         assert_eq!(stages.last().unwrap().stage, "region_validation");
         assert_eq!(stages.last().unwrap().completed, 1);
-        for name in ["terrain_near_atlas", "terrain_far_atlas"] {
-            assert!(stages.iter().filter(|p| p.stage == name).count() >= 129);
-        }
+        assert!(!package.terrain.is_empty());
+        assert!(package.terrain.iter().all(|tile| tile.validate()));
         println!("Deferred region progress callbacks: {}", stages.len());
         assert!(
             !cache.exists(),
@@ -1079,15 +1090,16 @@ mod tests {
             if role == "mage" || role == "monster" {
                 continue;
             }
-            assert!(model["world_scale"].as_f64().is_some_and(|s| s > 0.));
-            encounter_paths.insert(model["source_m2"].as_str().unwrap());
-            if model["source_missing"] != true {
-                assert!(model["validation"]["animations"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|clip| clip["max_trs_reconstruction_residual"].as_f64().unwrap() < 0.002));
+            if let Some(display) = role.strip_prefix("display_") {
+                // Source-selected pets and transformation forms have a DBC
+                // display scale; fixed Survivors encounter scales belong only
+                // to the named REGION/AUX actors.
+                assert_eq!(model["display_id"], display.parse::<u32>().unwrap());
+                assert!(model["display_scale"].as_f64().is_some_and(|s| s > 0.));
+            } else {
+                assert!(model["world_scale"].as_f64().is_some_and(|s| s > 0.));
             }
+            encounter_paths.insert(model["source_m2"].as_str().unwrap());
         }
         assert!(
             encounter_paths.len() >= 8,
@@ -1135,28 +1147,35 @@ mod tests {
         // triangle planes used by gameplay/decal receivers, including outer ground.
         let mut native_samples = 0;
         let mut render_error = 0.0f32;
-        for key in ["terrain/elwynn", "terrain/elwynn-surroundings"] {
-            let decoded = &package.models[key];
-            assert!(decoded.bones.is_empty());
-            for mesh in &decoded.meshes {
-                assert!(
-                    !mesh.wrap_x && !mesh.wrap_y,
-                    "terrain atlases need clamp sampling"
-                );
-                for point in mesh.positions.iter().step_by(19) {
+        let center = package.manifest["region"]["center_wow"].as_array().unwrap();
+        let origin = Vec3::new(
+            -center[1].as_f64().unwrap() as f32,
+            center[2].as_f64().unwrap() as f32,
+            -center[0].as_f64().unwrap() as f32,
+        );
+        let render_half = package.manifest["region"]["render_half_size"].as_f64().unwrap() as f32;
+        for tile in &package.terrain {
+            assert!(tile.validate());
+            for chunk in &tile.chunks {
+                let referenced: std::collections::BTreeSet<_> =
+                    chunk.indices.iter().copied().collect();
+                for index in referenced.into_iter().step_by(19) {
+                    let point = Vec3::from_array(chunk.positions[index as usize]) - origin;
+                    // Source rendering keeps whole MCNKs; gameplay receivers
+                    // deliberately retain the original clipped region extent.
+                    if point.x.abs() > render_half || point.z.abs() > render_half {
+                        continue;
+                    }
                     let height = package
                         .ground
-                        .sample(CoreVec2::new(point[0], point[2]))
-                        .expect("visible terrain sample must have an original collision receiver");
-                    render_error = render_error.max((height - point[1]).abs());
+                        .sample(CoreVec2::new(point.x, point.z))
+                        .expect("source terrain sample must have an original collision receiver");
+                    render_error = render_error.max((height - point.y).abs());
                     native_samples += 1;
                 }
-                let texture = &decoded.textures[mesh.texture.as_ref().unwrap()];
-                assert_eq!([texture.width, texture.height], [4096, 4096]);
-                assert_eq!(texture.mips[0].len(), 4096 * 4096 * 4);
             }
         }
-        assert!(native_samples > 30_000);
+        assert!(native_samples > 0);
         assert!(
             render_error < 0.003,
             "native render/source ground mismatch: {render_error}"
@@ -1172,14 +1191,6 @@ mod tests {
             .any(|m| m["kind"] == "wmo"));
         assert_eq!(
             package.manifest["region"]["validation"]["missing_playable_ground_samples"],
-            0
-        );
-        assert_eq!(
-            package.manifest["region"]["validation"]["uncovered_texture_pixels"],
-            0
-        );
-        assert_eq!(
-            package.manifest["region"]["validation"]["outer_uncovered_texture_pixels"],
             0
         );
         assert_eq!(

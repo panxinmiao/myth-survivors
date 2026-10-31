@@ -76,9 +76,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         .map(|ui| {
             let mut progress = map_loading::MapLoading::preview(options.selection.region_id);
             progress.progress = Some(wow_assets::RegionLoadProgress {
-                stage: "terrain_near_atlas",
-                completed: 2048,
-                total: 4096,
+                stage: "terrain_textures",
+                completed: 4,
+                total: 9,
             });
             (
                 map_loading::LoadingUi::new(&ui.context, &options.data),
@@ -1070,7 +1070,7 @@ fn render_capture_frame(
         .compose_frame()
         .ok_or("Myth frame unavailable")?
         .add_custom_pass(HookStage::BeforePostProcess, |graph, bb| {
-            world.wire_haze(graph, bb)
+            world.wire_scene(graph, bb)
         })
         .add_custom_pass(HookStage::AfterPostProcess, |graph, bb| {
             let bb = if let Some(benilla) = benilla {

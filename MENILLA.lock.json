@@ -1,15 +1,16 @@
 {
   "schema_version": 1,
   "provider_path": "../menilla",
-  "provider_commit": "dad4c4a8ce754e238deba0596ac021472ed86986",
-  "previous_consumer_commit": "03039ab41e4e199f916089b51a886e44fe7266cc",
+  "provider_commit": "65f78728800203afe1c60ee67d1051e301f0844b",
+  "previous_consumer_commit": "ae1ca675638afbda60e4223c5a33be86bee294c9",
   "previous_ui_provider_commit": "3fa686a080224ad99dd09580576e1524f7564d46",
   "previous_lua_provider_commit": "4ed3b135fde9cf8c748ae45493c8efd38b1d4e7e",
   "upstream_revisions": {
     "formats_and_parsers": "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3",
     "lua_and_mlua": "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3",
     "ui_core_and_movie": "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3",
-    "myth_model_and_actor_backend": "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3"
+    "myth_model_and_actor_backend": "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3",
+    "myth_terrain_backend_source": "7a403d0506fc4958f9aedb1f358d8032e3720240"
   },
   "workspace_package": {
     "version": "0.2.0",
@@ -874,7 +875,7 @@
     "crates/menilla-assets/src/source_world_lights.rs": "a1279a600e2d2db5299a52726b39f3c1d7d6adf7e76375897c7ea4b3b3382ba5",
     "crates/menilla-assets/src/surface_material.rs": "4b53347eaa2c69a7be250da88b842f8f9fe9ffbb4e19d72d594c240211f91c60",
     "crates/menilla-assets/src/terrain_data.rs": "41b463491c913126318da4d5e7b5f0950613757c5aa25dce7609c2741e5dd4b3",
-    "crates/menilla-assets/src/terrain_packing.rs": "0d7d56010e92b3bc9408ad7f58f50b4dbed58420601016535141521bb14bd822",
+    "crates/menilla-assets/src/terrain_packing.rs": "cfd2926b5492e14913c271b05a436e168302ac1063a553b28050e1311ab16cb6",
     "crates/menilla-assets/src/wire.rs": "8659ba6b8b375c438f6c70ab4cbf3a3c5bde4a9b320529e24fa0ff90277be5e6",
     "crates/menilla-ffx/Cargo.toml": "05a9c7ea8f5cb6be0de18b240a36ae57d1c47b7df8e28a8228f4af9bd75d32de",
     "crates/menilla-ffx/src/gpu.rs": "5fd38d9d890d8c9c146b767ad267989ce7a27dcbe085c45cb8afe1c3784b5019",
@@ -929,7 +930,7 @@
     "crates/menilla-world/src/environment/weather/state.rs": "befb45230ba37230d04685331b006d38c9b37d8efd0bee7ffbe8583fdcdbef7d",
     "crates/menilla-world/src/environment/weather/wind.rs": "74baf2bfacc557b793652944ad0ae2fac9a8c01f6c71a1fbfff26c13615fc80e",
     "crates/menilla-world/src/inspection.rs": "1e5aa50dcd67d9cc6872716d9bafa6d7a5a2c75c930366ac62197e961a3cab8e",
-    "crates/menilla-world/src/interior.rs": "8951eafe0e9874bc17322dc569af6bca301f32524df6fa92e0275946a97ef113",
+    "crates/menilla-world/src/interior.rs": "239f562baed43f36c3090387359ea2ded01e3df806c79f8210734e2998fcc581",
     "crates/menilla-world/src/lib.rs": "59f5bec7cd1aac1c01dd0556aad482d7be950b2ef3f70d696a8292a5c8faf0cc",
     "crates/menilla-world/src/presentation.rs": "f3b1d05993e001c8f6ed3e467fcf18ffb1701871882178995fc7f38475714171",
     "crates/menilla-world/src/runtime/actor_pose/appearance_rig.rs": "32d8e63aeac6f153778548113a7ef74a7101e640a58a2105c89bca2cf23276c3",
@@ -968,7 +969,7 @@
     "crates/menilla-world/src/runtime/pose/mod.rs": "02151836c4efcde577b808abd6da476646d4941704a11c5af3db9127adb6e9fb",
     "crates/menilla-world/src/runtime/scene_assets.rs": "b013242b7bc81067e4f0e53758bbf55d1e9889f846806bf77c28203f97f9b770",
     "crates/menilla-world/src/runtime/scene_state/lights.rs": "cc699471fe0989426ce7c97b6a818208c657f3fefd7d20f203702f413bea7dbe",
-    "crates/menilla-world/src/runtime/scene_state/mod.rs": "6499a4c54d6568673173126f2fc93af744edfaba29658fff9d4a5229657abfc1",
+    "crates/menilla-world/src/runtime/scene_state/mod.rs": "73f43065fcaa977407bedf6a64e33515cf17ab03864e204f4604c08d39a4e914",
     "crates/menilla-world/src/runtime/source_body_visibility.rs": "5a43bf770697dffe3d085e72b1314fd96eed8f22da5301543c64c6997d23795c",
     "crates/menilla-world/src/runtime/source_creature_animation.rs": "e16aabc4be5ccb7b95f52011f1640bdddabfe3c5dce224d707393988984812cd",
     "crates/menilla-world/src/runtime/source_doodads.rs": "7dad27864d0a1acfbefb516923d05d2260580155b4f4a745fdea8d0583092597",
@@ -996,5 +997,6 @@
     "reference/lua_globals.tsv": "3341f03044fcf2cbc04d167a0c14c3bec312601357394927da5d8045b3ca7fbe",
     "reference/messages.tsv": "6589f47cbf6302ed8f59be7a3ddf639201cba597402b5f1f3a501a9b03d05ed0",
     "reference/verb_events.tsv": "d429a15e81ef446db563de87a9385d2204c529c7c06572173ee000d99d85d6ff"
-  }
+  },
+  "previous_assets_provider_commit": "dad4c4a8ce754e238deba0596ac021472ed86986"
 }

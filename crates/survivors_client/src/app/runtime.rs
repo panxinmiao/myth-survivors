@@ -1008,7 +1008,7 @@ impl AppHandler for Box<Game> {
         let world = &self.world;
         composer
             .add_custom_pass(HookStage::BeforePostProcess, move |graph, bb| {
-                world.wire_haze(graph, bb)
+                world.wire_scene(graph, bb)
             })
             .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
                 let blackboard = benilla.wire(graph, blackboard);

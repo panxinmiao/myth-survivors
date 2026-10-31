@@ -1,7 +1,7 @@
 //! Shared request contract, kept CPU-only so source/region/cache boundaries can
 //! be tested without a browser, installed MPQs or GPU resources.
-use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
 use survivors_core::RegionId;
 
 pub(crate) fn request(
@@ -86,6 +86,7 @@ mod tests {
             "package_bins",
             "package_gameplay",
             "package_camera",
+            "package_terrain",
         ] {
             assert!(!accepts_payload(true, kind));
         }
@@ -98,11 +99,9 @@ mod tests {
         req["cached_manifest"]["region"]["loaded"] = json!(false);
         assert!(cached_manifest(&req, "old", RegionId::Elwynn).is_err());
         let cold = request("data", "bundle", RegionId::Elwynn, false, None);
-        assert!(
-            cached_manifest(&cold, "bundle", RegionId::Elwynn)
-                .unwrap()
-                .is_none()
-        );
+        assert!(cached_manifest(&cold, "bundle", RegionId::Elwynn)
+            .unwrap()
+            .is_none());
         assert!(accepts_payload(false, "model"));
     }
 }

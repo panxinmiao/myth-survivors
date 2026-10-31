@@ -1,13 +1,11 @@
 //! Real encounter regions from the pinned client zone table. No client installation files are written.
 //!
 //! Terrain/M2 decoding is reused from the community's pure Rust `benilla-formats`.
-//! MCLY/MCAL layers are composited in their original order (the terrain shader's
-//! three successive mixes), then MCSH darkens the baked albedo. Myth supplies light.
+//! ADT rendering retains original layers/mips, MCAL and MCSH through Menilla.
+//! The source terrain shader owns mixing, lighting and fog; no CPU atlas is baked.
 //! This adapter deliberately retains both exact source triangles and the narrower
 //! walk-height projection needed by the current two-dimensional survivors rules.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -17,13 +15,17 @@ use web_time::Instant;
 use crate::DecodedModel;
 use anyhow::{ensure, Context, Result};
 use benilla_formats::environment::{PlacementId, RegionEnvironment, WmoPlacement};
+use benilla_formats::source_terrain::TerrainTile;
 use benilla_formats::{
     accumulate_wmo_group_camera_collision, accumulate_wmo_group_collision, adt_to_tile_mesh,
     load_m2_collision_hull, parse_wmo_root, Chain, ChunkMesh, CollisionMesh, Doodad, WmoInstance,
-    CHUNK_SIZE, TERRAIN_LAYER_TILES, TILE_SIZE,
+    CHUNK_SIZE, TILE_SIZE,
 };
 use glam::{Mat3, Quat, Vec3};
-use menilla_assets::environment_extract;
+use menilla_assets::{
+    environment_extract,
+    terrain_packing::{build_tile_selected_cached, LayerCache},
+};
 use serde_json::{json, Value};
 
 mod interior;
@@ -273,10 +275,6 @@ impl RegionIdentity {
     }
 }
 
-#[cfg(test)]
-const CENTER_X: f32 = -9396.0;
-#[cfg(test)]
-const CENTER_Y: f32 = -633.0;
 const DEFAULT_RENDER_HALF: f32 = 512.0;
 const PLAY_HALF: f32 = 140.0;
 const CAMERA_HALF: f32 = 184.0;
@@ -288,12 +286,6 @@ const WALK_HIGH: f32 = 1.9;
 struct Vertex {
     p: Vec3,
     n: Vec3,
-}
-
-struct Texture {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
 }
 
 /// Completed source work units for the current loading stage. This intentionally
@@ -309,6 +301,7 @@ pub struct NativeRegion {
     pub metadata: Value,
     pub collision: Value,
     pub models: BTreeMap<String, Arc<DecodedModel>>,
+    pub terrain: Vec<Arc<TerrainTile>>,
     pub environment: Arc<RegionEnvironment>,
     pub lighting_catalog: Arc<benilla_formats::LightCatalog>,
 }
@@ -344,7 +337,7 @@ pub fn region_source_metadata_for(identity: RegionIdentity, render_half: f32) ->
 }
 
 /// Decode the current encounter directly from MPQ. No exported file is read or
-/// written: meshes, RGBA terrain and collision are returned together so the
+/// written: source terrain tiles, meshes and collision are returned together so the
 /// visible ground and authoritative movement geometry share the same source.
 pub fn decode_region(chain: &mut Chain, render_half: f32) -> Result<NativeRegion> {
     decode_region_with_progress(chain, render_half, &mut |_| {})
@@ -424,12 +417,10 @@ fn decode_region_impl(
     }
     let play_half = PLAY_HALF.max((identity.battlefield_radius() + 20.).ceil());
     let center = identity.center_wow();
-    let terrain_key = format!("terrain/{}", identity.key());
-    let surroundings_key = format!("{terrain_key}-surroundings");
-    let bake_size = 4096;
     let grid_side = (play_half * 2.) as usize + 1;
     let mut models = BTreeMap::new();
     let mut chunks = Vec::new();
+    let mut source_tiles = Vec::new();
     let mut environment = RegionEnvironment::default();
     let mut doodads = BTreeMap::<u32, Doodad>::new();
     let mut wmos = BTreeMap::<u32, WmoInstance>::new();
@@ -457,7 +448,9 @@ fn decode_region_impl(
     for (i, path) in adts.iter().enumerate() {
         let tile = adt_to_tile_mesh(&chain.read(path)?)?;
         environment_extract::append_terrain(&mut environment, path, &tile.chunks);
+        let first_chunk = chunks.len();
         chunks.extend(tile.chunks);
+        source_tiles.push((path.clone(), first_chunk..chunks.len()));
         for w in tile.wmos {
             wmos.entry(w.unique_id).or_insert(w);
         }
@@ -551,104 +544,63 @@ fn decode_region_impl(
         });
     }
     ensure!(!indices.is_empty(), "empty real terrain export");
-    let texture_names: BTreeSet<String> = selected
-        .iter()
-        .flat_map(|c| c.layer_textures.iter().cloned())
-        .collect();
-    let mut textures = BTreeMap::new();
-    let mut texture_details = Vec::new();
+    // Keep each original ADT's chunk vector intact while packing. The packed
+    // per-chunk index remains the MCNK index, even when this encounter needs
+    // only part of the tile. Rendering retains whole original triangles;
+    // the separately clipped geometry above continues to own collision.
+    let mut terrain = Vec::new();
+    let mut layer_cache = LayerCache::default();
     progress(RegionLoadProgress {
         stage: "terrain_textures",
         completed: 0,
-        total: texture_names.len(),
+        total: source_tiles.len(),
     });
-    for (texture_index, name) in texture_names.iter().enumerate() {
-        // Pinned benilla-assets/src/adt.rs::read_layer prefers the _s variant.
-        // The standalone original client omits many matte copies entirely.
-        // RGB is the terrain albedo; alpha is a sheen mask, not transparency.
-        let specular = format!(
-            "{}_s.blp",
-            name.trim_end_matches(".blp").trim_end_matches(".BLP")
-        );
-        let source = if chain.contains(&specular) {
-            &specular
-        } else {
-            name
-        };
-        let decoded = benilla_blp::decode(
-            &chain
-                .read(source)
-                .with_context(|| format!("terrain texture {source} (ADT {name})"))?,
-        )?;
-        let mip = decoded
-            .mips
-            .first()
-            .context("terrain BLP has no first mip")?;
-        ensure!(
-            mip.rgba.len() == mip.width as usize * mip.height as usize * 4,
-            "terrain BLP size mismatch"
-        );
-        texture_details.push(json!({"adt_reference":name,"source":source,"width":mip.width,"height":mip.height,"specular_variant":source == &specular,"alpha_usage":"source sheen mask; RGB baked, specular lighting not reproduced"}));
-        textures.insert(
-            name.clone(),
-            Texture {
-                width: mip.width as usize,
-                height: mip.height as usize,
-                pixels: mip.rgba.clone(),
-            },
-        );
+    for (tile_index, (path, range)) in source_tiles.iter().enumerate() {
+        let source = &chunks[range.clone()];
+        let selected_chunks: Vec<_> = source
+            .iter()
+            .enumerate()
+            .filter_map(|(index, chunk)| {
+                (!chunk.indices.is_empty() && chunk_overlaps(chunk, center, render_half))
+                    .then_some(index)
+            })
+            .collect();
+        if !selected_chunks.is_empty() {
+            terrain.push(Arc::new(build_tile_selected_cached(
+                chain,
+                path,
+                source,
+                &selected_chunks,
+                &mut layer_cache,
+            )?));
+        }
         progress(RegionLoadProgress {
             stage: "terrain_textures",
-            completed: texture_index + 1,
-            total: texture_names.len(),
+            completed: tile_index + 1,
+            total: source_tiles.len(),
         });
     }
-    // Resolve names and source chunk descriptors once, outside 33.5 million pixels.
-    let prepared = PreparedTerrain::new(&selected, &textures, center)?;
-    let mut bake =
-        |half: f32, stage: &'static str| bake_atlas(&prepared, bake_size, half, stage, progress);
-    // Keep the existing 4096px detail around the player. The outer landscape
-    // has its own texture and non-overlapping ring mesh, so widening the view
-    // does not blur the combat ground or create coplanar z-fighting.
-    let (rgba, uncovered_pixels) = bake(play_half, "terrain_near_atlas")?;
-    let (inner_vertices, inner_indices) =
-        terrain_section(&vertices, [-play_half, -play_half, play_half, play_half]);
-    models.insert(
-        terrain_key.clone(),
-        Arc::new(terrain_model(
-            &format!("{} real ADT terrain", identity.key()),
-            &inner_vertices,
-            &inner_indices,
-            rgba,
-            bake_size,
-            play_half,
-        )?),
-    );
-    let (outer_rgba, outer_uncovered_pixels) = bake(render_half, "terrain_far_atlas")?;
-    let mut outer_vertices = Vec::new();
-    let mut outer_indices = Vec::new();
-    for rect in [
-        [-render_half, -render_half, -play_half, render_half],
-        [play_half, -render_half, render_half, render_half],
-        [-play_half, -render_half, play_half, -play_half],
-        [-play_half, play_half, play_half, render_half],
-    ] {
-        let (v, i) = terrain_section(&vertices, rect);
-        let offset = outer_vertices.len() as u32;
-        outer_vertices.extend(v);
-        outer_indices.extend(i.into_iter().map(|i| i + offset));
-    }
-    models.insert(
-        surroundings_key.clone(),
-        Arc::new(terrain_model(
-            &format!("{} surrounding ADT terrain", identity.key()),
-            &outer_vertices,
-            &outer_indices,
-            outer_rgba,
-            bake_size,
-            render_half,
-        )?),
-    );
+    let texture_names: BTreeSet<String> = selected
+        .iter()
+        .flat_map(|chunk| chunk.layer_textures.iter().cloned())
+        .collect();
+    let texture_details: Vec<_> = texture_names
+        .iter()
+        .map(|name| {
+            json!({
+                "adt_reference":name,
+                "source_packing":"Menilla authored mip chain, _s-first with matte fallback",
+                "alpha_usage":"source sheen mask retained for terrain lighting"
+            })
+        })
+        .collect();
+    let terrain_tiles: Vec<_> = terrain.iter().map(|tile| json!({
+        "source_path":tile.source_path,"chunks":tile.chunks.len(),
+        "layer_slices":tile.layer_array.layers,"alpha_slices":tile.alpha_array.layers,
+        "shadow_slices":tile.shadow_array.layers,"missing_layers":tile.missing_layers,
+        "layer_bytes":tile.layer_array.bytes.len(),"alpha_bytes":tile.alpha_array.bytes.len(),
+        "shadow_bytes":tile.shadow_array.bytes.len()
+    })).collect();
 
     let connected_ground = interior::adt_ground(
         chain,
@@ -1035,11 +987,13 @@ fn decode_region_impl(
             "Full static hull triangles are retained for future narrow-phase collision; current rules clip hulls to a -0.35..1.9 yard ground-relative walking band."]});
     let source_chunks: Vec<Value> = selected.iter().map(|c| json!({"index_x":c.index_x,"index_y":c.index_y,"northwest_wow":c.positions[0],"area_id":c.area_id,
         "holes":c.holes,"layers":c.layer_textures,"has_alpha":c.alpha_map.is_some(),"has_shadow":c.shadow.is_some()})).collect();
-    let validation = json!({"terrain_vertices":vertices.len(),"terrain_triangles":indices.len()/3,"texture_sources":textures.len(),
+    let validation = json!({"terrain_vertices":vertices.len(),"terrain_triangles":indices.len()/3,"texture_sources":texture_names.len(),
             "zero_layer_chunks":selected.iter().filter(|c|c.layer_textures.is_empty()).map(|c|json!({"northwest_wow":c.positions.first(),"triangles":c.indices.len()/3})).collect::<Vec<_>>(),
             "zero_layer_material":"pinned benilla-assets/adt.rs pack_layers fallback RGB [107,133,82]; original MCVT geometry unchanged",
-            "baked_texture_width":bake_size,"baked_texture_height":bake_size,"uncovered_texture_pixels":uncovered_pixels,
-            "outer_uncovered_texture_pixels":outer_uncovered_pixels,"inner_terrain_triangles":inner_indices.len()/3,"surrounding_terrain_triangles":outer_indices.len()/3,
+            "source_terrain_tiles":terrain.len(),"source_terrain_chunks":terrain.iter().map(|tile|tile.chunks.len()).sum::<usize>(),
+            "source_terrain_layer_bytes":terrain.iter().map(|tile|tile.layer_array.bytes.len()).sum::<usize>(),
+            "source_terrain_alpha_bytes":terrain.iter().map(|tile|tile.alpha_array.bytes.len()).sum::<usize>(),
+            "source_terrain_shadow_bytes":terrain.iter().map(|tile|tile.shadow_array.bytes.len()).sum::<usize>(),
             "heightfield_samples":grid_side*grid_side,"missing_playable_ground_samples":missing_playable_samples,
             "missing_heightfield_samples":missing_sample_positions.len(),"missing_heightfield_positions":missing_sample_positions,
             "ground_y_range":[min_y,max_y],"static_instances":instances.len(),"distinct_static_models":decoded_models.len()+building_models.len(),
@@ -1056,13 +1010,12 @@ fn decode_region_impl(
         "sun_diffuse":atmosphere.sun_diffuse,"sun_color":atmosphere.sun_color,"ambient":atmosphere.ambient,
         "sky":atmosphere.sky,"glow":atmosphere.glow,"cloud_density":atmosphere.cloud_density,
         "color_space":"source sRGB 0..1","qualification":"Source point sample at fixed noon, not full weather/time/area-blended original renderer."});
-    let terrain_surroundings = json!([{"asset_key":surroundings_key,"inner_half_size":play_half,"outer_half_size":render_half}]);
-    let metadata = json!({"name":identity.title(),"asset_key":terrain_key,"terrain_source":if connected_ground.is_some(){"adt_wmo"}else if missing_sample_positions.is_empty(){"adt"}else{"adt_sparse"},
+    let metadata = json!({"name":identity.title(),"terrain_source":if connected_ground.is_some(){"adt_wmo"}else if missing_sample_positions.is_empty(){"adt"}else{"adt_sparse"},
         "walk_surface_selection":connected_ground.as_ref().map(|ground| &ground.source),
         "region_id":identity.key(),"map_id":identity.map_id(),"area_id":identity.area_id(),
         "map_directory":identity.map_directory(),"heading":identity.heading(),"loading_texture":identity.loading_texture(),
         "source_lighting":source_lighting,
-        "terrain_surroundings":terrain_surroundings,
+        "terrain_tiles":terrain_tiles,
         "collision_source":"source ADT/M2/WMO, decoded in memory",
         "center_wow":center,"coordinate_transform":"local=(-wowY+centerY,wowZ-centerZ,-wowX+centerX)","unit":"yard",
         "half_size":play_half,"render_half_size":render_half,"start_local":start,
@@ -1076,7 +1029,7 @@ fn decode_region_impl(
         "validation":validation,
         "limitations":collision["limitations"],
         "rendering_limits":[
-            "MCLY/MCAL/MCSH composited to two CPU RGBA atlases; source sheen-mask specular is not reproduced.",
+            "Original MCNK chunks and authored layer/alpha/shadow arrays use Menilla source terrain rendering; gameplay collision remains independently clipped.",
             "Source liquid wet cells render with a static material adapter; animated ripples and liquid gameplay are not implemented. Terrain detail-doodad scatter is not rendered.",
             "M2 props without collision hulls remain omitted, matching the established outdoor region subset.",
             "WMO root/group geometry, separate camera/physical hulls and liquids are decoded. ADT placement internal doodad sets and portal visibility remain pending; placement doodad_set is retained."]});
@@ -1089,16 +1042,10 @@ fn decode_region_impl(
         metadata,
         collision,
         models,
+        terrain,
         environment: Arc::new(environment),
         lighting_catalog: Arc::new(lights),
     })
-}
-
-fn chunk_key(world_x: f32, world_y: f32) -> (i32, i32) {
-    (
-        (world_y / CHUNK_SIZE).floor() as i32,
-        (world_x / CHUNK_SIZE).floor() as i32,
-    )
 }
 
 fn camera_bounds(points: impl Iterator<Item = Vec3>) -> bool {
@@ -1108,36 +1055,6 @@ fn camera_bounds(points: impl Iterator<Item = Vec3>) -> bool {
         hi = hi.max(p);
     }
     hi.x >= -CAMERA_HALF && lo.x <= CAMERA_HALF && hi.z >= -CAMERA_HALF && lo.z <= CAMERA_HALF
-}
-
-fn terrain_section(source: &[Vertex], rect: [f32; 4]) -> (Vec<Vertex>, Vec<u32>) {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    for triangle in source.as_chunks::<3>().0 {
-        let mut polygon = triangle.to_vec();
-        for (axis, sign, limit) in [
-            (0, -1., -rect[0]),
-            (2, -1., -rect[1]),
-            (0, 1., rect[2]),
-            (2, 1., rect[3]),
-        ] {
-            polygon = clip_polygon(&polygon, |v| limit - sign * v.p[axis]);
-        }
-        for i in 1..polygon.len().saturating_sub(1) {
-            let tri = [polygon[0], polygon[i], polygon[i + 1]];
-            if (tri[1].p - tri[0].p)
-                .cross(tri[2].p - tri[0].p)
-                .length_squared()
-                < 1.0e-10
-            {
-                continue;
-            }
-            let first = vertices.len() as u32;
-            vertices.extend(tri);
-            indices.extend([first, first + 1, first + 2]);
-        }
-    }
-    (vertices, indices)
 }
 
 /// A building is a shell, not one solid box. Rasterize only walls at player height.
@@ -1353,391 +1270,6 @@ fn clip_polygon(input: &[Vertex], distance: impl Fn(Vertex) -> f32) -> Vec<Verte
     result
 }
 
-struct PreparedChunk<'a> {
-    northwest: [f32; 2],
-    layers: Vec<&'a Texture>,
-    alpha: Option<&'a [u8]>,
-    shadow: Option<&'a [u8]>,
-}
-impl PreparedChunk<'_> {
-    fn uv(&self, wx: f32, wy: f32) -> Option<[f32; 2]> {
-        let u = (self.northwest[1] - wy) / CHUNK_SIZE;
-        let v = (self.northwest[0] - wx) / CHUNK_SIZE;
-        (u >= -1.0e-5 && v >= -1.0e-5 && u <= 1.0 + 1.0e-5 && v <= 1.0 + 1.0e-5)
-            .then_some([u.clamp(0., 1.), v.clamp(0., 1.)])
-    }
-    fn pixel(&self, uv: [f32; 2]) -> [u8; 4] {
-        // Exact pinned benilla-assets/adt.rs fallback layer: zero-layer chunks
-        // still carry authored MCVT triangles. This supplies their material only.
-        if self.layers.is_empty() {
-            return [107, 133, 82, 255];
-        }
-        let tiled = [uv[0] * TERRAIN_LAYER_TILES, uv[1] * TERRAIN_LAYER_TILES];
-        let layer = |texture: &Texture| {
-            sample(
-                &texture.pixels,
-                texture.width,
-                texture.height,
-                4,
-                tiled,
-                true,
-            )
-        };
-        let mut color = layer(self.layers[0]);
-        let alpha = self
-            .alpha
-            .map(|p| sample(p, 64, 64, 4, uv, false))
-            .unwrap_or([0.; 4]);
-        for (i, texture) in self.layers.iter().enumerate().skip(1) {
-            let src = layer(texture);
-            let a = alpha[i - 1];
-            for channel in 0..3 {
-                color[channel] = color[channel] * (1.0 - a) + src[channel] * a;
-            }
-        }
-        let shadow = self
-            .shadow
-            .map(|p| sample(p, 64, 64, 1, uv, false)[0])
-            .unwrap_or(0.);
-        [
-            (color[0] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
-            (color[1] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
-            (color[2] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
-            255,
-        ]
-    }
-}
-struct PreparedTerrain<'a> {
-    chunks: Vec<PreparedChunk<'a>>,
-    lookup: BTreeMap<(i32, i32), usize>,
-    center: [f32; 3],
-}
-impl<'a> PreparedTerrain<'a> {
-    fn new(
-        selected: &[&'a ChunkMesh],
-        textures: &'a BTreeMap<String, Texture>,
-        center: [f32; 3],
-    ) -> Result<Self> {
-        let mut chunks = Vec::with_capacity(selected.len());
-        let mut lookup = BTreeMap::new();
-        for (index, chunk) in selected.iter().enumerate() {
-            let p = chunk.positions.first().context("empty terrain chunk")?;
-            let layers = chunk
-                .layer_textures
-                .iter()
-                .take(4)
-                .map(|name| textures.get(name).context("unloaded terrain layer"))
-                .collect::<Result<Vec<_>>>()?;
-            let alpha = chunk.alpha_map.as_deref();
-            let shadow = chunk.shadow.as_deref();
-            ensure!(
-                alpha.is_none_or(|p| p.len() == 64 * 64 * 4),
-                "invalid terrain alpha map"
-            );
-            ensure!(
-                shadow.is_none_or(|p| p.len() == 64 * 64),
-                "invalid terrain shadow map"
-            );
-            lookup.insert(
-                chunk_key(p[0] - CHUNK_SIZE * 0.5, p[1] - CHUNK_SIZE * 0.5),
-                index,
-            );
-            chunks.push(PreparedChunk {
-                northwest: [p[0], p[1]],
-                layers,
-                alpha,
-                shadow,
-            });
-        }
-        Ok(Self {
-            chunks,
-            lookup,
-            center,
-        })
-    }
-    fn bake_rows(&self, output: &mut [u8], first_row: usize, size: usize, half: f32) -> usize {
-        let mut uncovered = 0;
-        let spacing = 2.0 * half / size as f32;
-        for (offset, row) in output.chunks_exact_mut(size * 4).enumerate() {
-            let z = -half + ((first_row + offset) as f32 + 0.5) * spacing;
-            let wx = self.center[0] - z;
-            let mut last_key = None;
-            let mut candidate = None;
-            for (col, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let x = -half + (col as f32 + 0.5) * spacing;
-                let wy = self.center[1] - x;
-                let key = chunk_key(wx, wy);
-                if last_key != Some(key) {
-                    last_key = Some(key);
-                    candidate = self.lookup.get(&key).copied();
-                }
-                // Cache only the map lookup, not a fallback chunk: this preserves
-                // the legacy seam precedence where source lattice rounding overlaps.
-                let found = candidate
-                    .and_then(|index| {
-                        let chunk = &self.chunks[index];
-                        chunk.uv(wx, wy).map(|uv| (chunk, uv))
-                    })
-                    .or_else(|| {
-                        self.chunks
-                            .iter()
-                            .find_map(|chunk| chunk.uv(wx, wy).map(|uv| (chunk, uv)))
-                    });
-                let color = if let Some((chunk, uv)) = found {
-                    chunk.pixel(uv)
-                } else {
-                    uncovered += 1;
-                    [0, 0, 0, 255]
-                };
-                pixel.copy_from_slice(&color);
-            }
-        }
-        uncovered
-    }
-}
-
-fn bake_atlas(
-    prepared: &PreparedTerrain<'_>,
-    size: u32,
-    half: f32,
-    stage: &'static str,
-    progress: &mut impl FnMut(RegionLoadProgress),
-) -> Result<(Vec<u8>, usize)> {
-    let size = size as usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    progress(RegionLoadProgress {
-        stage,
-        completed: 0,
-        total: size,
-    });
-    #[cfg(not(target_arch = "wasm32"))]
-    let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
-    // Leave a logical CPU for the responsive loading window; bounded on large hosts.
-    #[cfg(not(target_arch = "wasm32"))]
-    let workers = parallelism.saturating_sub(1).clamp(1, 8).min(size);
-    #[cfg(not(target_arch = "wasm32"))]
-    let rows_per_worker = size.div_ceil(workers);
-    let row_bytes = size * 4;
-    #[cfg(not(target_arch = "wasm32"))]
-    let uncovered_pixels = std::thread::scope(|scope| -> Result<usize> {
-        let (send, receive) = mpsc::channel::<usize>();
-        let mut jobs = Vec::new();
-        for (worker, stripe) in rgba.chunks_mut(rows_per_worker * row_bytes).enumerate() {
-            let send = send.clone();
-            jobs.push(scope.spawn(move || {
-                let first_row = worker * rows_per_worker;
-                let mut uncovered = 0;
-                for (block, pixels) in stripe.chunks_mut(32 * row_bytes).enumerate() {
-                    let rows = pixels.len() / row_bytes;
-                    uncovered += prepared.bake_rows(pixels, first_row + block * 32, size, half);
-                    let _ = send.send(rows);
-                }
-                uncovered
-            }));
-        }
-        drop(send);
-        let mut completed = 0;
-        for rows in receive {
-            // Each notification represents disjoint, fully written rows, so this
-            // stays monotonic even when workers finish blocks out of order.
-            completed += rows;
-            progress(RegionLoadProgress {
-                stage,
-                completed,
-                total: size,
-            });
-        }
-        let mut uncovered = 0;
-        for job in jobs {
-            uncovered += job
-                .join()
-                .map_err(|_| anyhow::anyhow!("terrain atlas worker panicked"))?;
-        }
-        ensure!(
-            completed == size,
-            "terrain atlas worker did not finish every row"
-        );
-        Ok(uncovered)
-    })?;
-    #[cfg(target_arch = "wasm32")]
-    let uncovered_pixels = {
-        // Browser builds share the exact per-row compositor, but cannot spawn
-        // OS threads. Blocks preserve the same monotonic completed-row reports.
-        let mut uncovered = 0;
-        let mut completed = 0;
-        for (block, pixels) in rgba.chunks_mut(32 * row_bytes).enumerate() {
-            let rows = pixels.len() / row_bytes;
-            uncovered += prepared.bake_rows(pixels, block * 32, size, half);
-            completed += rows;
-            progress(RegionLoadProgress {
-                stage,
-                completed,
-                total: size,
-            });
-        }
-        ensure!(completed == size, "terrain atlas did not finish every row");
-        uncovered
-    };
-    // Sparse battleground WDTs legitimately have no ADT outside their authored map.
-    // Those texels are never used by geometry; retain the count for validation.
-    Ok((rgba, uncovered_pixels))
-}
-
-fn sample(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    channels: usize,
-    uv: [f32; 2],
-    wrap: bool,
-) -> [f32; 4] {
-    let x = uv[0] * width as f32 - 0.5;
-    let y = uv[1] * height as f32 - 0.5;
-    let floor_x = x.floor();
-    let floor_y = y.floor();
-    let ix = floor_x as i32;
-    let iy = floor_y as i32;
-    let tx = x - floor_x;
-    let ty = y - floor_y;
-    let coordinate = |v: i32, size: usize| {
-        if wrap {
-            v.rem_euclid(size as i32) as usize
-        } else {
-            v.clamp(0, size as i32 - 1) as usize
-        }
-    };
-    let x0 = coordinate(ix, width);
-    let x1 = coordinate(ix + 1, width);
-    let y0 = coordinate(iy, height) * width;
-    let y1 = coordinate(iy + 1, height) * width;
-    let offsets = [
-        (y0 + x0) * channels,
-        (y0 + x1) * channels,
-        (y1 + x0) * channels,
-        (y1 + x1) * channels,
-    ];
-    std::array::from_fn(|c| {
-        let fetch = |i: usize| {
-            if c < channels {
-                pixels[offsets[i] + c] as f32
-            } else {
-                255.
-            }
-        };
-        let a = fetch(0) * (1.0 - tx) + fetch(1) * tx;
-        let b = fetch(2) * (1.0 - tx) + fetch(3) * tx;
-        (a * (1.0 - ty) + b * ty) / 255.0
-    })
-}
-
-#[cfg(test)]
-fn sample_reference(
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    channels: usize,
-    uv: [f32; 2],
-    wrap: bool,
-) -> [f32; 4] {
-    let x = uv[0] * width as f32 - 0.5;
-    let y = uv[1] * height as f32 - 0.5;
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let tx = x - x.floor();
-    let ty = y - y.floor();
-    let fetch = |x: i32, y: i32, c: usize| {
-        if c >= channels {
-            return 255.0;
-        }
-        let x = if wrap {
-            x.rem_euclid(width as i32)
-        } else {
-            x.clamp(0, width as i32 - 1)
-        } as usize;
-        let y = if wrap {
-            y.rem_euclid(height as i32)
-        } else {
-            y.clamp(0, height as i32 - 1)
-        } as usize;
-        pixels[(y * width + x) * channels + c] as f32
-    };
-    std::array::from_fn(|c| {
-        let a = fetch(ix, iy, c) * (1.0 - tx) + fetch(ix + 1, iy, c) * tx;
-        let b = fetch(ix, iy + 1, c) * (1.0 - tx) + fetch(ix + 1, iy + 1, c) * tx;
-        (a * (1.0 - ty) + b * ty) / 255.0
-    })
-}
-
-#[cfg(test)]
-fn bake_pixel_reference(
-    c: &ChunkMesh,
-    textures: &BTreeMap<String, Texture>,
-    wx: f32,
-    wy: f32,
-) -> Result<[u8; 4]> {
-    let uv = chunk_uv(c, wx, wy).context("pixel off selected chunk")?;
-    let tiled = [uv[0] * TERRAIN_LAYER_TILES, uv[1] * TERRAIN_LAYER_TILES];
-    let layer = |i: usize| -> Result<[f32; 4]> {
-        let name = c
-            .layer_textures
-            .get(i)
-            .or_else(|| c.layer_textures.first())
-            .context("terrain chunk has no material layer")?;
-        let t = textures.get(name).context("unloaded terrain layer")?;
-        Ok(sample_reference(
-            &t.pixels, t.width, t.height, 4, tiled, true,
-        ))
-    };
-    let mut color = layer(0)?;
-    let alpha = c
-        .alpha_map
-        .as_ref()
-        .map(|p| sample_reference(p, 64, 64, 4, uv, false))
-        .unwrap_or([0.0; 4]);
-    for i in 1..c.layer_textures.len().min(4) {
-        let src = layer(i)?;
-        let a = alpha[i - 1];
-        for channel in 0..3 {
-            color[channel] = color[channel] * (1.0 - a) + src[channel] * a;
-        }
-    }
-    // MCSH carries a monochrome baked shadow mask; leave final direct/ambient
-    // lighting to Myth instead of baking community time-of-day lighting twice.
-    let shadow = c
-        .shadow
-        .as_ref()
-        .map(|p| sample_reference(p, 64, 64, 1, uv, false)[0])
-        .unwrap_or(0.0);
-    Ok([
-        (color[0] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
-        (color[1] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
-        (color[2] * (1.0 - 0.28 * shadow) * 255.0).round() as u8,
-        255,
-    ])
-}
-
-fn terrain_model(
-    name: &str,
-    vertices: &[Vertex],
-    indices: &[u32],
-    rgba: Vec<u8>,
-    bake_size: u32,
-    half: f32,
-) -> Result<DecodedModel> {
-    DecodedModel::static_mesh(
-        name,
-        vertices.iter().map(|v| v.p.to_array()).collect(),
-        vertices.iter().map(|v| v.n.to_array()).collect(),
-        vertices
-            .iter()
-            .map(|v| [(v.p.x + half) / (2. * half), (v.p.z + half) / (2. * half)])
-            .collect(),
-        indices.to_vec(),
-        rgba,
-        [bake_size, bake_size],
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1794,11 +1326,8 @@ mod tests {
                 "shared GPU cache would alias two regions"
             );
             previous_keys.extend(keys.iter().cloned());
-            assert_eq!(region.metadata["validation"]["uncovered_texture_pixels"], 0);
-            assert_eq!(
-                region.metadata["validation"]["outer_uncovered_texture_pixels"],
-                0
-            );
+            assert!(!region.terrain.is_empty());
+            assert!(region.terrain.iter().all(|tile| tile.validate()));
             assert_eq!(
                 region.metadata["validation"]["missing_playable_ground_samples"],
                 0
@@ -1807,27 +1336,15 @@ mod tests {
             let loading = chain.read(identity.loading_texture()).unwrap();
             let loading = benilla_blp::decode(&loading).unwrap();
             assert!(!loading.mips.is_empty());
-            let mut terrain_pixels = Vec::new();
-            for suffix in ["", "-surroundings"] {
-                let model = &region.models[&format!("terrain/{}{suffix}", identity.key())];
-                let texture = model.textures.values().next().unwrap();
-                assert_eq!([texture.width, texture.height], [4096, 4096]);
-                terrain_pixels.push(texture.mips[0].len());
-                if let Some(out) = &out {
-                    image::save_buffer(
-                        out.join(format!("{}-atlas{suffix}.png", identity.key())),
-                        &texture.mips[0],
-                        texture.width,
-                        texture.height,
-                        image::ColorType::Rgba8,
-                    )
-                    .unwrap();
-                }
-            }
+            let terrain_bytes: Vec<_> = region.terrain.iter().map(|tile| json!({
+                "source":tile.source_path,"chunks":tile.chunks.len(),
+                "layer_bytes":tile.layer_array.bytes.len(),"alpha_bytes":tile.alpha_array.bytes.len(),
+                "shadow_bytes":tile.shadow_array.bytes.len()
+            })).collect();
             results.push(json!({"region":identity.key(),"center_wow":region.metadata["center_wow"],"adts":region.metadata["adts"],
                 "source_lighting":region.metadata["source_lighting"],"validation":region.metadata["validation"],"phase_ms":region.metadata["decode_timings_ms"],"model_keys":keys,
                 "loading_texture":identity.loading_texture(),"loading_dimensions":[loading.mips[0].width,loading.mips[0].height],
-                "atlas_byte_lengths":terrain_pixels,"completed_stages":stage_progress}));
+                "source_terrain":terrain_bytes,"completed_stages":stage_progress}));
         }
         let roles: Vec<_> = crate::model::DUSKWOOD_BOSS_DISPLAYS
             .iter()
@@ -1950,180 +1467,6 @@ mod tests {
                 "billboard_audit={}",
                 json!({"role":name,"source":model.model_path,"bones":billboard_bones,"batches":batches})
             );
-        }
-    }
-
-    #[test]
-    fn bilinear_address_reuse_preserves_source_arithmetic() {
-        for (width, height, channels) in [(4, 8, 4), (7, 5, 4), (64, 64, 1)] {
-            let pixels: Vec<_> = (0..width * height * channels)
-                .map(|i| ((i * 71 + i / 3) % 256) as u8)
-                .collect();
-            for wrap in [false, true] {
-                for n in 0..4096 {
-                    let uv = [
-                        (n as f32 * 0.00317) - 2.,
-                        ((n * 13 % 1021) as f32 * 0.00631) - 1.,
-                    ];
-                    let expected = sample_reference(&pixels, width, height, channels, uv, wrap);
-                    let actual = sample(&pixels, width, height, channels, uv, wrap);
-                    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
-                }
-            }
-        }
-    }
-
-    fn atlas_reference(
-        selected: &[&ChunkMesh],
-        textures: &BTreeMap<String, Texture>,
-        size: u32,
-        half: f32,
-    ) -> Vec<u8> {
-        let lookup: BTreeMap<_, _> = selected
-            .iter()
-            .map(|chunk| {
-                let p = chunk.positions[0];
-                (
-                    chunk_key(p[0] - CHUNK_SIZE * 0.5, p[1] - CHUNK_SIZE * 0.5),
-                    *chunk,
-                )
-            })
-            .collect();
-        let mut rgba = vec![0; size as usize * size as usize * 4];
-        for row in 0..size {
-            for col in 0..size {
-                let x = -half + (col as f32 + 0.5) * (2. * half / size as f32);
-                let z = -half + (row as f32 + 0.5) * (2. * half / size as f32);
-                let wx = CENTER_X - z;
-                let wy = CENTER_Y - x;
-                let chunk = lookup
-                    .get(&chunk_key(wx, wy))
-                    .copied()
-                    .filter(|c| chunk_uv(c, wx, wy).is_some())
-                    .or_else(|| {
-                        selected
-                            .iter()
-                            .copied()
-                            .find(|c| chunk_uv(c, wx, wy).is_some())
-                    })
-                    .expect("actual source terrain gap");
-                let color = bake_pixel_reference(chunk, textures, wx, wy).unwrap();
-                let p = (row as usize * size as usize + col as usize) * 4;
-                rgba[p..p + 4].copy_from_slice(&color);
-            }
-        }
-        rgba
-    }
-
-    #[test]
-    #[ignore = "requires installed MPQs; full 4096px legacy/optimized byte comparison and phase timings"]
-    fn installed_atlas_cpu_optimization_exact() {
-        let data = std::env::var_os("MYTH_WOW_DATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"Data"));
-        let out = std::env::var_os("MYTH_ATLAS_EVIDENCE").map(PathBuf::from);
-        if let Some(out) = &out {
-            std::fs::create_dir_all(out).unwrap();
-        }
-        let mut chain = Chain::open(&data).unwrap();
-        let source = region_source_metadata(512.).unwrap();
-        let mut chunks = Vec::new();
-        for path in source["adts"].as_array().unwrap() {
-            chunks.extend(
-                adt_to_tile_mesh(&chain.read(path.as_str().unwrap()).unwrap())
-                    .unwrap()
-                    .chunks,
-            );
-        }
-        let selected: Vec<_> = chunks
-            .iter()
-            .filter(|c| chunk_overlaps(c, RegionIdentity::Elwynn.center_wow(), 512.))
-            .collect();
-        let names: BTreeSet<_> = selected
-            .iter()
-            .flat_map(|c| c.layer_textures.iter().cloned())
-            .collect();
-        let mut textures = BTreeMap::new();
-        for name in names {
-            let specular = format!(
-                "{}_s.blp",
-                name.trim_end_matches(".blp").trim_end_matches(".BLP")
-            );
-            let source = if chain.contains(&specular) {
-                &specular
-            } else {
-                &name
-            };
-            let decoded = benilla_blp::decode(&chain.read(source).unwrap()).unwrap();
-            let mip = &decoded.mips[0];
-            textures.insert(
-                name,
-                Texture {
-                    width: mip.width as usize,
-                    height: mip.height as usize,
-                    pixels: mip.rgba.clone(),
-                },
-            );
-        }
-        let prepared =
-            PreparedTerrain::new(&selected, &textures, RegionIdentity::Elwynn.center_wow())
-                .unwrap();
-        let mut results = Vec::new();
-        for (label, half) in [("near", 140.), ("far", 512.)] {
-            let begin = Instant::now();
-            let reference = atlas_reference(&selected, &textures, 4096, half);
-            let reference_seconds = begin.elapsed().as_secs_f64();
-            let begin = Instant::now();
-            let mut updates = Vec::new();
-            let (optimized, uncovered) =
-                bake_atlas(&prepared, 4096, half, "test_atlas", &mut |p| {
-                    updates.push(p)
-                })
-                .unwrap();
-            let optimized_seconds = begin.elapsed().as_secs_f64();
-            let differences = reference
-                .iter()
-                .zip(&optimized)
-                .filter(|(a, b)| a != b)
-                .count();
-            assert_eq!(differences, 0, "{label} atlas output changed");
-            assert_eq!(uncovered, 0);
-            assert_eq!(updates.first().unwrap().completed, 0);
-            assert_eq!(updates.last().unwrap().completed, 4096);
-            assert!(updates
-                .windows(2)
-                .all(|pair| pair[0].completed < pair[1].completed));
-            if let Some(out) = &out {
-                for (version, pixels) in [("reference", &reference), ("optimized", &optimized)] {
-                    image::save_buffer(
-                        out.join(format!("atlas-{label}-{version}.png")),
-                        pixels,
-                        4096,
-                        4096,
-                        image::ColorType::Rgba8,
-                    )
-                    .unwrap();
-                }
-            }
-            let result = json!({"name":label,"resolution":[4096,4096],"reference_seconds":reference_seconds,
-                "optimized_seconds":optimized_seconds,"speedup":reference_seconds/optimized_seconds,
-                "compared_bytes":reference.len(),"different_bytes":differences,"progress_updates":updates.len(),
-                "source":"same MPQ ADT/MCLY/MCAL/MCSH and BLP inputs; legacy f32 sampling/mixing preserved"});
-            println!("atlas_optimization={result}");
-            results.push(result);
-        }
-        let region_begin = Instant::now();
-        let region = decode_region_with_progress(&mut chain, 512., &mut |_| {}).unwrap();
-        let result = json!({"atlases":results,"region_seconds":region_begin.elapsed().as_secs_f64(),
-            "phase_ms":region.metadata["decode_timings_ms"],"source":data,"logical_cpus":std::thread::available_parallelism().unwrap().get(),
-            "validation":region.metadata["validation"],"qualification":"CPU release benchmark; no GPU upload or first-window time"});
-        println!("region_optimization={result}");
-        if let Some(out) = out {
-            std::fs::write(
-                out.join("terrain-optimization.json"),
-                serde_json::to_vec_pretty(&result).unwrap(),
-            )
-            .unwrap();
         }
     }
 }
