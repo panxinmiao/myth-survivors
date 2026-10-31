@@ -3,8 +3,8 @@
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0.
 use super::markers::decal::{Geometry, Projector};
 use super::*;
-use menilla_assets::effects::{FxBatch, FxBlend, FxFrame, FxTexture};
 use benilla_formats::Chain;
+use menilla_assets::effects::{FxBatch, FxBlend, FxFrame, FxTexture};
 
 const RING_TEXTURE: &str = "Textures\\UnitSelectTexture.blp";
 
@@ -31,7 +31,7 @@ pub(super) struct InteractionFeedback {
 }
 impl InteractionFeedback {
     pub fn load(
-        source: &myth_wow_assets::WowSource,
+        source: &crate::assets::content::WowSource,
         manifest: &Value,
     ) -> Result<Self, Box<dyn Error>> {
         let mut footprints = BTreeMap::new();
@@ -71,7 +71,9 @@ impl InteractionFeedback {
 
     fn restore(&mut self, scene: &mut Scene) {
         for root in self.animated_highlights.drain(..) {
-            menilla_world::runtime::wow_material_animation::set_source_highlight(scene, root, false);
+            menilla_world::runtime::wow_material_animation::set_source_highlight(
+                scene, root, false,
+            );
         }
         for (node, original) in self.lit.drain(..) {
             if let Some(mesh) = scene.mesh_mut(node) {
@@ -82,8 +84,9 @@ impl InteractionFeedback {
 
     fn brighten(&mut self, scene: &mut Scene, assets: &AssetServer, roots: &[NodeHandle]) {
         for &root in roots {
-            if menilla_world::runtime::wow_material_animation::set_source_highlight(scene, root, true)
-                && !self.animated_highlights.contains(&root)
+            if menilla_world::runtime::wow_material_animation::set_source_highlight(
+                scene, root, true,
+            ) && !self.animated_highlights.contains(&root)
             {
                 self.animated_highlights.push(root);
             }
@@ -464,7 +467,7 @@ mod tests {
     #[ignore = "reads installed WoW MPQs; set MYTH_WOW_DATA"]
     fn installed_selection_texture_and_model_footprints_load() {
         let data = std::env::var_os("MYTH_WOW_DATA").expect("MYTH_WOW_DATA required");
-        let source = myth_wow_assets::WowSource::open(Path::new(&data)).unwrap();
+        let source = crate::assets::content::WowSource::open(Path::new(&data)).unwrap();
         let models: serde_json::Map<String, Value> = source
             .actors()
             .unwrap()

@@ -10,7 +10,7 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "artifacts/all-content/class-audio-recovery-probe.json"
 OUTPUT = ROOT / "artifacts/all-content/class-audio-recovery-manifest.json"
-RUST = ROOT / "crates/wow_import/src/model/class_audio_data.rs"
+RUST = ROOT / "crates/survivors_client/src/assets/content/model/class_audio_data.rs"
 
 
 def inspect(row):
@@ -48,11 +48,11 @@ def main():
     args = parser.parse_args()
     report_path = ROOT / "artifacts/all-content/creature-voice-recovery-probe.json" if args.voices else REPORT
     output_path = ROOT / "artifacts/all-content/creature-voice-recovery-manifest.json" if args.voices else OUTPUT
-    rust_path = ROOT / "crates/wow_import/src/model/creature_voice_audio_data.rs" if args.voices else RUST
+    rust_path = ROOT / "crates/survivors_client/src/assets/content/model/creature_voice_audio_data.rs" if args.voices else RUST
     input_path = ROOT / ("artifacts/all-content/creature-voice-extra-missing.json" if args.voices else "artifacts/all-content/missing-class-audio-runtime.json")
     prefix = "CREATURE_VOICE" if args.voices else "CLASS"
     report = json.loads(report_path.read_text(encoding="utf-8-sig"))
-    source = (ROOT / "crates/wow_import/src/model/supplemental.rs").read_text(encoding='utf-8')
+    source = (ROOT / "crates/survivors_client/src/assets/content/model/supplemental.rs").read_text(encoding='utf-8')
     start = source.index('pub const SUPPLEMENTAL_ASSET_PATHS')
     allowlist = {p.lower() for p in re.findall(r'r"([^"]+)"', source[start:source.index('\n];', start)])}
     for row in report['files']:

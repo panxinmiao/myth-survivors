@@ -3,7 +3,9 @@ use anyhow::{Context, Result};
 use benilla_formats::Chain;
 use serde_json::json;
 use std::path::Path;
-use wow_import::native_region::{decode_region_for_with_progress, RegionIdentity};
+use survivors_client::assets::content::native_region::{
+    decode_region_for_with_progress, RegionIdentity,
+};
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();

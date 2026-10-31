@@ -6,7 +6,7 @@ use benilla_formats::parse_m2_portrait_camera;
 use menilla_world::runtime::actor_pose::PreparedPortraitCamera;
 use myth::{
     prelude::*,
-    renderer::{Renderer, renderer::FrameTime, view::ViewInstance},
+    renderer::{renderer::FrameTime, view::ViewInstance, Renderer},
     resources::Input,
 };
 use std::{collections::BTreeMap, error::Error, sync::Arc};
@@ -443,7 +443,7 @@ mod tests {
             .source
             .character_appearance(
                 ClassId::Druid.raw(),
-                myth_wow_assets::MageAppearanceRequest {
+                crate::assets::content::MageAppearanceRequest {
                     display_ids: [0; 10],
                     weapon_sheathed: false,
                     show_helmet: true,

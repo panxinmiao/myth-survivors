@@ -34,8 +34,8 @@ pub fn class_name(id: ClassId) -> &'static str {
 pub fn region_name(id: RegionId) -> &'static str {
     survivors_i18n::content_name(survivors_i18n::ContentKind::Region, id.key())
 }
-pub fn native_region(id: RegionId) -> myth_wow_assets::region::RegionIdentity {
-    myth_wow_assets::region::RegionIdentity::from_key(id.key())
+pub fn native_region(id: RegionId) -> crate::assets::content::native_region::RegionIdentity {
+    crate::assets::content::native_region::RegionIdentity::from_key(id.key())
         .expect("core and native region identities must agree")
 }
 

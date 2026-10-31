@@ -1,16 +1,20 @@
 //! An opened MPQ snapshot and bounded, thread-safe CPU decode caches.
+use super::MageAppearanceRequest;
 use anyhow::{anyhow, Context, Result};
 use benilla_formats::Chain;
+use menilla_assets::{
+    source_cache::{AppearanceCache, ModelCache},
+    CharacterAppearanceRequest, DecodedModel,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::UNIX_EPOCH;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use wow_import::{CharacterAppearanceRequest, DecodedModel, MageAppearanceRequest};
 
 const APPEARANCE_CAPACITY: usize = 8;
 const ACTOR_CACHE_CAPACITY: usize = 96;
@@ -18,28 +22,14 @@ pub use menilla_assets::NativeAppearance;
 
 struct SourceState {
     chain: Chain,
-    actors: BTreeMap<String, Arc<DecodedModel>>,
-    actor_order: VecDeque<String>,
+    actors: ModelCache,
     statics: BTreeMap<String, Arc<DecodedModel>>,
     pickups: Option<BTreeMap<String, Arc<DecodedModel>>>,
-    appearances: VecDeque<NativeAppearance>,
-}
-impl SourceState {
-    fn touch_actor(&mut self, name: &str) {
-        self.actor_order.retain(|old| old != name);
-        self.actor_order.push_back(name.to_owned());
-        while self.actor_order.len() > ACTOR_CACHE_CAPACITY {
-            if let Some(old) = self.actor_order.pop_front() {
-                // Active maps own independent Arcs, so eviction only removes
-                // the source's reuse reference, never a live model.
-                self.actors.remove(&old);
-            }
-        }
-    }
+    appearances: AppearanceCache,
 }
 pub struct WowSource {
     state: Mutex<SourceState>,
-    supplemental: wow_import::SupplementalSource,
+    supplemental: super::SupplementalSource,
     pub data: PathBuf,
     pub fingerprint: String,
     pub provenance: Value,
@@ -55,10 +45,10 @@ impl WowSource {
     #[cfg(target_arch = "wasm32")]
     fn open_with_policy(data: &Path, _base_override: Option<Option<PathBuf>>) -> Result<Self> {
         let chain = Chain::open(data)?;
-        let bundle = wow_import::asset_bundle::descriptor(&chain)?
+        let bundle = super::asset_bundle::descriptor(&chain)?
             .context("Web assets must come from an independent Myth bundle")?;
         let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&bundle)?));
-        let supplemental = wow_import::SupplementalSource::from_path(&chain, None)?;
+        let supplemental = super::SupplementalSource::from_path(&chain, None)?;
         let provenance = json!({"format":"myth-http-assets-v1","source_snapshot":fingerprint,
             "archives":[{"transport":"HTTP","base":data}],"asset_bundle":bundle,
             "supplemental_base":null,"cache":"browser HTTP cache and bounded decoded model cache",
@@ -66,11 +56,10 @@ impl WowSource {
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,
-                actors: BTreeMap::new(),
-                actor_order: VecDeque::new(),
+                actors: ModelCache::new(ACTOR_CACHE_CAPACITY),
                 statics: BTreeMap::new(),
                 pickups: None,
-                appearances: VecDeque::new(),
+                appearances: AppearanceCache::new(APPEARANCE_CAPACITY),
             }),
             data: data.to_owned(),
             fingerprint,
@@ -83,10 +72,10 @@ impl WowSource {
         let data = std::fs::canonicalize(data)
             .with_context(|| format!("opening MPQ source {}", data.display()))?;
         let chain = Chain::open(&data)?;
-        let bundle = wow_import::asset_bundle::descriptor(&chain)?;
+        let bundle = super::asset_bundle::descriptor(&chain)?;
         let supplemental = match base_override {
-            Some(path) => wow_import::SupplementalSource::from_path(&chain, path.as_deref())?,
-            None => wow_import::SupplementalSource::from_environment(&chain)?,
+            Some(path) => super::SupplementalSource::from_path(&chain, path.as_deref())?,
+            None => super::SupplementalSource::from_environment(&chain)?,
         };
         let base_path = supplemental.base_path().map(Path::to_owned);
         let mut paths = if data.is_dir() {
@@ -136,7 +125,7 @@ impl WowSource {
         let mut supplemental_provenance = Vec::new();
         digest.update(b"missing-dependency-snapshot-v2");
         digest.update(serde_json::to_vec(&base_path)?);
-        for name in wow_import::SUPPLEMENTAL_ASSET_PATHS {
+        for name in super::SUPPLEMENTAL_ASSET_PATHS {
             digest.update(name.as_bytes());
             if let Ok(bytes) = supplemental.read(&chain, name) {
                 digest.update([1]);
@@ -154,11 +143,10 @@ impl WowSource {
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,
-                actors: BTreeMap::new(),
-                actor_order: VecDeque::new(),
+                actors: ModelCache::new(ACTOR_CACHE_CAPACITY),
                 statics: BTreeMap::new(),
                 pickups: None,
-                appearances: VecDeque::new(),
+                appearances: AppearanceCache::new(APPEARANCE_CAPACITY),
             }),
             data,
             supplemental,
@@ -187,7 +175,7 @@ impl WowSource {
             .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
         self.supplemental.read(&state.chain, path)
     }
-    pub fn supplemental_snapshot(&self) -> wow_import::SupplementalSource {
+    pub fn supplemental_snapshot(&self) -> super::SupplementalSource {
         self.supplemental.clone()
     }
     pub fn actor(&self, name: &str) -> Result<Arc<DecodedModel>> {
@@ -195,11 +183,10 @@ impl WowSource {
             .state
             .lock()
             .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
-        if let Some(model) = state.actors.get(name).cloned() {
-            state.touch_actor(name);
+        if let Some(model) = state.actors.get(name) {
             return Ok(model);
         }
-        let mut decoded = wow_import::decode_selected_models_with_supplemental(
+        let mut decoded = super::decode_selected_models_with_supplemental(
             &mut state.chain,
             Some(&[name]),
             &self.supplemental,
@@ -210,7 +197,6 @@ impl WowSource {
                 .with_context(|| format!("unknown actor {name}"))?,
         );
         state.actors.insert(name.into(), model.clone());
-        state.touch_actor(name);
         Ok(model)
     }
     pub fn actors(&self) -> Result<BTreeMap<String, Arc<DecodedModel>>> {
@@ -244,7 +230,7 @@ impl WowSource {
         ];
         for name in names {
             if state.actors.contains_key(name) {
-                state.touch_actor(name);
+                state.actors.touch(name);
             }
         }
         let missing: Vec<_> = names
@@ -252,13 +238,12 @@ impl WowSource {
             .filter(|name| !state.actors.contains_key(*name))
             .collect();
         if !missing.is_empty() {
-            for (key, model) in wow_import::decode_selected_models_with_supplemental(
+            for (key, model) in super::decode_selected_models_with_supplemental(
                 &mut state.chain,
                 Some(&missing),
                 &self.supplemental,
             )? {
-                state.actors.insert(key.clone(), Arc::new(model));
-                state.touch_actor(&key);
+                state.actors.insert(key, Arc::new(model));
             }
         }
         // The startup package requests only these actors even if this source
@@ -268,7 +253,7 @@ impl WowSource {
             .filter_map(|name| {
                 state
                     .actors
-                    .get(name)
+                    .peek(name)
                     .map(|model| (name.to_owned(), model.clone()))
             })
             .collect())
@@ -282,7 +267,7 @@ impl WowSource {
         if let Some(model) = state.statics.get(&key) {
             return Ok(model.clone());
         }
-        let model = Arc::new(wow_import::decode_static_model(&mut state.chain, path)?);
+        let model = Arc::new(super::decode_static_model(&mut state.chain, path)?);
         state.statics.insert(key, model.clone());
         Ok(model)
     }
@@ -293,7 +278,7 @@ impl WowSource {
             .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
         if state.pickups.is_none() {
             state.pickups = Some(
-                wow_import::decode_pickup_models(&mut state.chain)?
+                super::decode_pickup_models(&mut state.chain)?
                     .into_iter()
                     .map(|(k, v)| (k, Arc::new(v)))
                     .collect(),
@@ -311,7 +296,7 @@ impl WowSource {
         class_id: u8,
         request: MageAppearanceRequest,
     ) -> Result<NativeAppearance> {
-        self.character_appearance_with_identity(class_id, request.into())
+        self.character_appearance_with_identity(class_id, request.canonical())
     }
     /// Explicit identity entry point. Legacy callers retain the source-zero
     /// Human female fixture until their profile/UI contract is migrated.
@@ -324,47 +309,22 @@ impl WowSource {
             matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
             "Unsupported character class {class_id}"
         );
-        let key = crate::CharacterAppearanceCacheKey::new(&self.fingerprint, class_id, request)
+        let key = super::CharacterAppearanceCacheKey::new(&self.fingerprint, class_id, request)
             .asset_key();
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
-        if let Some(i) = state.appearances.iter().position(|a| a.key == key) {
-            let result = state.appearances.remove(i).unwrap();
-            state.appearances.push_back(result.clone());
+        if let Some(result) = state.appearances.get(&key) {
             return Ok(result);
         }
-        let mut decoded = wow_import::decode_character_appearance_with_identity(
-            &mut state.chain,
-            class_id,
-            request,
-        )?;
-        if let Some(rig) = decoded.source_rig.as_mut() {
-            if let Some(shared) = state.appearances.iter().find_map(|appearance| {
-                (appearance.model["source_m2"] == decoded.metadata["source_m2"]
-                    && appearance.model["animation_bindings"]
-                        == decoded.metadata["animation_bindings"])
-                    .then(|| appearance.decoded.source_rig.as_ref())
-                    .flatten()
-            }) {
-                *rig = shared.clone();
-            }
-        }
+        let mut decoded =
+            super::decode_character_appearance_with_identity(&mut state.chain, class_id, request)?;
         decoded.metadata["appearance_request"] = serde_json::to_value(request)?;
         decoded.metadata["source_snapshot"] = json!(self.fingerprint);
         decoded.metadata["wardrobe_cache_key"] = json!(key);
         decoded.metadata["asset_key"] = json!(key);
-        let result = NativeAppearance {
-            key,
-            model: decoded.metadata.clone(),
-            decoded: Arc::new(decoded),
-        };
-        state.appearances.push_back(result.clone());
-        while state.appearances.len() > APPEARANCE_CAPACITY {
-            state.appearances.pop_front();
-        }
-        Ok(result)
+        Ok(state.appearances.insert(key, decoded))
     }
 }
 
@@ -391,7 +351,10 @@ mod tests {
         let off = disabled.provenance["supplemental_dependencies"]
             .as_array()
             .unwrap();
-        assert_eq!(on.len(), wow_import::SUPPLEMENTAL_ASSET_PATHS.len());
+        assert_eq!(
+            on.len(),
+            crate::assets::content::SUPPLEMENTAL_ASSET_PATHS.len()
+        );
         assert!(
             on.iter()
                 .all(|v| v["available"] == true
@@ -462,7 +425,7 @@ mod tests {
         let mage_wrapper = source.mage_appearance(request).unwrap();
         assert!(Arc::ptr_eq(&mage.decoded, &mage_wrapper.decoded));
         let explicit = source
-            .character_appearance_with_identity(8, request.into())
+            .character_appearance_with_identity(8, request.canonical())
             .unwrap();
         assert_eq!(explicit.key, mage.key);
         assert!(Arc::ptr_eq(&mage.decoded, &explicit.decoded));
@@ -510,7 +473,7 @@ mod tests {
             show_helmet: true,
         };
         let original = source.character_appearance(1, legacy).unwrap();
-        let mut request = CharacterAppearanceRequest::from(legacy);
+        let mut request = legacy.canonical();
         request.sex = 0;
         let male = source
             .character_appearance_with_identity(1, request)

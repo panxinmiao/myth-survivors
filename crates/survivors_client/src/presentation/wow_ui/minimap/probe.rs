@@ -1,5 +1,5 @@
 //! CPU source-pixel diagnostics. The production GPU path is validated separately.
-use super::super::{Draw, MINIMAP_COMPOSITE_TEXTURE, TexturePixels, WowUi};
+use super::super::{Draw, TexturePixels, WowUi, MINIMAP_COMPOSITE_TEXTURE};
 use myth::prelude::Vec3;
 use serde_json::json;
 use std::path::Path;
@@ -130,7 +130,7 @@ fn raster(ui: &WowUi) -> image::RgbaImage {
 #[test]
 #[ignore = "decodes all twelve native regions and original minimap BLPs; writes CPU source pixel evidence"]
 fn installed_twelve_maps_use_authored_outdoor_and_wmo_minimap_tiles() {
-    use myth_wow_assets::region::{RegionIdentity, decode_region_for};
+    use crate::assets::content::native_region::{decode_region_for, RegionIdentity};
     let data = std::env::var_os("MYTH_WOW_DATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| r"Data".into());

@@ -19,7 +19,7 @@ def main():
     ap.add_argument('--output', default='artifacts/all-content/region-audio-recovery-manifest.json')
     ap.add_argument('--decode', action='store_true', help='Run actual PCM decoding with ffmpeg')
     args = ap.parse_args()
-    existing_text = Path('crates/wow_import/src/model/supplemental.rs').read_text(encoding='utf-8')
+    existing_text = Path('crates/survivors_client/src/assets/content/model/supplemental.rs').read_text(encoding='utf-8')
     existing = {p.lower().replace('/', '\\') for p in re.findall(r'r"([^"]+)"', existing_text)}
     files = {}
     for report_path in args.report:

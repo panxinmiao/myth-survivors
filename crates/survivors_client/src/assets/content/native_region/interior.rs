@@ -169,7 +169,7 @@ pub(super) fn decode(
         completed: 0,
         total: 1,
     });
-    let mut model = crate::decode_static_model(chain, &global.model)?;
+    let mut model = super::super::model::decode_static_model(chain, &global.model)?;
     // The base world node is identity-transformed. Apply the actual global WMO transform once.
     for mesh in &mut model.meshes {
         for p in &mut mesh.positions {
@@ -186,13 +186,13 @@ pub(super) fn decode(
         model_max = model_max.max(Vec3::from(*p));
     }
     model.metadata["bounds"] = json!({"min":model_min.to_array(),"max":model_max.to_array()});
-    let physical = building_collision(chain, &global.model, false)?;
+    let physical = read_wmo_collision(chain, &global.model, CollisionKind::Physical)?;
     let positions: Vec<Vec3> = physical
         .positions
         .iter()
         .map(|&p| position + rotation * axis(p))
         .collect();
-    let camera = building_collision(chain, &global.model, true)?;
+    let camera = read_wmo_collision(chain, &global.model, CollisionKind::Camera)?;
     let camera_positions: Vec<_> = camera
         .positions
         .iter()
@@ -349,7 +349,7 @@ pub(super) fn decode(
                 effect_sources.insert(d.model.clone(), (source, particles, ribbons));
             }
             let key = format!("buildings/{}/doodad-{}", identity.key(), assets.len());
-            match crate::decode_placed_model(chain, &d.model) {
+            match super::super::model::decode_placed_model(chain, &d.model) {
                 Ok(model) => {
                     models.insert(key.clone(), Arc::new(model));
                     assets.insert(d.model.clone(), key.clone());
@@ -368,12 +368,7 @@ pub(super) fn decode(
                 }
             }
         };
-        let basis = Quat::from_mat3(&Mat3::from_cols(
-            axis([1., 0., 0.]),
-            axis([0., 1., 0.]),
-            axis([0., 0., 1.]),
-        ));
-        let q = rotation * basis * Quat::from_array(d.orientation) * basis.inverse();
+        let q = rotation * menilla_assets::coords::wow_rotation(d.orientation);
         let hull = load_m2_collision_hull(chain, &d.model)?;
         if !hull.is_empty() {
             let points: Vec<Vec3> = hull
@@ -431,12 +426,8 @@ pub(super) fn decode(
         completed: selected_doodads.len(),
         total: selected_doodads.len(),
     });
-    let stem = global
-        .model
-        .trim_end_matches(".wmo")
-        .trim_end_matches(".WMO");
     let mut wmo_rooms = Vec::new();
-    let room_placement = super::rooms::Placement {
+    let room_placement = RoomPlacement {
         source: &global.model,
         unique_id: u32::MAX,
         wmo_id: benilla_formats::wmo_root_id(&root_bytes),
@@ -444,13 +435,14 @@ pub(super) fn decode(
         position,
         rotation,
     };
-    for group in 0..root.group_count() {
-        let bytes = chain.read(&format!("{stem}_{group:03}.wmo"))?;
-        environment_extract::group(&mut environment_model, group, &bytes);
-        if let Some(room) = room_placement.group(group, &bytes, &root) {
-            wmo_rooms.push(room);
-        }
-    }
+    append_wmo_groups(
+        chain,
+        &global.model,
+        &root,
+        Some(&mut environment_model),
+        &room_placement,
+        &mut wmo_rooms,
+    )?;
     let min_y = heights
         .iter()
         .flatten()

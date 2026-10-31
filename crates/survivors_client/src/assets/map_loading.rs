@@ -395,7 +395,7 @@ impl LoadingUi {
                     egui::TextureOptions::LINEAR,
                 ))
             };
-            for region in myth_wow_assets::region::RegionIdentity::ALL {
+            for region in crate::assets::content::native_region::RegionIdentity::ALL {
                 let path = format!(
                     r"Interface\Glues\LoadingScreens\{}.blp",
                     region.loading_texture()

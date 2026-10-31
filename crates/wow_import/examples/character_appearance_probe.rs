@@ -1,12 +1,13 @@
 //! Read-only independent-bundle audit. Does not open profiles, publish assets or use a GPU.
 use anyhow::{ensure, Context, Result};
 use benilla_formats::{Chain, CharCreateCatalog};
+use menilla_assets::CharacterAppearanceRequest;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
-use wow_import::{CharacterAppearanceRequest, MageAppearanceRequest};
+use survivors_client::assets::content::wardrobe::MageAppearanceRequest;
 
 fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
@@ -61,7 +62,9 @@ fn section_textures(chain: &Chain) -> Result<BTreeMap<(u8, u8), BTreeSet<String>
 
 fn decode(chain: &mut Chain, class: u8, request: CharacterAppearanceRequest) -> Value {
     let started = std::time::Instant::now();
-    match wow_import::decode_character_appearance_with_identity(chain, class, request) {
+    match survivors_client::assets::content::model::decode_character_appearance_with_identity(
+        chain, class, request,
+    ) {
         Ok(model) => json!({
             "passed":true,"request":request,"seconds":started.elapsed().as_secs_f64(),
             "source_m2":model.metadata["source_m2"],"source_archive":model.metadata["source_archive"],
@@ -90,7 +93,7 @@ fn main() -> Result<()> {
         }
     }
     let mut chain = Chain::open(&data)?;
-    let bundle = wow_import::asset_bundle::descriptor(&chain)?
+    let bundle = survivors_client::assets::content::asset_bundle::descriptor(&chain)?
         .context("Audit requires independent bundle; external fallback forbidden")?;
     let catalog = CharCreateCatalog::load(&mut chain)?;
     let creatures = benilla_formats::load_creature_catalog(&mut chain)?;
@@ -122,11 +125,12 @@ fn main() -> Result<()> {
                     missing.push(json!({"path":name,"error":error}));
                 }
             }
-            let mut request = CharacterAppearanceRequest::from(MageAppearanceRequest {
+            let mut request = MageAppearanceRequest {
                 display_ids: [0; 10],
                 weapon_sheathed: false,
                 show_helmet: true,
-            });
+            }
+            .canonical();
             request.race_id = race_id;
             request.sex = sex;
             let baseline = decode(&mut chain, 1, request);

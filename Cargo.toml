@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/survivors_core", "crates/survivors_client", "crates/survivors_i18n", "crates/wow_import", "crates/myth_ui_native", "crates/myth_wow_assets", "crates/survivors_web_host"]
+members = ["crates/survivors_core", "crates/survivors_client", "crates/survivors_i18n", "crates/wow_import", "crates/myth_ui_native", "crates/survivors_web_host"]
 resolver = "2"
 
 [workspace.package]
@@ -12,7 +12,6 @@ survivors_core = { path = "crates/survivors_core" }
 survivors_i18n = { path = "crates/survivors_i18n" }
 myth_audio = { package = "menilla-audio", path = "../menilla/crates/menilla-audio", version = "=0.2.0" }
 myth_ui_native = { path = "crates/myth_ui_native" }
-myth_wow_assets = { path = "crates/myth_wow_assets" }
 myth = { package = "myth-engine", path = "../myth-engine", default-features = false, features = ["winit", "egui"] }
 winit = "0.30.13"
 pollster = "0.4"

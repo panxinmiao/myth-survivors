@@ -347,7 +347,7 @@ pub struct SupplementalSource {
 }
 impl SupplementalSource {
     pub fn from_environment(original: &Chain) -> Result<Self> {
-        if crate::asset_bundle::descriptor(original)?.is_some() {
+        if crate::assets::content::asset_bundle::descriptor(original)?.is_some() {
             return Ok(Self::default());
         }
         match std::env::var_os("MYTH_WOW_BASE_DATA") {
@@ -366,7 +366,7 @@ impl SupplementalSource {
     fn load(original: &Chain, path: Option<&Path>, strict: bool) -> Result<Self> {
         // A built bundle is self-contained even if a developer has a WoW data
         // directory configured. Required missing resources must stay observable.
-        if crate::asset_bundle::descriptor(original)?.is_some() {
+        if crate::assets::content::asset_bundle::descriptor(original)?.is_some() {
             return Ok(Self::default());
         }
         // No optional disk access if all audited original paths already exist.

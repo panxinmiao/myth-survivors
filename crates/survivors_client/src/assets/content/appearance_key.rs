@@ -1,6 +1,6 @@
 //! Complete identity shared by appearance CPU and GPU publication caches.
+use menilla_assets::CharacterAppearanceRequest;
 use sha2::{Digest, Sha256};
-use wow_import::CharacterAppearanceRequest;
 
 /// Explicit inputs make omissions visible when adding another appearance knob.
 /// Source identity binds DBCs/assets, class binds the cosmetic starter outfit.
@@ -60,12 +60,12 @@ mod tests {
     use super::*;
     #[test]
     fn every_appearance_and_source_input_separates_cpu_and_gpu_identity() {
-        let request = wow_import::MageAppearanceRequest {
+        let request = crate::assets::content::MageAppearanceRequest {
             display_ids: [0; 10],
             weapon_sheathed: true,
             show_helmet: true,
         }
-        .into();
+        .canonical();
         let original = CharacterAppearanceCacheKey::new("bundle-a", 8, request);
         let baseline = original.asset_key();
         let mut variants = Vec::new();

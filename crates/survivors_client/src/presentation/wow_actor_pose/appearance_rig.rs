@@ -1,6 +1,7 @@
 //! CPU-only body-dependent data prepared beside the dressed model, never by UI/GPU code.
 use super::*;
-use myth_wow_assets::{NativeAppearance, WowSource};
+use crate::assets::content::WowSource;
+use menilla_assets::NativeAppearance;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]

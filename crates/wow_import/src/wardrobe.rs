@@ -1,4 +1,4 @@
-//! Deterministic character cache. A request carries display IDs, never private saves.
+//! Optional offline GLB wardrobe cache. Never used by the production client.
 use anyhow::{ensure, Context, Result};
 use benilla_formats::Chain;
 use serde_json::{json, Value};
@@ -7,39 +7,7 @@ use std::{
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
-
-/// Pinned benilla creature_anim/select.rs swing_anim_main, applied to the
-/// original Survivors weapon subclass for the requested visible display.
-pub fn class_attack_animation(class_id: u8, display_id: u32) -> u16 {
-    let weapon = (0..6)
-        .filter_map(|q| crate::class_weapon(class_id, 0, q))
-        .find(|weapon| weapon.display_id == display_id)
-        .or_else(|| crate::class_weapon(class_id, 0, 0));
-    match weapon
-        .filter(|weapon| weapon.item_class == 2)
-        .map(|weapon| weapon.subclass)
-    {
-        Some(0 | 4 | 7 | 11 | 14) => 17,
-        Some(1 | 5 | 8 | 12) => 18,
-        Some(6 | 10 | 17 | 20) => 19,
-        Some(15) => 85,
-        _ => 16,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MageAppearanceRequest {
-    /// Head, shoulder, chest, waist, legs, feet, wrist, hands, mainhand, offhand.
-    /// Zero remains unequipped in core; source tier-zero art supplies the
-    /// character's cosmetic starting outfit without granting gameplay items.
-    pub display_ids: [u32; 10],
-    /// A mage casts with the staff stowed at source attachment30. A character
-    /// preview may explicitly request the drawn staff at attachment1.
-    pub weapon_sheathed: bool,
-    /// Cosmetic visibility only. Hidden head gear neither attaches its model nor
-    /// applies HelmetGeosetVisData masks; the equipped display remains recorded.
-    pub show_helmet: bool,
-}
+use survivors_client::assets::content::wardrobe::MageAppearanceRequest;
 
 #[derive(Clone, Debug)]
 pub struct MageAppearanceExport {
@@ -49,8 +17,7 @@ pub struct MageAppearanceExport {
     pub model: Value,
 }
 
-/// Blocking CPU/MPQ work: call on a worker, then load the resulting GLB on the
-/// application thread. The old actor should remain until the new asset is ready.
+/// Export an isolated diagnostic GLB using the game-selected Menilla appearance.
 pub fn export_mage_appearance(
     data: &Path,
     cache: &Path,

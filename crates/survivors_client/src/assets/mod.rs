@@ -1,5 +1,6 @@
 //! Native source loading, appearance jobs and selected content.
 pub(crate) mod appearance_runtime;
+pub mod content;
 pub(crate) mod content_selection;
 pub(crate) mod map_loading;
 #[cfg(target_arch = "wasm32")]

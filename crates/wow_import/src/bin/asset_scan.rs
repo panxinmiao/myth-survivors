@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
 };
-use wow_import::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
+use survivors_client::assets::content::model::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
 
 struct Options {
     reference: PathBuf,
@@ -103,7 +103,10 @@ fn main() -> Result<()> {
             continue;
         }
         let model_sound = requests.get(&path).is_some_and(|request| {
-            request.owners.iter().any(|owner| owner.starts_with("m2-soundkit:"))
+            request
+                .owners
+                .iter()
+                .any(|owner| owner.starts_with("m2-soundkit:"))
         });
         let result = resolve(&reference, &wow, &recovery, &path, model_sound);
         let resolved = match result {
@@ -133,10 +136,14 @@ fn main() -> Result<()> {
             }
         }
         if path.ends_with(".m2") || path.ends_with(".mdx") {
-            let ids = benilla_formats::parse_m2_animations(&resolved.bytes).iter()
+            let ids = benilla_formats::parse_m2_animations(&resolved.bytes)
+                .iter()
                 .flat_map(|clip| &clip.events)
-                .filter(|event| matches!(&event.ident, b"$SND" | b"$DSO" | b"$DSL") && event.data != 0)
-                .map(|event| event.data).collect::<BTreeSet<_>>();
+                .filter(|event| {
+                    matches!(&event.ident, b"$SND" | b"$DSO" | b"$DSL") && event.data != 0
+                })
+                .map(|event| event.data)
+                .collect::<BTreeSet<_>>();
             for id in ids {
                 let Some(kit) = sound_kits.get(id) else {
                     model_sound_kit_gaps.push(json!({"model":path,"kit":id,
@@ -145,12 +152,21 @@ fn main() -> Result<()> {
                 };
                 for (file, _) in &kit.files {
                     let dependency = normalize(file).context("invalid M2 sound-kit file path")?;
-                    request(&mut requests, &dependency, true, &format!("m2-soundkit:{path}:{id}"));
+                    request(
+                        &mut requests,
+                        &dependency,
+                        true,
+                        &format!("m2-soundkit:{path}:{id}"),
+                    );
                     dependencies.insert(dependency.clone());
                     // A name may have been visited earlier as an optional raw
                     // string. The exact kit edge now authorizes its WoW source.
-                    if missing.remove(&dependency).is_some() { seen.remove(&dependency); }
-                    if !seen.contains(&dependency) { queue.push_back(dependency); }
+                    if missing.remove(&dependency).is_some() {
+                        seen.remove(&dependency);
+                    }
+                    if !seen.contains(&dependency) {
+                        queue.push_back(dependency);
+                    }
                 }
             }
         }
@@ -303,8 +319,10 @@ fn resolve(
             bytes,
             kind: "wow_model_sound_dependency",
             selection: "source_m2_soundkit_exact_addition",
-            archive: wow.find_file_archive(path)
-                .context("model sound dependency provenance absent")?.to_owned(),
+            archive: wow
+                .find_file_archive(path)
+                .context("model sound dependency provenance absent")?
+                .to_owned(),
             reference_hash: None,
         }));
     }

@@ -16,7 +16,6 @@ survivors_core.workspace = true
 survivors_i18n.workspace = true
 myth_audio.workspace = true
 myth_ui_native.workspace = true
-myth_wow_assets.workspace = true
 menilla-assets.workspace = true
 menilla-world.workspace = true
 myth.workspace = true
@@ -35,6 +34,8 @@ wgpu.workspace = true
 bytemuck.workspace = true
 fontdue.workspace = true
 web-time.workspace = true
+glam.workspace = true
+sha2 = "0.10.9"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.122"

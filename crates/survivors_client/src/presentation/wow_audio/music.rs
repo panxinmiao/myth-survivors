@@ -123,7 +123,7 @@ struct BrowserOpenWorker {
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_stream(
     chain: &Chain,
-    supplemental: &myth_wow_assets::SupplementalSource,
+    supplemental: &crate::assets::content::SupplementalSource,
     request: OpenRequest,
 ) -> OpenResult {
     let stream = supplemental
@@ -141,7 +141,10 @@ fn prepare_stream(
     }
 }
 impl OpenWorker {
-    fn new(chain: Arc<Chain>, supplemental: myth_wow_assets::SupplementalSource) -> Result<Self> {
+    fn new(
+        chain: Arc<Chain>,
+        supplemental: crate::assets::content::SupplementalSource,
+    ) -> Result<Self> {
         #[cfg(target_arch = "wasm32")]
         let _ = supplemental;
         let (send, requests) = mpsc::sync_channel::<OpenRequest>(1);
@@ -269,7 +272,7 @@ pub(super) struct MusicController {
     areas: AreaSoundCatalog,
     kits: SoundKitCatalog,
     chain: Arc<Chain>,
-    supplemental: myth_wow_assets::SupplementalSource,
+    supplemental: crate::assets::content::SupplementalSource,
     worker: OpenWorker,
     schedule: Schedule,
     now: f64,
@@ -303,12 +306,12 @@ impl MusicController {
         let chain = bf::open_chain(data)?;
         Self::new_with_source(
             data,
-            myth_wow_assets::SupplementalSource::from_environment(&chain)?,
+            crate::assets::content::SupplementalSource::from_environment(&chain)?,
         )
     }
     pub(super) fn new_with_source(
         data: &Path,
-        supplemental: myth_wow_assets::SupplementalSource,
+        supplemental: crate::assets::content::SupplementalSource,
     ) -> Result<Self> {
         let mut chain = bf::open_chain(data)?;
         let areas = bf::load_area_sound_catalog(&mut chain)?;
@@ -809,11 +812,11 @@ mod tests {
 
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let source = myth_wow_assets::WowSource::open(Path::new(&data)).unwrap();
+        let source = crate::assets::content::WowSource::open(Path::new(&data)).unwrap();
         let mage = source.actor("mage").unwrap();
         let manifest = serde_json::json!({
             "models":{"mage":mage.metadata},
-            "region":myth_wow_assets::region::region_source_metadata(512.).unwrap(),
+            "region":crate::assets::content::native_region::region_source_metadata(512.).unwrap(),
         });
         let output = root.join("artifacts/login-audio");
         std::fs::create_dir_all(&output).unwrap();

@@ -290,7 +290,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             preview.queue_appearance(&engine, &appearance)?;
             let world_appearance = source.character_appearance_with_identity(
                 options.selection.class_id.raw(),
-                myth_wow_assets::CharacterAppearanceRequest {
+                menilla_assets::CharacterAppearanceRequest {
                     weapon_sheathed: class_presentation::weapon_sheathed(
                         options.selection.class_id,
                     ),

@@ -6,6 +6,7 @@ use anyhow::{ensure, Context, Result};
 use benilla_formats::Chain;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
+use survivors_client::assets::content::model::{decode_static_model, SUPPLEMENTAL_ASSET_PATHS};
 
 const MODEL_DBC: &str = r"DBFilesClient\CreatureModelData.dbc";
 const DISPLAY_DBC: &str = r"DBFilesClient\CreatureDisplayInfo.dbc";
@@ -112,11 +113,7 @@ fn main() -> Result<()> {
     let (models, strings) = dbc(&model_bytes, 16)?;
     let (displays, _) = dbc(&display_bytes, 12)?;
     let mut candidates = BTreeSet::new();
-    candidates.extend(
-        wow_import::SUPPLEMENTAL_ASSET_PATHS
-            .iter()
-            .map(|p| p.to_string()),
-    );
+    candidates.extend(SUPPLEMENTAL_ASSET_PATHS.iter().map(|p| p.to_string()));
     candidates.extend(observed_audio.iter().cloned());
     let mut dbc_candidates = Vec::new();
     for row in models {
@@ -172,7 +169,7 @@ fn main() -> Result<()> {
         archives.push(json!({"path":path,"bytes":std::fs::metadata(&path)?.len(),
             "listfile_readable":listfile.is_ok(),"listfile_error":listfile.err().map(|e|e.to_string()),
             "listed_count":entries.len(),
-            "supplemental_exact_lookups":wow_import::SUPPLEMENTAL_ASSET_PATHS.iter()
+            "supplemental_exact_lookups":SUPPLEMENTAL_ASSET_PATHS.iter()
                 .map(|name|lookup(&archive,name)).collect::<Vec<_>>(),
             "observed_audio_lookups":observed_audio.iter()
                 .map(|name|lookup(&archive,name)).collect::<Vec<_>>(),
@@ -186,7 +183,7 @@ fn main() -> Result<()> {
         r"World\Goober\G_EggSpider.m2",
         r"World\Goober\G_EggAlien.m2",
     ] {
-        let result = wow_import::decode_static_model(&mut chain, path);
+        let result = decode_static_model(&mut chain, path);
         alternatives.push(match result {
             Ok(m)=>json!({"path":path,"decoded":true,"meshes":m.meshes.len(),"note":"Different source model; not an alias for either missing display."}),
             Err(e)=>json!({"path":path,"decoded":false,"error":format!("{e:#}")}),

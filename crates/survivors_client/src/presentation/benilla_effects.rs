@@ -24,7 +24,7 @@ use menilla_world::effects::kernel::{
     Mesh, Model, ObjectClock, Pool, Ribbon, Stage, Trail, MAX_POOL,
 };
 #[cfg(test)]
-use menilla_world::effects::kernel::{integrate_particle, Particle, ParticleStep};
+use menilla_world::effects::kernel::{integrate_particle, sequence_time, Particle, ParticleStep};
 use menilla_world::effects::{emit, lighting, pose, SourceEffectFrame};
 use myth::prelude::{Mat4, Quat, Vec3};
 use serde_json::{json, Value};
@@ -459,7 +459,7 @@ struct VolleyFlight {
 
 pub struct BenillaEffects {
     chains: chains::ChainBeams,
-    supplemental: myth_wow_assets::SupplementalSource,
+    supplemental: crate::assets::content::SupplementalSource,
     world_objects: world_objects::WorldObjects,
     textures: Vec<FxTexture>,
     texture_paths: Vec<String>,
@@ -561,7 +561,7 @@ impl BenillaEffects {
     #[cfg(test)]
     pub fn load(data_dir: &Path) -> Result<Self> {
         let chain = Chain::open(data_dir)?;
-        let supplemental = myth_wow_assets::SupplementalSource::from_environment(&chain)?;
+        let supplemental = crate::assets::content::SupplementalSource::from_environment(&chain)?;
         Self::load_snapshot(data_dir, supplemental)
     }
     /// Already decoded SpellVisualKit release facts; no render-thread MPQ read.
@@ -576,12 +576,15 @@ impl BenillaEffects {
             })
             .collect()
     }
-    pub fn load_with_source(data_dir: &Path, source: &myth_wow_assets::WowSource) -> Result<Self> {
+    pub fn load_with_source(
+        data_dir: &Path,
+        source: &crate::assets::content::WowSource,
+    ) -> Result<Self> {
         Self::load_snapshot(data_dir, source.supplemental_snapshot())
     }
     fn load_snapshot(
         data_dir: &Path,
-        supplemental: myth_wow_assets::SupplementalSource,
+        supplemental: crate::assets::content::SupplementalSource,
     ) -> Result<Self> {
         let mut chain = Chain::open(data_dir)?;
         let catalog = bf::load_spell_catalog(&mut chain)?;

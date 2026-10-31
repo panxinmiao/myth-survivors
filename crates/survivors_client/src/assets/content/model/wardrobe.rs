@@ -17,12 +17,14 @@ use menilla_assets::appearance::equipment::helmet_model;
 use menilla_assets::appearance::{dress_loadout as dress_source_loadout, EquipmentPolicy};
 use serde_json::json;
 #[cfg(test)]
+use serde_json::Value;
+#[cfg(test)]
 use std::collections::BTreeSet;
 
-pub(in crate::model) fn dress_loadout(
+pub(in crate::assets::content::model) fn dress_loadout(
     chain: &mut Chain,
     body_bytes: &[u8],
-    request: crate::CharacterAppearanceRequest,
+    request: menilla_assets::CharacterAppearanceRequest,
     class_id: u8,
     meshes: &mut Vec<RenderSubmesh>,
 ) -> Result<Dressed> {
@@ -71,25 +73,7 @@ pub(in crate::model) fn dress_loadout(
                 .into(),
         starter_body,
     };
-    let dressed = dress_source_loadout(
-        chain,
-        body_bytes,
-        menilla_assets::CharacterAppearanceRequest {
-            race_id: request.race_id,
-            sex: request.sex,
-            skin: request.skin,
-            face: request.face,
-            hair_style: request.hair_style,
-            hair_color: request.hair_color,
-            facial_hair: request.facial_hair,
-            display_ids: request.display_ids,
-            weapon_sheathed: request.weapon_sheathed,
-            show_helmet: request.show_helmet,
-        },
-        class_id,
-        meshes,
-        &policy,
-    )?;
+    let dressed = dress_source_loadout(chain, body_bytes, request, class_id, meshes, &policy)?;
     Ok(Dressed {
         textures: dressed.textures,
         provenance: dressed.provenance,
@@ -230,9 +214,9 @@ mod tests {
             .hair_mesh_texture(RACE, SEX, 0, 0)
             .unwrap()
             .to_owned();
-        let naked = crate::decode_mage_appearance(
+        let naked = crate::assets::content::model::decode_mage_appearance(
             &mut chain,
-            crate::MageAppearanceRequest {
+            crate::assets::content::MageAppearanceRequest {
                 display_ids: [0; 10],
                 weapon_sheathed: true,
                 show_helmet: false,
@@ -281,18 +265,18 @@ mod tests {
                 .any(|m| set.contains(&m.geoset_id) && m.char_slot == Some(CharSkinSlot::Hair));
             let mut display_ids = [0; 10];
             display_ids[0] = head;
-            let shown = crate::decode_mage_appearance(
+            let shown = crate::assets::content::model::decode_mage_appearance(
                 &mut chain,
-                crate::MageAppearanceRequest {
+                crate::assets::content::MageAppearanceRequest {
                     display_ids,
                     weapon_sheathed: true,
                     show_helmet: true,
                 },
             )
             .unwrap();
-            let hidden = crate::decode_mage_appearance(
+            let hidden = crate::assets::content::model::decode_mage_appearance(
                 &mut chain,
-                crate::MageAppearanceRequest {
+                crate::assets::content::MageAppearanceRequest {
                     display_ids,
                     weapon_sheathed: true,
                     show_helmet: false,
@@ -371,7 +355,7 @@ mod tests {
                     assert!(actual.weights.iter().all(|w| *w == [1., 0., 0., 0.]));
                 }
                 for (actual, original) in actual.positions.iter().zip(&original.positions) {
-                    let expected = super::super::super::axes(
+                    let expected = menilla_assets::wow_to_myth(
                         (Vec3::from(*original)
                             + if palette_start.is_some() {
                                 Vec3::ZERO
@@ -475,10 +459,10 @@ fn all_class_outfits_decode_original_equipment_and_hands() {
                 display_ids[row["slot_index"].as_u64().unwrap() as usize] =
                     row["display_id"].as_u64().unwrap() as u32;
             }
-            let decoded = crate::decode_character_appearance(
+            let decoded = crate::assets::content::model::decode_character_appearance(
                 &mut chain,
                 class_id,
-                crate::MageAppearanceRequest {
+                crate::assets::content::MageAppearanceRequest {
                     display_ids,
                     weapon_sheathed: false,
                     show_helmet: true,

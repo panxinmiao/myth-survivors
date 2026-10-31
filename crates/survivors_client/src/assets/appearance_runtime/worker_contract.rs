@@ -1,6 +1,7 @@
 //! Pure JSON identity contract, shared by Worker sender/receiver and native tests.
+use crate::assets::content::CharacterAppearanceCacheKey;
 use anyhow::{ensure, Context, Result};
-use myth_wow_assets::{CharacterAppearanceCacheKey, CharacterAppearanceRequest, NativeAppearance};
+use menilla_assets::{CharacterAppearanceRequest, NativeAppearance};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use survivors_core::ClassId;
@@ -122,7 +123,7 @@ mod tests {
         NativeAppearance {
             key,
             model: metadata.clone(),
-            decoded: std::sync::Arc::new(myth_wow_assets::DecodedModel {
+            decoded: std::sync::Arc::new(menilla_assets::DecodedModel {
                 meshes: vec![],
                 textures: Default::default(),
                 bones: vec![],

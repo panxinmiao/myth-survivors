@@ -2,14 +2,14 @@
 //! MPQ decoding publishes Myth Prefabs directly; the game never requires an
 //! offline manifest, GLB or collision export. Ground and rendering share ADT data.
 
+pub use crate::assets::content::native_region::RegionLoadProgress;
+use crate::assets::content::WowSource;
 use anyhow::Result;
 use menilla_assets::{publish_model_scoped, DecodedModel, PublishedModel};
 use myth::{
     assets::{AssetStorage, SharedPrefab},
     prelude::{AssetServer, PrefabHandle, Vec3},
 };
-pub use myth_wow_assets::region::RegionLoadProgress;
-use myth_wow_assets::WowSource;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -109,7 +109,7 @@ impl WowPackage {
             models.insert(key, model);
         }
         let native_effects = load_native_effects(&source, models.values().map(Arc::as_ref))?;
-        let mut region = myth_wow_assets::region::region_source_metadata(512.)?;
+        let mut region = crate::assets::content::native_region::region_source_metadata(512.)?;
         region["loaded"] = json!(false);
         region["name"] = json!("Elwynn Forest — The Defias Uprising");
         region["start_local"] = json!([0., 0.]);
@@ -189,7 +189,7 @@ impl WowPackage {
         let started = Instant::now();
         let source = self.source.clone();
         let native_region = source.with_chain(|chain| {
-            myth_wow_assets::region::decode_region_for_with_progress(
+            crate::assets::content::native_region::decode_region_for_with_progress(
                 chain,
                 crate::assets::content_selection::native_region(identity),
                 512.,
@@ -218,9 +218,9 @@ impl WowPackage {
             "enemy_9600".to_string(),
         ];
         roles.extend(
-            myth_wow_assets::region_actor_names(crate::assets::content_selection::native_region(
-                identity,
-            ))
+            crate::assets::content::region_actor_names(
+                crate::assets::content_selection::native_region(identity),
+            )
             .iter()
             .map(|name| (*name).to_owned()),
         );

@@ -209,9 +209,11 @@ pub const REGION_ACTOR_DISPLAYS: &[(&str, u32, u32, f32)] = &[
     ("enemy_1414", 1414, 16153, 1.4),
     ("enemy_1415", 1415, 16154, 1.4),
 ];
-pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static [&'static str] {
+pub fn region_actor_names(
+    id: crate::assets::content::native_region::RegionIdentity,
+) -> &'static [&'static str] {
     match id {
-        crate::native_region::RegionIdentity::Elwynn => &[
+        crate::assets::content::native_region::RegionIdentity::Elwynn => &[
             "hogger",
             "mother_fang",
             "rhahk_zor",
@@ -233,7 +235,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "water_elemental",
             "enemy_9600",
         ],
-        crate::native_region::RegionIdentity::Duskwood => &[
+        crate::assets::content::native_region::RegionIdentity::Duskwood => &[
             "naraxis",
             "mor_ladim",
             "stitches",
@@ -257,7 +259,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "enemy_9607",
             "enemy_9609",
         ],
-        crate::native_region::RegionIdentity::WarsongGulch => &[
+        crate::assets::content::native_region::RegionIdentity::WarsongGulch => &[
             "doomguard_commander",
             "mannoroths_herald",
             "varimathras",
@@ -279,7 +281,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "water_elemental",
             "enemy_9601",
         ],
-        crate::native_region::RegionIdentity::Ungoro => &[
+        crate::assets::content::native_region::RegionIdentity::Ungoro => &[
             "ravasaur_matriarch",
             "uhkloc",
             "larkorwi",
@@ -300,7 +302,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "sheep",
             "water_elemental",
         ],
-        crate::native_region::RegionIdentity::ArathiBasin => &[
+        crate::assets::content::native_region::RegionIdentity::ArathiBasin => &[
             "kovork",
             "nimar_the_slayer",
             "marez_cowl",
@@ -323,7 +325,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "enemy_9602",
             "enemy_9604",
         ],
-        crate::native_region::RegionIdentity::Feralas => &[
+        crate::assets::content::native_region::RegionIdentity::Feralas => &[
             "zevrim_thornhoof",
             "alzzin_the_wildshaper",
             "tendris_warpwood",
@@ -345,7 +347,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "water_elemental",
             "enemy_9609",
         ],
-        crate::native_region::RegionIdentity::GurubashiArena => &[
+        crate::assets::content::native_region::RegionIdentity::GurubashiArena => &[
             "high_priestess_jeklik",
             "high_priest_venoxis",
             "bloodlord_mandokir",
@@ -367,7 +369,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "water_elemental",
             "enemy_9602",
         ],
-        crate::native_region::RegionIdentity::ScarletMonastery => &[
+        crate::assets::content::native_region::RegionIdentity::ScarletMonastery => &[
             "houndmaster_loksey",
             "arcanist_doan",
             "herod",
@@ -389,7 +391,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "water_elemental",
             "enemy_9603",
         ],
-        crate::native_region::RegionIdentity::AlteracValley => &[
+        crate::assets::content::native_region::RegionIdentity::AlteracValley => &[
             "korrak_the_bloodrager",
             "ivus_the_forest_lord",
             "lokholar_the_ice_lord",
@@ -411,7 +413,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "water_elemental",
             "enemy_9609",
         ],
-        crate::native_region::RegionIdentity::BlackrockMountain => &[
+        crate::assets::content::native_region::RegionIdentity::BlackrockMountain => &[
             "general_angerforge",
             "warchief_rend_blackhand",
             "emperor_dagran_thaurissan",
@@ -434,7 +436,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "enemy_9603",
             "enemy_9604",
         ],
-        crate::native_region::RegionIdentity::AhnQiraj => &[
+        crate::assets::content::native_region::RegionIdentity::AhnQiraj => &[
             "kurinnaxx",
             "general_rajaxx",
             "princess_huhuran",
@@ -456,7 +458,7 @@ pub fn region_actor_names(id: crate::native_region::RegionIdentity) -> &'static 
             "water_elemental",
             "enemy_9605",
         ],
-        crate::native_region::RegionIdentity::Naxxramas => &[
+        crate::assets::content::native_region::RegionIdentity::Naxxramas => &[
             "anub_rekhan",
             "noth_the_plaguebringer",
             "patchwerk",

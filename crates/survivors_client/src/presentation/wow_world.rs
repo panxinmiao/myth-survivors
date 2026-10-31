@@ -177,7 +177,7 @@ fn strafe_body_offset(flags: u32) -> f32 {
 
 struct ModelAsset {
     prefab: PrefabHandle,
-    decoded: Arc<myth_wow_assets::DecodedModel>,
+    decoded: Arc<menilla_assets::DecodedModel>,
     scale: f32,
     min_y: f32,
     clips: BTreeMap<String, String>,
@@ -660,7 +660,7 @@ impl WowWorld {
     pub fn queue_appearance_with_rig(
         &mut self,
         engine: &Engine,
-        appearance: &myth_wow_assets::NativeAppearance,
+        appearance: &menilla_assets::NativeAppearance,
         rig: &Arc<PreparedAppearanceRig>,
     ) -> Result<(), Box<dyn Error>> {
         rig.validate(appearance)?;
@@ -670,7 +670,7 @@ impl WowWorld {
     fn queue_appearance_inner(
         &mut self,
         engine: &Engine,
-        appearance: &myth_wow_assets::NativeAppearance,
+        appearance: &menilla_assets::NativeAppearance,
         rig: Option<Arc<PreparedAppearanceRig>>,
     ) -> Result<(), Box<dyn Error>> {
         if self.mage_appearance_key.as_deref() == Some(appearance.key.as_str()) {
@@ -2738,7 +2738,7 @@ fn model_asset_from_value(
     prefab: PrefabHandle,
     value: &Value,
     scale: f32,
-    decoded: Arc<myth_wow_assets::DecodedModel>,
+    decoded: Arc<menilla_assets::DecodedModel>,
 ) -> Result<ModelAsset, Box<dyn Error>> {
     let clips = value["clips"]
         .as_object()
@@ -2865,7 +2865,7 @@ fn install_actor_animation(
     scene: &mut Scene,
     root: NodeHandle,
     camera: NodeHandle,
-    model: &myth_wow_assets::DecodedModel,
+    model: &menilla_assets::DecodedModel,
     source: &Arc<ActorPoseSource>,
 ) -> anyhow::Result<(ActorPoseHandle, SourceCreatureAnimation)> {
     // Retire generic palette writers before the sole source-local pose writer.

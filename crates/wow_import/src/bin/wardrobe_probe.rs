@@ -1,7 +1,8 @@
 //! Small real-MPQ wardrobe probe; never opens or alters a player profile.
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
-use wow_import::{export_mage_appearance, MageAppearanceRequest};
+use survivors_client::assets::content::wardrobe::MageAppearanceRequest;
+use wow_import::export_mage_appearance;
 
 fn main() -> Result<()> {
     let mut data = PathBuf::from(r"Data");

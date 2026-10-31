@@ -271,7 +271,7 @@ struct Game {
     map_loading: map_loading::MapLoading,
     loading_ui: map_loading::LoadingUi,
     map_ready_frames: u8,
-    world_appearance: Option<myth_wow_assets::NativeAppearance>,
+    world_appearance: Option<menilla_assets::NativeAppearance>,
     world_appearance_rig: Option<Arc<crate::presentation::wow_actor_pose::PreparedAppearanceRig>>,
     world_appearance_effects: Option<Arc<menilla_world::effects::native::NativeEffectAssets>>,
     first_frame_logged: bool,

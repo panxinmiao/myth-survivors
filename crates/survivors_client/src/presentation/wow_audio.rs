@@ -17,13 +17,13 @@ mod model_sounds_probe;
 mod music;
 mod rooms;
 
+use crate::assets::content::WowSource;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use anyhow::Context;
 use anyhow::Result;
 use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
 use benilla_ui::script::{MusicRequest, SoundRequest};
 use myth_audio::{AudioConfig, AudioEngine, Bus, ClipId, Playback, VoiceId};
-use myth_wow_assets::WowSource;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -360,7 +360,7 @@ impl WowAudio {
         let items = bf::load_item_display_catalog(&mut chain)?;
         let mut auto_shot_weapons = HashMap::new();
         for quality in 0..6 {
-            let Some(weapon) = myth_wow_assets::class_weapon(3, 0, quality) else {
+            let Some(weapon) = crate::assets::content::class_weapon(3, 0, quality) else {
                 continue;
             };
             let Some(stages) = items
@@ -2380,11 +2380,11 @@ mod tests {
     #[test]
     #[ignore = "requires original local MPQs; validates two-map creature/ambience replacement without restarting transport"]
     fn installed_region_switch_replaces_creatures_and_ambience() {
-        use myth_wow_assets::region::{region_source_metadata_for, RegionIdentity};
+        use crate::assets::content::native_region::{region_source_metadata_for, RegionIdentity};
         let data = std::env::var_os("MYTH_WOW_DATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(r"Data"));
-        let source = myth_wow_assets::WowSource::open(&data).unwrap();
+        let source = crate::assets::content::WowSource::open(&data).unwrap();
         let mage = source.actor("mage").unwrap();
         let make_manifest = |identity: RegionIdentity, roster: &[(&str, u32, u32, f32)]| {
             let mut models = serde_json::Map::new();
@@ -2450,11 +2450,11 @@ mod tests {
 
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let data = std::path::PathBuf::from(data);
-        let source = myth_wow_assets::WowSource::open(&data).unwrap();
+        let source = crate::assets::content::WowSource::open(&data).unwrap();
         let mage = source.actor("mage").unwrap();
         let full = json!({
             "models":{"mage":mage.metadata},
-            "region":myth_wow_assets::region::region_source_metadata(512.).unwrap(),
+            "region":crate::assets::content::native_region::region_source_metadata(512.).unwrap(),
         });
         let mut menu = full.clone();
         menu["region"]["loaded"] = json!(false);

@@ -13,7 +13,7 @@ pub struct AttachmentLibrary {
 }
 
 impl AttachmentLibrary {
-    pub fn load(source: &myth_wow_assets::WowSource, manifest: &Value) -> Result<Self> {
+    pub fn load(source: &crate::assets::content::WowSource, manifest: &Value) -> Result<Self> {
         let mut library = Self::empty();
         for (role, model) in manifest["models"]
             .as_object()
@@ -35,7 +35,7 @@ impl AttachmentLibrary {
 
     pub(crate) fn prepare_model(
         &mut self,
-        source: &myth_wow_assets::WowSource,
+        source: &crate::assets::content::WowSource,
         role: &str,
         model: &Value,
     ) -> Result<()> {

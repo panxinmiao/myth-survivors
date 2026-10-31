@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use benilla_formats::{load_map_catalog, Chain, WdtReader, WowVersion};
 use serde_json::json;
 use std::{io::Cursor, path::Path};
-use wow_import::native_region::RegionIdentity;
+use survivors_client::assets::content::native_region::RegionIdentity;
 
 fn main() -> Result<()> {
     let data = std::env::args()

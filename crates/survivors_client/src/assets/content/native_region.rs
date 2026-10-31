@@ -12,25 +12,27 @@ use std::{
 };
 use web_time::Instant;
 
-use crate::DecodedModel;
 use anyhow::{ensure, Context, Result};
 use benilla_formats::environment::{PlacementId, RegionEnvironment, WmoPlacement};
 use benilla_formats::source_terrain::TerrainTile;
 use benilla_formats::{
-    accumulate_wmo_group_camera_collision, accumulate_wmo_group_collision, adt_to_tile_mesh,
-    load_m2_collision_hull, parse_wmo_root, Chain, ChunkMesh, CollisionMesh, Doodad, WmoInstance,
-    CHUNK_SIZE, TILE_SIZE,
+    accumulate_wmo_group_collision, load_m2_collision_hull, parse_wmo_root, Chain, ChunkMesh,
+    WmoInstance, CHUNK_SIZE, TILE_SIZE,
 };
-use glam::{Mat3, Quat, Vec3};
+use glam::Vec3;
+use menilla_assets::DecodedModel;
 use menilla_assets::{
+    coords::{local_position as local, placement_rotation},
     environment::atmosphere_assets::{load_environment_assets, EnvironmentAssets},
     environment_extract,
+    scene::{
+        append_wmo_groups, read_adts, read_wmo_collision, AdtSources, CollisionKind, RoomPlacement,
+    },
     terrain_packing::{build_tile_selected_cached, LayerCache},
 };
 use serde_json::{json, Value};
 
 mod interior;
-mod rooms;
 
 /// Stable source encounter identity, separate from class/loadout and GPU handles.
 /// Values below are literal SHA0258 zone rows, not estimated map locations.
@@ -420,11 +422,6 @@ fn decode_region_impl(
     let center = identity.center_wow();
     let grid_side = (play_half * 2.) as usize + 1;
     let mut models = BTreeMap::new();
-    let mut chunks = Vec::new();
-    let mut source_tiles = Vec::new();
-    let mut environment = RegionEnvironment::default();
-    let mut doodads = BTreeMap::<u32, Doodad>::new();
-    let mut wmos = BTreeMap::<u32, WmoInstance>::new();
     let adts: Vec<String> = source_metadata["adts"]
         .as_array()
         .unwrap()
@@ -440,30 +437,19 @@ fn decode_region_impl(
                 .is_some_and(|tile| tile.has_adt)
         })
         .collect();
-    // ADT X follows world Y and ADT Y follows world X. Retain source placement IDs.
-    progress(RegionLoadProgress {
-        stage: "terrain_tiles",
-        completed: 0,
-        total: adts.len(),
-    });
-    for (i, path) in adts.iter().enumerate() {
-        let tile = adt_to_tile_mesh(&chain.read(path)?)?;
-        environment_extract::append_terrain(&mut environment, path, &tile.chunks);
-        let first_chunk = chunks.len();
-        chunks.extend(tile.chunks);
-        source_tiles.push((path.clone(), first_chunk..chunks.len()));
-        for w in tile.wmos {
-            wmos.entry(w.unique_id).or_insert(w);
-        }
-        for d in tile.doodads {
-            doodads.entry(d.unique_id).or_insert(d);
-        }
+    let AdtSources {
+        chunks,
+        tiles: source_tiles,
+        doodads,
+        wmos,
+        mut environment,
+    } = read_adts(chain, &adts, &mut |completed, total| {
         progress(RegionLoadProgress {
             stage: "terrain_tiles",
-            completed: i + 1,
-            total: adts.len(),
+            completed,
+            total,
         });
-    }
+    })?;
     // Height lookup uses the exact MCVT fan, with a small barycentric tolerance
     // solely for floating-point seams; holes remain holes.
     let spawn_ground_wow = height_at(&chunks, center[0], center[1])
@@ -714,7 +700,7 @@ fn decode_region_impl(
                 .next()
                 .unwrap_or("prop");
             let file = identity.static_asset_key("props", decoded_models.len(), stem);
-            let decoded = crate::decode_placed_model(chain, &d.model)?;
+            let decoded = super::model::decode_placed_model(chain, &d.model)?;
             let stats = decoded.metadata.clone();
             models.insert(file.clone(), Arc::new(decoded));
             decoded_models.insert(d.model.clone(), (file.clone(), stats.clone()));
@@ -810,7 +796,7 @@ fn decode_region_impl(
                 .next()
                 .unwrap_or("building");
             let file = identity.static_asset_key("buildings", building_models.len(), stem);
-            let decoded = crate::decode_static_model(chain, &w.model)?;
+            let decoded = super::model::decode_static_model(chain, &w.model)?;
             let validation = decoded.metadata.clone();
             models.insert(file.clone(), Arc::new(decoded));
             building_models.insert(w.model.clone(), (file.clone(), validation.clone()));
@@ -823,8 +809,7 @@ fn decode_region_impl(
         let mut fresh_environment_model = environment_model
             .is_none()
             .then(|| environment_extract::model(&w.model, &root_bytes, &root));
-        let stem = w.model.trim_end_matches(".wmo").trim_end_matches(".WMO");
-        let room_placement = rooms::Placement {
+        let room_placement = RoomPlacement {
             source: &w.model,
             unique_id: w.unique_id,
             wmo_id: benilla_formats::wmo_root_id(&root_bytes),
@@ -832,15 +817,14 @@ fn decode_region_impl(
             position: p,
             rotation,
         };
-        for group in 0..root.group_count() {
-            let bytes = chain.read(&format!("{stem}_{group:03}.wmo"))?;
-            if let Some(model) = fresh_environment_model.as_mut() {
-                environment_extract::group(model, group, &bytes);
-            }
-            if let Some(room) = room_placement.group(group, &bytes, &root) {
-                wmo_rooms.push(room);
-            }
-        }
+        append_wmo_groups(
+            chain,
+            &w.model,
+            &root,
+            fresh_environment_model.as_mut(),
+            &room_placement,
+            &mut wmo_rooms,
+        )?;
         let environment_model = if let Some(index) = environment_model {
             index
         } else {
@@ -856,7 +840,7 @@ fn decode_region_impl(
             name_set: w.name_set,
             transform: environment_extract::source_transform(w.position, w.rotation, 1.),
         });
-        let physical = building_collision(chain, &w.model, false)?;
+        let physical = read_wmo_collision(chain, &w.model, CollisionKind::Physical)?;
         let physical_positions: Vec<_> = physical
             .positions
             .iter()
@@ -872,7 +856,7 @@ fn decode_region_impl(
                 "method":"one-yard occupied cells from original wall triangles intersecting the ground-relative body slab; horizontal floors excluded",
                 "walk_height_band":[0.35,WALK_HIGH]}));
         }
-        let hull = building_collision(chain, &w.model, true)?;
+        let hull = read_wmo_collision(chain, &w.model, CollisionKind::Camera)?;
         let positions: Vec<_> = hull
             .positions
             .iter()
@@ -1141,44 +1125,7 @@ mod wall_projection_tests {
     }
 }
 
-fn building_collision(chain: &mut Chain, path: &str, camera: bool) -> Result<CollisionMesh> {
-    let path = path.to_ascii_lowercase();
-    let root = parse_wmo_root(&chain.read(&path)?)?;
-    let stem = path.strip_suffix(".wmo").context("WMO suffix missing")?;
-    let (mut positions, mut indices) = (Vec::new(), Vec::new());
-    for group in 0..root.group_count() {
-        let bytes = chain.read(&format!("{stem}_{group:03}.wmo"))?;
-        if camera {
-            accumulate_wmo_group_camera_collision(&bytes, &mut positions, &mut indices);
-        } else {
-            accumulate_wmo_group_collision(&bytes, &mut positions, &mut indices);
-        }
-    }
-    Ok(CollisionMesh { positions, indices })
-}
-
-fn axis(p: [f32; 3]) -> Vec3 {
-    Vec3::new(-p[1], p[2], -p[0])
-}
-fn local(p: [f32; 3], center: [f32; 3]) -> Vec3 {
-    axis([p[0] - center[0], p[1] - center[1], p[2] - center[2]])
-}
-
-// Same createPlacementMatrix and basis conjugation as the community adapter's
-// benilla-assets/src/coords.rs, without importing its Bevy/render dependencies.
-fn placement_rotation(r: [f32; 3]) -> Quat {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    let q = Quat::from_rotation_x(FRAC_PI_2)
-        * Quat::from_rotation_y(r[1].to_radians() - PI)
-        * Quat::from_rotation_z(-r[0].to_radians())
-        * Quat::from_rotation_x(r[2].to_radians() - FRAC_PI_2);
-    let basis = Quat::from_mat3(&Mat3::from_cols(
-        Vec3::new(0.0, 0.0, -1.0),
-        Vec3::new(-1.0, 0.0, 0.0),
-        Vec3::new(0.0, 1.0, 0.0),
-    ));
-    (basis * q * basis.inverse()).normalize()
-}
+use menilla_assets::wow_to_myth as axis;
 
 fn chunk_overlaps(c: &ChunkMesh, center: [f32; 3], half: f32) -> bool {
     let p = c.positions[0];
@@ -1330,16 +1277,17 @@ mod tests {
                 "loading_texture":identity.loading_texture(),"loading_dimensions":[loading.mips[0].width,loading.mips[0].height],
                 "source_terrain":terrain_bytes,"completed_stages":stage_progress}));
         }
-        let roles: Vec<_> = crate::model::DUSKWOOD_BOSS_DISPLAYS
+        let roles: Vec<_> = crate::assets::content::model::DUSKWOOD_BOSS_DISPLAYS
             .iter()
-            .chain(crate::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .chain(crate::assets::content::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
             .map(|x| x.0)
             .collect();
-        let actors = crate::decode_selected_models(&mut chain, Some(&roles)).unwrap();
+        let actors =
+            crate::assets::content::decode_selected_models(&mut chain, Some(&roles)).unwrap();
         assert_eq!(actors.len(), 17);
-        for (name, _, display, scale) in crate::model::DUSKWOOD_BOSS_DISPLAYS
+        for (name, _, display, scale) in crate::assets::content::model::DUSKWOOD_BOSS_DISPLAYS
             .iter()
-            .chain(crate::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .chain(crate::assets::content::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
         {
             let actor = &actors[*name];
             assert_eq!(actor.metadata["display_id"], *display);
@@ -1379,8 +1327,11 @@ mod tests {
                 json!({"display":display,"dbc_path":source,"dbc_path_present":chain.contains(source),"m2_path":m2,"m2_present":chain.contains(&m2),"lowercase_present":chain.contains(&m2.to_ascii_lowercase())})
             );
         }
-        let models =
-            crate::decode_selected_models(&mut chain, Some(&["enemy_9607", "enemy_9609"])).unwrap();
+        let models = crate::assets::content::decode_selected_models(
+            &mut chain,
+            Some(&["enemy_9607", "enemy_9609"]),
+        )
+        .unwrap();
         assert_eq!(models.len(), 2);
         for (role, entry, display, scale) in [
             ("enemy_9607", 9607, 16213, 1.0),
@@ -1418,9 +1369,9 @@ mod tests {
     fn installed_duskwood_billboard_dependencies() {
         let mut chain = Chain::open(std::path::Path::new(r"Data")).unwrap();
         let catalog = benilla_formats::load_creature_catalog(&mut chain).unwrap();
-        for (name, _, display, _) in crate::DUSKWOOD_BOSS_DISPLAYS
+        for (name, _, display, _) in crate::assets::content::model::DUSKWOOD_BOSS_DISPLAYS
             .iter()
-            .chain(crate::DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .chain(crate::assets::content::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
         {
             let model = catalog.model(*display).unwrap();
             let path = model

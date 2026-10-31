@@ -7,7 +7,7 @@ pub(super) struct PreparedMapViews {
 }
 
 impl Game {
-    fn appearance_request(&self) -> myth_wow_assets::CharacterAppearanceRequest {
+    fn appearance_request(&self) -> menilla_assets::CharacterAppearanceRequest {
         self.saved_appearance.native_request(
             &self.simulation.snapshot().gear.equipped,
             class_presentation::weapon_sheathed(self.options.selection.class_id),
@@ -16,7 +16,7 @@ impl Game {
     }
 
     fn appearance_ready_for_run(&self) -> bool {
-        let key = myth_wow_assets::CharacterAppearanceCacheKey::new(
+        let key = crate::assets::content::CharacterAppearanceCacheKey::new(
             &self.options.package.as_ref().unwrap().source.fingerprint,
             self.options.selection.class_id.raw(),
             self.appearance_request(),

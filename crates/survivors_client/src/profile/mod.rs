@@ -121,8 +121,8 @@ impl AppearanceProfile {
         equipped: &[Option<GearId>; 10],
         weapon_sheathed: bool,
         show_helmet: bool,
-    ) -> myth_wow_assets::CharacterAppearanceRequest {
-        myth_wow_assets::CharacterAppearanceRequest {
+    ) -> menilla_assets::CharacterAppearanceRequest {
+        menilla_assets::CharacterAppearanceRequest {
             race_id: self.race_id,
             sex: self.sex,
             skin: self.skin,

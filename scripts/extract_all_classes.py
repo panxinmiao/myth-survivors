@@ -185,7 +185,7 @@ def generate_presentations(out):
         'let table=match class_id {'])
     rows.extend(f'{c["class_id"]} => {c["key"].upper()}_WEAPONS,'for c in out['classes'])
     rows.extend(['_ => return None,','}; table.get(weapon_index)?.get(usize::from(quality)).copied()','}'])
-    (ROOT/'crates/wow_import/src/model/class_outfits.rs').write_text('\n'.join(rows)+'\n',encoding='utf8')
+    (ROOT/'crates/survivors_client/src/assets/content/model/class_outfits.rs').write_text('\n'.join(rows)+'\n',encoding='utf8')
     rows=['// Generated exact 64-byte source pet definitions. Special pet kinds interpret damage differently.',
           '#![allow(clippy::excessive_precision)]','#[derive(Clone,Copy,Debug,PartialEq)]',
           "pub struct SourcePetDefinition { pub source_va:u64, pub name:&'static str, pub icon:Option<&'static str>, pub creature_id:u32, pub display_id:u32, pub scale:f32, pub damage:f32, pub period:f32, pub spell_id:u32, pub school:u8, pub kind:u8 }",

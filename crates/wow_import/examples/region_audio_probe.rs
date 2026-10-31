@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use wow_import::native_region::RegionIdentity;
+use survivors_client::assets::content::native_region::RegionIdentity;
 
 fn main() -> Result<()> {
     let mut chain = bf::Chain::open(Path::new("Data"))?;

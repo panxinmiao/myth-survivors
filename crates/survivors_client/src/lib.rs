@@ -1,7 +1,7 @@
 //! Myth Survivors client: application composition, presentation and UI adapters.
 //! Authoritative gameplay remains in `survivors_core`; localization in `survivors_i18n`.
 mod app;
-mod assets;
+pub mod assets;
 mod input;
 mod platform;
 mod presentation;

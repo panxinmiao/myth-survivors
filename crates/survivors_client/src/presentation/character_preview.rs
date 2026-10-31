@@ -3,7 +3,7 @@ use crate::assets::wow_assets::WowPackage;
 use myth::resources::Input;
 use myth::{
     prelude::*,
-    renderer::{Renderer, renderer::FrameTime, view::ViewInstance},
+    renderer::{renderer::FrameTime, view::ViewInstance, Renderer},
 };
 use std::{error::Error, sync::Arc};
 
@@ -362,7 +362,11 @@ fn preview_framing(model: &serde_json::Value) -> Affine3A {
             v[1].as_f64().unwrap_or(fallback.y as f64) as f32,
             v[2].as_f64().unwrap_or(fallback.z as f64) as f32,
         );
-        if p.is_finite() { p } else { fallback }
+        if p.is_finite() {
+            p
+        } else {
+            fallback
+        }
     };
     let min = read("min", Vec3::new(-0.5, 0., -0.5));
     let max = read("max", Vec3::new(0.5, 2., 0.5));
@@ -564,17 +568,16 @@ mod tests {
         } else {
             data
         };
-        assert!(
-            data.parent()
-                .unwrap()
-                .join("myth-survivors.bundle.json")
-                .is_file()
-        );
-        let source = myth_wow_assets::WowSource::open(&data).unwrap();
+        assert!(data
+            .parent()
+            .unwrap()
+            .join("myth-survivors.bundle.json")
+            .is_file());
+        let source = crate::assets::content::WowSource::open(&data).unwrap();
         let mut reports = vec![];
         for race_id in 1..=8 {
             for sex in 0..=1 {
-                let request = myth_wow_assets::CharacterAppearanceRequest {
+                let request = menilla_assets::CharacterAppearanceRequest {
                     race_id,
                     sex,
                     skin: 0,

@@ -32,8 +32,8 @@ pub(super) fn load(
         ammo.insert(display, fx.load_model_skin(chain, &path, skin.as_deref())?);
     }
     for quality in 0..6 {
-        let weapon =
-            myth_wow_assets::class_weapon(3, 0, quality).context("source Hunter weapon missing")?;
+        let weapon = crate::assets::content::class_weapon(3, 0, quality)
+            .context("source Hunter weapon missing")?;
         let row = items
             .get(weapon.display_id)
             .context("source Hunter item display missing")?;
@@ -92,7 +92,7 @@ mod tests {
     fn installed_hunter_auto_shot_uses_actual_ammo_and_weapon_visual() {
         let fx = BenillaEffects::load(Path::new(r"Data")).unwrap();
         for quality in 0..6 {
-            let weapon = myth_wow_assets::class_weapon(3, 0, quality).unwrap();
+            let weapon = crate::assets::content::class_weapon(3, 0, quality).unwrap();
             let spell = &fx.auto_shot_weapons[&weapon.display_id];
             assert_eq!(spell.source["ammo_display"], 5996);
             let missile = spell

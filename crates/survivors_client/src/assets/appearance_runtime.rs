@@ -1,8 +1,9 @@
 //! Serial source decoding; browsers use isolated, cancellable asset Workers.
-use crate::presentation::wow_actor_pose::PreparedAppearanceRig;
 #[cfg(test)]
-use myth_wow_assets::MageAppearanceRequest;
-use myth_wow_assets::{CharacterAppearanceRequest, NativeAppearance, WowSource};
+use crate::assets::content::MageAppearanceRequest;
+use crate::assets::content::WowSource;
+use crate::presentation::wow_actor_pose::PreparedAppearanceRig;
+use menilla_assets::{CharacterAppearanceRequest, NativeAppearance};
 use std::sync::{
     mpsc::{self, Receiver, Sender},
     Arc,
@@ -150,7 +151,7 @@ impl AppearanceRuntime {
                 weapon_sheathed: crate::presentation::class_presentation::weapon_sheathed(class_id),
                 show_helmet,
             }
-            .into(),
+            .canonical(),
         );
     }
     /// Full identity supplied by a caller that owns its race/customization
@@ -296,10 +297,10 @@ mod tests {
             weapon_sheathed: true,
             show_helmet: true,
         }
-        .into()
+        .canonical()
     }
     fn ready(look: Look) -> AppearanceReady {
-        let decoded = Arc::new(myth_wow_assets::DecodedModel {
+        let decoded = Arc::new(menilla_assets::DecodedModel {
             meshes: vec![],
             textures: Default::default(),
             bones: vec![],

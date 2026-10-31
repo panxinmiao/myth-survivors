@@ -2369,18 +2369,6 @@ name = "myth_ui_native"
 version = "0.1.0"
 
 [[package]]
-name = "myth_wow_assets"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "benilla-formats",
- "menilla-assets",
- "serde_json",
- "sha2",
- "wow_import",
-]
-
-[[package]]
 name = "naga"
 version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3721,6 +3709,7 @@ dependencies = [
  "console_log 0.2.2",
  "env_logger",
  "fontdue",
+ "glam 0.32.1",
  "image",
  "js-sys",
  "log",
@@ -3729,7 +3718,6 @@ dependencies = [
  "menilla-world",
  "myth-engine",
  "myth_ui_native",
- "myth_wow_assets",
  "pollster",
  "serde",
  "serde_json",
@@ -5085,19 +5073,14 @@ name = "wow_import"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "benilla-adt",
  "benilla-blp",
- "benilla-dbc",
  "benilla-formats",
- "benilla-m2",
- "benilla-wmo",
  "glam 0.32.1",
  "image",
  "menilla-assets",
- "serde",
  "serde_json",
  "sha2",
- "web-time",
+ "survivors_client",
 ]
 
 [[package]]

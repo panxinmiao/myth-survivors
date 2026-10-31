@@ -97,7 +97,7 @@ pub struct WorldMarkers {
     gold: MaterialHandle,
     chest: MaterialHandle,
     chest_prefab: Option<PrefabHandle>,
-    chest_model: Option<Arc<myth_wow_assets::DecodedModel>>,
+    chest_model: Option<Arc<menilla_assets::DecodedModel>>,
     material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
     chest_min_y: f32,
     guardian: MaterialHandle,
@@ -111,7 +111,7 @@ impl WorldMarkers {
     pub fn new(
         assets: &AssetServer,
         chest_prefab: Option<PrefabHandle>,
-        chest_model: Option<Arc<myth_wow_assets::DecodedModel>>,
+        chest_model: Option<Arc<menilla_assets::DecodedModel>>,
         material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
         chest_min_y: f32,
     ) -> Self {
@@ -208,15 +208,17 @@ impl WorldMarkers {
                 } else if let Some(prefab) = self.chest_prefab.and_then(|h| assets.prefabs.get(h)) {
                     let root = scene.instantiate(prefab.as_ref());
                     if let Some(model) = &self.chest_model {
-                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
-                            scene,
-                            assets,
-                            root,
-                            model,
-                            &self.material_clock,
-                            menilla_assets::material_animation::ModelAnimationKind::GameObject,
-                            Some(source_renderer.bindings()),
-                        ) {
+                        if let Err(error) =
+                            menilla_world::runtime::wow_material_animation::install_with_lighting(
+                                scene,
+                                assets,
+                                root,
+                                model,
+                                &self.material_clock,
+                                menilla_assets::material_animation::ModelAnimationKind::GameObject,
+                                Some(source_renderer.bindings()),
+                            )
+                        {
                             eprintln!("chest material animation: {error:#}");
                         }
                         source_renderer.register_entity(scene, root, model, false);

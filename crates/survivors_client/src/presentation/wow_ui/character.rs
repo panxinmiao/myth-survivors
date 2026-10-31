@@ -32,7 +32,7 @@ impl WowUi {
             let name = id.display_name_zh();
             let warrior = id.class_id() == survivors_core::ClassId::Warrior;
             let weapon = id.slot_index().checked_sub(8).and_then(|hand| {
-                myth_wow_assets::class_weapon(id.class_id().raw(), hand, id.quality())
+                crate::assets::content::class_weapon(id.class_id().raw(), hand, id.quality())
             });
             let inventory_type = if let Some(weapon) = weapon {
                 weapon.inventory_type

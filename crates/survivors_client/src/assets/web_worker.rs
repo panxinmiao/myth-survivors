@@ -5,6 +5,7 @@ use super::{
     map_loading::{worker_contract, Message, PreparedMap},
     wow_assets::{PackagePart, PackageReceiver, RegionLoadProgress, WowPackage},
 };
+use crate::assets::content::WowSource;
 use crate::presentation::{
     benilla_effects::{BenillaEffects, EffectWorkerPart, EffectWorkerReceiver},
     wow_actor_pose::PreparedAppearanceRig,
@@ -12,7 +13,7 @@ use crate::presentation::{
 };
 use anyhow::{anyhow, Context, Result};
 use menilla_assets::wire;
-use myth_wow_assets::{CharacterAppearanceRequest, DecodedModel, NativeAppearance, WowSource};
+use menilla_assets::{CharacterAppearanceRequest, DecodedModel, NativeAppearance};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,

@@ -36,7 +36,7 @@ impl Routes {
                 miss: [MISS_1H; 6],
             };
             for q in 0..6 {
-                let weapon = myth_wow_assets::class_weapon(raw, 0, q as u8);
+                let weapon = crate::assets::content::class_weapon(raw, 0, q as u8);
                 let subclass = weapon
                     .filter(|w| w.item_class == 2)
                     .map_or(13, |w| w.subclass);

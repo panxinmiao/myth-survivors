@@ -66,7 +66,7 @@ def actors(data):
  for i,d in enumerate(data):
   for j,x in enumerate(d['bosses']):out+='('+q(key(BOSS_NAMES[i][j]))+','+str(x['id'])+','+str(x['display_id'])+','+num(x['scale'])+'),\n'
   for x in d['enemies']:out+='('+q('enemy_'+str(x['id']))+','+str(x['id'])+','+str(x['display_id'])+','+num(x['scale'])+'),\n'
- out+='];\npub fn region_actor_names(id:crate::native_region::RegionIdentity)->&\'static [&\'static str]{match id{\n'
+ out+='];\npub fn region_actor_names(id:crate::assets::content::native_region::RegionIdentity)->&\'static [&\'static str]{match id{\n'
  for i,d in enumerate(data):
   objects=set()
   def visit(x):
@@ -77,7 +77,7 @@ def actors(data):
     for v in x:visit(v)
   visit(d['bosses']);visit(d['guardians'])
   names=[key(n) for n in BOSS_NAMES[i]]+['enemy_'+str(x['id']) for x in d['enemies']]+['sheep','water_elemental']+sorted(objects)
-  out+='crate::native_region::RegionIdentity::'+REGIONS[i]+'=>&['+','.join(q(x) for x in names)+'],\n'
+  out+='crate::assets::content::native_region::RegionIdentity::'+REGIONS[i]+'=>&['+','.join(q(x) for x in names)+'],\n'
  return out+'}}\n'
 
 def actions(data):
@@ -101,7 +101,7 @@ def actions(data):
  out+='fn region_object_name(entry:u32)->&\'static str {match entry{'+','.join(str(x['entry'])+'=>'+q(x['name_zh']) for x in data[0]['summoned_objects'])+',_=>"机关",}}\n'
  return out
 def write_tables(data):
- core=ROOT/'crates/survivors_core/src';native=ROOT/'crates/wow_import/src'
+ core=ROOT/'crates/survivors_core/src';native=ROOT/'crates/survivors_client/src/assets/content'
  p=core/'content/identity.rs';s=p.read_text(encoding='utf8');start=s.rfind('#[derive',0,s.index('pub enum RegionId'));end=s.index('impl Config',start)
  s=s[:start]+identity(data,'RegionId')+s[end:]
  old='''        if region_id == RegionId::Duskwood {

@@ -44,7 +44,7 @@ impl WorldObjects {
 impl BenillaEffects {
     pub fn load_region_doodads(
         &mut self,
-        source: &myth_wow_assets::WowSource,
+        source: &crate::assets::content::WowSource,
         manifest: &Value,
     ) -> Result<()> {
         self.world_objects.doodads.clear();

@@ -79,9 +79,9 @@ pub fn weapon_sheathed(class: ClassId) -> bool {
 /// a gun-shaped quality variant does not itself change this record to a gun.
 pub fn primary_weapon(
     snapshot: &survivors_core::Snapshot,
-) -> Option<myth_wow_assets::WeaponPresentation> {
+) -> Option<crate::assets::content::WeaponPresentation> {
     let quality = snapshot.gear.equipped[8].map_or(0, |gear| gear.quality());
-    myth_wow_assets::class_weapon(snapshot.class_id.raw(), 0, quality)
+    crate::assets::content::class_weapon(snapshot.class_id.raw(), 0, quality)
 }
 
 /// Original 14590aa70 UNIT_FIELD_DISPLAYID assignment, recorded in

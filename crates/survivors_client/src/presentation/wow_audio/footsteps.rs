@@ -418,12 +418,12 @@ mod tests {
     #[test]
     #[ignore = "requires original MPQs; decodes SM/Naxx and verifies actual room music PCM"]
     fn installed_wmo_rooms_resolve_and_stream_from_actual_spawn_floor() {
+        use crate::assets::content::native_region::{decode_region_for, RegionIdentity};
         use myth_audio::{AudioConfig, AudioEngine};
-        use myth_wow_assets::region::{decode_region_for, RegionIdentity};
         use std::time::{Duration, Instant};
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let data = Path::new(&data);
-        let source = myth_wow_assets::WowSource::open(data).unwrap();
+        let source = crate::assets::content::WowSource::open(data).unwrap();
         let mage = source.actor("mage").unwrap();
         let mut reports = Vec::new();
         for region in [RegionIdentity::ScarletMonastery, RegionIdentity::Naxxramas] {
@@ -531,11 +531,11 @@ mod tests {
     #[ignore = "requires installed original MPQs; set MYTH_WOW_DATA"]
     fn real_animation_keys_resolve_original_terrain_kits() {
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
-        let source = myth_wow_assets::WowSource::open(Path::new(&data)).unwrap();
+        let source = crate::assets::content::WowSource::open(Path::new(&data)).unwrap();
         let mage = source.actor("mage").unwrap();
         let manifest = serde_json::json!({
             "models":{"mage":mage.metadata},
-            "region":myth_wow_assets::region::region_source_metadata(512.).unwrap(),
+            "region":crate::assets::content::native_region::region_source_metadata(512.).unwrap(),
         });
         let mut steps = Footsteps::new(Path::new(&data), &manifest).unwrap();
         assert_eq!(steps.class, 7);
