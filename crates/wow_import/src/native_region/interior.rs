@@ -349,7 +349,7 @@ pub(super) fn decode(
                 effect_sources.insert(d.model.clone(), (source, particles, ribbons));
             }
             let key = format!("buildings/{}/doodad-{}", identity.key(), assets.len());
-            match crate::decode_static_model(chain, &d.model) {
+            match crate::decode_placed_model(chain, &d.model) {
                 Ok(model) => {
                     models.insert(key.clone(), Arc::new(model));
                     assets.insert(d.model.clone(), key.clone());

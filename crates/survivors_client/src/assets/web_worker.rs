@@ -32,6 +32,7 @@ enum Payload {
     Audio(Vec<u8>),
     Appearance(Value),
     AppearanceRig(Arc<PreparedAppearanceRig>),
+    NativeEffects(super::native_effect_assets::Part),
 }
 /// Same canonical model layout, borrowed so excluding shared source data never
 /// clones the mesh/texture buffers. World owns the rig on appearance transport.
@@ -229,6 +230,8 @@ fn prepare(request_json: &str) -> Result<()> {
                 false,
             ));
             output.push_back(Payload::AppearanceRig(ready.rig));
+            output.extend(super::native_effect_assets::parts(&ready.native_effects)?
+                .into_iter().map(Payload::NativeEffects));
             output.push_back(Payload::Appearance(header));
         }
         _ => return Err(anyhow!("Unknown asset worker request")),
@@ -282,6 +285,7 @@ pub fn asset_worker_next() -> Result<JsValue, JsValue> {
             Payload::Audio(bytes) => ("audio", String::new(), bytes),
             Payload::Appearance(value) => ("appearance", String::new(), wire::encode_json(&value)?),
             Payload::AppearanceRig(rig) => ("appearance_rig", String::new(), rig.encode_worker()?),
+            Payload::NativeEffects(part) => part.encode("appearance_native_effects")?,
         };
         let result = js_sys::Object::new();
         js_sys::Reflect::set(&result, &"kind".into(), &kind.into()).map_err(js_error)?;
@@ -505,7 +509,8 @@ impl MapReceiver {
                 | "package_environment"
                 | "package_lighting"
                 | "package_terrain"
-                | "package_atmosphere"),
+                | "package_atmosphere"
+                | "package_native_effects"),
             ) => self.package.receive(kind, &bytes(&event)?)?,
             Some(kind @ ("effects_header" | "effects_texture" | "effects_model")) => {
                 self.effects.receive(kind, &bytes(&event)?)?
@@ -554,6 +559,7 @@ type AppearanceResult = (
     NativeAppearance,
     NativeAppearance,
     Arc<PreparedAppearanceRig>,
+    Arc<menilla_world::effects::native::NativeEffectAssets>,
 );
 struct AppearanceReceiver {
     models: BTreeMap<String, Arc<DecodedModel>>,
@@ -564,6 +570,7 @@ struct AppearanceReceiver {
     request: CharacterAppearanceRequest,
     verified_source: bool,
     rig: Option<Vec<u8>>,
+    native_effects: super::native_effect_assets::Receiver,
 }
 impl AppearanceJob {
     pub fn start(
@@ -581,6 +588,7 @@ impl AppearanceJob {
             request,
             verified_source: false,
             rig: None,
+            native_effects: Default::default(),
         };
         let result = Rc::new(RefCell::new(None));
         let output = result.clone();
@@ -658,6 +666,9 @@ impl AppearanceReceiver {
                 anyhow::ensure!(self.rig.is_none(), "Duplicate appearance rig");
                 self.rig = Some(bytes(&event)?);
             }
+            Some("appearance_native_effects") => {
+                self.native_effects.receive(&bytes(&event)?)?;
+            }
             Some("done") => {
                 let h = self.header.take().context("appearance header missing")?;
                 let mut take =
@@ -702,7 +713,8 @@ impl AppearanceReceiver {
                     &world,
                 )?;
                 rig.validate(&world)?;
-                return Ok(Some((world, preview, rig)));
+                let native_effects = std::mem::take(&mut self.native_effects).finish()?;
+                return Ok(Some((world, preview, rig, native_effects)));
             }
             Some("error") => {
                 return Err(anyhow!(

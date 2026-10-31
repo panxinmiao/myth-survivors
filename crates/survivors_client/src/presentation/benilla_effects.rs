@@ -2122,7 +2122,10 @@ impl BenillaEffects {
                     frame.batches.push(batch);
                 }
             }
+            let owner_sort_key = -(i.transform.w_axis.truncate() - eye).dot(forward)
+                + bf::owner_last_rung(model.owner_reach * i.transform.x_axis.truncate().length());
             for batch in &mut frame.batches[first_batch..] {
+                batch.owner_sort_key = Some(owner_sort_key);
                 for vertex in &mut batch.vertices {
                     for (channel, tint) in vertex.color.iter_mut().zip(i.tint) {
                         *channel *= tint;

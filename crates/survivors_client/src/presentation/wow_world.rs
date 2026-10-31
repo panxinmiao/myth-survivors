@@ -304,6 +304,9 @@ pub struct WowWorld {
     run_id: u64,
     clock: f32,
     material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
+    native_effect_deltas: (f32, f32),
+    native_effect_assets: Vec<Arc<menilla_world::effects::native::NativeEffectAssets>>,
+    native_effect_assets_seen: Vec<Arc<menilla_world::effects::native::NativeEffectAssets>>,
     source_scene: menilla_world::runtime::scene_state::SourceSceneState,
     source_renderer: menilla_world::runtime::source_render::SourceRenderer,
     transitions: BTreeMap<String, u64>,
@@ -564,6 +567,9 @@ impl WowWorld {
             })
             .collect();
         let mut world = Self {
+            native_effect_deltas: (0., 0.),
+            native_effect_assets: vec![package.native_effects.clone()],
+            native_effect_assets_seen: vec![package.native_effects.clone()],
             package,
             camera,
             source_gamma,
@@ -808,6 +814,7 @@ impl WowWorld {
         };
         let animate = matches!(snapshot.phase, Phase::Playing | Phase::Won | Phase::Lost);
         let visual_dt = if animate { dt } else { 0. };
+        self.native_effect_deltas = (visual_dt, dt);
         self.clock += visual_dt;
         self.material_clock.advance(visual_dt);
         let assets = engine.assets.clone();
@@ -2128,6 +2135,27 @@ impl WowWorld {
 
     pub(crate) fn effect_frame(&self) -> Option<menilla_world::effects::SourceEffectFrame> {
         self.source_renderer.effect_frame()
+    }
+
+    pub(crate) fn native_emitter_frames(&self, engine: &Engine) -> Vec<menilla_world::effects::NativeEmitterFrame> {
+        engine.scene_manager.active_scene().map_or_else(Vec::new, |scene| self.source_renderer.native_emitter_frames(scene))
+    }
+
+    pub(crate) fn native_effect_deltas(&self) -> (f32, f32) { self.native_effect_deltas }
+
+    pub(crate) fn queue_native_effect_assets(&mut self, assets: Arc<menilla_world::effects::native::NativeEffectAssets>) {
+        if self.native_effect_assets_seen.iter().any(|seen| Arc::ptr_eq(seen, &assets)) { return; }
+        self.native_effect_assets_seen.push(assets.clone());
+        self.native_effect_assets.push(assets);
+    }
+
+    pub(crate) fn take_native_effect_assets(&mut self) -> Vec<Arc<menilla_world::effects::native::NativeEffectAssets>> {
+        std::mem::take(&mut self.native_effect_assets)
+    }
+
+    /// Native FX collision asks in local render space, like actor grounding.
+    pub(crate) fn source_effect_ground(&self, p: Vec3) -> Option<f32> {
+        self.package.ground.sample(CoreVec2::new(p.x, p.z))
     }
 
     pub fn ground(&self, p: CoreVec2) -> f32 {

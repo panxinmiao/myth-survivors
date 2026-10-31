@@ -503,6 +503,7 @@ impl HazardDecal {
                     wrap_v: false,
                     depth_bias: 32768,
                     lighting: None,
+                    owner_sort_key: None,
                 });
             }
         }

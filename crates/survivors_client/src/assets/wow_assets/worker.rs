@@ -55,10 +55,14 @@ enum Part {
     },
     #[cfg(target_arch = "wasm32")]
     Lighting(Arc<benilla_formats::LightCatalog>),
+    #[cfg(target_arch = "wasm32")]
+    NativeEffects(crate::assets::native_effect_assets::Part),
 }
 impl PackagePart {
     pub(crate) fn encode(self) -> Result<(&'static str, String, Vec<u8>)> {
         Ok(match self.data {
+            #[cfg(target_arch = "wasm32")]
+            Part::NativeEffects(part) => part.encode("package_native_effects")?,
             #[cfg(target_arch = "wasm32")]
             Part::TerrainFragment {
                 tile,
@@ -171,6 +175,8 @@ impl WowPackage {
                     .context("region lighting catalog missing")?,
             ),
         });
+        output.extend(crate::assets::native_effect_assets::parts(&self.native_effects)?
+            .into_iter().map(|part| PackagePart { data: Part::NativeEffects(part) }));
         Ok((output, self.models))
     }
 }
@@ -269,6 +275,8 @@ pub(crate) struct PackageReceiver {
     terrain_pending: Option<TerrainAssembly>,
     atmosphere: Option<Arc<menilla_assets::environment::atmosphere_assets::EnvironmentAssets>>,
     atmosphere_pending: Option<TerrainAssembly>,
+    #[cfg(target_arch = "wasm32")]
+    native_effects: crate::assets::native_effect_assets::Receiver,
 }
 impl PackageReceiver {
     pub(crate) fn receive(&mut self, kind: &str, bytes: &[u8]) -> Result<()> {
@@ -319,6 +327,8 @@ impl PackageReceiver {
             .as_mut()
             .ok_or_else(|| invalid("worker package header missing"))?;
         match kind {
+            #[cfg(target_arch = "wasm32")]
+            "package_native_effects" => self.native_effects.receive(bytes)?,
             "package_terrain" => {
                 require(
                     bytes.len() <= BIN_BYTES_PER_PART,
@@ -544,6 +554,7 @@ impl PackageReceiver {
                 .take()
                 .context("worker lighting catalog missing")?,
         );
+        let native_effects = std::mem::take(&mut self.native_effects).finish()?;
         let (header, config, camera, terrain) = self.complete()?;
         Ok(WowPackage {
             manifest: header.manifest,
@@ -556,6 +567,7 @@ impl PackageReceiver {
             terrain,
             environment,
             atmosphere,
+            native_effects,
             lighting_catalog,
             ground: header.ground,
             config,

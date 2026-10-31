@@ -1562,6 +1562,27 @@ pub fn decode_static_model(chain: &mut Chain, source: &str) -> Result<DecodedMod
         .map(|p| p.display().to_string()));
     Ok(result)
 }
+
+/// Placed M2s share the viewer's live source rig and material preparation. WMO
+/// group geometry remains static; collision continues to use its authored hull.
+pub fn decode_placed_model(chain: &mut Chain, source: &str) -> Result<DecodedModel> {
+    if !model_path(source).to_ascii_lowercase().ends_with(".m2") {
+        return decode_static_model(chain, source);
+    }
+    let source_m2 = model_path(source);
+    let mut model = menilla_assets::decode_model(chain, &source_m2, &[], true)?;
+    // The canonical typed source_rig already owns skeleton and curves. Keep only
+    // the small lookup directory in metadata, never a second JSON curve payload.
+    if let Some(animation) = model.metadata.as_object_mut()
+        .and_then(|metadata| metadata.remove("source_doodad_animation"))
+    {
+        model.metadata["source_doodad_playable_lookup"] = animation["playable_lookup"].clone();
+    }
+    model.metadata["source"] = json!(source);
+    model.metadata["source_m2"] = json!(source_m2);
+    model.metadata["placed_model_live"] = json!(true);
+    Ok(model)
+}
 pub fn decode_pickup_models(chain: &mut Chain) -> Result<BTreeMap<String, DecodedModel>> {
     let catalog = benilla_formats::load_gameobject_catalog(chain)?;
     let source = catalog

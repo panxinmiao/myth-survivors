@@ -4,7 +4,8 @@ use crate::{
     presentation::wow_attachments::AttachmentLibrary, presentation::wow_ui::WowUi,
     presentation::wow_world::WowWorld,
 };
-use menilla_assets::effects::{FxTexture, WowEffectPass};
+use menilla_assets::effects::{FxFrame, FxTexture, WowEffectPass};
+use menilla_world::effects::native::NativeEffectsRuntime;
 use myth::{
     prelude::*,
     renderer::graph::core::{GraphBlackboard, RenderGraph},
@@ -38,6 +39,9 @@ pub struct BenillaView {
     telegraph_texture_base: usize,
     selection_texture_base: usize,
     hud_textures: Vec<FxTexture>,
+    native_effects: NativeEffectsRuntime,
+    native_textures: Vec<FxTexture>,
+    native_texture_base: usize,
     telegraph_texture_count: usize,
     attachments: AttachmentLibrary,
     pub ui: WowUi,
@@ -53,6 +57,7 @@ pub(crate) struct RetainedEffects {
     far_pass: WowEffectPass,
     telegraph_texture_base: usize,
     selection_texture_base: usize,
+    native_texture_base: usize,
 }
 
 impl BenillaView {
@@ -76,6 +81,10 @@ impl BenillaView {
         let selection = WowWorld::selection_textures(data)?;
         textures.extend(selection.iter().cloned());
         hud_textures.extend(selection);
+        let mut native_effects = NativeEffectsRuntime::default();
+        let native_textures = native_effects.ingest_assets(&package.native_effects)?;
+        let native_texture_base = textures.len();
+        textures.extend(native_textures.iter().cloned());
         let far_pass = WowEffectPass::new(textures.clone());
         let pass = WowEffectPass::new(textures);
         let attachments = AttachmentLibrary::load(&package.source, &package.manifest)?;
@@ -88,6 +97,9 @@ impl BenillaView {
             telegraph_texture_base,
             selection_texture_base,
             hud_textures,
+            native_effects,
+            native_textures,
+            native_texture_base,
             telegraph_texture_count,
             attachments,
             ui,
@@ -98,6 +110,7 @@ impl BenillaView {
 
     pub fn clear_run(&mut self) {
         self.effects.clear_run();
+        self.native_effects.clear_hosts();
         self.combat_text = Default::default();
         self.pending.clear();
         self.ui.select_target(None);
@@ -111,7 +124,10 @@ impl BenillaView {
         let telegraph_texture_base = textures.len();
         let selection_texture_base = textures.len() + self.telegraph_texture_count;
         textures.extend(self.hud_textures.iter().cloned());
+        let native_texture_base = textures.len();
+        textures.extend(self.native_textures.iter().cloned());
         RetainedEffects {
+            native_texture_base: std::mem::replace(&mut self.native_texture_base, native_texture_base),
             effects: std::mem::replace(&mut self.effects, effects),
             far_pass: std::mem::replace(&mut self.far_pass, WowEffectPass::new(textures.clone())),
             pass: std::mem::replace(&mut self.pass, WowEffectPass::new(textures)),
@@ -132,6 +148,7 @@ impl BenillaView {
         self.far_pass = previous.far_pass;
         self.telegraph_texture_base = previous.telegraph_texture_base;
         self.selection_texture_base = previous.selection_texture_base;
+        self.native_texture_base = previous.native_texture_base;
     }
     pub fn install_region(&mut self, package: &WowPackage, attachments: AttachmentLibrary) {
         self.clear_run();
@@ -188,13 +205,31 @@ impl BenillaView {
             .batches
             .extend(world.selection_frame(self.selection_texture_base).batches);
         let light = world.effect_frame();
-        let (far, near) = self.effects.frames(
+        let (mut far, mut near) = self.effects.frames(
             eye,
             target,
             &|min, max| world.ground_triangles(min, max),
             Some(world.source_scene()),
             light.as_ref(),
         );
+        for assets in world.take_native_effect_assets() {
+            let textures = self.native_effects.ingest_assets(&assets)
+                .expect("validated native model effect assets");
+            self.pass.extend_textures(textures.iter().cloned());
+            self.far_pass.extend_textures(textures.iter().cloned());
+            self.native_textures.extend(textures);
+        }
+        let forward = (target - eye).normalize_or(Vec3::NEG_Z);
+        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(forward).normalize_or(Vec3::Y);
+        let (dt, free_dt) = world.native_effect_deltas();
+        self.native_effects.sync_frames(
+            &world.native_emitter_frames(engine), dt, free_dt, world.source_scene(),
+            light.as_ref(), eye, target, right, up, &|p| world.source_effect_ground(p),
+        ).expect("prepared native model effect frame");
+        let (native_far, native_near) = self.native_effects.take_frames();
+        merge_native_frame(&mut far, native_far, self.native_texture_base);
+        merge_native_frame(&mut near, native_near, self.native_texture_base);
         frame.batches.extend(near.batches);
         self.pass
             .set_source_light(light.as_ref().map(|l| &l.header), eye, target);
@@ -209,7 +244,7 @@ impl BenillaView {
     }
 
     pub fn stats(&self) -> serde_json::Value {
-        serde_json::json!({"pin":"03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3","effects":self.effects.stats(),"combat_text":self.combat_text.stats(),"gpu":self.pass.stats(),"far_gpu":self.far_pass.stats(),"ui":self.ui.stats(),"attachments":self.attachments.stats(),"pose_timing":"after Myth animation, before frame composition","composition":"source sky -> far effects -> liquids -> near effects -> weather/drift/glare -> FFX -> UI"})
+        serde_json::json!({"pin":"03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3","effects":self.effects.stats(),"native_model_effects":self.native_effects.stats(),"combat_text":self.combat_text.stats(),"gpu":self.pass.stats(),"far_gpu":self.far_pass.stats(),"ui":self.ui.stats(),"attachments":self.attachments.stats(),"pose_timing":"after Myth animation, before frame composition","composition":"source sky -> far effects -> liquids -> near effects -> weather/drift/glare -> FFX -> UI"})
     }
     pub fn draw_combat_text(
         &mut self,
@@ -236,4 +271,22 @@ impl BenillaView {
             &hud,
         );
     }
+}
+
+/// Keep authored layers stable while merging owners from both source runtimes.
+/// Unkeyed Game chains retain their terminal position within the near lane.
+fn merge_native_frame(frame: &mut FxFrame, mut native: FxFrame, texture_base: usize) {
+    for batch in &mut native.batches {
+        batch.texture += texture_base;
+        if let Some(texture) = batch.lighting.as_mut().and_then(|light| light.texture1.as_mut()) {
+            *texture += texture_base;
+        }
+    }
+    frame.batches.extend(native.batches);
+    frame.batches.sort_by(|a, b| match (a.owner_sort_key, b.owner_sort_key) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
 }

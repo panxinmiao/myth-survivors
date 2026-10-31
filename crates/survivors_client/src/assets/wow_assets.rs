@@ -38,6 +38,7 @@ pub struct WowPackage {
     pub terrain: Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
     pub environment: Option<Arc<benilla_formats::environment::RegionEnvironment>>,
     pub atmosphere: Option<Arc<menilla_assets::environment::atmosphere_assets::EnvironmentAssets>>,
+    pub native_effects: Arc<menilla_world::effects::native::NativeEffectAssets>,
     pub lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
     pub ground: Ground,
     pub config: Config,
@@ -50,6 +51,35 @@ pub struct WowPackage {
 struct NativePrefabCache {
     owner: Weak<AssetStorage<PrefabHandle, SharedPrefab>>,
     handles: BTreeMap<String, PublishedModel>,
+}
+
+/// Loader-thread cold dependencies for actual native emitter snapshots. Source
+/// models and attachments share one definition per path, independently of actor
+/// instances or placement count. No renderer performs an MPQ/HTTP recovery.
+pub(super) fn load_native_effects<'a>(
+    source: &WowSource,
+    models: impl IntoIterator<Item = &'a DecodedModel>,
+) -> Result<Arc<menilla_world::effects::native::NativeEffectAssets>> {
+    let mut paths = std::collections::BTreeSet::new();
+    for model in models {
+        if model.metadata["source_missing"] == true {
+            continue;
+        }
+        if let Some(path) = model.metadata["source_m2"].as_str() {
+            paths.insert(path.replace('/', "\\").to_ascii_lowercase());
+        }
+        if let Some(attachments) = model.metadata["appearance"]["attachments"].as_array() {
+            for attachment in attachments {
+                if let Some(path) = attachment["source_m2"].as_str() {
+                    paths.insert(path.replace('/', "\\").to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let paths = paths.into_iter().collect::<Vec<_>>();
+    source.with_chain(|chain| {
+        menilla_world::effects::native::load_native_effect_assets(chain, &paths).map(Arc::new)
+    })
 }
 
 impl WowPackage {
@@ -78,6 +108,7 @@ impl WowPackage {
             pickup_metadata.insert(role, metadata);
             models.insert(key, model);
         }
+        let native_effects = load_native_effects(&source, models.values().map(Arc::as_ref))?;
         let mut region = myth_wow_assets::region::region_source_metadata(512.)?;
         region["loaded"] = json!(false);
         region["name"] = json!("Elwynn Forest — The Defias Uprising");
@@ -116,6 +147,7 @@ impl WowPackage {
             terrain: Vec::new(),
             environment: None,
             atmosphere: None,
+            native_effects,
             lighting_catalog: None,
             ground: Ground::empty(),
             config: Config {
@@ -220,6 +252,7 @@ impl WowPackage {
             models.insert(format!("pickups/{role}"), model);
         }
         models.extend(native_region.models);
+        let native_effects = load_native_effects(&source, models.values().map(Arc::as_ref))?;
         manifest["region"] = native_region.metadata;
         manifest["region"]["loaded"] = json!(true);
         let collision = native_region.collision;
@@ -496,6 +529,7 @@ impl WowPackage {
             terrain,
             environment,
             atmosphere,
+            native_effects,
             lighting_catalog,
             ground,
             config,

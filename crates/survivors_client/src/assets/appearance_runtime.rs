@@ -26,6 +26,7 @@ pub struct AppearanceReady {
     pub world: NativeAppearance,
     pub preview: NativeAppearance,
     pub rig: Arc<PreparedAppearanceRig>,
+    pub native_effects: Arc<menilla_world::effects::native::NativeEffectAssets>,
 }
 
 struct Reply {
@@ -75,6 +76,10 @@ pub(super) fn decode_appearance(
         },
     )?;
     let rig = PreparedAppearanceRig::prepare(source, class_id, &world)?;
+    let native_effects = super::wow_assets::load_native_effects(
+        source,
+        [world.decoded.as_ref(), preview.decoded.as_ref()],
+    )?;
     Ok(AppearanceReady {
         class_id,
         request,
@@ -83,6 +88,7 @@ pub(super) fn decode_appearance(
         world,
         preview,
         rig,
+        native_effects,
     })
 }
 
@@ -207,7 +213,7 @@ impl AppearanceRuntime {
             if let Some(result) = job.poll() {
                 let look = *look;
                 let result = result
-                    .map(|(world, preview, rig)| AppearanceReady {
+                    .map(|(world, preview, rig, native_effects)| AppearanceReady {
                         class_id: look.class_id,
                         request: look.request,
                         display_ids: look.request.display_ids,
@@ -215,6 +221,7 @@ impl AppearanceRuntime {
                         world,
                         preview,
                         rig,
+                        native_effects,
                     })
                     .map_err(|e| format!("{e:#}"));
                 let _ = self.browser.done.send(Reply { look, result });
@@ -316,6 +323,7 @@ mod tests {
             world: appearance.clone(),
             preview: appearance,
             rig: PreparedAppearanceRig::scheduler_fixture(),
+            native_effects: Arc::new(Default::default()),
         }
     }
 

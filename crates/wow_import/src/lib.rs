@@ -15,7 +15,7 @@ pub use wardrobe::{export_mage_appearance, MageAppearanceExport, MageAppearanceR
 
 pub use model::{
     decode_character_appearance, decode_character_appearance_with_identity, decode_mage_appearance,
-    decode_pickup_models, decode_selected_models, decode_static_model, DecodedBone,
+    decode_pickup_models, decode_placed_model, decode_selected_models, decode_static_model, DecodedBone,
     DecodedBoneTrack, DecodedClip, DecodedModel, DecodedTexture,
 };
 
