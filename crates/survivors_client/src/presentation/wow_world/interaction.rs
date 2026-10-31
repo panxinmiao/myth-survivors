@@ -152,6 +152,13 @@ impl InteractionFeedback {
 }
 
 impl WowWorld {
+    /// Like upstream PostUpdate apply_highlight: source lighting/material writers
+    /// replace the complete tag first; interaction owns the final highlight bit.
+    pub(super) fn reapply_interaction_highlight(&self, scene: &Scene) {
+        for &root in &self.interaction.animated_highlights {
+            menilla_world::runtime::wow_material_animation::set_source_highlight(scene, root, true);
+        }
+    }
     /// Call once after final UI layout: the same hover drives cursor/brighten,
     /// selection retains its own reason when the pointer leaves the target.
     pub(crate) fn update_interaction_feedback(
@@ -264,10 +271,11 @@ impl WowWorld {
 
     pub fn interaction_stats(&self) -> Value {
         json!({"hovered":format!("{:?}", self.interaction.hovered),"selected":self.interaction.selected,
-            "lit_meshes":self.interaction.lit.len(),"ring_vertices":self.interaction.ring.vertices.len(),
+            "lit_meshes":self.interaction.lit.len(),"source_highlight_roots":self.interaction.animated_highlights.len(),"ring_vertices":self.interaction.ring.vertices.len(),
             "ring_texture":RING_TEXTURE,"ring_footprint_source":"original M2 Stand box via benilla parse_m2_bounds", "footprint_import_fallbacks":self.interaction.footprint_fallbacks,
-            "picking":"current camera pose; conservative imported model bounds; terrain occlusion",
-            "highlight":"per-instance texture-modulated ambient; preserves independent emissive maps; Myth PBR adapter, not original FFP clamp"})
+            "picking":"current camera pose; shared Menilla source picking and occlusion",
+            "highlight":"source bit31 after final material publication; committed scene ambient; per-instance body and attachments",
+            "compatibility_highlight_meshes":self.interaction.lit.len()})
     }
 }
 

@@ -283,6 +283,18 @@ impl WorldMarkers {
             .get(&id)
             .map_or_else(Vec::new, |v| v.nodes.clone())
     }
+    /// Pick the same resident source chest and live root that are drawn. Gold
+    /// and the explicitly model-less fallback have no source pick geometry.
+    pub(super) fn loot_pick_model(
+        &self,
+        id: u64,
+    ) -> Option<(NodeHandle, &Arc<menilla_assets::DecodedModel>)> {
+        let view = self.loot.get(&id)?;
+        if !view.source_chest {
+            return None;
+        }
+        Some((*view.nodes.first()?, self.chest_model.as_ref()?))
+    }
     pub fn textures() -> Vec<FxTexture> {
         masks::textures()
     }

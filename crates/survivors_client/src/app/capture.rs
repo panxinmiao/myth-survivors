@@ -1,6 +1,9 @@
 use super::*;
 use crate::presentation::wow_actor_pose;
 
+#[path = "capture/hover_feedback.rs"]
+mod hover_feedback;
+
 pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let capture_show_helmet = options
         .profile_directory
@@ -1073,7 +1076,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     let picking_probe = if options.capture_ui.as_deref() == Some("guardian") {
         // Fixed guardian composition: this pixel is on the visible torso, not
         // a projection calculated by the picking code itself. Exercise the
-        // same unprojection/terrain/AABB path used by native mouse releases.
+        // same source unprojection/posed triangle/halo path used by mouse releases.
         let pixel = [options.size.0 as f32 * 0.5, options.size.1 as f32 / 3.0];
         let actual = world.pick_enemy(&engine, pixel, options.size);
         let expected = state.enemies.first().map(|e| e.id);
@@ -1118,6 +1121,17 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         options.size.1,
         image::ColorType::Rgba8,
     )?;
+    if matches!(options.capture_ui.as_deref(), Some("guardian" | "markers")) {
+        hover_feedback::verify(
+            &mut engine,
+            &mut world,
+            &mut benilla,
+            &mut capture_ui,
+            &state,
+            options,
+            path,
+        )?;
+    }
     println!(
         "Captured current client at {:.2}s: {} (see JSON for complete surface scope)",
         state.elapsed,

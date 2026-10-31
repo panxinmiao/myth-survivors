@@ -87,7 +87,7 @@ impl WowWorld {
             scene.camera(self.camera).map_or(0.05, Camera::near),
             surface.map(|liquid| liquid.surface_z - source_origin_y),
         );
-        subject.movement.move_flags = self.hero_locomotion.flags;
+        subject.movement.move_flags = self.hero_locomotion.output().flags;
         subject.movement.command = self.camera_rig.command_word();
         subject.pivot_height = source::model_pivot_height(
             &model.decoded,

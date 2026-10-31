@@ -27,9 +27,12 @@ use survivors_core::{
 
 use crate::{assets::wow_assets::WowPackage, presentation::wow_actor_pose::PreparedAppearanceRig};
 
-use menilla_assets::source_creature_animation::{AnimRng, MovementState, Wielded};
+use menilla_assets::source_creature_animation::{
+    move_flags::FORWARD, AnimRng, MovementState, Wielded,
+};
 use menilla_world::runtime::actor_pose::{ActorPoseHandle, ActorPoseSource};
 use menilla_world::runtime::camera::{CameraInput, CameraRig};
+use menilla_world::runtime::source_body_facing::{AirborneFrame, BodyFacing, BodyFacingFrame};
 use menilla_world::runtime::source_creature_animation::{CreatureFrame, SourceCreatureAnimation};
 
 const CORPSE_SECONDS: f32 = 5.0;
@@ -39,135 +42,29 @@ fn enemy_role(boss: Option<BossId>, archetype_id: u32) -> String {
     boss.map_or_else(|| format!("enemy_{archetype_id}"), |id| id.key().to_owned())
 }
 
-// Pinned benilla creature_anim/select.rs MOVEMENTFLAGS and player/gait.rs.
-const FORWARD: u32 = 1;
-const BACKWARD: u32 = 2;
-const STRAFE_LEFT: u32 = 4;
-const STRAFE_RIGHT: u32 = 8;
-const TURN_LEFT: u32 = 16;
-const TURN_RIGHT: u32 = 32;
-const WALK_MODE: u32 = 256;
-const FALLING: u32 = 0x2000;
-const FALLING_FAR: u32 = 0x4000;
-const ANY_MOVE: u32 = FORWARD | BACKWARD | STRAFE_LEFT | STRAFE_RIGHT;
-
-#[derive(Default)]
-struct LocomotionPresentation {
-    initialized: bool,
-    aim: f32,
-    body_yaw: f32,
-    yaw_gap: f32,
-    flags: u32,
-    speed: f32,
-    sequence: u64,
-    airborne_dirs: u32,
-}
-
-impl LocomotionPresentation {
-    fn update(&mut self, input: LocomotionSnapshot, jump: JumpSnapshot, dt: f32) {
-        if !self.initialized {
-            self.initialized = true;
-            self.body_yaw = input.facing;
-        }
-        self.aim = input.facing;
-        self.speed = input.speed;
-        let mut flags = locomotion_flags(input);
-        if jump.airborne {
-            // Source player/flags.rs freezes only direction bits in flight;
-            // walking/turn flags stay live. A standing air nudge seeds them once.
-            if jump.sequence != self.sequence {
-                self.sequence = jump.sequence;
-                self.airborne_dirs = flags & ANY_MOVE;
-            } else if self.airborne_dirs == 0 && jump.horizontal_velocity.length_squared() > 1e-8 {
-                self.airborne_dirs = flags & ANY_MOVE;
-            }
-            flags = (flags & !ANY_MOVE) | self.airborne_dirs;
-            flags |= FALLING;
-            if jump.falling_far {
-                flags |= FALLING_FAR;
-            }
-        } else {
-            self.airborne_dirs = 0;
-        }
-        let moving = flags & ANY_MOVE != 0;
-        let offset = strafe_body_offset(flags);
-        let mut body_step = 0.;
-        if dt > 0. {
-            if offset != 0. {
-                let current = wrap_angle(self.body_yaw - self.aim);
-                self.body_yaw = wrap_angle(
-                    self.aim + current + (offset - current) * (1. - (-17.26 * dt).exp()),
-                );
-            } else if moving || jump.airborne {
-                self.body_yaw = self.aim;
-            } else {
-                let delta = wrap_angle(self.aim - self.body_yaw);
-                let mut step = (delta.abs() - std::f32::consts::FRAC_PI_2).max(0.);
-                if !input.turning {
-                    step += dt * std::f32::consts::PI * 8.;
-                }
-                body_step = step.min(delta.abs()).copysign(delta);
-                self.body_yaw = wrap_angle(self.body_yaw + body_step);
-            }
-        }
-        if !moving && !jump.airborne {
-            flags &= !(TURN_LEFT | TURN_RIGHT);
-            if body_step > 1e-5 {
-                flags |= TURN_LEFT;
-            } else if body_step < -1e-5 {
-                flags |= TURN_RIGHT;
-            }
-        }
-        self.flags = flags;
-        self.yaw_gap = wrap_angle(self.aim - self.body_yaw);
-    }
-}
-
-fn wrap_angle(angle: f32) -> f32 {
-    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
-}
-
+// Netted Game controls become the source word; body heading and airborne pose
+// state are owned by Menilla rather than a second Game presentation driver.
 fn locomotion_flags(input: LocomotionSnapshot) -> u32 {
-    let mut flags = 0;
-    if input.forward > 0. {
-        flags |= FORWARD;
-    }
-    if input.forward < 0. {
-        flags |= BACKWARD;
-    }
-    if input.strafe < 0. {
-        flags |= STRAFE_LEFT;
-    }
-    if input.strafe > 0. {
-        flags |= STRAFE_RIGHT;
-    }
-    if input.turn > 0. {
-        flags |= TURN_LEFT;
-    }
-    if input.turn < 0. {
-        flags |= TURN_RIGHT;
-    }
-    if input.walking {
-        flags |= WALK_MODE;
-    }
-    flags
+    menilla_world::runtime::source_body_facing::command_flags(
+        input.forward,
+        input.strafe,
+        input.turn,
+        input.walking,
+    )
 }
 
-fn strafe_body_offset(flags: u32) -> f32 {
-    let left = flags & STRAFE_LEFT != 0;
-    let right = flags & STRAFE_RIGHT != 0;
-    if left == right {
-        return 0.;
-    }
-    let magnitude = if flags & (FORWARD | BACKWARD) != 0 {
-        std::f32::consts::FRAC_PI_4
-    } else {
-        std::f32::consts::FRAC_PI_2
-    };
-    if left != (flags & BACKWARD != 0) {
-        magnitude
-    } else {
-        -magnitude
+fn body_facing_frame(input: LocomotionSnapshot, jump: JumpSnapshot) -> BodyFacingFrame {
+    BodyFacingFrame {
+        facing: input.facing,
+        move_flags: locomotion_flags(input),
+        speed: input.speed,
+        steering: input.turning,
+        turn_rate: survivors_core::TURN_RATE,
+        airborne: jump.airborne.then_some(AirborneFrame {
+            sequence: jump.sequence,
+            horizontal_velocity: [jump.horizontal_velocity.x, jump.horizontal_velocity.z],
+            falling_far: jump.falling_far,
+        }),
     }
 }
 
@@ -263,6 +160,7 @@ pub struct WowWorld {
     camera_rig: CameraRig,
     camera_collision: menilla_world::runtime::camera::collision::CollisionWorld,
     camera_collision_limited: bool,
+    pick_state: menilla_world::runtime::source_picking::PickState,
     mage_asset: ModelAsset,
     pending_mage_appearance: Option<PendingMageAppearance>,
     mage_appearance_key: Option<String>,
@@ -285,7 +183,7 @@ pub struct WowWorld {
     spell_release_animations: BTreeMap<u32, u16>,
     spell_release_animations_ready: bool,
     hero_jump: JumpPresentation,
-    hero_locomotion: LocomotionPresentation,
+    hero_locomotion: BodyFacing,
     enemies: BTreeMap<u64, Actor>,
     corpses: BTreeMap<u64, Corpse>,
     gems: BTreeMap<u64, NodeHandle>,
@@ -585,6 +483,7 @@ impl WowWorld {
             camera_rig,
             camera_collision,
             camera_collision_limited: false,
+            pick_state: Default::default(),
             mage_asset,
             pending_mage_appearance: None,
             mage_appearance_key: None,
@@ -608,7 +507,7 @@ impl WowWorld {
             spell_release_animations: BTreeMap::new(),
             spell_release_animations_ready: false,
             hero_jump: JumpPresentation::default(),
-            hero_locomotion: LocomotionPresentation::default(),
+            hero_locomotion: BodyFacing::default(),
             enemies: BTreeMap::new(),
             corpses: BTreeMap::new(),
             gems: BTreeMap::new(),
@@ -996,7 +895,7 @@ impl WowWorld {
             self.hero_pose = None;
             self.hero_animation = None;
             self.hero_jump = JumpPresentation::default();
-            self.hero_locomotion = LocomotionPresentation::default();
+            self.hero_locomotion = BodyFacing::default();
             self.clock = 0.;
         }
         if let Some(pending) = self.pending_mage_appearance.as_ref() {
@@ -1054,7 +953,9 @@ impl WowWorld {
                         .edit_node(root)
                         .set_position_vec(position)
                         .set_scale(pending.model.scale)
-                        .set_rotation(Quat::from_rotation_y(self.hero_locomotion.body_yaw));
+                        .set_rotation(Quat::from_rotation_y(
+                            self.hero_locomotion.output().body_yaw,
+                        ));
                     if let Some(old) = self.hero.take() {
                         scene.remove_node(old.root);
                     }
@@ -1063,7 +964,7 @@ impl WowWorld {
                         root,
                         movement: SampledMovement::new(snapshot.hero.position, snapshot.elapsed),
                         position,
-                        facing: self.hero_locomotion.body_yaw,
+                        facing: self.hero_locomotion.output().body_yaw,
                         clip: String::new(),
                         scale: pending.model.scale,
                         source_animation: None,
@@ -1287,21 +1188,23 @@ impl WowWorld {
             }
         }
         if let Some(hero) = &mut self.hero {
-            self.hero_locomotion
-                .update(snapshot.hero.locomotion, snapshot.hero.jump, visual_dt);
+            self.hero_locomotion.update(
+                body_facing_frame(snapshot.hero.locomotion, snapshot.hero.jump),
+                visual_dt,
+            );
             // Core remains the sole movement authority. Source animation consumes
             // its current flags and vertical velocity before Myth advances clocks.
             self.hero_jump.observe(snapshot.hero.jump);
-            hero.facing = self.hero_locomotion.body_yaw;
+            hero.facing = self.hero_locomotion.output().body_yaw;
             if let (Some(driver), Some(pose)) = (&mut self.hero_animation, &self.hero_pose) {
                 let requested = requested_animation;
                 let melee_tick = cast_request.and_then(|request| request.1);
                 let frame = CreatureFrame {
                     entity: 0,
                     movement: MovementState {
-                        speed: self.hero_locomotion.speed,
+                        speed: self.hero_locomotion.output().speed,
                         vertical_speed: snapshot.hero.jump.vertical_speed,
-                        flags: self.hero_locomotion.flags,
+                        flags: self.hero_locomotion.output().flags,
                         ..Default::default()
                     },
                     model_scale: hero.scale,
@@ -1334,7 +1237,7 @@ impl WowWorld {
                     }
                     Err(error) => self.load_error = Some(format!("source hero animation: {error}")),
                 }
-                pose.set_body_twist(self.hero_locomotion.yaw_gap);
+                pose.set_body_twist(self.hero_locomotion.output().yaw_gap);
             }
             let position = hero_position(&snapshot.hero, self.mage_asset.min_y, hero.scale);
             hero.position = position;
@@ -1667,7 +1570,7 @@ impl WowWorld {
                                 snapshot.elapsed,
                             ),
                             position: Vec3::ZERO,
-                            facing: self.hero_locomotion.body_yaw,
+                            facing: self.hero_locomotion.output().body_yaw,
                             clip: String::new(),
                             scale: 1.,
                             source_animation: None,
@@ -1686,7 +1589,9 @@ impl WowWorld {
                     scene
                         .edit_node(actor.root)
                         .set_position_vec(actor.position)
-                        .set_rotation(Quat::from_rotation_y(self.hero_locomotion.body_yaw))
+                        .set_rotation(Quat::from_rotation_y(
+                            self.hero_locomotion.output().body_yaw,
+                        ))
                         .set_scale(actor.scale);
                     if let Err(error) = sync_unit_animation(
                         scene,
@@ -1696,9 +1601,9 @@ impl WowWorld {
                         f64::from(self.clock),
                         visual_dt,
                         MovementState {
-                            speed: self.hero_locomotion.speed,
+                            speed: self.hero_locomotion.output().speed,
                             vertical_speed: snapshot.hero.jump.vertical_speed,
-                            flags: self.hero_locomotion.flags,
+                            flags: self.hero_locomotion.output().flags,
                             ..Default::default()
                         },
                         None,
@@ -1939,7 +1844,7 @@ impl WowWorld {
         let origin = array3(&self.package.manifest["region"]["center_wow"])
             .map(menilla_assets::wow_to_myth)
             .unwrap_or(Vec3::ZERO);
-        let facing = Quat::from_rotation_y(self.hero_locomotion.body_yaw) * Vec3::NEG_Z;
+        let facing = Quat::from_rotation_y(self.hero_locomotion.output().body_yaw) * Vec3::NEG_Z;
         self.environment.begin_frame(
             dt,
             Vec3::new(
@@ -2207,9 +2112,9 @@ impl WowWorld {
             "encounter_models":self.enemy_assets.iter().map(|(role,model)| json!({"role":role,"display_id":self.package.manifest["models"][role]["display_id"],"scale":model.scale,"source_missing":self.package.manifest["models"][role]["source_missing"],"presentation_fallback":self.package.manifest["models"][role]["presentation_fallback"]})).collect::<Vec<_>>(),
             "live_actor_models":self.enemies.iter().map(|(id,actor)| json!({"entity_id":id,"role":actor.role,"scale":actor.scale,"clip":actor.clip,"movement_speed":actor.movement.speed(),"source_animation_id":actor.source_animation.as_ref().and_then(|(_,driver)|driver.active_anim())})).collect::<Vec<_>>(),
             "boss_animation_policy":{"windup":"core boss_combat.casting_remaining and BossAction::Cast","release":"core EnemyHazardTriggered.owner and EnemyAttack.id","charge":"actual core displacement during action uses source Run","missing_cast_clip":"explicit Attack pose fallback","smite_phase_weapon_meshes":false,"qualification":"presentation only; current NPC packages do not contain changing held-weapon attachments"},
-            "hero_animation_policy":{"moving":"source directional flags: backwards13, Walk/Run/Sprint; signed source moveSpeed rate","measured_speed":self.hero_locomotion.speed,"stationary":"full-body source cast only on accepted new stationary Cast","upper_body_overlay":true},
+            "hero_animation_policy":{"moving":"source directional flags: backwards13, Walk/Run/Sprint; signed source moveSpeed rate","measured_speed":self.hero_locomotion.output().speed,"stationary":"full-body source cast only on accepted new stationary Cast","upper_body_overlay":true},
             "actor_pose":self.hero_pose.as_ref().map(|pose|pose.stats()),
-            "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.aim,"body_yaw":self.hero_locomotion.body_yaw,"yaw_gap":self.hero_locomotion.yaw_gap,"animation_flags":self.hero_locomotion.flags,"achieved_speed":self.hero_locomotion.speed,"airborne_direction_flags":self.hero_locomotion.airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
+            "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.output().aim,"body_yaw":self.hero_locomotion.output().body_yaw,"yaw_gap":self.hero_locomotion.output().yaw_gap,"animation_flags":self.hero_locomotion.output().flags,"achieved_speed":self.hero_locomotion.output().speed,"airborne_direction_flags":self.hero_locomotion.output().airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
             "jump":{"enabled":true,"airborne":self.hero_jump.last.airborne,"falling_far":self.hero_jump.last.falling_far,"launch_speed":self.hero_jump.last.launch_speed,"launch_y":self.hero_jump.last.launch_y,"height":self.hero_jump.last.height,"vertical_speed":self.hero_jump.last.vertical_speed,"elapsed":self.hero_jump.last.elapsed,"sequence":self.hero_jump.sequence,"takeoffs":self.hero_jump.takeoffs,"landings":self.hero_jump.landings,"driver":"menilla source creature actions","authority":"survivors_core ground_y + jump.height"},
             "source_render":self.source_renderer.diagnostics(),"source_doodads":self.live_doodads.stats(),"source_environment":source_environment,
             "source_atmosphere":self.environment.diagnostics(),
@@ -2222,6 +2127,7 @@ impl WowWorld {
         if let Some(scene) = engine.scene_manager.active_scene() {
             self.source_renderer
                 .refresh_after_animation(scene, &self.source_scene);
+            self.reapply_interaction_highlight(scene);
         }
     }
 
@@ -2723,40 +2629,44 @@ mod tests {
 
     #[test]
     fn source_body_chase_holds_while_steering_then_shuffles_and_settles() {
-        let mut body = LocomotionPresentation::default();
+        use menilla_assets::source_creature_animation::move_flags::{TURN_LEFT, TURN_RIGHT};
+        let mut body = BodyFacing::default();
         let mut input = LocomotionSnapshot {
             active: true,
             ..Default::default()
         };
-        body.update(input, JumpSnapshot::default(), 1. / 60.);
+        body.update(body_facing_frame(input, JumpSnapshot::default()), 1. / 60.);
         input.facing = 1.;
         input.turning = true;
         input.turn = 1.;
-        body.update(input, JumpSnapshot::default(), 1. / 60.);
-        assert_eq!(body.body_yaw, 0.);
+        body.update(body_facing_frame(input, JumpSnapshot::default()), 1. / 60.);
+        assert_eq!(body.output().body_yaw, 0.);
         assert_eq!(
-            body.flags & (TURN_LEFT | TURN_RIGHT),
+            body.output().flags & (TURN_LEFT | TURN_RIGHT),
             0,
             "raw turn does not trigger frozen feet"
         );
-        assert!((body.yaw_gap - 1.).abs() < 1e-6);
+        assert!((body.output().yaw_gap - 1.).abs() < 1e-6);
         input.facing = 2.;
-        body.update(input, JumpSnapshot::default(), 1. / 60.);
-        assert!((body.yaw_gap - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
-        assert_eq!(body.flags & TURN_LEFT, TURN_LEFT);
+        body.update(body_facing_frame(input, JumpSnapshot::default()), 1. / 60.);
+        assert!((body.output().yaw_gap - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(body.output().flags & TURN_LEFT, TURN_LEFT);
         input.turn = 0.;
         input.turning = false;
         for _ in 0..8 {
-            body.update(input, JumpSnapshot::default(), 1. / 60.);
+            body.update(body_facing_frame(input, JumpSnapshot::default()), 1. / 60.);
         }
-        assert!(body.yaw_gap.abs() < 1e-6);
-        assert!((body.body_yaw - 2.).abs() < 1e-6);
-        assert_eq!(body.flags & (TURN_LEFT | TURN_RIGHT), 0);
+        assert!(body.output().yaw_gap.abs() < 1e-6);
+        assert!((body.output().body_yaw - 2.).abs() < 1e-6);
+        assert_eq!(body.output().flags & (TURN_LEFT | TURN_RIGHT), 0);
     }
 
     #[test]
     fn source_airborne_direction_latch_preserves_strafe_pose_until_contact() {
-        let mut body = LocomotionPresentation::default();
+        use menilla_assets::source_creature_animation::move_flags::{
+            ANY_MOVE, STRAFE_LEFT, STRAFE_RIGHT,
+        };
+        let mut body = BodyFacing::default();
         let mut input = LocomotionSnapshot {
             active: true,
             strafe: -1.,
@@ -2769,24 +2679,24 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..30 {
-            body.update(input, jump, 1. / 60.);
+            body.update(body_facing_frame(input, jump), 1. / 60.);
         }
-        assert!((body.body_yaw - std::f32::consts::FRAC_PI_2).abs() < 0.001);
+        assert!((body.output().body_yaw - std::f32::consts::FRAC_PI_2).abs() < 0.001);
         input.strafe = 1.;
-        body.update(input, jump, 1. / 60.);
+        body.update(body_facing_frame(input, jump), 1. / 60.);
         assert_eq!(
-            body.flags & ANY_MOVE,
+            body.output().flags & ANY_MOVE,
             STRAFE_LEFT,
             "reverse input cannot replace airborne directions"
         );
         jump.airborne = false;
-        body.update(input, jump, 1. / 60.);
+        body.update(body_facing_frame(input, jump), 1. / 60.);
         assert_eq!(
-            body.flags & ANY_MOVE,
+            body.output().flags & ANY_MOVE,
             STRAFE_RIGHT,
             "touchdown uses live directions"
         );
-        assert!(body.body_yaw < std::f32::consts::FRAC_PI_2);
+        assert!(body.output().body_yaw < std::f32::consts::FRAC_PI_2);
         // A standing launch can acquire the direction of its single air nudge.
         input.strafe = 0.;
         jump = JumpSnapshot {
@@ -2794,11 +2704,11 @@ mod tests {
             sequence: 2,
             ..Default::default()
         };
-        body.update(input, jump, 1. / 60.);
-        assert_eq!(body.airborne_dirs, 0);
+        body.update(body_facing_frame(input, jump), 1. / 60.);
+        assert_eq!(body.output().airborne_dirs, 0);
         input.forward = 1.;
         jump.horizontal_velocity = CoreVec2::new(0., -2.5);
-        body.update(input, jump, 1. / 60.);
-        assert_eq!(body.airborne_dirs, FORWARD);
+        body.update(body_facing_frame(input, jump), 1. / 60.);
+        assert_eq!(body.output().airborne_dirs, FORWARD);
     }
 }
