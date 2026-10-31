@@ -164,6 +164,8 @@ local mythStats={"CharacterStatFrame1", "CharacterStatFrame2", "CharacterStatFra
 local mythStatsValues={}
 local function applyMythStats()
   for i,name in ipairs(mythStats) do
+    -- WoW Lua 5.0 shares the loop variable and clears it at loop termination.
+    local statIndex=i
     local label=getglobal(name.."Label")
     local value=getglobal(name.."StatText")
     local frame=getglobal(name)
@@ -172,7 +174,7 @@ local function applyMythStats()
     if frame then
       frame:SetScript("OnEnter",function()
         GameTooltip:SetOwner(this,"ANCHOR_RIGHT")
-        GameTooltip:SetText((mythStatsValues[i*2-1] or "")..": "..(mythStatsValues[i*2] or ""),1,0.82,0)
+        GameTooltip:SetText((mythStatsValues[statIndex*2-1] or "")..": "..(mythStatsValues[statIndex*2] or ""),1,0.82,0)
         GameTooltip:Show()
       end)
       frame:SetScript("OnLeave",function() GameTooltip:Hide() end)

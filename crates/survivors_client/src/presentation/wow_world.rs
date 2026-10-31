@@ -2328,23 +2328,6 @@ impl WowWorld {
         human
     }
 
-    /// Read the base action after Myth has sampled its clock and pose this frame.
-    pub fn hero_animation_sample(&self, engine: &Engine) -> Option<(&str, f32)> {
-        let hero = self.hero_form.as_ref().or(self.hero.as_ref())?;
-        let mixer = engine
-            .scene_manager
-            .active_scene()?
-            .animation_mixers
-            .get(hero.root)?;
-        let model = if self.hero_form.is_some() {
-            self.enemy_assets.get(&hero.role)?
-        } else {
-            &self.mage_asset
-        };
-        let action = mixer.get_action(model.clips.get(&hero.clip)?)?;
-        Some((&hero.clip, action.time))
-    }
-
     /// Offset is already converted from M2 model space relative to this bone's
     /// pivot, exactly like the spell attachment adapter. Never resample a pose.
     pub fn hero_sound_event_point(
@@ -2355,19 +2338,8 @@ impl WowWorld {
     ) -> Option<[f32; 3]> {
         let scene = engine.scene_manager.active_scene()?;
         let root = self.hero_form.as_ref().or(self.hero.as_ref())?.root;
-        let mixer = scene.animation_mixers.get(root)?;
-        let name = format!("m2_bone_{bone}");
-        let node = mixer
-            .rig()
-            .bones
-            .iter()
-            .copied()
-            .find(|h| scene.name(*h) == Some(name.as_str()))?;
-        Some(
-            Mat4::from(*scene.node(node)?.world_matrix())
-                .transform_point3(Vec3::from_array(offset))
-                .to_array(),
-        )
+        menilla_assets::source_attachments::bone_point(scene, root, usize::from(bone), offset)
+            .map(|point| point.to_array())
     }
 
     pub fn attachment_frame(

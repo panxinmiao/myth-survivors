@@ -304,3 +304,89 @@ fn gear_effect_description(id: survivors_core::GearId) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "reads the standalone MPQ FrameXML and source UI textures"]
+    fn source_character_stat_hover_and_dialog_dismissal() {
+        let data = std::env::var_os("MYTH_WOW_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/packs/myth-survivors.mpq")
+            });
+        let mut ui = WowUi::new(&data, (1600, 900)).unwrap();
+        let mut simulation = survivors_core::Simulation::new(42);
+        simulation.command(survivors_core::Command::Start).unwrap();
+        let state = simulation.snapshot();
+        ui.update(&state, 0., (1600, 900));
+        for _ in 0..2 {
+            ui.toggle_character();
+            assert!(ui.script.frame_visible("CharacterFrame"));
+            for name in [
+                "CharacterStatFrame1",
+                "CharacterStatFrame2",
+                "CharacterAttackPowerFrame",
+            ] {
+                let (x, y): (f32, f32) = ui
+                    .script
+                    .eval(&format!("return {name}:GetCenter()"))
+                    .unwrap();
+                ui.script.hosted(&mut ui.host, |s| s.mouse_move(x, y));
+                ui.update(&state, 0., (1600, 900));
+                assert!(
+                    !ui.script.frame_visible("ScriptErrors"),
+                    "{name}: {:?}",
+                    ui.errors
+                );
+                assert!(ui.script.frame_visible("GameTooltip"), "{name}");
+                assert!(ui.script.eval::<bool>(&format!(
+                    "return GameTooltipTextLeft1:GetText()=={name}Label:GetText()..' '..{name}StatText:GetText()"
+                )).unwrap(), "tooltip must describe its hovered row: {name}");
+            }
+            ui.toggle_character();
+            assert!(!ui.script.frame_visible("CharacterFrame"));
+        }
+        // Exercise the real stock dialog's pointer route; errors stay visible
+        // until dismissed, and dismissal must not generate another hover error.
+        ui.script
+            .run("message('Character panel dialog input probe')")
+            .unwrap();
+        ui.script.resolve();
+        ui.rebuild();
+        assert!(ui.script.frame_visible("ScriptErrors"));
+        let (x, y): (f32, f32) = ui
+            .script
+            .eval("return ScriptErrorsButton:GetCenter()")
+            .unwrap();
+        let seam = 900. / 768.;
+        let pixel = [x * seam, (768. - y) * seam];
+        assert!(
+            ui.hit_test_pixel(pixel),
+            "stock dialogs must own their clicks"
+        );
+        let device_id = winit::event::DeviceId::dummy();
+        ui.on_event(
+            &WindowEvent::CursorMoved {
+                device_id,
+                position: winit::dpi::PhysicalPosition::new(pixel[0] as f64, pixel[1] as f64),
+            },
+            1.,
+        );
+        for state in [ElementState::Pressed, ElementState::Released] {
+            assert!(ui.on_event(
+                &WindowEvent::MouseInput {
+                    device_id,
+                    state,
+                    button: MouseButton::Left,
+                },
+                1.
+            ));
+        }
+        ui.update(&state, 0., (1600, 900));
+        assert!(!ui.script.frame_visible("ScriptErrors"));
+        assert!(ui.errors.is_empty(), "{:?}", ui.errors);
+    }
+}

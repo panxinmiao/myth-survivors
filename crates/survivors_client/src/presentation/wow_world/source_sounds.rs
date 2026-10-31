@@ -25,25 +25,91 @@ fn event_point(
     root: NodeHandle,
     event: &menilla_world::runtime::actor_pose::CastAnimationEvent,
 ) -> Option<[f32; 3]> {
-    let name = format!("m2_bone_{}", event.bone);
-    let bone = scene.animation_mixers.get(root).and_then(|mixer| {
-        mixer
-            .rig()
-            .bones
-            .iter()
-            .copied()
-            .find(|node| scene.name(*node) == Some(name.as_str()))
-    });
-    let point = if let Some(node) = bone.and_then(|node| scene.node(node)) {
-        Mat4::from(*node.world_matrix()).transform_point3(Vec3::from_array(event.offset))
-    } else {
-        Mat4::from(*scene.node(root)?.world_matrix())
-            .transform_point3(Vec3::from_array(event.source_point))
-    };
-    Some(point.to_array())
+    menilla_assets::source_attachments::event_point(
+        scene,
+        root,
+        event.bone,
+        event.offset,
+        event.source_point,
+    )
+    .map(|point| point.to_array())
 }
 
 impl WowWorld {
+    pub(crate) fn source_audio_environment(
+        &mut self,
+        engine: &Engine,
+    ) -> Option<menilla_assets::source_wmo_portal::AudioEnvironmentFrame> {
+        let root = self.hero_form.as_ref().or(self.hero.as_ref())?.root;
+        let scene = engine.scene_manager.active_scene()?;
+        self.source_renderer
+            .audio_environment(scene, &self.source_scene, root)
+    }
+
+    pub(crate) fn drain_hero_footfalls(
+        &mut self,
+        engine: &Engine,
+    ) -> Vec<menilla_world::runtime::source_footfall::FootfallFrame> {
+        let selected = self
+            .hero_form
+            .as_ref()
+            .or(self.hero.as_ref())
+            .map(|actor| actor.root);
+        let mut events = Vec::new();
+        // Every live body queue is consumed, including silent non-player lanes.
+        // The Game currently selects only its player for footstep output.
+        for (root, pose, _) in self.sound_bodies() {
+            let drained = pose.map_or_else(Vec::new, |pose| pose.drain_footstep_events());
+            if Some(root) == selected {
+                events = drained;
+            }
+        }
+        if events.is_empty() {
+            return Vec::new();
+        }
+        let Some(environment) = self.source_audio_environment(engine) else {
+            return Vec::new();
+        };
+        let Some(scene) = engine.scene_manager.active_scene() else {
+            return Vec::new();
+        };
+        let Some(actor) = self.hero_form.as_ref().or(self.hero.as_ref()) else {
+            return Vec::new();
+        };
+        let model = self
+            .hero_form
+            .as_ref()
+            .and_then(|actor| self.enemy_assets.get(&actor.role))
+            .unwrap_or(&self.mage_asset);
+        let display_id = model.decoded.metadata["display_id"].as_u64().unwrap_or(0) as u32;
+        let native_display_id = self.mage_asset.decoded.metadata["display_id"]
+            .as_u64()
+            .unwrap_or(0) as u32;
+        let Some(root) = scene.node(actor.root) else {
+            return Vec::new();
+        };
+        let origin = Mat4::from(*root.world_matrix())
+            .transform_point3(Vec3::ZERO)
+            .to_array();
+        events
+            .into_iter()
+            .filter_map(|event| {
+                Some(menilla_world::runtime::source_footfall::FootfallFrame {
+                    display_id,
+                    native_display_id,
+                    scale: actor.scale,
+                    origin,
+                    point: event_point(scene, actor.root, &event)?,
+                    environment,
+                    foley_material: None,
+                    hover: false,
+                    stealth: false,
+                    ghost: false,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn source_sound_kit_ids(&self) -> Vec<u32> {
         self.package
             .models

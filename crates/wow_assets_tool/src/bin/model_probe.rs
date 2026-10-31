@@ -1,5 +1,5 @@
 //! Focused CPU export entry point, independent of region/effect conversion.
-use wow_import as model;
+use wow_assets_tool as model;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();

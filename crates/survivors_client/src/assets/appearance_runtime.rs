@@ -74,7 +74,8 @@ pub(super) fn decode_appearance(
             ..request
         },
     )?;
-    let rig = PreparedAppearanceRig::prepare(source, class_id, &world)?;
+    let rig =
+        crate::presentation::wow_actor_pose::prepare_appearance_rig(source, class_id, &world)?;
     let native_effects = super::wow_assets::load_native_effects(
         source,
         [world.decoded.as_ref(), preview.decoded.as_ref()],

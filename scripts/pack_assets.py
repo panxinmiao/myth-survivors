@@ -174,7 +174,7 @@ def main() -> None:
         subprocess.run([str(verifier), str(temporary), str(args.scan.resolve()), str(report)], check=True)
         metadata = {"format": FORMAT, "path": output.name, "sha256": digest(temporary),
                     "bytes": temporary.stat().st_size, "files": len(entries), "marker_sha256": hashlib.sha256(marker_bytes).hexdigest(),
-                    "writer_sha256": dll_sha, "scan_sha256": digest(args.scan), "verified_by": "wow_import::asset_verify using the production benilla reader"}
+                    "writer_sha256": dll_sha, "scan_sha256": digest(args.scan), "verified_by": "wow_assets_tool::asset_verify using the production benilla reader"}
         metadata_file = temporary.with_suffix(".bundle.json")
         metadata_file.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         os.replace(temporary, output)

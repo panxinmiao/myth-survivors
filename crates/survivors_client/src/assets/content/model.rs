@@ -15,9 +15,7 @@ mod native;
 #[path = "model/supplemental.rs"]
 mod supplemental;
 use crate::assets::content::region_actors::REGION_ACTOR_DISPLAYS;
-pub use menilla_assets::{
-    DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel, DecodedTexture,
-};
+use menilla_assets::DecodedModel;
 pub use supplemental::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
 
 // Recovered from the original executable's 104-byte boss records at file

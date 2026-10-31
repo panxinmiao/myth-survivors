@@ -1,28 +1,30 @@
 //! Myth host for benilla's engine-free, stock 1.12 FrameXML runtime.
 //! UI core: samwhosung/benilla 03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3.
-//! The Myth drawing adapter retains its original 7a403d0 source mechanisms.
+//! Shared drawing and source text are supplied by menilla-assets::ui.
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 //! The install is read-only. The game snapshot is the only gameplay authority.
 
 mod character;
 mod fonts;
 mod gpu;
-mod measure;
 mod minimap;
 mod status;
 
 use benilla_formats::Chain;
 use benilla_ui::{
     script::{
-        ActionSlot, ActionState, BlendMode, CallHost, CallTail, ExtractedQuad, JustifyH, JustifyV,
-        QuadContent, ScriptCall, ScriptValue, TexCoords, UiScript, UnitState,
+        ActionSlot, ActionState, BlendMode, CallHost, CallTail, ExtractedQuad, QuadContent,
+        ScriptCall, ScriptValue, TexCoords, UiScript, UnitState,
     },
     widget::{ModelFileFacts, SequenceFacts},
 };
+use menilla_assets::ui::{
+    source_text, Draw, TexturePixels, CHARACTER_PREVIEW_TEXTURE, COOLDOWN, FONT_ATLAS_TEXTURE,
+    FULL_UV, MINIMAP_COMPOSITE_TEXTURE, PLAYER_PORTRAIT_TEXTURE, TARGET_PORTRAIT_TEXTURE,
+};
 use myth::egui::egui;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
-    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     error::Error,
     path::Path,
@@ -33,40 +35,9 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 
 type UiResult<T> = Result<T, Box<dyn Error>>;
 const PIN: &str = "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3";
-const COOLDOWN: &str = r"Interface\Cooldown\UI-Cooldown-Indicator.mdx";
-const FULL_UV: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
-/// The single same-device live character view, outside the uploaded BLP atlas.
-const CHARACTER_PREVIEW_TEXTURE: usize = usize::MAX;
-const TARGET_PORTRAIT_TEXTURE: usize = usize::MAX - 1;
-const PLAYER_PORTRAIT_TEXTURE: usize = usize::MAX - 2;
-const MINIMAP_COMPOSITE_TEXTURE: usize = usize::MAX - 3;
-
 fn spell_binding(skill: SkillId) -> (u32, &'static str, &'static str) {
     let definition = skill.definition();
     (definition.spell_id, definition.icon, definition.name_zh)
-}
-
-pub(super) struct TexturePixels {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-#[derive(Clone)]
-pub(super) struct Draw {
-    pub corners: [[f32; 2]; 4],
-    pub uv: [[f32; 2]; 4],
-    pub colors: [[f32; 4]; 4],
-    pub texture: usize,
-    pub blend: BlendMode,
-    pub circular: bool,
-    pub desaturated: bool,
-    pub clip: [f32; 4],
-    pub circle_rect: Option<[f32; 4]>,
-}
-#[derive(Clone)]
-struct Glyph {
-    texture: usize,
-    metrics: fontdue::Metrics,
 }
 
 /// The offline game has no realm/session. Original Lua verbs still execute;
@@ -133,9 +104,8 @@ pub struct WowUi {
     textures: Vec<TexturePixels>,
     texture_ids: HashMap<String, usize>,
     missing: HashSet<String>,
-    fonts: Rc<RefCell<fonts::FontBook>>,
-    font_seam: Rc<Cell<f32>>,
-    glyphs: HashMap<(String, u32, char), Glyph>,
+    font_atlas: source_text::UiFontAtlas,
+    font_seam: f32,
     draws: Vec<Draw>,
     pointer_regions: Vec<egui::Rect>,
     pointer: (f32, f32),
@@ -191,11 +161,11 @@ impl WowUi {
         let mut host = OfflineHost::default();
         script.set_locale(chain.locale().index());
         script.set_window_size(size.0 as f32, size.1 as f32);
-        let font_seam = Rc::new(Cell::new(size.1 as f32 / 768.));
-        let fonts = Rc::new(RefCell::new(fonts::FontBook::new(data)?));
-        script.set_text_measurer(Box::new(measure::FontMeasurer::new(
-            fonts.clone(),
-            font_seam.clone(),
+        let font_seam = size.1 as f32 / 768.;
+        let font_atlas = fonts::load(data)?;
+        script.set_text_measurer(Box::new(source_text::AtlasMeasurer::new(
+            font_atlas.engine(),
+            font_seam,
         )));
         // Pinned reference data, not an invented API shim. Only read-only defaults
         // are needed by the stock scripts in this offline host.
@@ -270,7 +240,9 @@ impl WowUi {
         script.clear_instruction_budget();
         // A game-specific addon layer, after unmodified stock FrameXML. Gameplay
         // absent from Survivors stays hidden; its verbs are never replaced/stubbed.
-        script.hosted(&mut host, |s| s.run(include_str!("wow_ui/survivors.lua")))?;
+        script.hosted(&mut host, |s| {
+            s.run_chunk_named(include_bytes!("wow_ui/survivors.lua"), "@MythSurvivors.lua")
+        })?;
         let racial = survivors_core::HUMAN_PERCEPTION;
         script.set_action(
             8,
@@ -320,15 +292,15 @@ impl WowUi {
             chain,
             size,
             textures: vec![TexturePixels {
+                wrap: false,
                 width: 1,
                 height: 1,
                 rgba: vec![255; 4],
             }],
             texture_ids: HashMap::new(),
             missing: HashSet::new(),
-            fonts,
+            font_atlas,
             font_seam,
-            glyphs: HashMap::new(),
             draws: Vec::new(),
             pointer_regions: Vec::new(),
             pointer: (0., 0.),
@@ -548,7 +520,12 @@ impl WowUi {
             self.captured = false;
         }
         if self.size != size {
-            self.font_seam.set(size.1 as f32 / 768.);
+            self.font_seam = size.1 as f32 / 768.;
+            self.script
+                .set_text_measurer(Box::new(source_text::AtlasMeasurer::new(
+                    self.font_atlas.engine(),
+                    self.font_seam,
+                )));
             self.script.invalidate_text_measures();
         }
         self.size = size;
@@ -770,7 +747,7 @@ impl WowUi {
                 };
                 let p = egui::pos2(self.pointer.0 * seam, (768. - self.pointer.1) * seam);
                 if *state == ElementState::Pressed {
-                    self.captured = self.pointer_regions.iter().any(|r| r.contains(p));
+                    self.captured = self.hit_test_pixel([p.x, p.y]);
                 }
                 let held = self.captured;
                 if held {
@@ -801,10 +778,20 @@ impl WowUi {
     pub fn pointer_regions(&self) -> Vec<egui::Rect> {
         self.pointer_regions.clone()
     }
+    /// Stock FrameXML owns mouse admission, including modal dialogs and clips.
+    pub fn hit_test_pixel(&self, pixel: [f32; 2]) -> bool {
+        let seam = self.size.1 as f32 / 768.;
+        if seam <= 0. || !pixel.iter().all(|value| value.is_finite()) {
+            return false;
+        }
+        self.script
+            .hit_test(pixel[0] / seam, 768. - pixel[1] / seam)
+            .is_some_and(|id| !self.script.is_world_frame(id))
+    }
     pub fn stats(&self) -> Value {
         json!({"backend":"benilla FrameXML/Lua on Myth GPU","pin":PIN,"stock_files":self.loaded_files,
             "stock_frames":self.loaded_frames,"draw_quads":self.draws.len(),"textures":self.textures.len(),
-            "glyphs":self.glyphs.len(),"font_fallback":self.fonts.borrow().stats(),"missing_textures":self.missing,"script_errors":self.errors,
+            "glyphs":self.font_atlas.stats()["glyph_cells"],"font_fallback":self.font_atlas.stats(),"missing_textures":self.missing,"script_errors":self.errors,
             "portrait":"live native MPQ mage with source M2 camera","portrait_loaded":self.render.has_player_portrait() && self.player_portrait_ready,
             "character_model":{"backend":"same-device retained texture in FrameXML painter order",
                 "registered":self.render.has_character_preview(),
@@ -821,6 +808,7 @@ impl WowUi {
     fn push_texture(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> usize {
         let id = self.textures.len();
         self.textures.push(TexturePixels {
+            wrap: false,
             width,
             height,
             rgba,
@@ -855,30 +843,8 @@ impl WowUi {
             }
         }
     }
-    fn glyph(&mut self, path: &str, size: f32, ch: char) -> Option<Glyph> {
-        let key = (path.to_lowercase(), size.round().max(2.) as u32, ch);
-        if let Some(g) = self.glyphs.get(&key) {
-            return Some(g.clone());
-        }
-        let (metrics, alpha) = self
-            .fonts
-            .borrow_mut()
-            .font(path, ch)?
-            .rasterize(ch, key.1 as f32);
-        let mut rgba = Vec::with_capacity(alpha.len() * 4);
-        for a in alpha {
-            rgba.extend_from_slice(&[255, 255, 255, a]);
-        }
-        let texture = if metrics.width > 0 && metrics.height > 0 {
-            self.push_texture(metrics.width as u32, metrics.height as u32, rgba)
-        } else {
-            0
-        };
-        let glyph = Glyph { texture, metrics };
-        self.glyphs.insert(key, glyph.clone());
-        Some(glyph)
-    }
     fn rebuild(&mut self) {
+        self.font_atlas.begin_frame(1.0);
         self.draws.clear();
         self.minimap_draws.clear();
         self.pointer_regions.clear();
@@ -892,12 +858,31 @@ impl WowUi {
         // benilla's extract() reads cached rects; its contract requires this
         // drain after the final mutation, not only the drain inside tick().
         self.script.resolve();
+        if let Some(req) = self.script.editbox_advances_request() {
+            let (cum, rows, pitch) =
+                source_text::editbox_advances(&mut self.font_atlas.lock(), self.font_seam, &req);
+            self.script
+                .set_editbox_advances(req.id, req.key, cum, rows, pitch);
+        }
+        let text_ui = self.script.focused_editbox_text_ui();
+        let mut link_spans = Vec::new();
         let quads = self.script.extract();
         for q in quads {
-            self.convert(q);
+            self.convert(q, text_ui.as_ref(), &mut link_spans);
         }
+        self.script.set_link_spans(link_spans);
     }
-    fn convert(&mut self, q: ExtractedQuad) {
+    fn convert(
+        &mut self,
+        q: ExtractedQuad,
+        text_ui: Option<&benilla_ui::script::EditBoxTextUi>,
+        link_spans: &mut Vec<(
+            benilla_ui::widget::FrameHandle,
+            benilla_ui::layout::Rect,
+            String,
+            String,
+        )>,
+    ) {
         let Some(rect) = q.rect else { return };
         if q.alpha <= 0. || rect.width() <= 0. || rect.height() <= 0. {
             return;
@@ -990,31 +975,81 @@ impl WowUi {
                 justify_h,
                 justify_v,
                 shadow,
-                ..
+                outline,
+                monochrome,
+                spacing,
+                alpha_gradient,
+                world_seat,
+                edit_line,
+                non_space_wrap,
+                max_lines,
+                link_owner,
             } => {
-                let font = font.unwrap_or_else(|| r"Fonts\ARKai_T.TTF".into());
-                let h = text_height.unwrap_or(font_height.unwrap_or(12.).min(32.)) * q.scale * seam;
-                let mut c = color.unwrap_or([1.; 4]);
-                c[3] *= q.alpha;
-                let text = plain_text(&text);
-                if let Some(shadow) = shadow {
-                    let mut sr = r;
-                    sr[0] += shadow.offset[0] * q.scale * seam;
-                    sr[2] += shadow.offset[0] * q.scale * seam;
-                    sr[1] -= shadow.offset[1] * q.scale * seam;
-                    sr[3] -= shadow.offset[1] * q.scale * seam;
-                    self.text(
-                        &text,
-                        &font,
-                        h,
-                        sr,
-                        [0., 0., 0., c[3]],
+                let dpi = 1.0;
+                let text_rect =
+                    source_text::Rect::new(r[0] / dpi, r[1] / dpi, r[2] / dpi, r[3] / dpi);
+                let text_clip = source_text::Rect::new(
+                    clip[0] / dpi,
+                    clip[1] / dpi,
+                    clip[2] / dpi,
+                    clip[3] / dpi,
+                );
+                let mut glyphs = Vec::new();
+                let text_seam = self.font_seam;
+                source_text::extract::emit(
+                    &mut self.font_atlas,
+                    &text,
+                    source_text::extract::TextStyle {
+                        color,
+                        font,
+                        font_height,
+                        text_height,
                         justify_h,
                         justify_v,
-                        clip,
+                        shadow,
+                        outline,
+                        monochrome,
+                        spacing,
+                        alpha_gradient,
+                        world_seat,
+                        edit_line,
+                        non_space_wrap,
+                        max_lines,
+                        link_owner,
+                    },
+                    source_text::extract::TextHost {
+                        z: q.z,
+                        alpha: q.alpha,
+                        target: q.target,
+                        rect: text_rect,
+                        clip: Some(text_clip),
+                        ebox: text_ui,
+                        screen_h: self.size.1 as f32 / dpi,
+                        scale: text_seam,
+                        font_scale: q.scale,
+                        caret_pinned: false,
+                    },
+                    &mut glyphs,
+                    link_spans,
+                );
+                for glyph in glyphs {
+                    let p = glyph.rect;
+                    let c = glyph.clip.unwrap_or(text_clip);
+                    self.quad(
+                        [p.min.x * dpi, p.min.y * dpi, p.max.x * dpi, p.max.y * dpi],
+                        glyph.uv.corners,
+                        [glyph.color; 4],
+                        if glyph.texture.is_some() {
+                            FONT_ATLAS_TEXTURE
+                        } else {
+                            0
+                        },
+                        glyph.blend,
+                        false,
+                        false,
+                        [c.min.x * dpi, c.min.y * dpi, c.max.x * dpi, c.max.y * dpi],
                     );
                 }
-                self.text(&text, &font, h, r, c, justify_h, justify_v, clip);
             }
             QuadContent::Minimap { .. } => self.minimap(r, clip, q.alpha),
             QuadContent::ModelPane { .. } if owner == "CharacterModelFrame" => {
@@ -1095,69 +1130,6 @@ impl WowUi {
             clip,
             circle_rect: None,
         });
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn text(
-        &mut self,
-        text: &str,
-        path: &str,
-        h: f32,
-        r: [f32; 4],
-        color: [f32; 4],
-        justify_h: JustifyH,
-        justify_v: JustifyV,
-        clip: [f32; 4],
-    ) {
-        if h < 2. {
-            return;
-        }
-        let rows = measure::rows(text, (r[2] - r[0]).max(1.), |ch| {
-            self.glyph(path, h, ch)
-                .map_or(0., |g| g.metrics.advance_width.ceil() + 1.)
-        });
-        let height = rows.len() as f32 * h;
-        let y = match justify_v {
-            JustifyV::Top => r[1],
-            JustifyV::Middle => (r[1] + r[3] - height) * 0.5,
-            JustifyV::Bottom => r[3] - height,
-        };
-        for (line, row) in rows.into_iter().enumerate() {
-            let glyphs: Vec<_> = row
-                .chars()
-                .filter_map(|ch| self.glyph(path, h, ch))
-                .collect();
-            let width: f32 = glyphs
-                .iter()
-                .map(|g| g.metrics.advance_width.ceil() + 1.)
-                .sum();
-            let mut x = match justify_h {
-                JustifyH::Left => r[0],
-                JustifyH::Center => (r[0] + r[2] - width) * 0.5,
-                JustifyH::Right => r[2] - width,
-            };
-            for g in glyphs {
-                let top = y + line as f32 * h + h * 0.82
-                    - g.metrics.height as f32
-                    - g.metrics.ymin as f32;
-                let left = x + g.metrics.xmin as f32;
-                self.quad(
-                    [
-                        left,
-                        top,
-                        left + g.metrics.width as f32,
-                        top + g.metrics.height as f32,
-                    ],
-                    FULL_UV,
-                    [color; 4],
-                    g.texture,
-                    BlendMode::Blend,
-                    false,
-                    false,
-                    clip,
-                );
-                x += g.metrics.advance_width.ceil() + 1.;
-            }
-        }
     }
     fn minimap(&mut self, r: [f32; 4], clip: [f32; 4], alpha: f32) {
         let world = minimap::wow_position(self.map_origin, self.player);
@@ -1481,7 +1453,11 @@ fn player_state(s: Option<&Snapshot>) -> UnitState {
 }
 fn display_health(hp: f32) -> u32 {
     // Core health is fractional; reserve the stock integer zero for death.
-    if hp > 0. { hp.ceil().max(1.) as u32 } else { 0 }
+    if hp > 0. {
+        hp.ceil().max(1.) as u32
+    } else {
+        0
+    }
 }
 /// Contain the 512x640 live render above the stock paper-doll stat area.
 fn character_preview_rect(pane: [f32; 4]) -> [f32; 4] {
@@ -1493,31 +1469,6 @@ fn character_preview_rect(pane: [f32; 4]) -> [f32; 4] {
     let left = pane[0] + (available_width - width) * 0.5;
     let top = pane[1] + (available_height - height) * 0.5;
     [left, top, left + width, top + height]
-}
-fn plain_text(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '|' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('c') => {
-                for _ in 0..8 {
-                    chars.next();
-                }
-            }
-            Some('r') => {}
-            Some('|') => out.push('|'),
-            Some(c) => {
-                out.push('|');
-                out.push(c)
-            }
-            None => {}
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1547,8 +1498,8 @@ mod target_tests {
     #[ignore = "reads installed original FrameXML and local fonts"]
     fn source_hud_keeps_living_health_and_core_resource_labels_across_all_classes_and_forms() {
         use survivors_core::{
-            ClassId, Command, Config, RegionId, Simulation, TalentProfile, TalentProfileSnapshot,
-            talents_for_class,
+            talents_for_class, ClassId, Command, Config, RegionId, Simulation, TalentProfile,
+            TalentProfileSnapshot,
         };
         fn entered(class: ClassId, form: Option<&str>) -> Snapshot {
             let mut simulation =
@@ -1732,50 +1683,47 @@ mod target_tests {
         let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
         let mage = Simulation::new(42).snapshot();
         ui.update(&mage, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>(
-                    r#"
+        assert!(ui
+            .script
+            .eval::<bool>(
+                r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             return UnitPowerType('player')==0 and b>r
               and MinimapZoneText:GetText()=='艾尔文森林'
               and PlayerFrameManaBarText:GetText()==string.format('%s 100 / 100',MANA)
         "#
-                )
-                .unwrap()
-        );
+            )
+            .unwrap());
         let mut warrior = Simulation::with_config(
             42,
             Config::for_content(ClassId::Warrior, RegionId::Duskwood),
         )
         .snapshot();
         ui.update(&warrior, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>(
-                    r#"
+        assert!(ui
+            .script
+            .eval::<bool>(
+                r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             local _,class=UnitClass('player')
             return UnitPowerType('player')==1 and class=='WARRIOR' and r>b
               and GetZoneText()=='暮色森林' and MinimapZoneText:GetText()=='暮色森林'
               and PlayerFrameManaBarText:GetText()==string.format('%s 0 / 100',RAGE)
         "#
-                )
-                .unwrap()
-        );
+            )
+            .unwrap());
         // No health, XP or level change: rage alone must invalidate the bars.
         warrior.hero.power = 37.;
         ui.update(&warrior, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>(
-                    r#"
+        assert!(ui
+            .script
+            .eval::<bool>(
+                r#"
             return UnitMana('player')==37 and PlayerFrameManaBar:GetValue()==37
               and PlayerFrameManaBarText:GetText()==string.format('%s 37 / 100',RAGE)
         "#
-                )
-                .unwrap()
-        );
+            )
+            .unwrap());
         for slot in [0, 2, 8] {
             let id =
                 survivors_core::GearId::from_parts_for_class(ClassId::Warrior, slot, 0).unwrap();
@@ -1785,17 +1733,16 @@ mod target_tests {
             );
         }
         ui.update(&mage, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>(
-                    r#"
+        assert!(ui
+            .script
+            .eval::<bool>(
+                r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             return UnitPowerType('player')==0 and b>r
               and MinimapZoneText:GetText()=='艾尔文森林'
         "#
-                )
-                .unwrap()
-        );
+            )
+            .unwrap());
         assert!(ui.errors.is_empty(), "{:?}", ui.errors);
     }
 
@@ -1819,11 +1766,10 @@ mod target_tests {
         ui.update(&state, 0., (1600, 900));
         ui.select_target(Some(id));
         ui.update(&state, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
-                .unwrap()
-        );
+        assert!(ui
+            .script
+            .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
+            .unwrap());
         assert_eq!(
             ui.script
                 .eval::<String>("return UnitClassification('target')")
@@ -1846,11 +1792,10 @@ mod target_tests {
         );
         state.enemies.clear();
         ui.update(&state, 0., (1600, 900));
-        assert!(
-            ui.script
-                .eval::<bool>("return not TargetFrame:IsShown()")
-                .unwrap()
-        );
+        assert!(ui
+            .script
+            .eval::<bool>("return not TargetFrame:IsShown()")
+            .unwrap());
         assert!(ui.errors.is_empty(), "{:?}", ui.errors);
     }
 }

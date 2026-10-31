@@ -2,7 +2,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use survivors_client::assets::content::wardrobe::MageAppearanceRequest;
-use wow_import::export_mage_appearance;
+use wow_assets_tool::export_mage_appearance;
 
 fn main() -> Result<()> {
     let mut data = PathBuf::from(r"Data");

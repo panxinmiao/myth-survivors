@@ -1,6 +1,6 @@
 //! Read-only MPQ audit for omitted summon and routed audio source files.
 //!
-//! `cargo run -p wow_import --bin missing_asset_audit -- DATA REPORT.json [AUDIO_ACCEPTANCE.json]`
+//! `cargo run -p wow_assets_tool --bin missing_asset_audit -- DATA REPORT.json [AUDIO_ACCEPTANCE.json]`
 //! An MPQ listfile is not exhaustive: exact-path hash lookup is reported separately.
 use anyhow::{ensure, Context, Result};
 use benilla_formats::Chain;

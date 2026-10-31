@@ -313,7 +313,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(directory) = &options.verify_audio {
         wow_audio::verify(
             &options.data,
-            &options.package.as_ref().unwrap().manifest,
+            options.package.as_ref().unwrap(),
             directory,
             options.audio_enabled,
         )?;

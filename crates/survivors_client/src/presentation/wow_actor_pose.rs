@@ -1,14 +1,10 @@
 //! Game facts translated to the shared Menilla source animation runtime.
-use anyhow::{ensure, Context, Result};
-use menilla_world::runtime::actor_pose::{ActorPoseSource, PreparedPortraitCamera};
-use myth::prelude::*;
+use anyhow::{Context, Result};
+use menilla_world::runtime::actor_pose::ActorPoseSource;
+pub use menilla_world::runtime::actor_pose::PreparedAppearanceRig;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use survivors_core::ClassId;
-#[path = "wow_actor_pose/appearance_rig.rs"]
-mod appearance_rig;
-pub use appearance_rig::PreparedAppearanceRig;
-pub(crate) use appearance_rig::{PreparedFootstepClip, PreparedFootstepKey, PreparedFootsteps};
 
 pub(crate) fn cast_alias(class: ClassId) -> Option<&'static str> {
     (class == ClassId::Warrior).then_some("melee")
@@ -65,4 +61,30 @@ pub(crate) fn wielded(
             .and_then(facts),
         disarmed: false,
     }
+}
+
+pub(crate) fn prepare_appearance_rig(
+    source: &crate::assets::content::WowSource,
+    class: survivors_core::ClassId,
+    appearance: &menilla_assets::NativeAppearance,
+) -> Result<Arc<PreparedAppearanceRig>> {
+    let path = appearance.model["source_m2"]
+        .as_str()
+        .context("appearance body source missing")?;
+    let bytes = source.read_actor_source_bytes(path)?;
+    let id = appearance.model["display_id"].as_u64().unwrap_or(0) as u32;
+    let body = source.with_chain(|chain| {
+        Ok(menilla_world::runtime::source_footfall::Display::read(
+            id,
+            &benilla_formats::load_creature_catalog(chain)?,
+            &benilla_formats::load_creature_voice_catalog(chain)?,
+        ))
+    })?;
+    PreparedAppearanceRig::prepare_from_bytes(
+        &source.fingerprint,
+        appearance,
+        &bytes,
+        cast_alias(class),
+        body,
+    )
 }

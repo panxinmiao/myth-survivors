@@ -6,7 +6,7 @@ use benilla_formats::Chain;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path};
 use survivors_client::assets::content::native_region::decode_region;
-use wow_import::export_decoded_static_model;
+use wow_assets_tool::export_decoded_static_model;
 
 pub fn export_region(chain: &mut Chain, out: &Path, render_half: f32) -> Result<Value> {
     let region = decode_region(chain, render_half)?;

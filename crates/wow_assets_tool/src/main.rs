@@ -1,6 +1,6 @@
 mod effects_source;
 mod region;
-use wow_import as model;
+use wow_assets_tool as model;
 
 use anyhow::{bail, Context, Result};
 use benilla_formats::Chain;
@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     while let Some(key) = args.next() {
         if key == "--help" {
             println!(
-                "wow_import --data CLIENT_MPQ_DATA --out CACHE_DIRECTORY --region-half 512..768 (visual; playable stays 140)"
+                "wow_assets_tool --data CLIENT_MPQ_DATA --out CACHE_DIRECTORY --region-half 512..768 (visual; playable stays 140)"
             );
             return Ok(());
         }

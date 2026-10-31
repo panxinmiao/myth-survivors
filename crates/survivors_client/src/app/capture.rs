@@ -121,7 +121,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                     capture_show_helmet,
                 ),
             )?;
-        let rig = wow_actor_pose::PreparedAppearanceRig::prepare(
+        let rig = wow_actor_pose::prepare_appearance_rig(
             &options.package.as_ref().unwrap().source,
             options.selection.class_id,
             &appearance,
@@ -297,7 +297,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                     ..request
                 },
             )?;
-            let rig = wow_actor_pose::PreparedAppearanceRig::prepare(
+            let rig = wow_actor_pose::prepare_appearance_rig(
                 source,
                 options.selection.class_id,
                 &world_appearance,
@@ -437,6 +437,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             // Silent capture consumes the same one-shot pose queue as native render.
             world.drain_hero_cast_events(&engine);
             world.drain_source_sound_events(&engine);
+            world.drain_hero_footfalls(&engine);
             preview_state = Some(state);
         }
     } else if matches!(
@@ -655,6 +656,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             }
             world.drain_hero_cast_events(&engine);
             world.drain_source_sound_events(&engine);
+            world.drain_hero_footfalls(&engine);
             if frame % 3 == 0 {
                 if let Some(directory) = options
                     .capture_frames

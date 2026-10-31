@@ -1,12 +1,13 @@
 //! Read the source attachment lookup and address the same baked M2 bones Myth poses.
 use anyhow::{Context, Result};
 use benilla_formats::parse_m2_skeleton;
+use menilla_assets::source_attachments::{self, AttachmentPoints};
 use myth::prelude::*;
 use serde_json::Value;
-use std::{cell::Cell, collections::BTreeMap, io::Cursor};
+use std::{cell::Cell, collections::BTreeMap};
 
 pub struct AttachmentLibrary {
-    models: BTreeMap<String, BTreeMap<u16, (usize, Vec3)>>,
+    models: BTreeMap<String, AttachmentPoints>,
     exact: Cell<u64>,
     fallback: Cell<u64>,
     root: Cell<u64>,
@@ -49,58 +50,21 @@ impl AttachmentLibrary {
             .as_str()
             .context("actor source M2 path missing")?;
         let bytes = source.read_actor_source_bytes(path)?;
-        let m2 = benilla_m2::parse_m2(&mut Cursor::new(bytes.as_slice()))?;
         let skeleton = parse_m2_skeleton(&bytes)?;
-        let mut points = BTreeMap::new();
-        for id in 0..m2.model().attach_lookup.len() {
-            if let Some(point) = m2.model().attachment(id as u16) {
-                if let Some(bone) = skeleton.bones.get(point.bone as usize) {
-                    let offset = Vec3::from_array(point.position) - Vec3::from_array(bone.pivot);
-                    points.insert(
-                        id as u16,
-                        (
-                            point.bone as usize,
-                            Vec3::new(-offset.y, offset.z, -offset.x),
-                        ),
-                    );
-                }
-            }
-        }
+        let points = source_attachments::read(&bytes, &skeleton)?;
         self.models.insert(role.to_owned(), points);
         Ok(())
     }
 
     pub fn sample(&self, scene: &Scene, root: NodeHandle, role: &str, tag: u16) -> Option<Mat4> {
-        // benilla spell_fx::attach_spell_fx: requested tag -> 0x0f -> 0x13 -> unit root.
-        if let (Some(points), Some(mixer)) =
-            (self.models.get(role), scene.animation_mixers.get(root))
-        {
-            for candidate in [tag, 0x0f, 0x13] {
-                if let Some(&(index, offset)) = points.get(&candidate) {
-                    let name = format!("m2_bone_{index}");
-                    if let Some(bone) = mixer
-                        .rig()
-                        .bones
-                        .iter()
-                        .copied()
-                        .find(|h| scene.name(*h) == Some(name.as_str()))
-                    {
-                        let counter = if candidate == tag {
-                            &self.exact
-                        } else {
-                            &self.fallback
-                        };
-                        counter.set(counter.get() + 1);
-                        return Some(
-                            Mat4::from(*scene.node(bone)?.world_matrix())
-                                * Mat4::from_translation(offset),
-                        );
-                    }
-                }
-            }
-        }
-        self.root.set(self.root.get() + 1);
-        Some(Mat4::from(*scene.node(root)?.world_matrix()))
+        let frame = source_attachments::sample(scene, root, self.models.get(role), tag)?;
+        let counter = match frame.tag {
+            Some(selected) if selected == tag => &self.exact,
+            Some(_) => &self.fallback,
+            None => &self.root,
+        };
+        counter.set(counter.get() + 1);
+        Some(frame.matrix)
     }
 
     pub fn stats(&self) -> Value {

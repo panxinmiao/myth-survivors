@@ -27,7 +27,7 @@ if ((Test-Path -LiteralPath $Output) -and -not $Replace) { throw 'Generated bund
 New-Item -ItemType Directory -Force -Path $WorkDirectory | Out-Null
 Push-Location -LiteralPath $taskRoot
 try {
-    & cargo build --release --offline --locked -p wow_import --bin asset_scan --bin asset_verify
+    & cargo build --release --offline --locked -p wow_assets_tool --bin asset_scan --bin asset_verify
     if ($LASTEXITCODE -ne 0) { throw 'Asset tools build failed.' }
     $taskScan = Join-Path $WorkDirectory 'scan.json'
     $taskArguments = @('--reference', $ReferenceData, '--wow', $WowData, '--output', $taskScan, '--staging', (Join-Path $WorkDirectory 'staging'))

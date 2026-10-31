@@ -1,4 +1,4 @@
-//! Read-only WoW audio binding for the project-incubated `myth_audio` runtime.
+//! Game sound/event routing over Menilla source selectors and its incubating audio runtime.
 //! Table interpretation follows pinned benilla 7a403d0506fc4958f9aedb1f358d8032e3720240.
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
 //!
@@ -15,7 +15,8 @@ mod model_sounds;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_sounds_probe;
 mod music;
-mod rooms;
+use menilla_world::sound::rooms;
+use menilla_world::sound::variation::{choose_variation, draw31};
 
 use crate::assets::content::WowSource;
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -208,7 +209,7 @@ pub(crate) struct WowAudio {
     browser_clips: browser::PendingClips,
     failures: BTreeMap<String, String>,
     pools: HashMap<u32, Vec<u32>>,
-    rng: u64,
+    rng: u32,
     run: Option<u64>,
     phase: Phase,
     world_running: bool,
@@ -242,6 +243,15 @@ impl WowAudio {
         for kit in self.footsteps.kit_ids() {
             self.preload_kit(kit);
         }
+    }
+
+    /// Same-frame source room/area result sampled from the actual installed body.
+    /// No camera-room substitution or independent manifest floor query.
+    pub(crate) fn source_audio_environment(
+        &mut self,
+        frame: Option<menilla_assets::source_wmo_portal::AudioEnvironmentFrame>,
+    ) {
+        self.footsteps.set_source_environment(frame);
     }
 
     /// CPU/archive work only. The host runs this on its map-loading worker and
@@ -413,7 +423,7 @@ impl WowAudio {
             browser_clips: browser::PendingClips::default(),
             failures: BTreeMap::new(),
             pools: HashMap::new(),
-            rng: 0x4d59_5448_4155_4449,
+            rng: 0x4155_4449,
             run: None,
             phase: Phase::Menu,
             world_running: false,
@@ -826,54 +836,36 @@ impl WowAudio {
         }
     }
 
-    /// Sample the actual posed M2 animation after the host advanced it. This
-    /// reads authored $FSD keys; it does not infer cadence from velocity.
-    pub(crate) fn animation_sample(
+    /// Drain the canonical source $FSD queue after animation, once per actual frame.
+    pub(crate) fn source_footfall_events(
         &mut self,
         snapshot: &Snapshot,
-        clip: &str,
-        time: f32,
-        point: impl FnMut(u16, [f32; 3]) -> Option<[f32; 3]>,
+        frames: Vec<menilla_world::runtime::source_footfall::FootfallFrame>,
     ) {
-        // UI commands commit after sync but before render. Do not use the old
-        // playing flag for a late footfall after Pause/Restart/ReturnToMenu.
-        if self.run != Some(snapshot.run_id) {
-            self.footsteps.reset_cursor();
-            return;
-        }
-        let hero = &snapshot.hero;
-        if !self
-            .footsteps
-            .set_form(crate::presentation::class_presentation::form_display(
-                hero.form_spell_id,
-            ))
+        // Accepted UI commands can pause/restart after the sync pass.
+        if self.run != Some(snapshot.run_id)
+            || !self.world_running
+            || snapshot.phase != Phase::Playing
+            || snapshot.waiting_for_movement
+            || snapshot.hero.hp <= 0.
         {
             return;
         }
-        let cues = self.footsteps.sample(
-            snapshot.run_id,
-            clip,
-            time,
-            self.world_running
-                && snapshot.phase == Phase::Playing
-                && !snapshot.waiting_for_movement,
-            !hero.jump.airborne,
-            [
-                hero.position.x,
-                hero.ground_y + hero.jump.height,
-                hero.position.z,
-            ],
-            point,
-        );
-        for cue in cues {
-            self.play_kit_in_lane(
-                cue.kit,
-                Some(cue.position),
-                Bus::Sfx,
-                Some(HERO_OWNER),
-                false,
-                VoiceLane::Footstep,
-            );
+        for frame in frames {
+            for cue in self.footsteps.sample_frame(frame) {
+                self.play_kit_in_lane(
+                    cue.kit,
+                    Some(cue.position),
+                    Bus::Sfx,
+                    Some(HERO_OWNER),
+                    false,
+                    if cue.footstep_lane {
+                        VoiceLane::Footstep
+                    } else {
+                        VoiceLane::Default
+                    },
+                );
+            }
         }
     }
 
@@ -967,11 +959,7 @@ impl WowAudio {
             times.retain(|time| *time > self.now);
             !times.is_empty()
         });
-        let location = self.footsteps.audio_location([
-            snapshot.hero.position.x,
-            snapshot.hero.ground_y,
-            snapshot.hero.position.z,
-        ]);
+        let location = self.footsteps.audio_location();
         {
             let ambience = rooms::resolve(&self.areas, location, 0).ambience;
             if let Some(area) = location.area {
@@ -1497,13 +1485,6 @@ fn sound_path_key(path: &str) -> String {
     path.replace('/', "\\").to_ascii_lowercase()
 }
 
-fn random_word(state: &mut u64) -> u32 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    (*state >> 16) as u32
-}
-
 fn cast_active(snapshot: &Snapshot, owner: u64, spell: u32) -> bool {
     snapshot.enemies.iter().any(|enemy| {
         enemy.id == owner
@@ -1526,31 +1507,6 @@ fn cast_active(snapshot: &Snapshot, owner: u64, spell: u32) -> bool {
                 && hazard.remaining > 0.
         })
 }
-fn draw31(state: &mut u64) -> u32 {
-    ((u64::from(random_word(state)) * 31) >> 32) as u32
-}
-
-/// Pinned reference uses a depleting weighted bag; this presentation RNG is
-/// deliberately unrelated to survivors_core's random stream.
-fn choose_variation(pool: &mut Vec<u32>, weights: &[u32], rng: &mut u64) -> usize {
-    if pool.len() != weights.len() || pool.iter().all(|w| *w == 0) {
-        *pool = weights.to_vec();
-        if pool.iter().all(|w| *w == 0) {
-            pool.fill(1);
-        }
-    }
-    let total: u64 = pool.iter().map(|w| u64::from(*w)).sum();
-    let mut selected = (u64::from(random_word(rng)) * total) >> 32;
-    for (i, weight) in pool.iter_mut().enumerate() {
-        if selected < u64::from(*weight) {
-            *weight -= 1;
-            return i;
-        }
-        selected -= u64::from(*weight);
-    }
-    0
-}
-
 /// A bounded real-resource probe, explicitly separate from native user input.
 /// Always render offline PCM first. Device output, when requested, is reported
 /// as a device exercise rather than proof that a human heard it.
@@ -1566,7 +1522,13 @@ fn verification_region(manifest: &Value) -> Result<survivors_core::RegionId> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool) -> Result<()> {
+pub(crate) fn verify(
+    data: &Path,
+    package: &crate::assets::wow_assets::WowPackage,
+    output: &Path,
+    audible: bool,
+) -> Result<()> {
+    let manifest = &package.manifest;
     let region = verification_region(manifest)?;
     std::fs::create_dir_all(output)?;
     let mut audio = WowAudio::new(data, manifest, false)?;
@@ -1582,10 +1544,9 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         bf::AreaSoundCatalog::zone_music_for_tests(0, [0; 2], [0; 2]),
     );
     audio.ambience = 0;
-    let mut sim = survivors_core::Simulation::with_config(
-        42,
-        survivors_core::Config::for_content(survivors_core::ClassId::Mage, region),
-    );
+    // Use the same imported start, floors and blockers as the selected runtime
+    // package; a default flat-region Config cannot supply a source listener.
+    let mut sim = survivors_core::Simulation::with_config(42, package.config.clone());
     let initial = sim.snapshot();
     audio.sync(&initial, &[], 0., [0.; 3], [0., 0., 0., 1.]);
     audio.ui("igMainMenuOptionCheckBoxOn");
@@ -1736,6 +1697,12 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     audio.engine.render_offline_frames(2400)?;
     std::mem::swap(&mut audio.areas, &mut area_catalog);
     audio.ambience = ambience;
+    // Production supplies the installed body's source room/area query every
+    // frame. This offline fixture has no renderer, so explicitly query the same
+    // prepared region and actual imported ground, with the decoded body's bound.
+    let (source_environment, source_environment_fixture) =
+        verification_audio_environment(package, &snapshot)?;
+    audio.source_audio_environment(Some(source_environment));
     audio.sync(&snapshot, &[], 0., [0.; 3], [0., 0., 0., 1.]);
     let ambience_pcm = audio.engine.render_offline_frames(48_000)?;
     write_wav(
@@ -1882,6 +1849,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         "region_id":region.key(),"fixture_class":"per-spell source owning class",
         "spell_route_scope":"104 synthetic Cast/Hit routes plus ground-area audio; not every talent proc, actual rule execution or human listening",
         "source_behavior":source_behavior,"model_source_events":model_source_events,"rune_audio":rune_audio,"missing_path_audit":source_file_audit,
+        "source_audio_environment_fixture":source_environment_fixture,
         "full_source_coverage":full_source_coverage,"source_coverage_scope":"original archives plus exact pinned supplemental dependencies","missing_source_files":missing_source_files,
         "read_or_decode_failures":read_or_decode_failures,
         "coverage":"read-only MPQ decode + Kira offline PCM; optional bounded device exercise",
@@ -1906,6 +1874,74 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         "supported audio routes or requested device failed; inspect audio-acceptance.json"
     );
     Ok(())
+}
+
+/// Source query input for the independent, stationary ambience listener fixture.
+/// There is no viewport/camera surrogate and no hand-authored outdoor/area claim.
+#[cfg(not(target_arch = "wasm32"))]
+fn verification_audio_environment(
+    package: &crate::assets::wow_assets::WowPackage,
+    snapshot: &Snapshot,
+) -> Result<(
+    menilla_assets::source_wmo_portal::AudioEnvironmentFrame,
+    Value,
+)> {
+    use glam::{Affine3A, Vec3};
+    use menilla_assets::source_wmo_portal::{Aabb, PreparedEnvironment};
+
+    let environment = PreparedEnvironment::new(
+        package
+            .environment
+            .clone()
+            .context("audio fixture source region unavailable")?,
+    )?;
+    let center: [f32; 3] =
+        serde_json::from_value(package.manifest["region"]["center_wow"].clone())?;
+    let ground = package
+        .ground
+        .sample(snapshot.hero.position)
+        .context("audio fixture body lies outside the exact imported ground")?;
+    let local = Vec3::new(snapshot.hero.position.x, ground, snapshot.hero.position.z);
+    let absolute = menilla_assets::wow_to_myth(center) + local;
+    let model = package
+        .models
+        .get(
+            package.manifest["models"]["mage"]["asset_key"]
+                .as_str()
+                .context("audio fixture body asset key missing")?,
+        )
+        .context("audio fixture source body unavailable")?;
+    let bounds = &model.metadata["source_election_bounds"];
+    let bound = if bounds.is_null() {
+        None
+    } else {
+        let min: [f32; 3] = serde_json::from_value(bounds["min"].clone())?;
+        let max: [f32; 3] = serde_json::from_value(bounds["max"].clone())?;
+        Some(Aabb::from_min_max(Vec3::from(min), Vec3::from(max)))
+    };
+    // The fixture is an explicitly unscaled source body at the real region
+    // ground. This input stays independent of simulation or viewer state.
+    let unit = environment.sample_body_room(
+        &Affine3A::from_translation(absolute),
+        bound.as_ref(),
+        None,
+        1,
+    )?;
+    let frame = environment.sample_audio_environment(absolute, Some(unit))?;
+    let keys = |keys: Option<menilla_assets::source_wmo_portal::WmoInteriorKeys>| {
+        keys.map(|keys| {
+            json!({"wmo_id":keys.wmo_id,"name_set":keys.name_set,
+            "group_area_id":keys.group_area_id})
+        })
+    };
+    let report = json!({"source":"existing package source environment + exact imported ground + decoded body bound",
+        "local_feet":local.to_array(),"absolute_render_feet":absolute.to_array(),
+        "body_scale":1.0,"body_bound":bounds,
+        "unit_surface":format!("{:?}",frame.unit_surface),
+        "area_interior":keys(frame.area_interior),"listener_interior":keys(frame.listener_interior),
+        "unit_water_depth":frame.unit_water_depth,
+        "claim":"canonical sample_body_room then sample_audio_environment; no asserted outdoors/area fallback"});
+    Ok((frame, report))
 }
 
 /// Real MPQ assets and real core pickup events, with a silent mixer. This is a
@@ -2573,6 +2609,6 @@ mod tests {
         let selected: HashSet<_> = (0..3)
             .map(|_| choose_variation(&mut zero_pool, &[0, 0, 0], &mut rng))
             .collect();
-        assert_eq!(selected.len(), 3);
+        assert_eq!(selected, HashSet::from([0]));
     }
 }

@@ -77,7 +77,13 @@ impl PointerRouting {
         clear_stock
     }
 
-    fn owner(&self, stock_regions: &[Rect], scale: f32, world: bool, stock: bool) -> Owner {
+    fn owner(
+        &self,
+        stock_hit: &impl Fn(Pos2) -> bool,
+        scale: f32,
+        world: bool,
+        stock: bool,
+    ) -> Owner {
         if let Some((_, owner)) = self.held.first() {
             return *owner;
         }
@@ -86,7 +92,7 @@ impl PointerRouting {
         };
         if self.egui_regions.iter().any(|r| r.contains(p)) {
             Owner::Egui
-        } else if stock && stock_regions.iter().any(|r| r.contains(p * scale)) {
+        } else if stock && stock_hit(p * scale) {
             Owner::Stock
         } else if world {
             Owner::World
@@ -95,11 +101,12 @@ impl PointerRouting {
         }
     }
 
+    /// `stock_hit` is the current FrameXML hit-test in physical pixels.
     pub fn route(
         &mut self,
         event: &WindowEvent,
         scale: f32,
-        stock_regions: &[Rect],
+        stock_hit: impl Fn(Pos2) -> bool,
         world: bool,
         stock: bool,
     ) -> Route {
@@ -130,7 +137,7 @@ impl PointerRouting {
                 self.position = None;
             }
             WindowEvent::CursorMoved { .. } => {
-                let owner = self.owner(stock_regions, scale, world, stock);
+                let owner = self.owner(&stock_hit, scale, world, stock);
                 // Idle world motion must still send FrameXML OnLeave. During
                 // world mouselook or an egui drag it must not hover stock buttons.
                 route.stock = stock
@@ -140,7 +147,7 @@ impl PointerRouting {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let owner = if *state == ElementState::Pressed {
-                    let owner = self.owner(stock_regions, scale, world, stock);
+                    let owner = self.owner(&stock_hit, scale, world, stock);
                     if !self.held.iter().any(|(held, _)| held == button) {
                         self.held.push((*button, owner));
                     }
@@ -157,7 +164,7 @@ impl PointerRouting {
                 route.ui_owned = matches!(owner, Some(Owner::Egui | Owner::Stock));
             }
             WindowEvent::MouseWheel { .. } => {
-                let owner = self.owner(stock_regions, scale, world, stock);
+                let owner = self.owner(&stock_hit, scale, world, stock);
                 route.egui = owner == Owner::Egui;
                 route.stock = owner == Owner::Stock;
                 route.camera = owner == Owner::World;
@@ -197,7 +204,13 @@ mod tests {
         Rect::from_min_size(Pos2::new(x, y), myth::egui::egui::vec2(w, h))
     }
     fn apply(router: &mut PointerRouting, event: &WindowEvent, stock: &[Rect]) -> Route {
-        router.route(event, 1., stock, true, true)
+        router.route(
+            event,
+            1.,
+            |p| stock.iter().any(|r| r.contains(p)),
+            true,
+            true,
+        )
     }
 
     #[test]
@@ -341,13 +354,19 @@ mod tests {
     fn dpi_and_phase_change_do_not_reinterpret_captured_release() {
         let mut router = PointerRouting::default();
         let stock = [rect(100., 100., 100., 100.)];
-        router.route(&movement(150., 150.), 2., &stock, true, true);
+        router.route(
+            &movement(150., 150.),
+            2.,
+            |p| stock.iter().any(|r| r.contains(p)),
+            true,
+            true,
+        );
         assert!(
             router
                 .route(
                     &button(MouseButton::Left, ElementState::Pressed),
                     2.,
-                    &stock,
+                    |p| stock.iter().any(|r| r.contains(p)),
                     true,
                     true
                 )
@@ -356,7 +375,7 @@ mod tests {
         let up = router.route(
             &button(MouseButton::Left, ElementState::Released),
             2.,
-            &stock,
+            |p| stock.iter().any(|r| r.contains(p)),
             false,
             false,
         );
@@ -365,7 +384,7 @@ mod tests {
         let next = router.route(
             &button(MouseButton::Left, ElementState::Pressed),
             2.,
-            &stock,
+            |p| stock.iter().any(|r| r.contains(p)),
             true,
             true,
         );

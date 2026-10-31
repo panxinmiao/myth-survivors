@@ -308,7 +308,7 @@ impl AppHandler for Box<Game> {
         let route = self.pointer_routing.route(
             event,
             window.scale_factor(),
-            &self.benilla.ui.pointer_regions(),
+            |point| self.benilla.ui.hit_test_pixel([point.x, point.y]),
             camera_enabled,
             self.simulation.snapshot().phase == Phase::Playing,
         );
@@ -662,6 +662,7 @@ impl AppHandler for Box<Game> {
         self.benilla.prepare_actor_animations(&mut self.world);
         self.world.sync(engine, &snapshot, &events, presentation_dt);
         if let Some(audio) = &mut self.audio {
+            audio.source_audio_environment(self.world.source_audio_environment(engine));
             let (eye, target, _) = self.world.view_frame(engine);
             let orientation = Quat::from_mat4(&Mat4::look_at_rh(eye, target, Vec3::Y).inverse());
             // Hero-centered listener, oriented with the freely orbiting camera.
@@ -959,6 +960,7 @@ impl AppHandler for Box<Game> {
         let cast_events = self.world.drain_hero_cast_events(engine);
         let model_events = self.world.drain_source_sound_events(engine);
         let model_owners = self.world.source_sound_owners(engine);
+        let footfalls = self.world.drain_hero_footfalls(engine);
         if let Some(audio) = &mut self.audio {
             let snapshot = self.simulation.snapshot();
             for event in cast_events {
@@ -975,11 +977,7 @@ impl AppHandler for Box<Game> {
                     );
                 }
             }
-            if let Some((clip, time)) = self.world.hero_animation_sample(engine) {
-                audio.animation_sample(&snapshot, clip, time, |bone, offset| {
-                    self.world.hero_sound_event_point(engine, bone, offset)
-                });
-            }
+            audio.source_footfall_events(&snapshot, footfalls);
         }
         if let Some(audio) = &mut self.audio {
             audio.source_model_events(model_events, &model_owners);

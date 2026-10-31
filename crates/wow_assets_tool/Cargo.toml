@@ -1,5 +1,5 @@
 [package]
-name = "wow_import"
+name = "wow_assets_tool"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

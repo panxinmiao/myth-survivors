@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/survivors_core", "crates/survivors_client", "crates/survivors_i18n", "crates/wow_import", "crates/myth_ui_native", "crates/survivors_web_host"]
+members = ["crates/survivors_core", "crates/survivors_client", "crates/survivors_i18n", "crates/wow_assets_tool", "crates/myth_ui_native", "crates/survivors_web_host"]
 resolver = "2"
 
 [workspace.package]
@@ -30,7 +30,7 @@ benilla-adt = { path = "../menilla/crates/benilla-adt", version = "=0.2.0" }
 benilla-wmo = { path = "../menilla/crates/benilla-wmo", version = "=0.2.0" }
 benilla-dbc = { path = "../menilla/crates/benilla-dbc", version = "=0.2.0" }
 benilla-ui = { path = "../menilla/crates/benilla-ui", version = "=0.2.0" }
-menilla-assets = { path = "../menilla/crates/menilla-assets", version = "=0.2.0", default-features = false }
+menilla-assets = { path = "../menilla/crates/menilla-assets", version = "=0.2.0", default-features = false, features = ["ui"] }
 menilla-world = { path = "../menilla/crates/menilla-world", version = "=0.2.0", default-features = false }
 wgpu = "29.0.4"
 bytemuck = { version = "1", features = ["derive"] }
