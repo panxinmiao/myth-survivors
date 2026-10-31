@@ -23,8 +23,12 @@ use survivors_core::{
 use crate::{
     assets::wow_assets::WowPackage,
     presentation::camera::{CameraInput, CameraRig},
-    presentation::wow_actor_pose::{ActorPoseHandle, ActorPoseSource, PreparedAppearanceRig},
+    presentation::wow_actor_pose::PreparedAppearanceRig,
 };
+
+use menilla_world::runtime::actor_pose::{ActorPoseHandle, ActorPoseSource};
+use menilla_world::runtime::source_creature_animation::{CreatureFrame, SourceCreatureAnimation};
+use menilla_assets::source_creature_animation::{AnimRng, MovementState, Wielded};
 
 const CORPSE_SECONDS: f32 = 5.0;
 const MAX_CORPSES: usize = 48;
@@ -57,27 +61,10 @@ struct LocomotionPresentation {
     speed: f32,
     sequence: u64,
     airborne_dirs: u32,
-    airborne_cast_sequence: Option<u64>,
-    was_far: bool,
 }
 
 impl LocomotionPresentation {
-    fn accepted_cast(&mut self, jump: JumpSnapshot, layered: bool) {
-        if jump.airborne && !layered {
-            self.airborne_cast_sequence = Some(jump.sequence);
-        }
-    }
-
     fn update(&mut self, input: LocomotionSnapshot, jump: JumpSnapshot, dt: f32) {
-        if !jump.airborne
-            || (jump.falling_far && !self.was_far)
-            || self
-                .airborne_cast_sequence
-                .is_some_and(|seq| seq != jump.sequence)
-        {
-            self.airborne_cast_sequence = None;
-        }
-        self.was_far = jump.falling_far;
         if !self.initialized {
             self.initialized = true;
             self.body_yaw = input.facing;
@@ -184,46 +171,18 @@ fn strafe_body_offset(flags: u32) -> f32 {
     }
 }
 
-fn locomotion_gait(flags: u32, speed: f32, walk_speed: f32) -> &'static str {
-    if flags & BACKWARD != 0 {
-        "walk_backwards"
-    } else if flags & ANY_MOVE != 0 {
-        if speed >= 11. {
-            "sprint"
-        } else if speed > 2. * walk_speed {
-            "run"
-        } else {
-            "walk"
-        }
-    } else if flags & TURN_LEFT != 0 {
-        "shuffle_left"
-    } else if flags & TURN_RIGHT != 0 {
-        "shuffle_right"
-    } else {
-        "idle"
-    }
-}
-
-/// This slice's class-A spell pose (52) is not in the source COMBAT set.
-/// `route_oneshot` therefore does not treat FALLING alone as committed lower body.
-fn source_cast_layered(flags: u32) -> bool {
-    flags & (ANY_MOVE | TURN_LEFT | TURN_RIGHT) != 0
-}
-
 struct ModelAsset {
     prefab: PrefabHandle,
     decoded: Arc<myth_wow_assets::DecodedModel>,
     scale: f32,
     min_y: f32,
     clips: BTreeMap<String, String>,
-    move_speeds: BTreeMap<String, f32>,
-    durations: BTreeMap<String, f32>,
 }
 
 struct PendingMageAppearance {
     key: String,
     model: ModelAsset,
-    lease: myth_wow_assets::PublishedModel,
+    lease: menilla_assets::PublishedModel,
     motion: Arc<ActorPoseSource>,
     rig: Option<Arc<PreparedAppearanceRig>>,
 }
@@ -231,128 +190,29 @@ struct PendingMageAppearance {
 #[derive(Default)]
 struct JumpPresentation {
     sequence: u64,
-    was_airborne: bool,
-    landing: Option<Landing>,
     takeoffs: u64,
     landings: u64,
     last: JumpSnapshot,
-    landed_report: Option<(u64, bool)>,
     last_landed_sequence: Option<u64>,
 }
-
-struct Landing {
-    moving: bool,
-    until: f32,
-    flags: Option<u32>,
-    clip: &'static str,
-}
-
 impl JumpPresentation {
-    fn observe_landing(&mut self, sequence: u64, falling_far: bool) {
+    fn observe_landing(&mut self, sequence: u64, _falling_far: bool) {
         if self.last_landed_sequence != Some(sequence) {
-            self.landed_report = Some((sequence, falling_far));
-        }
-    }
-
-    /// Source 37 -> 38, then 39 stopped or 187 moving (0x602c60).
-    /// This is only an animation bracket; core owns takeoff and contact.
-    #[cfg(test)]
-    fn update(
-        &mut self,
-        jump: JumpSnapshot,
-        clock: f32,
-        moving: bool,
-        durations: &BTreeMap<String, f32>,
-    ) -> Option<&'static str> {
-        self.update_flags(
-            jump,
-            clock,
-            moving,
-            durations,
-            Some(if moving { FORWARD } else { 0 }),
-        )
-    }
-
-    fn update_flags(
-        &mut self,
-        jump: JumpSnapshot,
-        clock: f32,
-        moving: bool,
-        durations: &BTreeMap<String, f32>,
-        flags: Option<u32>,
-    ) -> Option<&'static str> {
-        // Core can cross FALLINGFAR and contact inside one render interval. Its
-        // Landed edge preserves the source arc latch that the final snapshot
-        // has already cleared; a previous render snapshot cannot prove it.
-        let landed_report = self
-            .landed_report
-            .take()
-            .filter(|&(sequence, _)| sequence == jump.sequence && !jump.airborne);
-        if jump.sequence != self.sequence {
-            self.sequence = jump.sequence;
-            self.takeoffs += 1;
-            self.landing = None;
-        }
-        let previous = self.last;
-        self.last = jump;
-        if jump.airborne {
-            self.was_airborne = true;
-            self.landing = None;
-            if jump.falling_far {
-                return Some("fall");
-            }
-            // A step-off has no 37/38 bracket. The caller retains the armed
-            // base until Fall's latch or contact, exactly as driver/mode.rs.
-            if jump.launch_speed == 0. {
-                return None;
-            }
-            return Some(
-                if jump.elapsed < durations.get("jump_start").copied().unwrap_or(0.) {
-                    "jump_start"
-                } else {
-                    "jump"
-                },
-            );
-        }
-        if self.was_airborne || landed_report.is_some() {
-            self.was_airborne = false;
             self.landings += 1;
-            self.last_landed_sequence = Some(jump.sequence);
-            let was_far = landed_report.map_or(previous.falling_far, |(_, far)| far);
-            let name = match flags {
-                _ if jump.launch_speed == 0. && !was_far => None,
-                Some(flags) if flags & ANY_MOVE == 0 => Some("jump_end"),
-                Some(flags) if flags & (BACKWARD | WALK_MODE) != 0 => None,
-                _ if moving => Some("jump_land_run"),
-                _ => Some("jump_end"),
-            };
-            self.landing = name.map(|clip| Landing {
-                moving,
-                until: clock + durations.get(clip).copied().unwrap_or(0.),
-                flags,
-                clip,
-            });
+            self.last_landed_sequence = Some(sequence);
         }
-        if self
-            .landing
-            .as_ref()
-            .is_some_and(|land| land.moving != moving || land.flags != flags || clock >= land.until)
-        {
-            // The reference re-picks gait on a movement-flag change; a landing
-            // pose never delays the player's next movement or takeoff.
-            self.landing = None;
-        }
-        self.landing.as_ref().map(|land| land.clip)
     }
-}
-
-#[derive(Default)]
-struct CastClock {
-    until: f32,
-    clip: &'static str,
+    fn observe(&mut self, jump: JumpSnapshot) {
+        if jump.sequence != self.sequence {
+            self.takeoffs += 1;
+            self.sequence = jump.sequence;
+        }
+        self.last = jump;
+    }
 }
 
 struct StaticView {
+    source_instance: Option<usize>,
     prefab: PrefabHandle,
     asset_key: String,
     source: String,
@@ -373,7 +233,7 @@ struct Actor {
     clip: String,
     scale: f32,
     moving_until: f32,
-    next_attack_at: f32,
+    source_animation: Option<(ActorPoseHandle, SourceCreatureAnimation)>,
 }
 
 struct Corpse {
@@ -382,10 +242,10 @@ struct Corpse {
 }
 
 struct CutawayLeaf {
+    root: NodeHandle,
+    batch: usize,
     node: NodeHandle,
-    original_material: MaterialHandle,
     original_cast_shadows: bool,
-    faded_material: MaterialHandle,
     faded: bool,
 }
 
@@ -396,6 +256,7 @@ pub struct WowWorld {
     package: Arc<WowPackage>,
     camera: NodeHandle,
     haze: myth::renderer::graph::core::TemplateFullscreenPass,
+    source_gamma: menilla_world::presentation::SourceGammaPresentation,
     markers: markers::WorldMarkers,
     interaction: interaction::InteractionFeedback,
     aspect: f32,
@@ -408,7 +269,7 @@ pub struct WowWorld {
     mage_asset: ModelAsset,
     pending_mage_appearance: Option<PendingMageAppearance>,
     mage_appearance_key: Option<String>,
-    mage_appearance_lease: Option<myth_wow_assets::PublishedModel>,
+    mage_appearance_lease: Option<menilla_assets::PublishedModel>,
     mage_appearance_rig: Option<Arc<PreparedAppearanceRig>>,
     mage_appearance_error: Option<String>,
     monster_asset: ModelAsset,
@@ -419,9 +280,12 @@ pub struct WowWorld {
     talent_pet: Option<Actor>,
     summons: BTreeMap<u64, Actor>,
     hero_form: Option<Actor>,
-    form_events: Option<crate::presentation::wow_actor_pose::NativeAttackEvents>,
     motion_source: Arc<ActorPoseSource>,
     hero_pose: Option<ActorPoseHandle>,
+    hero_animation: Option<SourceCreatureAnimation>,
+    animation_rng: AnimRng,
+    spell_release_animations: BTreeMap<u32, u16>,
+    spell_release_animations_ready: bool,
     hero_jump: JumpPresentation,
     hero_locomotion: LocomotionPresentation,
     enemies: BTreeMap<u64, Actor>,
@@ -431,8 +295,9 @@ pub struct WowWorld {
     gem_material: MaterialHandle,
     run_id: u64,
     clock: f32,
-    material_clock: super::wow_material_animation::SceneClock,
-    cast_clock: CastClock,
+    material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
+    source_scene: menilla_world::runtime::scene_state::SourceSceneState,
+    source_renderer: menilla_world::runtime::source_render::SourceRenderer,
     transitions: BTreeMap<String, u64>,
     corpses_created: u64,
     position_samples: u64,
@@ -444,6 +309,14 @@ pub struct WowWorld {
 }
 
 impl WowWorld {
+    pub(crate) fn needs_spell_release_animations(&self) -> bool {
+        !self.spell_release_animations_ready
+    }
+    pub(crate) fn set_spell_release_animations(&mut self, facts: BTreeMap<u32, u16>) {
+        self.spell_release_animations_ready = true;
+        self.spell_release_animations = facts;
+    }
+
     /// Menu and world use the same source body. Keep its immutable decoded
     /// animation bank when all identities match; otherwise load normally.
     pub(crate) fn reusable_pose(
@@ -460,7 +333,7 @@ impl WowWorld {
             // each sequence is validated by for_appearance before reuse.
             .then(|| {
                 self.motion_source
-                    .for_appearance(&package.manifest["models"]["mage"], class_id)
+                    .rebind(&package.manifest["models"]["mage"], super::wow_actor_pose::cast_alias(class_id))
                     .ok()
             })
             .flatten()
@@ -470,7 +343,7 @@ impl WowWorld {
         engine: &mut Engine,
         snapshot: &Snapshot,
         package: Arc<WowPackage>,
-        data: &Path,
+        _data: &Path,
         prepared_pose: Option<Arc<ActorPoseSource>>,
     ) -> Result<Self, Box<dyn Error>> {
         let _models_timing =
@@ -518,7 +391,8 @@ impl WowWorld {
         );
         let motion_source = match prepared_pose {
             Some(source) => source,
-            None => ActorPoseSource::load_for_class(data, &package.manifest, snapshot.class_id)?,
+            None => super::wow_actor_pose::source_from_metadata(
+                &package.manifest["models"]["mage"], &mage_asset.decoded, snapshot.class_id)?,
         };
         drop(_motion_timing);
         let _static_timing =
@@ -530,6 +404,7 @@ impl WowWorld {
                 .as_str()
                 .ok_or_else(|| invalid("native terrain key missing"))?;
             statics.push(StaticView {
+                source_instance: None,
                 prefab: load_prefab(engine, &package, terrain)?,
                 asset_key: terrain.to_owned(),
                 source: terrain.to_owned(),
@@ -547,6 +422,7 @@ impl WowWorld {
                     .as_str()
                     .ok_or_else(|| invalid("surrounding terrain key missing"))?;
                 statics.push(StaticView {
+                    source_instance: None,
                     prefab: load_prefab(engine, &package, path)?,
                     asset_key: path.to_owned(),
                     source: path.to_owned(),
@@ -560,7 +436,7 @@ impl WowWorld {
             }
         }
         if let Some(instances) = region["instances"].as_array() {
-            for instance in instances {
+            for (source_instance, instance) in instances.iter().enumerate() {
                 if instance["rendered_by_base"].as_bool() == Some(true) {
                     continue;
                 }
@@ -573,6 +449,7 @@ impl WowWorld {
                     .unwrap_or(Quat::IDENTITY)
                     .normalize();
                 statics.push(StaticView {
+                    source_instance: Some(source_instance),
                     prefab: handle,
                     asset_key: path.to_owned(),
                     source: instance["source"].as_str().unwrap_or(path).into(),
@@ -601,12 +478,14 @@ impl WowWorld {
         let _gpu_timing = crate::presentation::loading_metrics::Stage::new("scene_views", "");
         let region_lighting = lighting::RegionLighting::from_region(&package.manifest["region"]);
         let haze = haze::create(engine, region_lighting);
+        let mut source_gamma = menilla_world::presentation::SourceGammaPresentation::default();
+        source_gamma.prepare(&mut engine.renderer);
         let chest = &package.manifest["pickups"]["cache"];
         let chest_prefab = chest["asset_key"]
             .as_str()
             .map(|path| load_prefab(engine, &package, path))
             .transpose()?;
-        let material_clock = super::wow_material_animation::SceneClock::default();
+        let material_clock = menilla_world::runtime::wow_material_animation::SceneClock::default();
         let markers = markers::WorldMarkers::new(
             &engine.assets,
             chest_prefab,
@@ -619,11 +498,11 @@ impl WowWorld {
         );
         let scene = engine.scene_manager.create_active();
         scene.background.set_mode(BackgroundMode::gradient(
-            region_lighting.sky_top.extend(1.),
-            region_lighting.sky_bottom.extend(1.),
+            menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_top).extend(1.),
+            menilla_world::presentation::linear_to_source_gamma(region_lighting.sky_bottom).extend(1.),
         ));
         scene.environment.set_ambient_light(region_lighting.ambient);
-        scene.tone_mapping.set_exposure(1.0);
+        menilla_world::presentation::SourceGammaPresentation::configure_tone_mapping(scene);
         scene.bloom.set_enabled(true);
         scene.bloom.set_strength(0.025);
         scene.bloom.set_radius(0.003);
@@ -674,10 +553,15 @@ impl WowWorld {
         let interaction =
             interaction::InteractionFeedback::load(&package.source, &package.manifest)?;
         drop(_interaction_timing);
+        let source_scene = menilla_world::runtime::scene_state::SourceSceneState::new(
+            package.environment.clone(), &package.manifest["region"], &package.models,
+        );
+        let source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
         let mut world = Self {
             package,
             camera,
             haze,
+            source_gamma,
             markers,
             interaction,
             aspect,
@@ -701,10 +585,13 @@ impl WowWorld {
             talent_pet: None,
             summons: BTreeMap::new(),
             hero_form: None,
-            form_events: None,
             motion_source,
             class_id: snapshot.class_id,
             hero_pose: None,
+            hero_animation: None,
+            animation_rng: AnimRng::default(),
+            spell_release_animations: BTreeMap::new(),
+            spell_release_animations_ready: false,
             hero_jump: JumpPresentation::default(),
             hero_locomotion: LocomotionPresentation::default(),
             enemies: BTreeMap::new(),
@@ -715,7 +602,8 @@ impl WowWorld {
             run_id: snapshot.run_id,
             clock: 0.,
             material_clock,
-            cast_clock: CastClock::default(),
+            source_scene,
+            source_renderer,
             transitions: BTreeMap::new(),
             corpses_created: 0,
             position_samples: 0,
@@ -766,11 +654,10 @@ impl WowWorld {
         }
         let motion = match &rig {
             Some(rig) => rig.pose(),
-            None => self
-                .motion_source
-                .for_appearance(&appearance.model, self.class_id)?,
+            None => super::wow_actor_pose::source_from_metadata(
+                &appearance.model, &appearance.decoded, self.class_id)?,
         };
-        let lease = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
+        let lease = menilla_assets::publish_appearance(&engine.assets, appearance)?;
         let mut model = model_asset_from_value(
             lease.handle,
             &appearance.model,
@@ -799,17 +686,19 @@ impl WowWorld {
     pub fn markers_presentation_fixture(base: &Snapshot) -> (Snapshot, Vec<Event>) {
         markers::presentation_fixture(base)
     }
-    /// Wire before tone mapping; UI and near combat effects remain unaffected.
+    /// Source scene and distance haze share gamma arithmetic; decode once before
+    /// linear postprocessing. UI and near combat effects retain their own pass.
     pub fn wire_haze<'a>(
         &'a self,
         graph: &mut myth::renderer::graph::core::RenderGraph<'a>,
         bb: myth::renderer::graph::core::GraphBlackboard,
     ) -> myth::renderer::graph::core::GraphBlackboard {
-        if self.inspection.is_some() {
+        let bb = if self.inspection.is_some() {
             bb
         } else {
             haze::wire(&self.haze, graph, bb)
-        }
+        };
+        self.source_gamma.wire(graph, bb)
     }
 
     pub fn camera_follow(&mut self, input: crate::presentation::camera::CameraFollowInput) {
@@ -920,19 +809,29 @@ impl WowWorld {
                     );
                     let root = scene.instantiate(prefab.as_ref());
                     if let Some(decoded) = self.package.models.get(&prop.asset_key) {
-                        if let Err(error) = super::wow_material_animation::install(
+                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                             scene,
                             &assets,
                             root,
                             decoded,
                             &self.material_clock,
-                            myth_wow_assets::material_animation::ModelAnimationKind::PlacedDoodad,
+                            menilla_assets::material_animation::ModelAnimationKind::PlacedDoodad,
+                            (decoded.metadata["source_model_lighting_version"].as_u64() == Some(1) || decoded.meshes.iter().any(|m| m.wmo_batch.is_some()))
+                                .then(|| self.source_renderer.bindings()),
                         ) {
                             self.load_error = Some(error.to_string());
                         }
                     }
+                    if let Some(decoded) = self.package.models.get(&prop.asset_key) {
+                        if decoded.metadata["source_model_lighting_version"].as_u64() == Some(1) || decoded.meshes.iter().any(|m| m.wmo_batch.is_some()) {
+                            let instance = prop.source_instance.and_then(|index|
+                                self.package.manifest["region"]["instances"].get(index))
+                                .unwrap_or(&Value::Null);
+                            self.source_renderer.register_static(scene, root, decoded, instance);
+                        }
+                    }
                     if let Err(error) =
-                        crate::presentation::wow_billboards::attach(scene, root, self.camera)
+                        menilla_assets::billboard::attach(scene, root, self.camera)
                     {
                         self.load_error = Some(error.to_string());
                     }
@@ -973,7 +872,6 @@ impl WowWorld {
             if let Some(actor) = self.hero_form.take() {
                 scene.remove_node(actor.root);
             }
-            self.form_events = None;
             if let Some(actor) = self.hero.take() {
                 scene.remove_node(actor.root);
             }
@@ -988,9 +886,9 @@ impl WowWorld {
             }
             self.run_id = snapshot.run_id;
             self.hero_pose = None;
+            self.hero_animation = None;
             self.hero_jump = JumpPresentation::default();
             self.hero_locomotion = LocomotionPresentation::default();
-            self.cast_clock = CastClock::default();
             self.clock = 0.;
         }
         if let Some(pending) = self.pending_mage_appearance.as_ref() {
@@ -1013,25 +911,24 @@ impl WowWorld {
                 .expect("checked pending mage asset");
             let root = scene.instantiate(prefab.as_ref());
             if let Err(error) =
-                crate::presentation::wow_billboards::attach(scene, root, self.camera)
+                menilla_assets::billboard::attach(scene, root, self.camera)
             {
                 self.load_error = Some(error.to_string());
             }
             let installed = check_clips(scene, root, &pending.model.clips).and_then(|_| {
-                pending
-                    .motion
-                    .install(scene, root)
+                install_actor_animation(scene, root, self.camera, &pending.model.decoded, &pending.motion)
                     .map_err(|e| e.to_string())
             });
             match installed {
-                Ok(pose) => {
-                    if let Err(error) = super::wow_material_animation::install(
+                Ok((pose, driver)) => {
+                    if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                         scene,
                         &assets,
                         root,
                         &pending.model.decoded,
                         &self.material_clock,
-                        myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                        menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package.region_ready().then(|| self.source_renderer.bindings()),
                     ) {
                         self.load_error = Some(error.to_string());
                     }
@@ -1054,9 +951,10 @@ impl WowWorld {
                         clip: String::new(),
                         scale: pending.model.scale,
                         moving_until: 0.0,
-                        next_attack_at: 0.0,
+                        source_animation: None,
                     });
                     self.hero_pose = Some(pose);
+                    self.hero_animation = Some(driver);
                     self.motion_source = pending.motion;
                     self.mage_asset = pending.model;
                     self.mage_appearance_key = Some(pending.key);
@@ -1081,7 +979,7 @@ impl WowWorld {
             if let Some(prefab) = assets.prefabs.get(self.mage_asset.prefab) {
                 let root = scene.instantiate(prefab.as_ref());
                 if let Err(error) =
-                    crate::presentation::wow_billboards::attach(scene, root, self.camera)
+                    menilla_assets::billboard::attach(scene, root, self.camera)
                 {
                     self.load_error = Some(error.to_string());
                 }
@@ -1107,22 +1005,24 @@ impl WowWorld {
                     clip: String::new(),
                     scale: self.mage_asset.scale,
                     moving_until: 0.,
-                    next_attack_at: 0.,
+                    source_animation: None,
                 });
             }
         }
         if self.hero_pose.is_none() {
             if let Some(hero) = &self.hero {
-                match self.motion_source.install(scene, hero.root) {
-                    Ok(handle) => {
+                match install_actor_animation(scene, hero.root, self.camera, &self.mage_asset.decoded, &self.motion_source) {
+                    Ok((handle, driver)) => {
                         self.hero_pose = Some(handle);
-                        if let Err(error) = super::wow_material_animation::install(
+                        self.hero_animation = Some(driver);
+                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                             scene,
                             &assets,
                             hero.root,
                             &self.mage_asset.decoded,
                             &self.material_clock,
-                            myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                            menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package.region_ready().then(|| self.source_renderer.bindings()),
                         ) {
                             self.load_error = Some(error.to_string());
                         }
@@ -1157,9 +1057,12 @@ impl WowWorld {
                 }
                 _ => None,
             });
-        let release_clip = cast_request.and_then(|request| {
-            self.motion_source
-                .release_clip(request.2, request.1.is_some())
+        let requested_animation = cast_request.and_then(|(_, melee, skill)| {
+            if melee.is_some() { None } else if skill == survivors_core::SkillId::AutoShot {
+                self.motion_source.clips.get("ranged").map(|clip| clip.anim_id)
+            } else {
+                self.spell_release_animations.get(&skill.definition().spell_id).copied()
+            }
         });
         for event in events {
             match *event {
@@ -1193,17 +1096,18 @@ impl WowWorld {
                         .or_else(|| {
                             let prefab = assets.prefabs.get(model.prefab)?;
                             let root = scene.instantiate(prefab.as_ref());
-                            if let Err(error) = super::wow_material_animation::install(
+                            if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                                 scene,
                                 &assets,
                                 root,
                                 &model.decoded,
                                 &self.material_clock,
-                                myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                                menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package.region_ready().then(|| self.source_renderer.bindings()),
                             ) {
                                 self.load_error = Some(error.to_string());
                             }
-                            if let Err(error) = crate::presentation::wow_billboards::attach(
+                            if let Err(error) = menilla_assets::billboard::attach(
                                 scene,
                                 root,
                                 self.camera,
@@ -1224,20 +1128,18 @@ impl WowWorld {
                                 clip: String::new(),
                                 scale: model.scale,
                                 moving_until: 0.,
-                                next_attack_at: 0.,
+                                source_animation: None,
                             })
                         });
                     if let Some(mut actor) = actor {
                         actor.position =
                             grounded(&self.package, position, model.min_y, actor.scale);
                         scene.edit_node(actor.root).set_position_vec(actor.position);
-                        play(
-                            scene,
-                            &mut actor,
-                            "death",
-                            &model.clips,
-                            &mut self.transitions,
-                        );
+                        if let Err(error) = sync_unit_animation(scene, &mut actor, model, self.camera,
+                            f64::from(self.clock), visual_dt, MovementState::default(), None, None,
+                            None, true, &mut self.animation_rng) {
+                            self.load_error = Some(format!("source death animation: {error}"));
+                        }
                         self.corpses.insert(id, Corpse { actor, age: 0. });
                         self.corpses_created += 1;
                     }
@@ -1246,136 +1148,47 @@ impl WowWorld {
             }
         }
         if let Some(hero) = &mut self.hero {
-            let far_edge = snapshot.hero.jump.falling_far && !self.hero_locomotion.was_far;
-            self.hero_locomotion
-                .update(snapshot.hero.locomotion, snapshot.hero.jump, visual_dt);
-            if far_edge {
-                // Retire the old Jump-under cast before this frame's one-shots;
-                // a fresh full-body cast can then own Swing-under-Fall.
-                self.cast_clock.until = self.clock;
-                if let Some(pose) = &self.hero_pose {
-                    pose.hold_airborne_base(false);
-                }
-            }
-            let moving = self.hero_locomotion.flags & ANY_MOVE != 0;
-            let turning = self.hero_locomotion.flags & (TURN_LEFT | TURN_RIGHT) != 0;
-            let layered = source_cast_layered(self.hero_locomotion.flags);
-            let accepted_cast = self.hero_pose.as_ref().is_some_and(|pose| {
-                pose.hold_airborne_base(self.hero_locomotion.airborne_cast_sequence.is_some());
-                let accepted =
-                    pose.sync_with_clip(visual_dt, release_clip, layered, snapshot.hero.hp > 0.);
-                if accepted {
-                    if let Some(attack_id) = cast_request.and_then(|request| request.1) {
-                        pose.bind_attack(attack_id);
-                    }
-                }
-                accepted
-            });
-            if accepted_cast && !layered {
-                let clip = release_clip.expect("accepted cast has a source clip");
-                self.cast_clock.clip = clip;
-                self.hero_locomotion
-                    .accepted_cast(snapshot.hero.jump, layered);
-                self.cast_clock.until =
-                    self.clock + self.mage_asset.durations.get(clip).copied().unwrap_or(1.);
-                if let Err(error) = play_locomotion(
-                    scene,
-                    hero,
-                    clip,
-                    &self.mage_asset,
-                    self.hero_pose.as_ref(),
-                    &mut self.transitions,
-                    true,
-                ) {
-                    self.load_error = Some(format!("locomotion cast: {error}"));
-                }
-            }
-            if moving || turning {
-                // Instant auto-casts cannot replace the leg cycle or defer a
-                // stationary cast until movement stops.
-                self.cast_clock.until = self.clock;
-            }
+            self.hero_locomotion.update(snapshot.hero.locomotion, snapshot.hero.jump, visual_dt);
+            // Core remains the sole movement authority. Source animation consumes
+            // its current flags and vertical velocity before Myth advances clocks.
+            self.hero_jump.observe(snapshot.hero.jump);
             hero.facing = self.hero_locomotion.body_yaw;
-            if let Some(pose) = &self.hero_pose {
+            if let (Some(driver), Some(pose)) = (&mut self.hero_animation, &self.hero_pose) {
+                let requested = requested_animation;
+                let melee_tick = cast_request.and_then(|request| request.1);
+                let frame = CreatureFrame {
+                    entity: 0,
+                    movement: MovementState {
+                        speed: self.hero_locomotion.speed,
+                        vertical_speed: snapshot.hero.jump.vertical_speed,
+                        flags: self.hero_locomotion.flags,
+                        ..Default::default()
+                    },
+                    model_scale: hero.scale,
+                    walk_speed: snapshot.hero.speed * (2.5 / 7.),
+                    dead: snapshot.hero.hp <= 0.,
+                    engaged: cast_request.is_some(),
+                    wielded: super::wow_actor_pose::wielded(snapshot, &self.mage_asset.decoded.metadata),
+                    cast_hold: None,
+                    melee_tick,
+                    melee_request: false,
+                    cast_request: requested,
+                    dt: visual_dt,
+                };
+                match driver.sync(scene, frame, &mut self.animation_rng) {
+                    Ok(update) => {
+                        pose.source_frame(&update, visual_dt, f64::from(self.clock),
+                            snapshot.hero.hp > 0., requested.is_some() || melee_tick.is_some(), melee_tick);
+                        if let Some(clip) = update.base_clip { hero.clip = clip; }
+                    }
+                    Err(error) => self.load_error = Some(format!("source hero animation: {error}")),
+                }
                 pose.set_body_twist(self.hero_locomotion.yaw_gap);
             }
             let position = hero_position(&snapshot.hero, self.mage_asset.min_y, hero.scale);
             hero.position = position;
-            scene
-                .edit_node(hero.root)
-                .set_position_vec(position)
+            scene.edit_node(hero.root).set_position_vec(position)
                 .set_rotation(Quat::from_rotation_y(hero.facing));
-            if animate || hero.clip.is_empty() {
-                if self.hero_jump.landing.is_some()
-                    && landing_action_finished(scene, hero, &self.mage_asset.clips)
-                {
-                    self.hero_jump.landing = None;
-                }
-                let new_jump = snapshot.hero.jump.airborne
-                    && snapshot.hero.jump.sequence != self.hero_jump.sequence;
-                let mut jump_clip = self.hero_jump.update_flags(
-                    snapshot.hero.jump,
-                    self.clock,
-                    moving,
-                    &self.mage_asset.durations,
-                    Some(self.hero_locomotion.flags),
-                );
-                if accepted_cast && !layered {
-                    self.hero_jump.landing = None;
-                    jump_clip = None;
-                }
-                let held_clip = hero.clip.clone();
-                let mut clip = if snapshot.hero.hp <= 0. {
-                    "death"
-                } else if self.hero_locomotion.airborne_cast_sequence.is_some() {
-                    // Swing over Jump/Fall holds bone 0 until contact.
-                    self.cast_clock.clip
-                } else if let Some(clip) = jump_clip {
-                    clip
-                } else if snapshot.hero.jump.airborne
-                    && snapshot.hero.jump.launch_speed == 0.
-                    && !snapshot.hero.jump.falling_far
-                    && !hero.clip.is_empty()
-                {
-                    // Short step-offs retain the armed gait and its cursor.
-                    held_clip.as_str()
-                } else if moving || turning {
-                    locomotion_gait(
-                        self.hero_locomotion.flags,
-                        self.hero_locomotion.speed,
-                        snapshot.hero.speed * (2.5 / 7.),
-                    )
-                } else if self.clock < self.cast_clock.until {
-                    self.cast_clock.clip
-                } else {
-                    "idle"
-                };
-                let finished = actor_action_finished(scene, hero, &self.mage_asset.clips);
-                if clip == "idle" && is_shuffle(&hero.clip) && !finished {
-                    clip = if hero.clip == "shuffle_left" {
-                        "shuffle_left"
-                    } else {
-                        "shuffle_right"
-                    };
-                }
-                let restart = (far_edge && clip == "fall")
-                    || (new_jump && matches!(clip, "jump_start" | "jump" | "fall"))
-                    || (is_shuffle(clip) && hero.clip == clip && finished);
-                if let Err(error) = play_locomotion(
-                    scene,
-                    hero,
-                    clip,
-                    &self.mage_asset,
-                    self.hero_pose.as_ref(),
-                    &mut self.transitions,
-                    restart,
-                ) {
-                    self.load_error = Some(format!("locomotion base: {error}"));
-                }
-                if source_rate_scaled(clip) {
-                    set_locomotion_rate(scene, hero, &self.mage_asset, self.hero_locomotion.speed);
-                }
-            }
             freeze(scene, hero.root, !animate);
             hero.previous = snapshot.hero.position;
             self.position_samples += 1;
@@ -1413,18 +1226,19 @@ impl WowWorld {
             if !self.enemies.contains_key(&enemy.id) {
                 if let Some(prefab) = assets.prefabs.get(model.prefab) {
                     let root = scene.instantiate(prefab.as_ref());
-                    if let Err(error) = super::wow_material_animation::install(
+                    if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                         scene,
                         &assets,
                         root,
                         &model.decoded,
                         &self.material_clock,
-                        myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                        menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package.region_ready().then(|| self.source_renderer.bindings()),
                     ) {
                         self.load_error = Some(error.to_string());
                     }
                     if let Err(error) =
-                        crate::presentation::wow_billboards::attach(scene, root, self.camera)
+                        menilla_assets::billboard::attach(scene, root, self.camera)
                     {
                         self.load_error = Some(error.to_string());
                     }
@@ -1462,7 +1276,7 @@ impl WowWorld {
                             clip: String::new(),
                             scale,
                             moving_until: 0.,
-                            next_attack_at: 0.,
+                            source_animation: None,
                         },
                     );
                 }
@@ -1513,55 +1327,16 @@ impl WowWorld {
                     .edit_node(actor.root)
                     .set_position_vec(actor.position)
                     .set_rotation(Quat::from_rotation_y(actor.facing));
-                if animate || actor.clip.is_empty() {
-                    let clip = if charging {
-                        if model.clips.contains_key("run") {
-                            "run"
-                        } else {
-                            "walk"
-                        }
-                    } else if attacked {
-                        "attack"
-                    } else if casting {
-                        // Existing creature packages may only author an attack
-                        // semantic; keep that explicit pose fallback until their
-                        // source spell-cast clips are imported.
-                        if model.clips.contains_key("cast") {
-                            "cast"
-                        } else {
-                            "attack"
-                        }
-                    } else if actor.clip == "attack" && self.clock < actor.next_attack_at {
-                        "attack"
-                    } else if enemy.root_remaining > 0. {
-                        "idle"
-                    } else if moving && !close {
-                        "walk"
-                    } else {
-                        "idle"
-                    };
-                    if matches!(clip, "attack" | "cast")
-                        && (attacked
-                            || cast_started
-                            || actor.clip != clip
-                            || (casting && self.clock >= actor.next_attack_at))
-                    {
-                        // Replay only an accepted core hit or an active cast.
-                        // Distance alone cannot invent repeated melee attacks.
-                        let duration = model
-                            .clips
-                            .get(clip)
-                            .and_then(|name| {
-                                scene.animation_mixers.get(actor.root)?.get_action(name)
-                            })
-                            .map(|a| a.clip().duration)
-                            .unwrap_or(1.)
-                            .max(1.);
-                        actor.next_attack_at = self.clock + duration;
-                        replay(scene, actor, clip, &model.clips, &mut self.transitions);
-                    } else {
-                        play(scene, actor, clip, &model.clips, &mut self.transitions);
-                    }
+                let source_moving = (moving && !close || charging) && enemy.root_remaining <= 0.;
+                let speed = if source_moving && visual_dt > 0. { delta.length() / visual_dt } else { 0. };
+                let cast_clip = if model.clips.contains_key("cast") { "cast" } else { "attack" };
+                if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
+                    f64::from(self.clock), visual_dt, MovementState { speed,
+                        flags: if source_moving { FORWARD } else { 0 }, ..Default::default() },
+                    casting.then_some(cast_clip).filter(|_| !charging),
+                    if cast_started { Some(cast_clip) } else if attacked { Some("attack") } else { None },
+                    None, false, &mut self.animation_rng) {
+                    self.load_error = Some(format!("source creature animation: {error}"));
                 }
                 freeze(
                     scene,
@@ -1602,18 +1377,19 @@ impl WowWorld {
             if !self.summons.contains_key(&summon.id) {
                 if let Some(prefab) = assets.prefabs.get(model.prefab) {
                     let root = scene.instantiate(prefab.as_ref());
-                    if let Err(error) = super::wow_material_animation::install(
+                    if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                         scene,
                         &assets,
                         root,
                         &model.decoded,
                         &self.material_clock,
-                        myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                        menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package.region_ready().then(|| self.source_renderer.bindings()),
                     ) {
                         self.load_error = Some(error.to_string());
                     }
                     if let Err(error) =
-                        crate::presentation::wow_billboards::attach(scene, root, self.camera)
+                        menilla_assets::billboard::attach(scene, root, self.camera)
                     {
                         self.load_error = Some(error.to_string());
                     }
@@ -1633,7 +1409,7 @@ impl WowWorld {
                             clip: String::new(),
                             scale: summon.scale,
                             moving_until: 0.,
-                            next_attack_at: 0.,
+                            source_animation: None,
                         },
                     );
                 }
@@ -1642,10 +1418,6 @@ impl WowWorld {
                 let attack = events.iter().any(
                     |event| matches!(event,Event::SummonAttack{summon:id,..} if *id==summon.id),
                 );
-                if attack {
-                    actor.next_attack_at =
-                        self.clock + model.durations.get("attack").copied().unwrap_or(0.7);
-                }
                 actor.position =
                     grounded(&self.package, summon.position, model.min_y, summon.scale);
                 scene
@@ -1653,17 +1425,13 @@ impl WowWorld {
                     .set_position_vec(actor.position)
                     .set_scale(summon.scale)
                     .set_rotation(Quat::from_rotation_y(summon.facing));
-                let clip = if self.clock < actor.next_attack_at {
-                    "attack"
-                } else if summon.position.distance(actor.previous) > 0.001 {
-                    "run"
-                } else {
-                    "idle"
-                };
-                if attack {
-                    replay(scene, actor, clip, &model.clips, &mut self.transitions);
-                } else {
-                    play(scene, actor, clip, &model.clips, &mut self.transitions);
+                let distance = summon.position.distance(actor.previous);
+                let speed = if visual_dt > 0. { distance / visual_dt } else { 0. };
+                if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
+                    f64::from(self.clock), visual_dt, MovementState { speed,
+                        flags: if distance > 0.001 { FORWARD } else { 0 }, ..Default::default() },
+                    None, attack.then_some("attack"), None, false, &mut self.animation_rng) {
+                    self.load_error = Some(format!("source summon animation: {error}"));
                 }
                 freeze(scene, actor.root, !animate);
                 actor.previous = summon.position;
@@ -1680,7 +1448,6 @@ impl WowWorld {
             if let Some(actor) = self.hero_form.take() {
                 scene.remove_node(actor.root);
             }
-            self.form_events = None;
         }
         if let Some(display) = form {
             let role = format!("display_{display}");
@@ -1688,13 +1455,14 @@ impl WowWorld {
                 if self.hero_form.is_none() {
                     if let Some(prefab) = assets.prefabs.get(model.prefab) {
                         let root = scene.instantiate(prefab.as_ref());
-                        if let Err(error) = super::wow_material_animation::install(
+                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                             scene,
                             &assets,
                             root,
                             &model.decoded,
                             &self.material_clock,
-                            myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                            menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package.region_ready().then(|| self.source_renderer.bindings()),
                         ) {
                             self.load_error = Some(error.to_string());
                         }
@@ -1707,72 +1475,30 @@ impl WowWorld {
                             clip: String::new(),
                             scale: 1.,
                             moving_until: 0.,
-                            next_attack_at: 0.,
+                            source_animation: None,
                         });
-                        self.form_events = self
-                            .package
-                            .models
-                            .get(&format!("actors/display_{display}"))
-                            .map(|model| {
-                                crate::presentation::wow_actor_pose::NativeAttackEvents::new(model)
-                            });
                     }
                 }
                 if let Some(actor) = &mut self.hero_form {
                     let attack = events
                         .iter()
                         .any(|event| matches!(event, Event::MeleeAttackStarted { .. }));
-                    if let Some(attack_id) = events.iter().rev().find_map(|event| {
-                        if let Event::MeleeAttackStarted { attack_id, .. } = event {
-                            Some(*attack_id)
-                        } else {
-                            None
-                        }
-                    }) {
-                        if let Some(cursor) = &mut self.form_events {
-                            cursor.bind(attack_id);
-                        }
-                    }
-                    if attack {
-                        actor.next_attack_at =
-                            self.clock + model.durations.get("attack").copied().unwrap_or(0.7);
-                    }
+                    let attack_id = events.iter().rev().find_map(|event| match event {
+                        Event::MeleeAttackStarted { attack_id, .. } => Some(*attack_id), _ => None });
                     actor.position = hero_position(&snapshot.hero, model.min_y, actor.scale);
                     scene
                         .edit_node(actor.root)
                         .set_position_vec(actor.position)
                         .set_rotation(Quat::from_rotation_y(self.hero_locomotion.body_yaw))
                         .set_scale(actor.scale);
-                    let motion_clip =
-                        self.hero
-                            .as_ref()
-                            .map(|human| human.clip.as_str())
-                            .filter(|clip| {
-                                matches!(
-                                    *clip,
-                                    "jump_start"
-                                        | "jump"
-                                        | "jump_end"
-                                        | "jump_land_run"
-                                        | "fall"
-                                        | "walk_backwards"
-                                ) && model.clips.contains_key(*clip)
-                            });
-                    let clip = if snapshot.hero.hp <= 0. {
-                        "death"
-                    } else if self.clock < actor.next_attack_at {
-                        "attack"
-                    } else if let Some(clip) = motion_clip {
-                        clip
-                    } else if snapshot.hero.position.distance(actor.previous) > 0.001 {
-                        "run"
-                    } else {
-                        "idle"
-                    };
-                    if attack {
-                        replay(scene, actor, clip, &model.clips, &mut self.transitions);
-                    } else {
-                        play(scene, actor, clip, &model.clips, &mut self.transitions);
+                    if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
+                        f64::from(self.clock), visual_dt, MovementState {
+                            speed: self.hero_locomotion.speed,
+                            vertical_speed: snapshot.hero.jump.vertical_speed,
+                            flags: self.hero_locomotion.flags, ..Default::default() },
+                        None, attack.then_some("attack"), attack_id, snapshot.hero.hp <= 0.,
+                        &mut self.animation_rng) {
+                        self.load_error = Some(format!("source form animation: {error}"));
                     }
                     freeze(scene, actor.root, !animate);
                     actor.previous = snapshot.hero.position;
@@ -1784,18 +1510,19 @@ impl WowWorld {
                 if self.talent_pet.is_none() {
                     if let Some(prefab) = assets.prefabs.get(model.prefab) {
                         let root = scene.instantiate(prefab.as_ref());
-                        if let Err(error) = super::wow_material_animation::install(
+                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                             scene,
                             &assets,
                             root,
                             &model.decoded,
                             &self.material_clock,
-                            myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                            menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package.region_ready().then(|| self.source_renderer.bindings()),
                         ) {
                             self.load_error = Some(error.to_string());
                         }
                         if let Err(error) =
-                            crate::presentation::wow_billboards::attach(scene, root, self.camera)
+                            menilla_assets::billboard::attach(scene, root, self.camera)
                         {
                             self.load_error = Some(error.to_string());
                         }
@@ -1808,7 +1535,7 @@ impl WowWorld {
                             clip: String::new(),
                             scale: pet.scale,
                             moving_until: 0.,
-                            next_attack_at: 0.,
+                            source_animation: None,
                         });
                     }
                 }
@@ -1817,26 +1544,18 @@ impl WowWorld {
                     let cast = events
                         .iter()
                         .any(|e| matches!(e, Event::TalentPetCast { .. }));
-                    if cast {
-                        actor.next_attack_at = self.clock + 0.7;
-                    }
                     actor.position = grounded(&self.package, pet.position, model.min_y, pet.scale);
                     scene
                         .edit_node(actor.root)
                         .set_position_vec(actor.position)
                         .set_scale(pet.scale)
                         .set_rotation(Quat::from_rotation_y(pet.facing));
-                    let clip = if self.clock < actor.next_attack_at {
-                        "attack"
-                    } else if moved {
-                        "run"
-                    } else {
-                        "idle"
-                    };
-                    if cast {
-                        replay(scene, actor, clip, &model.clips, &mut self.transitions);
-                    } else {
-                        play(scene, actor, clip, &model.clips, &mut self.transitions);
+                    let speed = if moved && visual_dt > 0. { pet.position.distance(actor.previous) / visual_dt } else { 0. };
+                    if let Err(error) = sync_unit_animation(scene, actor, model, self.camera,
+                        f64::from(self.clock), visual_dt, MovementState { speed,
+                            flags: if moved { FORWARD } else { 0 }, ..Default::default() },
+                        None, cast.then_some("attack"), None, false, &mut self.animation_rng) {
+                        self.load_error = Some(format!("source pet animation: {error}"));
                     }
                     freeze(scene, actor.root, !animate);
                     actor.previous = pet.position;
@@ -1847,6 +1566,12 @@ impl WowWorld {
         }
         for corpse in self.corpses.values_mut() {
             corpse.age += visual_dt;
+            let model = self.enemy_assets.get(&corpse.actor.role).unwrap_or(&self.monster_asset);
+            if let Err(error) = sync_unit_animation(scene, &mut corpse.actor, model, self.camera,
+                f64::from(self.clock), visual_dt, MovementState::default(), None, None, None,
+                true, &mut self.animation_rng) {
+                self.load_error = Some(format!("source corpse animation: {error}"));
+            }
             freeze(scene, corpse.actor.root, !animate);
         }
         self.corpses.retain(|_, corpse| {
@@ -1897,6 +1622,7 @@ impl WowWorld {
             scene,
             &assets,
             snapshot,
+            &mut self.source_renderer,
             |p| self.package.ground.sample_visual(p),
             |min, max| self.package.ground.triangles_in_rect(min, max),
         );
@@ -1923,6 +1649,10 @@ impl WowWorld {
                 let visible = prop.position.distance(eye) <= haze::OPAQUE + prop.radius;
                 if visible != prop.visible {
                     if let Some(root) = prop.node {
+                        if let Some(inputs) = menilla_world::runtime::wow_material_animation::visibility_inputs(scene, root) {
+                            let count = self.package.models.get(&prop.asset_key).map_or(0, |m| m.meshes.len());
+                            inputs.publish(scene, &(0..count).map(|i| (i, visible)).collect());
+                        }
                         set_subtree_visible(scene, root, visible);
                     }
                     prop.visible = visible;
@@ -1937,6 +1667,24 @@ impl WowWorld {
                 .look_at(pose.target);
             update_canopy_occlusion(scene, &assets, &mut self.cutaway_leaves, pose.target, eye);
         }
+        // Register actual generational instances only once. Package models and
+        // prefab materials stay immutable across worlds, previews and portraits.
+        if let Some(hero) = &self.hero {
+            if !self.source_renderer.contains_entity(hero.root) {
+                self.source_renderer.register_entity(scene, hero.root, &self.mage_asset.decoded, true);
+            }
+        }
+        for actor in self.enemies.values().chain(self.summons.values())
+            .chain(self.talent_pet.iter()).chain(self.hero_form.iter())
+            .chain(self.corpses.values().map(|c| &c.actor)) {
+            if !self.source_renderer.contains_entity(actor.root) {
+                let model = self.enemy_assets.get(&actor.role).unwrap_or(&self.monster_asset);
+                self.source_renderer.register_entity(scene, actor.root, &model.decoded, true);
+            }
+        }
+        self.source_scene.sync(scene.camera(self.camera), scene.node(self.camera).map(|node| &node.transform), visual_dt,
+            self.inspection.is_some(), self.package.lighting_catalog.as_deref());
+        self.source_renderer.sync(scene, &self.source_scene, visual_dt);
         self.pose_readback = json!({"mage":self.hero.as_ref().map(|a|read_pose(scene,a.root,&a.clip,&self.mage_asset.clips)),"monster":self.enemies.values().next().map(|a|read_pose(scene,a.root,&a.clip,&self.enemy_assets.get(&a.role).unwrap_or(&self.monster_asset).clips)),"inspection":self.inspection.map(|root|read_pose(scene,root,"",&BTreeMap::new()))});
     }
 
@@ -1974,9 +1722,9 @@ impl WowWorld {
             .ok_or_else(|| invalid("scene unavailable"))?;
         for leaf in &mut self.cutaway_leaves {
             if let Some(mesh) = scene.mesh_mut(leaf.node) {
-                mesh.material = leaf.original_material;
                 mesh.cast_shadows = leaf.original_cast_shadows;
             }
+            menilla_world::runtime::wow_material_animation::set_batch_camera_fade(scene, leaf.root, leaf.batch, 1.);
             leaf.faded = false;
         }
         if let Some(old) = self.inspection.take() {
@@ -2004,15 +1752,16 @@ impl WowWorld {
             set_subtree_visible(scene, *node, false);
         }
         let root = scene.instantiate(prefab.as_ref());
-        super::wow_material_animation::install(
+        menilla_world::runtime::wow_material_animation::install_with_lighting(
             scene,
             &engine.assets,
             root,
             &model.decoded,
             &self.material_clock,
-            myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+            menilla_assets::material_animation::ModelAnimationKind::Unit,
+                            self.package.region_ready().then(|| self.source_renderer.bindings()),
         )?;
-        if let Err(error) = crate::presentation::wow_billboards::attach(scene, root, self.camera) {
+        if let Err(error) = menilla_assets::billboard::attach(scene, root, self.camera) {
             self.load_error = Some(error.to_string());
         }
         let p = self
@@ -2047,6 +1796,8 @@ impl WowWorld {
             .set_loop_mode(LoopMode::Once)
             .set_time(time.clamp(0., duration))
             .pause();
+        menilla_world::runtime::actor_pose::offworld::install_fixed(
+            scene, root, &model.decoded, &actual, time.clamp(0., duration), f64::from(time))?;
         if role == "portrait" {
             for prop in &self.statics {
                 if let Some(node) = prop.node {
@@ -2109,6 +1860,10 @@ impl WowWorld {
             .filter(|prop| is_canopy_source(&prop.source))
             .map(|prop| prop.source.as_str())
             .collect();
+        let mut source_environment = self.source_scene.diagnostics();
+        source_environment["lighting_used_by_renderer"] = json!(self.source_renderer.is_published());
+        source_environment["render_consumers"] = json!(["model_materials", "entity_room_lighting", "point_lights"]);
+        source_environment["renderer_remaining"] = json!("terrain layers, sky/weather/liquids, and world effect consumers are separate nodes");
         json!({
             "terrain_loaded":self.statics.first().is_some_and(|s|s.node.is_some()),
             "static_instances_loaded":self.statics.iter().filter(|s|s.node.is_some()).count(),
@@ -2126,11 +1881,18 @@ impl WowWorld {
             "boss_animation_policy":{"windup":"core boss_combat.casting_remaining and BossAction::Cast","release":"core EnemyHazardTriggered.owner and EnemyAttack.id","charge":"actual core displacement during action uses source Run","missing_cast_clip":"explicit Attack pose fallback","smite_phase_weapon_meshes":false,"qualification":"presentation only; current NPC packages do not contain changing held-weapon attachments"},
             "hero_animation_policy":{"moving":"source directional flags: backwards13, Walk/Run/Sprint; signed source moveSpeed rate","measured_speed":self.hero_locomotion.speed,"stationary":"full-body source cast only on accepted new stationary Cast","upper_body_overlay":true},
             "actor_pose":self.hero_pose.as_ref().map(|pose|pose.stats()),
-            "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.aim,"body_yaw":self.hero_locomotion.body_yaw,"yaw_gap":self.hero_locomotion.yaw_gap,"animation_flags":self.hero_locomotion.flags,"achieved_speed":self.hero_locomotion.speed,"airborne_direction_flags":self.hero_locomotion.airborne_dirs,"full_body_airborne_cast_sequence":self.hero_locomotion.airborne_cast_sequence,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
-            "jump":{"enabled":true,"airborne":self.hero_jump.last.airborne,"falling_far":self.hero_jump.last.falling_far,"launch_speed":self.hero_jump.last.launch_speed,"launch_y":self.hero_jump.last.launch_y,"height":self.hero_jump.last.height,"vertical_speed":self.hero_jump.last.vertical_speed,"elapsed":self.hero_jump.last.elapsed,"sequence":self.hero_jump.sequence,"takeoffs":self.hero_jump.takeoffs,"landings":self.hero_jump.landings,"landing_active":self.hero_jump.landing.is_some(),"landing_moving":self.hero_jump.landing.as_ref().map(|land|land.moving),"landing_flags":self.hero_jump.landing.as_ref().and_then(|land|land.flags),"source_chain":"jump37 -> 38; step-off keeps gait; falling_far40 edge; stationary39 / forward187; short step-off no land bracket","authority":"survivors_core ground_y + jump.height; no visual vertical simulation"},
+            "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.aim,"body_yaw":self.hero_locomotion.body_yaw,"yaw_gap":self.hero_locomotion.yaw_gap,"animation_flags":self.hero_locomotion.flags,"achieved_speed":self.hero_locomotion.speed,"airborne_direction_flags":self.hero_locomotion.airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
+            "jump":{"enabled":true,"airborne":self.hero_jump.last.airborne,"falling_far":self.hero_jump.last.falling_far,"launch_speed":self.hero_jump.last.launch_speed,"launch_y":self.hero_jump.last.launch_y,"height":self.hero_jump.last.height,"vertical_speed":self.hero_jump.last.vertical_speed,"elapsed":self.hero_jump.last.elapsed,"sequence":self.hero_jump.sequence,"takeoffs":self.hero_jump.takeoffs,"landings":self.hero_jump.landings,"driver":"menilla source creature actions","authority":"survivors_core ground_y + jump.height"},
+            "source_render":self.source_renderer.diagnostics(),"source_environment":source_environment,
             "last_sampled_animation_readback":self.pose_readback,"ground_position_samples":self.position_samples,"max_ground_position_error":self.max_ground_error,
             "models":{"mage":{"display_id":self.package.manifest["models"]["mage"]["display_id"],"scale":self.mage_asset.scale},"monster":{"display_id":self.package.manifest["models"]["monster"]["display_id"],"base_scale":self.monster_asset.scale,"radius_scale":"core radius / 0.45 clamped 0.75..2.2"}},"inspection":self.inspection_role,"load_error":self.load_error
         })
+    }
+
+    pub fn after_animation(&mut self, engine: &Engine) {
+        if let Some(scene) = engine.scene_manager.active_scene() {
+            self.source_renderer.refresh_after_animation(scene, &self.source_scene);
+        }
     }
 
     /// Read already-sampled Myth node transforms after the engine's update. This
@@ -2147,7 +1909,7 @@ impl WowWorld {
     pub(crate) fn hero_missile_release_frame(
         &self,
         engine: &Engine,
-    ) -> crate::presentation::wow_actor_pose::MissileReleaseFrame {
+    ) -> menilla_world::runtime::actor_pose::MissileReleaseFrame {
         let Some(pose) = &self.hero_pose else {
             return Default::default();
         };
@@ -2171,28 +1933,15 @@ impl WowWorld {
     /// Audio owns this drain; missile presentation has an independent readback.
     pub fn drain_hero_cast_events(
         &mut self,
-        engine: &Engine,
-    ) -> Vec<crate::presentation::wow_actor_pose::CastAnimationEvent> {
+        _engine: &Engine,
+    ) -> Vec<menilla_world::runtime::actor_pose::CastAnimationEvent> {
         let human = self
             .hero_pose
             .as_ref()
             .map(|pose| pose.drain_cast_events())
             .unwrap_or_default();
-        if let Some(actor) = &self.hero_form {
-            let time = engine
-                .scene_manager
-                .active_scene()
-                .and_then(|scene| scene.animation_mixers.get(actor.root))
-                .and_then(|mixer| {
-                    self.enemy_assets
-                        .get(&actor.role)
-                        .and_then(|model| model.clips.get(&actor.clip))
-                        .and_then(|clip| mixer.get_action(clip))
-                })
-                .map_or(0., |action| action.time);
-            return self.form_events.as_mut().map_or_else(Vec::new, |events| {
-                events.sample(time, actor.clip == "attack")
-            });
+        if let Some((pose, _)) = self.hero_form.as_ref().and_then(|actor| actor.source_animation.as_ref()) {
+            return pose.drain_cast_events();
         }
         human
     }
@@ -2341,16 +2090,6 @@ fn is_canopy_source(source: &str) -> bool {
             || file.starts_with("canopylesstree"))
 }
 
-fn faded_canopy_material(source: &PhysicalMaterial) -> PhysicalMaterial {
-    let material = source
-        .clone()
-        .with_alpha_mode(AlphaMode::Blend)
-        .with_opacity(CANOPY_OPACITY)
-        .with_alpha_test(0.02);
-    material.settings_mut().depth_write = false;
-    material
-}
-
 fn cutaway_canopy(scene: &mut Scene, assets: &AssetServer, root: NodeHandle) -> Vec<CutawayLeaf> {
     let mut pending = vec![root];
     let mut leaves = Vec::new();
@@ -2371,15 +2110,14 @@ fn cutaway_canopy(scene: &mut Scene, assets: &AssetServer, root: NodeHandle) -> 
         if material.settings().alpha_mode != AlphaMode::Mask {
             continue;
         }
-        let Some(physical) = material.as_physical() else {
+        let Some(batch) = menilla_world::runtime::source_batch_index(scene, node) else {
             continue;
         };
-        let faded = assets.materials.add(faded_canopy_material(physical));
         leaves.push(CutawayLeaf {
+            root,
+            batch,
             node,
-            original_material,
             original_cast_shadows,
-            faded_material: faded,
             faded: false,
         });
     }
@@ -2406,13 +2144,11 @@ fn update_canopy_occlusion(
             .is_some_and(|bounds| segment_intersects_box(target, eye, bounds.min, bounds.max));
         if faded != leaf.faded {
             if let Some(mesh) = scene.mesh_mut(leaf.node) {
-                mesh.material = if faded {
-                    leaf.faded_material
-                } else {
-                    leaf.original_material
-                };
                 mesh.cast_shadows = !faded && leaf.original_cast_shadows;
             }
+            menilla_world::runtime::wow_material_animation::set_batch_camera_fade(
+                scene, leaf.root, leaf.batch, if faded { CANOPY_OPACITY } else { 1. },
+            );
             leaf.faded = faded;
         }
     }
@@ -2545,9 +2281,6 @@ fn configure_class_pose(model: &mut ModelAsset, class: survivors_core::ClassId) 
         if let Some(clip) = model.clips.get("melee").cloned() {
             model.clips.insert("cast".into(), clip);
         }
-        if let Some(duration) = model.durations.get("melee").copied() {
-            model.durations.insert("cast".into(), duration);
-        }
     }
 }
 
@@ -2584,36 +2317,12 @@ fn model_asset_from_value(
         .as_f64()
         .or_else(|| value["bounds"]["min"][1].as_f64())
         .unwrap_or(0.) as f32;
-    let move_speeds = value["validation"]["animations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| {
-            Some((
-                a["name"].as_str()?.to_owned(),
-                a["move_speed"].as_f64()? as f32,
-            ))
-        })
-        .collect();
-    let durations = value["validation"]["animations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| {
-            Some((
-                a["name"].as_str()?.to_owned(),
-                a["duration"].as_f64()? as f32,
-            ))
-        })
-        .collect();
     Ok(ModelAsset {
         prefab,
         decoded,
         scale,
         min_y,
         clips,
-        move_speeds,
-        durations,
     })
 }
 fn hero_position(hero: &HeroSnapshot, min_y: f32, scale: f32) -> Vec3 {
@@ -2645,82 +2354,50 @@ fn facing(delta: CoreVec2, previous: f32) -> f32 {
     }
 }
 
-fn landing_action_finished(scene: &Scene, actor: &Actor, clips: &BTreeMap<String, String>) -> bool {
-    matches!(actor.clip.as_str(), "jump_end" | "jump_land_run")
-        && actor_action_finished(scene, actor, clips)
-}
-
-fn actor_action_finished(scene: &Scene, actor: &Actor, clips: &BTreeMap<String, String>) -> bool {
-    clips
-        .get(&actor.clip)
-        .and_then(|name| scene.animation_mixers.get(actor.root)?.get_action(name))
-        .is_some_and(|action| action.is_finished())
-}
-
-fn is_shuffle(clip: &str) -> bool {
-    matches!(clip, "shuffle_left" | "shuffle_right")
-}
-
-fn source_rate_scaled(clip: &str) -> bool {
-    matches!(
-        clip,
-        "walk"
-            | "run"
-            | "sprint"
-            | "walk_backwards"
-            | "shuffle_left"
-            | "shuffle_right"
-            | "jump_start"
-            | "jump"
-            | "jump_end"
-            | "jump_land_run"
-    )
-}
-
-fn play_locomotion(
-    scene: &mut Scene,
-    hero: &mut Actor,
-    semantic: &str,
-    asset: &ModelAsset,
-    pose: Option<&ActorPoseHandle>,
-    counts: &mut BTreeMap<String, u64>,
-    restart: bool,
+/// Shared animation consumes source facts and reads only real action clocks.
+fn sync_unit_animation(
+    scene: &mut Scene, actor: &mut Actor, model: &ModelAsset, camera: NodeHandle,
+    now: f64, dt: f32, movement: MovementState, hold: Option<&str>, request: Option<&str>,
+    attack: Option<u64>, dead: bool, rng: &mut AnimRng,
 ) -> anyhow::Result<()> {
-    if hero.clip == semantic && !restart {
-        return Ok(());
+    if model.decoded.bones.is_empty() { return Ok(()); }
+    if actor.source_animation.is_none() {
+        let source = super::wow_actor_pose::source_from_model(&model.decoded, survivors_core::ClassId::Mage)?;
+        actor.source_animation = Some(install_actor_animation(scene, actor.root, camera, &model.decoded, &source)?);
     }
-    if let (Some(pose), Some(actual)) = (pose, asset.clips.get(semantic)) {
-        let freeze_outgoing = matches!(hero.clip.as_str(), "jump_start" | "jump" | "fall");
-        pose.prepare_base(scene, actual, restart, freeze_outgoing)?;
-    }
-    if restart {
-        replay(scene, hero, semantic, &asset.clips, counts);
-    } else {
-        play(scene, hero, semantic, &asset.clips, counts);
-    }
+    let animation_id = |semantic: &str| -> Option<u16> {
+        let canonical = model.clips.get(semantic).map(String::as_str).unwrap_or(semantic);
+        model.decoded.metadata["validation"]["animations"].as_array()?.iter()
+            .find(|row| row["name"].as_str() == Some(canonical))?["animation_id"]
+            .as_u64().and_then(|id| id.try_into().ok())
+    };
+    let (pose, driver) = actor.source_animation.as_mut().expect("installed source animation");
+    let request = request.and_then(animation_id);
+    let update = driver.sync(scene, CreatureFrame { entity: 0, movement,
+        model_scale: actor.scale, walk_speed: 2.5, dead, engaged: hold.is_some() || request.is_some(),
+        wielded: Wielded::default(), cast_hold: hold.and_then(animation_id), melee_tick: None,
+        melee_request: false, cast_request: request, dt }, rng)?;
+    pose.source_frame(&update, dt, now, !dead, request.is_some(), attack);
+    if let Some(clip) = update.base_clip { actor.clip = clip; }
     Ok(())
 }
 
-fn set_locomotion_rate(scene: &mut Scene, actor: &Actor, asset: &ModelAsset, speed: f32) {
-    let Some(source_speed) = asset
-        .move_speeds
-        .get(&actor.clip)
-        .copied()
-        .filter(|speed| speed.is_finite() && *speed > 0.)
-    else {
-        return;
-    };
-    let Some(name) = asset.clips.get(&actor.clip) else {
-        return;
-    };
-    if let Some(action) = scene
-        .animation_mixers
-        .get_mut(actor.root)
-        .and_then(|m| m.action(name))
-    {
-        action.set_time_scale((speed / (source_speed * actor.scale.max(0.001))).max(0.));
-    }
+fn install_actor_animation(
+    scene: &mut Scene,
+    root: NodeHandle,
+    camera: NodeHandle,
+    model: &myth_wow_assets::DecodedModel,
+    source: &Arc<ActorPoseSource>,
+) -> anyhow::Result<(ActorPoseHandle, SourceCreatureAnimation)> {
+    // Retire generic palette writers before the sole source-local pose writer.
+    menilla_assets::billboard::claim_source_pose_palette(scene, root)?;
+    let driver = SourceCreatureAnimation::attach(scene, root, model)?;
+    let pose = source.install_with_camera(scene, root,
+        Some(menilla_world::runtime::actor_pose::CameraFrame::Node(camera)))?;
+    pose.enable_source_driver(model)?;
+    Ok((pose, driver))
 }
+
 fn check_clips(
     scene: &Scene,
     root: NodeHandle,
@@ -2742,57 +2419,6 @@ fn check_clips(
     }
     Ok(())
 }
-fn play(
-    scene: &mut Scene,
-    actor: &mut Actor,
-    semantic: &str,
-    clips: &BTreeMap<String, String>,
-    counts: &mut BTreeMap<String, u64>,
-) {
-    if actor.clip == semantic {
-        return;
-    }
-    let Some(actual) = clips.get(semantic) else {
-        return;
-    };
-    if let Some(mixer) = scene.animation_mixers.get_mut(actor.root) {
-        mixer.stop_all();
-        if let Some(action) = mixer.action(actual) {
-            action.play().set_loop_mode(
-                if matches!(
-                    semantic,
-                    "death"
-                        | "cast"
-                        | "attack"
-                        | "jump_start"
-                        | "jump_end"
-                        | "jump_land_run"
-                        | "shuffle_left"
-                        | "shuffle_right"
-                ) {
-                    LoopMode::Once
-                } else {
-                    LoopMode::Loop
-                },
-            );
-        }
-        actor.clip = semantic.into();
-        *counts
-            .entry(format!("{}:{semantic}", actor.role))
-            .or_default() += 1;
-    }
-}
-fn replay(
-    scene: &mut Scene,
-    actor: &mut Actor,
-    semantic: &str,
-    clips: &BTreeMap<String, String>,
-    counts: &mut BTreeMap<String, u64>,
-) {
-    actor.clip.clear();
-    play(scene, actor, semantic, clips, counts);
-}
-
 fn freeze(scene: &mut Scene, root: NodeHandle, frozen: bool) {
     if let Some(mixer) = scene.animation_mixers.get_mut(root) {
         mixer.time_scale = if frozen { 0. } else { 1. };
@@ -2934,136 +2560,6 @@ mod tests {
     }
 
     #[test]
-    fn canopy_cutaway_is_a_local_material_clone_with_source_maps() {
-        let texture = TextureHandle::system_reserved(19);
-        let original = PhysicalMaterial::new(Vec4::new(0.7, 0.8, 0.6, 1.))
-            .with_map(texture)
-            .with_roughness(0.87)
-            .with_alpha_mode(AlphaMode::Mask)
-            .with_alpha_test(0.5);
-        let faded = faded_canopy_material(&original);
-        assert_eq!(original.settings().alpha_mode, AlphaMode::Mask);
-        assert!(original.settings().depth_write);
-        assert_eq!(original.uniforms().opacity, 1.);
-        assert_eq!(original.uniforms().alpha_test, 0.5);
-        assert_eq!(faded.settings().alpha_mode, AlphaMode::Blend);
-        assert!(!faded.settings().depth_write);
-        assert_eq!(faded.uniforms().opacity, CANOPY_OPACITY);
-        assert_eq!(faded.uniforms().alpha_test, 0.02);
-        assert_eq!(faded.map(), original.map());
-        assert_eq!(faded.uniforms().color, original.uniforms().color);
-        assert_eq!(faded.uniforms().roughness, original.uniforms().roughness);
-    }
-
-    #[test]
-    fn repeated_once_semantic_restarts_real_myth_action() {
-        for semantic in [
-            "cast",
-            "attack",
-            "jump_start",
-            "jump_end",
-            "jump_land_run",
-            "shuffle_left",
-            "shuffle_right",
-        ] {
-            let mut scene = Scene::new();
-            let root = scene.create_node();
-            let mut mixer = AnimationMixer::new();
-            mixer.add_action(AnimationAction::new(Arc::new(AnimationClip {
-                name: semantic.into(),
-                duration: 1.5,
-                tracks: Vec::new(),
-                events: Vec::new(),
-            })));
-            scene.animation_mixers.insert(root, mixer);
-            let mut actor = Actor {
-                role: "test".into(),
-                root,
-                previous: CoreVec2::ZERO,
-                position: Vec3::ZERO,
-                facing: 0.,
-                clip: String::new(),
-                scale: 1.,
-                moving_until: 0.,
-                next_attack_at: 0.,
-            };
-            let clips = BTreeMap::from([(semantic.into(), semantic.into())]);
-            let mut counts = BTreeMap::new();
-            play(&mut scene, &mut actor, semantic, &clips, &mut counts);
-            let mixer = scene.animation_mixers.get_mut(root).unwrap();
-            assert_eq!(
-                mixer.get_action(semantic).unwrap().loop_mode,
-                LoopMode::Once
-            );
-            mixer.action(semantic).unwrap().set_time(1.5).pause();
-            // Ordinary sync preserves a pose. A new event explicitly replays it.
-            play(&mut scene, &mut actor, semantic, &clips, &mut counts);
-            assert!(scene
-                .animation_mixers
-                .get(root)
-                .unwrap()
-                .get_action(semantic)
-                .unwrap()
-                .is_finished());
-            replay(&mut scene, &mut actor, semantic, &clips, &mut counts);
-            let action = scene
-                .animation_mixers
-                .get(root)
-                .unwrap()
-                .get_action(semantic)
-                .unwrap();
-            assert_eq!(action.time, 0.);
-            assert!(!action.paused);
-            assert_eq!(counts[&format!("test:{semantic}")], 2);
-        }
-    }
-
-    #[test]
-    fn jump_bracket_keeps_takeoff_then_releases_landing_on_movement() {
-        let durations = BTreeMap::from([
-            ("jump_start".into(), 0.8),
-            ("jump_end".into(), 0.866),
-            ("jump_land_run".into(), 0.666),
-        ]);
-        let mut view = JumpPresentation::default();
-        let mut jump = JumpSnapshot {
-            airborne: true,
-            elapsed: 0.1,
-            sequence: 1,
-            launch_speed: survivors_core::JUMP_SPEED,
-            ..Default::default()
-        };
-        assert_eq!(
-            view.update(jump, 0.1, false, &durations),
-            Some("jump_start")
-        );
-        jump.elapsed = 0.81;
-        assert_eq!(view.update(jump, 0.81, false, &durations), Some("jump"));
-        jump.airborne = false;
-        jump.elapsed = 0.;
-        assert_eq!(view.update(jump, 0.83, false, &durations), Some("jump_end"));
-        // A paused presentation has the same time and cannot finish its landing.
-        assert_eq!(view.update(jump, 0.83, false, &durations), Some("jump_end"));
-        assert_eq!(view.update(jump, 0.84, true, &durations), None);
-        assert_eq!((view.takeoffs, view.landings), (1, 1));
-        // A second jump immediately interrupts recovery; moving land picks 187.
-        jump.airborne = true;
-        jump.sequence = 2;
-        jump.elapsed = 0.02;
-        assert_eq!(
-            view.update(jump, 0.85, true, &durations),
-            Some("jump_start")
-        );
-        jump.airborne = false;
-        assert_eq!(
-            view.update(jump, 1.68, true, &durations),
-            Some("jump_land_run")
-        );
-        assert_eq!(view.update(jump, 2.35, true, &durations), None);
-        assert_eq!((view.takeoffs, view.landings), (2, 2));
-    }
-
-    #[test]
     fn jump_feet_use_authoritative_support_and_height_once() {
         let mut hero = survivors_core::Simulation::new(42).snapshot().hero;
         hero.position = CoreVec2::new(12., -9.);
@@ -3074,77 +2570,6 @@ mod tests {
         assert_eq!((root.x, root.z), (12., -9.));
         hero.jump.height = 0.;
         assert!((hero_position(&hero, -0.2, 1.25).y + -0.2 * 1.25 - 4.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn running_land_releases_when_scaled_myth_action_finishes() {
-        let mut scene = Scene::new();
-        let root = scene.create_node();
-        let mut mixer = AnimationMixer::new();
-        mixer.add_action(AnimationAction::new(Arc::new(AnimationClip {
-            name: "jump_land_run".into(),
-            duration: 0.666,
-            tracks: Vec::new(),
-            events: Vec::new(),
-        })));
-        scene.animation_mixers.insert(root, mixer);
-        let mut actor = Actor {
-            role: "mage".into(),
-            root,
-            previous: CoreVec2::ZERO,
-            position: Vec3::ZERO,
-            facing: 0.,
-            clip: String::new(),
-            scale: 1.,
-            moving_until: 0.,
-            next_attack_at: 0.,
-        };
-        let clips = BTreeMap::from([("jump_land_run".into(), "jump_land_run".into())]);
-        play(
-            &mut scene,
-            &mut actor,
-            "jump_land_run",
-            &clips,
-            &mut BTreeMap::new(),
-        );
-        scene
-            .animation_mixers
-            .get_mut(root)
-            .unwrap()
-            .action("jump_land_run")
-            .unwrap()
-            .set_time_scale(1.08);
-        scene.update(&Default::default(), 0.62);
-        // The source Run substitution has ended even though 0.666 wall seconds
-        // have not elapsed; returning to live Run must not hold its last stride.
-        assert!(landing_action_finished(&scene, &actor, &clips));
-    }
-
-    #[test]
-    fn source_backpedal_strafe_and_stationary_turn_picks_are_distinct() {
-        assert_eq!(
-            locomotion_gait(BACKWARD | STRAFE_LEFT, 4.5, 2.5),
-            "walk_backwards"
-        );
-        assert_eq!(locomotion_gait(STRAFE_LEFT, 7., 2.5), "run");
-        assert_eq!(locomotion_gait(STRAFE_RIGHT | WALK_MODE, 2.5, 2.5), "walk");
-        assert_eq!(locomotion_gait(FORWARD, 11., 2.5), "sprint");
-        assert_eq!(locomotion_gait(TURN_LEFT, 0., 2.5), "shuffle_left");
-        assert_eq!(locomotion_gait(TURN_RIGHT, 0., 2.5), "shuffle_right");
-        assert_eq!(locomotion_gait(FORWARD | TURN_LEFT, 7., 2.5), "run");
-        assert_eq!(strafe_body_offset(STRAFE_LEFT), std::f32::consts::FRAC_PI_2);
-        assert_eq!(
-            strafe_body_offset(STRAFE_RIGHT | FORWARD),
-            -std::f32::consts::FRAC_PI_4
-        );
-        assert_eq!(
-            strafe_body_offset(STRAFE_LEFT | BACKWARD),
-            -std::f32::consts::FRAC_PI_4
-        );
-        assert_eq!(
-            strafe_body_offset(STRAFE_RIGHT | BACKWARD),
-            std::f32::consts::FRAC_PI_4
-        );
     }
 
     #[test]
@@ -3228,314 +2653,5 @@ mod tests {
         assert_eq!(body.airborne_dirs, FORWARD);
     }
 
-    #[test]
-    fn source_landing_uses_live_flags_and_yields_on_any_flag_edge() {
-        let durations = BTreeMap::from([
-            ("jump_start".into(), 0.8),
-            ("jump_end".into(), 0.866),
-            ("jump_land_run".into(), 0.666),
-        ]);
-        for (flags, expected) in [
-            (0, Some("jump_end")),
-            (FORWARD, Some("jump_land_run")),
-            (STRAFE_LEFT, Some("jump_land_run")),
-            (BACKWARD, None),
-            (FORWARD | WALK_MODE, None),
-        ] {
-            let mut view = JumpPresentation::default();
-            let mut jump = JumpSnapshot {
-                airborne: true,
-                sequence: 1,
-                launch_speed: survivors_core::JUMP_SPEED,
-                ..Default::default()
-            };
-            let moving = flags & ANY_MOVE != 0;
-            view.update_flags(jump, 0., moving, &durations, Some(flags | FALLING));
-            jump.airborne = false;
-            assert_eq!(
-                view.update_flags(jump, 0.9, moving, &durations, Some(flags)),
-                expected
-            );
-            assert_eq!(
-                view.update_flags(jump, 0.91, moving, &durations, Some(flags | TURN_LEFT)),
-                None,
-                "a turn flag edge replaces landing even when moving did not change"
-            );
-        }
-    }
 
-    #[test]
-    fn source_standing_air_cast_holds_over_jump_but_running_cast_masks() {
-        assert!(!source_cast_layered(0));
-        assert!(
-            !source_cast_layered(FALLING),
-            "spell52 is not a COMBAT airborne mask"
-        );
-        assert!(source_cast_layered(FORWARD | FALLING));
-        assert!(source_cast_layered(STRAFE_LEFT | FALLING));
-        assert!(source_cast_layered(TURN_LEFT));
-        let input = LocomotionSnapshot {
-            active: true,
-            ..Default::default()
-        };
-        let mut jump = JumpSnapshot {
-            airborne: true,
-            sequence: 1,
-            elapsed: 0.2,
-            ..Default::default()
-        };
-        let mut view = LocomotionPresentation::default();
-        view.update(input, jump, 1. / 60.);
-        view.accepted_cast(jump, source_cast_layered(view.flags));
-        assert_eq!(view.airborne_cast_sequence, Some(1));
-        // A long downhill arc outlives the authored one-second cast. Source
-        // Swing-under-Jump still clamps at its end instead of restoring Jump38.
-        for tick in 13..100 {
-            jump.elapsed = tick as f32 / 60.;
-            view.update(input, jump, 1. / 60.);
-            assert_eq!(view.airborne_cast_sequence, Some(1));
-        }
-        // Landing is the Special edge, so the ordinary 39/187 decision resumes.
-        jump.airborne = false;
-        view.update(input, jump, 1. / 60.);
-        assert_eq!(view.airborne_cast_sequence, None);
-        jump.airborne = true;
-        jump.sequence = 2;
-        let moving = LocomotionSnapshot {
-            forward: 1.,
-            ..input
-        };
-        view.update(moving, jump, 1. / 60.);
-        view.accepted_cast(jump, source_cast_layered(view.flags));
-        assert_eq!(
-            view.airborne_cast_sequence, None,
-            "moving jump keeps the lower-body base"
-        );
-        // A new jump also releases a stale same-frame land/relaunch bracket.
-        view.airborne_cast_sequence = Some(1);
-        view.update(input, jump, 1. / 60.);
-        assert_eq!(view.airborne_cast_sequence, None);
-    }
-    #[test]
-    fn step_off_holds_gait_then_far_fall_lands_once() {
-        let durations =
-            BTreeMap::from([("jump_end".into(), 0.866), ("jump_land_run".into(), 0.666)]);
-        let mut view = JumpPresentation::default();
-        let mut jump = JumpSnapshot {
-            airborne: true,
-            sequence: 1,
-            launch_y: 20.,
-            launch_speed: 0.,
-            ..Default::default()
-        };
-        assert_eq!(
-            view.update_flags(jump, 0., true, &durations, Some(FORWARD | FALLING)),
-            None
-        );
-        jump.elapsed = 0.4;
-        assert_eq!(
-            view.update_flags(jump, 0.4, true, &durations, Some(FORWARD | FALLING)),
-            None
-        );
-        jump.falling_far = true;
-        assert_eq!(
-            view.update_flags(jump, 0.5, false, &durations, Some(FALLING | FALLING_FAR)),
-            Some("fall")
-        );
-        jump.airborne = false;
-        jump.falling_far = false;
-        assert_eq!(
-            view.update_flags(jump, 1.4, false, &durations, Some(0)),
-            Some("jump_end")
-        );
-        assert_eq!(
-            view.update_flags(jump, 1.5, false, &durations, Some(0)),
-            Some("jump_end")
-        );
-        assert_eq!(view.landings, 1);
-        assert_eq!(
-            view.update_flags(jump, 2.4, false, &durations, Some(0)),
-            None
-        );
-        let mut short = JumpPresentation::default();
-        jump.airborne = true;
-        assert_eq!(
-            short.update_flags(jump, 0., true, &durations, Some(FORWARD | FALLING)),
-            None
-        );
-        jump.airborne = false;
-        assert_eq!(
-            short.update_flags(jump, 0.15, true, &durations, Some(FORWARD)),
-            None
-        );
-    }
-
-    #[test]
-    fn far_edge_keeps_source_pose_directions_and_releases_cast_only_once() {
-        let mut body = LocomotionPresentation::default();
-        let mut jump = JumpSnapshot {
-            airborne: true,
-            sequence: 1,
-            launch_speed: survivors_core::JUMP_SPEED,
-            ..Default::default()
-        };
-        let input = LocomotionSnapshot {
-            forward: 1.,
-            ..Default::default()
-        };
-        body.update(input, jump, 1. / 60.);
-        body.airborne_cast_sequence = Some(1);
-        let still = LocomotionSnapshot::default();
-        body.update(still, jump, 1. / 60.);
-        assert_ne!(body.flags & FORWARD, 0);
-        jump.falling_far = true;
-        body.update(still, jump, 1. / 60.);
-        assert_eq!(body.flags & ANY_MOVE, FORWARD);
-        assert_ne!(body.flags & FALLING_FAR, 0);
-        assert_eq!(body.airborne_cast_sequence, None);
-        assert!(
-            source_cast_layered(body.flags),
-            "a moving launch remains a masked cast even after keys release"
-        );
-        body.accepted_cast(jump, source_cast_layered(body.flags));
-        body.update(still, jump, 1. / 60.);
-        assert_eq!(
-            body.airborne_cast_sequence, None,
-            "a masked cast cannot claim the full-body Fall base"
-        );
-        jump.airborne = false;
-        jump.falling_far = false;
-        body.update(still, jump, 1. / 60.);
-        assert_eq!(body.airborne_cast_sequence, None);
-    }
-
-    #[test]
-    fn a_fresh_full_body_cast_on_far_edge_belongs_to_fall_and_holds() {
-        // driver.rs routes new one-shots with this frame's Special before
-        // driver/mode.rs runs Swing: under=Fall already matches, so it holds.
-        let mut body = LocomotionPresentation::default();
-        let still = LocomotionSnapshot::default();
-        let mut jump = JumpSnapshot {
-            airborne: true,
-            sequence: 1,
-            launch_speed: survivors_core::JUMP_SPEED,
-            ..Default::default()
-        };
-        body.update(still, jump, 1. / 60.);
-        body.accepted_cast(jump, source_cast_layered(body.flags));
-        assert_eq!(body.airborne_cast_sequence, Some(1));
-        jump.falling_far = true;
-        body.update(still, jump, 1. / 60.);
-        assert_eq!(
-            body.airborne_cast_sequence, None,
-            "old Jump-under play yields to the edge"
-        );
-        assert!(!source_cast_layered(body.flags));
-        body.accepted_cast(jump, source_cast_layered(body.flags));
-        assert_eq!(
-            body.airborne_cast_sequence,
-            Some(1),
-            "fresh play on this same edge owns Fall's base"
-        );
-        for _ in 0..120 {
-            body.update(still, jump, 1. / 60.);
-            assert_eq!(
-                body.airborne_cast_sequence,
-                Some(1),
-                "completion is not another Fall event"
-            );
-        }
-        jump.airborne = false;
-        jump.falling_far = false;
-        body.update(still, jump, 1. / 60.);
-        assert_eq!(
-            body.airborne_cast_sequence, None,
-            "contact releases the bracket"
-        );
-    }
-
-    #[test]
-    fn landed_event_recovers_far_edge_between_render_snapshots() {
-        use survivors_core::{Command, Config, Simulation};
-        let mut sim = Simulation::with_config(
-            42,
-            Config {
-                start_position: CoreVec2::new(-0.25, 0.),
-                max_enemies: 0,
-                obstacles: vec![],
-                ground_triangles: vec![
-                    [[-28., 0., -28.], [28., 0., -28.], [28., 0., 28.]],
-                    [[-28., 0., -28.], [28., 0., 28.], [-28., 0., 28.]],
-                    [[-4., 3., -4.], [0., 3., -4.], [0., 3., 4.]],
-                    [[-4., 3., -4.], [0., 3., 4.], [-4., 3., 4.]],
-                ],
-                ..Default::default()
-            },
-        );
-        sim.command(Command::Start).unwrap();
-        sim.command(Command::Move(CoreVec2::new(1., 0.))).unwrap();
-        let durations = BTreeMap::from([("jump_end".into(), 0.866)]);
-        let mut view = JumpPresentation::default();
-        for frame in 1..=2 {
-            sim.step(0.25);
-            let jump = sim.snapshot().hero.jump;
-            assert!(jump.airborne);
-            assert!(!jump.falling_far);
-            assert_eq!(
-                view.update_flags(
-                    jump,
-                    frame as f32 * 0.25,
-                    true,
-                    &durations,
-                    Some(FORWARD | FALLING)
-                ),
-                None
-            );
-            sim.drain_events();
-        }
-        sim.command(Command::Move(CoreVec2::ZERO)).unwrap();
-        sim.step(0.25);
-        let jump = sim.snapshot().hero.jump;
-        assert!(!jump.airborne);
-        assert!(!jump.falling_far, "contact has cleared the snapshot latch");
-        assert!(
-            !view.last.falling_far,
-            "neither render sample saw the brief far state"
-        );
-        let (sequence, far) = sim
-            .drain_events()
-            .into_iter()
-            .find_map(|event| match event {
-                Event::Landed {
-                    sequence,
-                    falling_far,
-                    ..
-                } => Some((sequence, falling_far)),
-                _ => None,
-            })
-            .expect("the real fixed-step simulation contacted terrain");
-        assert!(far);
-        view.observe_landing(sequence, far);
-        assert_eq!(
-            view.update_flags(jump, 0.75, false, &durations, Some(0)),
-            Some("jump_end")
-        );
-        assert_eq!(view.landings, 1);
-        view.observe_landing(sequence, far); // Duplicate delivery cannot re-arm it.
-        assert_eq!(
-            view.update_flags(jump, 0.8, false, &durations, Some(0)),
-            Some("jump_end")
-        );
-        assert_eq!(view.landings, 1);
-        assert_eq!(
-            view.update_flags(jump, 1.7, false, &durations, Some(0)),
-            None
-        );
-        view.observe_landing(sequence.wrapping_sub(1), true);
-        assert_eq!(
-            view.update_flags(jump, 1.8, false, &durations, Some(0)),
-            None
-        );
-        assert_eq!(view.landings, 1, "a stale arc cannot re-arm a landing");
-    }
 }

@@ -127,6 +127,8 @@ mod tests {
                 textures: Default::default(),
                 bones: vec![],
                 clips: vec![],
+                source_rig: None,
+                source_info: None,
                 metadata,
             }),
         }

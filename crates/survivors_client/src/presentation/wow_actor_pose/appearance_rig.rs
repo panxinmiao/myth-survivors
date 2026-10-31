@@ -3,26 +3,6 @@ use super::*;
 use myth_wow_assets::{NativeAppearance, WowSource};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct PreparedPortraitCamera {
-    pub position: [f32; 3],
-    pub target: [f32; 3],
-    pub fov: f32,
-    pub near_clip: f32,
-    pub roll: f32,
-}
-impl From<benilla_formats::M2PortraitCamera> for PreparedPortraitCamera {
-    fn from(camera: benilla_formats::M2PortraitCamera) -> Self {
-        Self {
-            position: camera.position,
-            target: camera.target,
-            fov: camera.fov,
-            near_clip: camera.near_clip,
-            roll: camera.roll,
-        }
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PreparedFootstepKey {
     pub time: f32,
@@ -52,17 +32,13 @@ pub struct PreparedAppearanceRig {
     footsteps: PreparedFootsteps,
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(target_arch = "wasm32")]
 #[derive(Serialize, Deserialize)]
 struct RigWire {
     fingerprint: String,
     key: String,
     source: String,
-    skeleton: Skeleton,
-    globals: Vec<GlobalSeqBone>,
-    // Only sequences used by this appearance cross the boundary, once each.
-    animations: Vec<ModelAnimation>,
-    clips: BTreeMap<String, usize>,
+    cast_alias: Option<String>,
     attachments: BTreeMap<u16, (usize, [f32; 3])>,
     portrait: Option<PreparedPortraitCamera>,
     footsteps: PreparedFootsteps,
@@ -78,7 +54,7 @@ impl PreparedAppearanceRig {
             .as_str()
             .context("appearance body source missing")?;
         let bytes = source.read_actor_source_bytes(path)?;
-        let pose = ActorPoseSource::from_source_bytes(path, &appearance.model, class, &bytes)?;
+        let pose = source_from_metadata(&appearance.model, &appearance.decoded, class)?;
         let footstep_class = source.with_chain(|chain| {
             let voices = benilla_formats::load_creature_voice_catalog(chain)?;
             Ok(appearance.model["display_id"]
@@ -203,118 +179,34 @@ impl PreparedAppearanceRig {
         Some(Mat4::from(*scene.node(root)?.world_matrix()))
     }
 
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn encode_worker(&self) -> Result<Vec<u8>> {
-        let clips = self
-            .pose
-            .clips
-            .iter()
-            .map(|(name, clip)| (name.clone(), clip.seq_index))
-            .collect();
-        let sequences = self
-            .pose
-            .clips
-            .values()
-            .map(|clip| (clip.seq_index, clip.as_ref().clone()))
-            .collect::<BTreeMap<_, _>>();
-        myth_wow_assets::wire::encode(&RigWire {
+        menilla_assets::wire::encode(&RigWire {
             fingerprint: self.fingerprint.clone(),
             key: self.key.clone(),
             source: self.pose.source.clone(),
-            skeleton: self.pose.skeleton.clone(),
-            globals: self.pose.globals.clone(),
-            animations: sequences.into_values().collect(),
-            clips,
+            cast_alias: self.pose.clips.get("cast").and_then(|cast| self.pose.clips.iter()
+                .find(|(name, clip)| name.as_str() != "cast" && clip.seq_index == cast.seq_index)
+                .map(|(name, _)| name.clone())),
             attachments: self.attachments.clone(),
             portrait: self.portrait,
             footsteps: self.footsteps.clone(),
         })
     }
 
-    #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn decode_worker(bytes: &[u8]) -> Result<Arc<Self>> {
-        let wire: RigWire = myth_wow_assets::wire::decode(bytes)?;
-        ensure!(
-            !wire.skeleton.bones.is_empty(),
-            "empty prepared actor skeleton"
-        );
-        for (i, bone) in wire.skeleton.bones.iter().enumerate() {
-            ensure!(
-                bone.parent < 0 || (bone.parent as usize) < i,
-                "prepared actor parent order invalid"
-            );
-        }
-        let animations = Arc::new(
-            wire.animations
-                .into_iter()
-                .map(Arc::new)
-                .collect::<Vec<_>>(),
-        );
-        let mut clips = BTreeMap::new();
-        for (name, sequence) in wire.clips {
-            let clip = animations
-                .iter()
-                .find(|clip| clip.seq_index == sequence)
-                .context("prepared actor sequence missing")?;
-            // M2 tracks are sparse: unkeyed bones deliberately remain absent.
-            ensure!(
-                clip.bones
-                    .iter()
-                    .all(|track| (track.bone as usize) < wire.skeleton.bones.len()),
-                "prepared actor clip references another rig"
-            );
-            clips.insert(name, clip.clone());
-        }
-        ensure!(clips.contains_key("cast"), "prepared actor cast missing");
-        ensure!(
-            wire.attachments
-                .values()
-                .all(|(index, offset)| *index < wire.skeleton.bones.len()
-                    && offset.iter().all(|v| v.is_finite())),
-            "prepared actor attachment is invalid"
-        );
-        ensure!(
-            wire.footsteps.source_m2.eq_ignore_ascii_case(&wire.source),
-            "prepared footsteps belong to another body"
-        );
-        ensure!(
-            wire.footsteps
-                .clips
-                .values()
-                .all(|clip| clip.duration.is_finite()
-                    && clip
-                        .keys
-                        .iter()
-                        .all(|key| (key.bone as usize) < wire.skeleton.bones.len()
-                            && key.time.is_finite()
-                            && key.offset.iter().all(|v| v.is_finite()))),
-            "prepared footstep marker is invalid"
-        );
-        let upper_root = wire
-            .skeleton
-            .bones
-            .iter()
-            .position(|b| b.key_bone == 4)
-            .or_else(|| wire.skeleton.bones.iter().position(|b| b.key_bone == 6));
-        let upper_mask = (0..wire.skeleton.bones.len())
-            .map(|i| upper_root.is_some_and(|root| in_subtree(&wire.skeleton, i, root)))
-            .collect();
-        Ok(Arc::new(Self {
-            fingerprint: wire.fingerprint,
-            key: wire.key,
-            pose: Arc::new(ActorPoseSource {
-                source: wire.source,
-                skeleton: wire.skeleton,
-                globals: wire.globals,
-                clips,
-                animations,
-                upper_root,
-                upper_mask,
-            }),
-            attachments: wire.attachments,
-            portrait: wire.portrait,
-            footsteps: wire.footsteps,
-        }))
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn decode_worker_with_model(bytes: &[u8], appearance: &NativeAppearance) -> Result<Arc<Self>> {
+        let wire: RigWire = menilla_assets::wire::decode(bytes)?;
+        let rig = appearance.decoded.source_rig.as_deref().context("canonical appearance rig missing")?;
+        let pose = ActorPoseSource::from_prepared_rig(&wire.source, &appearance.model,
+            wire.cast_alias.as_deref(), rig)?;
+        ensure!(wire.attachments.values().all(|(index, offset)|
+            *index < pose.skeleton.bones.len() && offset.iter().all(|v| v.is_finite())),
+            "prepared actor attachment is invalid");
+        let result = Arc::new(Self { fingerprint: wire.fingerprint, key: wire.key,
+            pose, attachments: wire.attachments, portrait: wire.portrait, footsteps: wire.footsteps });
+        result.validate(appearance)?;
+        Ok(result)
     }
 
     #[cfg(test)]
@@ -324,7 +216,7 @@ impl PreparedAppearanceRig {
             key: String::new(),
             pose: Arc::new(ActorPoseSource {
                 source: String::new(),
-                skeleton: Skeleton::default(),
+                skeleton: benilla_formats::Skeleton::default(),
                 globals: vec![],
                 clips: BTreeMap::new(),
                 animations: Arc::new(vec![]),
@@ -337,19 +229,4 @@ impl PreparedAppearanceRig {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn test_from_pose(pose: Arc<ActorPoseSource>) -> Arc<Self> {
-        let footsteps = PreparedFootsteps {
-            source_m2: pose.source.clone(),
-            ..Default::default()
-        };
-        Arc::new(Self {
-            fingerprint: "fixture-source".into(),
-            key: "fixture-key".into(),
-            pose,
-            attachments: BTreeMap::from([(0x15, (2, [0., 0., 0.5]))]),
-            portrait: None,
-            footsteps,
-        })
-    }
 }

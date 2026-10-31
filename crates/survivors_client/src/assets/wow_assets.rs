@@ -8,7 +8,8 @@ use myth::{
     prelude::{AssetServer, PrefabHandle, Vec3},
 };
 pub use myth_wow_assets::region::RegionLoadProgress;
-use myth_wow_assets::{publish_model_scoped, DecodedModel, PublishedModel, WowSource};
+use myth_wow_assets::WowSource;
+use menilla_assets::{publish_model_scoped, DecodedModel, PublishedModel};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -34,6 +35,8 @@ pub struct WowPackage {
     camera_solids: Option<Arc<Vec<[Vec3; 3]>>>,
     pub source: Arc<WowSource>,
     pub models: BTreeMap<String, Arc<DecodedModel>>,
+    pub environment: Option<Arc<benilla_formats::environment::RegionEnvironment>>,
+    pub lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
     pub ground: Ground,
     pub config: Config,
     // A package can be reused with a different AssetServer in verification.
@@ -109,6 +112,8 @@ impl WowPackage {
             camera_solids: None,
             source,
             models,
+            environment: None,
+            lighting_catalog: None,
             ground: Ground::empty(),
             config: Config {
                 arena_half_size: 140.,
@@ -156,6 +161,8 @@ impl WowPackage {
                 &mut progress,
             )
         })?;
+        let environment = Some(native_region.environment.clone());
+        let lighting_catalog = Some(native_region.lighting_catalog.clone());
         let region_at = started.elapsed();
         progress(RegionLoadProgress {
             stage: "region_validation",
@@ -471,6 +478,8 @@ impl WowPackage {
             camera_solids: None,
             source,
             models,
+            environment,
+            lighting_catalog,
             ground,
             config,
             // The two-map CPU cache also bounds published GPU assets. A live

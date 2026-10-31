@@ -135,6 +135,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     world.resize(&mut engine, options.size.0 as f32 / options.size.1 as f32);
     let loading = Instant::now();
     loop {
+        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
         world.sync(&mut engine, &simulation.snapshot(), &[], 0.0);
         engine.update(0.0);
         if let Some(error) = world.error(&engine) {
@@ -304,6 +305,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 || world.mage_appearance_key() != Some(world_appearance.key.as_str())
             {
                 engine.update(0.);
+                if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
                 world.sync(&mut engine, &simulation.snapshot(), &[], 0.);
                 preview.render(&engine, 0.4, 1. / 60.);
                 if let Some(error) = world.mage_appearance_error() {
@@ -362,11 +364,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 boss.defeated = true;
             }
         }
+        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
         world.sync(&mut engine, &state, &[], 0.);
         engine.update(0.);
         if let Some(view) = &mut benilla {
             view.queue(&state, &[], 0., options.size);
-            view.after_animation(&engine, &world);
+            view.after_animation(&engine, &mut world);
             if options.capture_ui.as_deref() == Some("character") {
                 view.ui.toggle_character();
                 survivors_ui
@@ -408,11 +411,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         let frames = (options.capture_seconds * 60.).round() as usize;
         for frame in 0..=frames {
             let (state, events) = benilla_effects::preview_step(&base, skill, frame as f32 / 60.);
+            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
             world.sync(&mut engine, &state, &events, survivors_core::FIXED_DT);
             engine.update(survivors_core::FIXED_DT);
             if let Some(benilla) = &mut benilla {
                 benilla.queue(&state, &events, survivors_core::FIXED_DT, options.size);
-                benilla.after_animation(&engine, &world);
+                benilla.after_animation(&engine, &mut world);
             }
             // Silent capture consumes the same one-shot pose queue as native render.
             world.drain_hero_cast_events(&engine);
@@ -479,6 +483,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             }];
         }
         for _ in 0..60 {
+            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
             world.sync(&mut engine, &state, &[], 1. / 60.);
             engine.update(1. / 60.);
         }
@@ -486,7 +491,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             view.queue(&state, &[], 0., options.size);
             view.ui.select_target(Some(enemy.id));
             view.ui.update(&state, 0., options.size);
-            view.after_animation(&engine, &world);
+            view.after_animation(&engine, &mut world);
         }
         preview_state = Some(state);
     } else if matches!(options.capture_ui.as_deref(), Some("feedback" | "boundary")) {
@@ -521,6 +526,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             .collect();
         }
         for _ in 0..120 {
+            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
             world.sync(&mut engine, &state, &[], survivors_core::FIXED_DT);
             engine.update(survivors_core::FIXED_DT);
         }
@@ -536,11 +542,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 hazard.cast_time = 2.;
             }
         }
+        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
         world.sync(&mut engine, &state, &events, 0.);
         engine.update(0.);
         if let Some(benilla) = &mut benilla {
             benilla.queue(&state, &events, 0., options.size);
-            benilla.after_animation(&engine, &world);
+            benilla.after_animation(&engine, &mut world);
         }
         preview_state = Some(state);
     } else if options.capture_ui.as_deref() == Some("equipment") {
@@ -554,11 +561,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             .expect("source equipment preview");
         state.phase = Phase::EquipmentChoice;
         state.equipment = equipment.snapshot();
+        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
         world.sync(&mut engine, &state, &[], 0.0);
         engine.update(0.0);
         if let Some(benilla) = &mut benilla {
             benilla.queue(&state, &[], 0.0, options.size);
-            benilla.after_animation(&engine, &world);
+            benilla.after_animation(&engine, &mut world);
         }
         preview_state = Some(state);
     } else if matches!(
@@ -579,10 +587,11 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             state.racial.damage_bonus = 0.15;
             state.waiting_for_movement = false;
         }
+        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
         world.sync(&mut engine, &state, &simulation.drain_events(), 0.);
         if let Some(benilla) = &mut benilla {
             benilla.queue(&state, &[], 0., options.size);
-            benilla.after_animation(&engine, &world);
+            benilla.after_animation(&engine, &mut world);
         }
         preview_state = Some(state);
     } else if !matches!(
@@ -608,11 +617,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             simulation.step(survivors_core::FIXED_DT);
             let events = simulation.drain_events();
             let state = simulation.snapshot();
+            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
             world.sync(&mut engine, &state, &events, survivors_core::FIXED_DT);
             engine.update(survivors_core::FIXED_DT);
             if let Some(benilla) = &mut benilla {
                 benilla.queue(&state, &events, survivors_core::FIXED_DT, options.size);
-                benilla.after_animation(&engine, &world);
+                benilla.after_animation(&engine, &mut world);
             }
             world.drain_hero_cast_events(&engine);
             if frame % 3 == 0 {
@@ -776,6 +786,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             } else {
                 vec![]
             };
+            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
             world.sync(&mut engine, &state, &cast_events, 0.);
             if let Some(view) = &mut benilla {
                 view.queue(&state, &cast_events, survivors_core::FIXED_DT, options.size);
@@ -804,7 +815,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             view.ui.set_player_portrait_ready(portrait.ready());
         }
         if let Some(benilla) = &mut benilla {
-            benilla.after_animation(&engine, &world);
+            benilla.after_animation(&engine, &mut world);
         }
         if let (Some(ui), Some(game_ui)) = (&mut capture_ui, &mut survivors_ui) {
             game_ui.observe_events(&state, &[], survivors_core::FIXED_DT);

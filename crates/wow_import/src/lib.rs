@@ -28,6 +28,3 @@ pub mod native_region;
 
 mod region_actors;
 pub use region_actors::{region_actor_names, REGION_ACTOR_DISPLAYS};
-
-/// JSON Value adapter for same-build binary Worker payloads.
-pub mod wire_json;

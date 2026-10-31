@@ -6,22 +6,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-myth.workspace = true
 serde_json.workspace = true
-serde.workspace = true
-bincode.workspace = true
-glam.workspace = true
-image.workspace = true
-wgpu.workspace = true
 benilla-formats.workspace = true
-benilla-m2.workspace = true
-benilla-blp.workspace = true
-benilla-adt.workspace = true
-benilla-wmo.workspace = true
-benilla-dbc.workspace = true
 wow_import = { path = "../wow_import" }
+menilla-assets.workspace = true
 sha2 = "0.10.9"
-web-time.workspace = true
-log = "0.4"
-bytemuck.workspace = true
-parking_lot = "0.12"

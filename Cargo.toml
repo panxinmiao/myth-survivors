@@ -31,6 +31,8 @@ benilla-adt = { path = "../menilla/crates/benilla-adt", version = "=0.2.0" }
 benilla-wmo = { path = "../menilla/crates/benilla-wmo", version = "=0.2.0" }
 benilla-dbc = { path = "../menilla/crates/benilla-dbc", version = "=0.2.0" }
 benilla-ui = { path = "../menilla/crates/benilla-ui", version = "=0.2.0" }
+menilla-assets = { path = "../menilla/crates/menilla-assets", version = "=0.2.0", default-features = false }
+menilla-world = { path = "../menilla/crates/menilla-world", version = "=0.2.0", default-features = false }
 wgpu = "29.0.4"
 bytemuck = { version = "1", features = ["derive"] }
 fontdue = "0.9"

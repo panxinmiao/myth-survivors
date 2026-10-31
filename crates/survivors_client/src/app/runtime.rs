@@ -652,6 +652,7 @@ impl AppHandler for Box<Game> {
             look_held: self.camera_controls.dragging(),
             enabled: snapshot.phase == Phase::Playing && self.client_settings.camera.auto_follow,
         });
+        self.benilla.prepare_actor_animations(&mut self.world);
         self.world.sync(engine, &snapshot, &events, presentation_dt);
         if let Some(audio) = &mut self.audio {
             let (eye, target, _) = self.world.view_frame(engine);
@@ -946,7 +947,7 @@ impl AppHandler for Box<Game> {
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         let _perf = runtime_metrics::enabled().then(runtime_metrics::render);
-        self.benilla.after_animation(engine, &self.world);
+        self.benilla.after_animation(engine, &mut self.world);
         // Always drain; disabling audio must not queue stale attacks for later.
         let cast_events = self.world.drain_hero_cast_events(engine);
         if let Some(audio) = &mut self.audio {

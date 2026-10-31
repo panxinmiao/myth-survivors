@@ -98,7 +98,7 @@ pub struct WorldMarkers {
     chest: MaterialHandle,
     chest_prefab: Option<PrefabHandle>,
     chest_model: Option<Arc<myth_wow_assets::DecodedModel>>,
-    material_clock: crate::presentation::wow_material_animation::SceneClock,
+    material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
     chest_min_y: f32,
     guardian: MaterialHandle,
     coin: GeometryHandle,
@@ -112,7 +112,7 @@ impl WorldMarkers {
         assets: &AssetServer,
         chest_prefab: Option<PrefabHandle>,
         chest_model: Option<Arc<myth_wow_assets::DecodedModel>>,
-        material_clock: crate::presentation::wow_material_animation::SceneClock,
+        material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
         chest_min_y: f32,
     ) -> Self {
         let translucent = |color: Vec4| {
@@ -158,6 +158,7 @@ impl WorldMarkers {
         scene: &mut Scene,
         assets: &AssetServer,
         snapshot: &Snapshot,
+        source_renderer: &mut menilla_world::runtime::source_render::SourceRenderer,
         ground: impl Fn(CoreVec2) -> f32,
         receivers: impl Fn(CoreVec2, CoreVec2) -> Vec<[[f32; 3]; 3]>,
     ) {
@@ -207,16 +208,18 @@ impl WorldMarkers {
                 } else if let Some(prefab) = self.chest_prefab.and_then(|h| assets.prefabs.get(h)) {
                     let root = scene.instantiate(prefab.as_ref());
                     if let Some(model) = &self.chest_model {
-                        if let Err(error) = crate::presentation::wow_material_animation::install(
+                        if let Err(error) = menilla_world::runtime::wow_material_animation::install_with_lighting(
                             scene,
                             assets,
                             root,
                             model,
                             &self.material_clock,
-                            myth_wow_assets::material_animation::ModelAnimationKind::GameObject,
+                            menilla_assets::material_animation::ModelAnimationKind::GameObject,
+                            Some(source_renderer.bindings()),
                         ) {
                             eprintln!("chest material animation: {error:#}");
                         }
+                        source_renderer.register_entity(scene, root, model, false);
                     }
                     vec![root]
                 } else {

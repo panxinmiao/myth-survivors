@@ -141,11 +141,11 @@ pub(crate) struct PreparedRegionAudio {
 #[cfg(target_arch = "wasm32")]
 impl PreparedRegionAudio {
     pub(crate) fn encode_worker(&self) -> Result<Vec<u8>> {
-        myth_wow_assets::wire::encode(self)
+        menilla_assets::wire::encode(self)
     }
 
     pub(crate) fn decode_worker(bytes: &[u8]) -> Result<Self> {
-        myth_wow_assets::wire::decode(bytes)
+        menilla_assets::wire::decode(bytes)
     }
 }
 
@@ -1474,143 +1474,6 @@ impl WowAudio {
 
 fn sound_path_key(path: &str) -> String {
     path.replace('/', "\\").to_ascii_lowercase()
-}
-
-/// Test bridge: real posed markers -> host adapter -> actual MPQ kit -> PCM.
-/// No device, original save, gameplay mutation or background bed is involved.
-#[cfg(test)]
-pub(crate) fn verify_melee_pose_markers(
-    data: &Path,
-    manifest: &Value,
-    markers: &[crate::presentation::wow_actor_pose::CastAnimationEvent],
-    mode: &str,
-) -> Result<()> {
-    use survivors_core::{ClassId, Config, GearId, MeleeHitOutcome, RegionId, Simulation};
-    let mut menu_manifest = manifest.clone();
-    menu_manifest["region"] = json!({"loaded":false,"center_wow":[0.,0.,0.],"area_id":12});
-    let mut audio = WowAudio::new(data, &menu_manifest, false)?;
-    audio.music.set_automatic_enabled(&mut audio.engine, false);
-    let mut missing = Vec::new();
-    for kit in audio.melee.kit_ids() {
-        let row = audio
-            .kits
-            .get(kit)
-            .with_context(|| format!("missing melee SoundEntries row {kit}"))?;
-        for (path, _) in &row.files {
-            if !audio.clips.contains_key(&sound_path_key(path)) {
-                missing.push(path.clone());
-            }
-        }
-    }
-    anyhow::ensure!(
-        missing.is_empty(),
-        "reachable melee assets did not decode: {missing:?}"
-    );
-    // Explicit test material; the real host obtains this from CreatureSoundData.
-    audio.creatures.insert(
-        u32::MAX,
-        CreatureSounds {
-            impact_type: 2,
-            ..Default::default()
-        },
-    );
-    let mut snapshot =
-        Simulation::with_config(41, Config::for_content(ClassId::Warrior, RegionId::Elwynn))
-            .snapshot();
-    snapshot.phase = Phase::Playing;
-    snapshot.waiting_for_movement = false;
-    let output = std::env::var_os("MYTH_ANIMATION_AUDIO_EVIDENCE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../artifacts/animation-audio")
-        });
-    std::fs::create_dir_all(&output)?;
-    let mut cases = Vec::new();
-    for (name, quality, critical, count, source_id) in [
-        ("normal", 0, false, 1, 0),
-        ("critical", 0, true, 1, 0),
-        ("legendary", 4, false, 1, 0),
-        ("cleave", 0, false, 3, 0),
-        ("wood", 0, false, 1, u32::MAX),
-        ("miss", 0, false, 0, 0),
-    ] {
-        audio.engine.stop_all();
-        audio.engine.render_offline_frames(2400)?;
-        audio.channels.clear();
-        audio.melee.reset();
-        audio.plays.clear();
-        snapshot.gear.equipped[8] = GearId::from_parts_for_class(ClassId::Warrior, 8, quality);
-        audio.run = Some(snapshot.run_id);
-        let event = Event::MeleeAttackResolved {
-            attack_id: 41,
-            skill: SkillId::Cleave,
-            hits: (0..count)
-                .map(|id| MeleeHitOutcome {
-                    target: id,
-                    position: Vec2::new(0., -2.),
-                    creature_source_id: source_id,
-                    damage: 30.,
-                    critical,
-                })
-                .collect(),
-        };
-        audio.melee.ingest(&snapshot, &[event], &audio.creatures);
-        let before = audio.engine.stats().played;
-        let mut pcm = Vec::new();
-        let mut previous_time = 0.0f32;
-        for marker in markers {
-            let frames = ((marker.time - previous_time).max(0.) * 48_000.).round() as usize;
-            pcm.extend(audio.engine.render_offline_frames(frames)?);
-            audio.animation_event(
-                &snapshot,
-                marker.attack_id,
-                marker.instance,
-                marker.ident,
-                [0., 0., -1.],
-            );
-            previous_time = marker.time;
-        }
-        let queued = audio.engine.stats().played - before;
-        let minimum = if count == 0 { 1 } else { 2 };
-        anyhow::ensure!(
-            queued >= minimum,
-            "{mode}/{name}: missing whoosh or contact route; plays={:?}, failures={:?}, adapter={}",
-            audio.plays,
-            audio.failures,
-            audio.melee.evidence()
-        );
-        pcm.extend(audio.engine.render_offline_frames(48_000)?);
-        let amplitude = peak(&pcm);
-        anyhow::ensure!(amplitude > 0.0001, "{mode}/{name}: silent melee PCM");
-        write_wav(&output.join(format!("melee-{mode}-{name}.wav")), &pcm)?;
-        cases.push(json!({"case":name,"quality":quality,"critical":critical,"targets":count,"target_material":if source_id==u32::MAX {"wood"} else {"flesh"},"queued":queued,"peak":amplitude,"kits":audio.plays}));
-        // Every authored marker is consumed once even if a caller resends it.
-        let played = audio.engine.stats().played;
-        for marker in markers {
-            audio.animation_event(
-                &snapshot,
-                marker.attack_id,
-                marker.instance,
-                marker.ident,
-                [0., 0., -1.],
-            );
-        }
-        anyhow::ensure!(
-            audio.engine.stats().played == played,
-            "duplicate animation emission"
-        );
-    }
-    let report = json!({"mode":mode,"cases":cases,"source_keys":markers.iter().map(|m|json!({"ident":String::from_utf8_lossy(&m.ident),"time":m.time})).collect::<Vec<_>>(),
-        "source_snapshot":audio.source.fingerprint,"supplemental_dependencies":audio.source.provenance["supplemental_dependencies"],
-        "reachable_melee_kits_decoded":audio.melee.kit_ids(),
-        "source":"actual M2 posed markers and MPQ sound tables/files", "qualification":"offline PCM; not a human listening or OS-input claim"});
-    std::fs::write(
-        output.join(format!("melee-{mode}.json")),
-        serde_json::to_vec_pretty(&report)?,
-    )?;
-    println!("melee_pose_audio={report}");
-    Ok(())
 }
 
 fn random_word(state: &mut u64) -> u32 {

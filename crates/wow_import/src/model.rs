@@ -30,7 +30,9 @@ pub mod class_outfits;
 mod native;
 #[path = "model/supplemental.rs"]
 mod supplemental;
-pub use native::{DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel, DecodedTexture};
+pub use menilla_assets::{
+    DecodedBone, DecodedBoneTrack, DecodedClip, DecodedModel, DecodedTexture,
+};
 pub use supplemental::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
 
 const SAMPLE_HZ: f32 = 30.0;
@@ -397,7 +399,7 @@ fn export_selected_models_inner(
         }
         let mut native_model = if decoded.is_some() {
             Some(
-                native::decode(chain, &meshes, Some(&rig), &textures)
+                native::decode(chain, &meshes, Some(&rig), &textures, Some(&all))
                     .with_context(|| format!("actor {name} source {source}"))?,
             )
         } else {
@@ -445,8 +447,21 @@ fn export_selected_models_inner(
         info["source_bytes"] = json!(bytes.len());
         info["animation_bindings"] = Value::Object(bindings);
         info["source_skeleton"] = skeleton_provenance(&rig.skeleton);
-        info["source_skeleton"]["flat_bake"] = json!(!rig.hierarchical);
-        info["source_skeleton"]["hierarchy_preserved"] = json!(rig.hierarchical);
+        info["source_skeleton"]["flat_bake"] = json!(decoded.is_none() && !rig.hierarchical);
+        info["source_skeleton"]["hierarchy_preserved"] =
+            json!(decoded.is_some() || rig.hierarchical);
+        if let Some(object) = info.as_object_mut() {
+            object.extend(
+                menilla_assets::decoded::model_lighting_metadata(&bytes, &rig.skeleton)
+                    .as_object()
+                    .expect("source model light metadata")
+                    .clone(),
+            );
+        }
+        menilla_assets::source_model_bounds::publish(
+            &mut info,
+            menilla_assets::source_model_bounds::source_bound(&all, &playable, &meshes),
+        );
         info["rigid_billboards"] = json!(meshes.iter().enumerate().filter_map(|(batch,mesh)| mesh.billboard.as_ref().map(|card| json!({"batch":batch,"bone":card.bone,"kind":format!("{:?}",card.kind),"pivot_wow":card.pivot,"runtime":"Myth source-pivot rigid card, faced AfterAnimation"}))).collect::<Vec<_>>());
         info["palette_billboards"] = json!({"active":live_palette,"parent_arm_bones":rig.skeleton.bones.iter().filter(|bone|bone.parent_arm.is_some()).count(),"welded_batches":meshes.iter().filter(|mesh|mesh.welded_billboard).count(),"runtime":"source hierarchy and weights retained; exact local affine palette replacement AfterAnimation"});
         info["identity"] = json!(name);
@@ -484,6 +499,9 @@ fn export_selected_models_inner(
         }
         if let Some(model) = native_model.as_mut() {
             model.metadata = info.clone();
+            menilla_assets::source_creature_animation::publish_animation_selection_metadata(
+                chain, &bytes, &all, model,
+            )?;
             native::preserve_equipment_palettes(chain, model)?;
             info = model.metadata.clone();
         }
@@ -1510,8 +1528,35 @@ pub fn decode_character_appearance_with_identity(
 }
 pub fn decode_static_model(chain: &mut Chain, source: &str) -> Result<DecodedModel> {
     let meshes = prepare_static_meshes(chain, source)?;
-    let mut result = native::decode(chain, &meshes, None, &HashMap::new())?;
+    let mut result = native::decode(chain, &meshes, None, &HashMap::new(), None)?;
     result.metadata["source"] = json!(source);
+    if model_path(source).to_ascii_lowercase().ends_with(".m2") {
+        let bytes = chain.read(&model_path(source))?;
+        let skeleton = parse_m2_skeleton(&bytes)?;
+        result
+            .metadata
+            .as_object_mut()
+            .expect("model metadata")
+            .extend(
+                menilla_assets::decoded::model_lighting_metadata(&bytes, &skeleton)
+                    .as_object()
+                    .expect("source light metadata")
+                    .clone(),
+            );
+        menilla_assets::source_model_bounds::publish(
+            &mut result.metadata,
+            menilla_assets::source_model_bounds::source_bound(
+                &parse_m2_animations(&bytes),
+                &parse_m2_playable_animation_lookup(&bytes)?,
+                &meshes,
+            ),
+        );
+    } else {
+        menilla_assets::source_model_bounds::publish(
+            &mut result.metadata,
+            menilla_assets::source_model_bounds::source_bound(&[], &[], &meshes),
+        );
+    }
     result.metadata["source_archive"] = json!(chain
         .find_file_archive(&model_path(source))
         .map(|p| p.display().to_string()));

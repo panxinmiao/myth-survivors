@@ -299,6 +299,8 @@ mod tests {
             textures: Default::default(),
             bones: vec![],
             clips: vec![],
+            source_rig: None,
+            source_info: None,
             metadata: serde_json::json!({}),
         });
         let appearance = NativeAppearance {

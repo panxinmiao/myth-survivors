@@ -152,7 +152,7 @@ impl SceneView {
         engine: &mut Engine,
         state: &survivors_core::Snapshot,
         options: &Options,
-        pose: Option<Arc<crate::presentation::wow_actor_pose::ActorPoseSource>>,
+        pose: Option<Arc<menilla_world::runtime::actor_pose::ActorPoseSource>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let package = options
             .package

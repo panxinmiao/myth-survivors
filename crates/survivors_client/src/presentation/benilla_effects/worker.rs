@@ -3,7 +3,7 @@
 #[cfg(any(target_arch = "wasm32", test))]
 use super::*;
 #[cfg(any(target_arch = "wasm32", test))]
-use myth_wow_assets::wire;
+use menilla_assets::wire;
 #[cfg(any(target_arch = "wasm32", test))]
 use serde::{Deserialize, Serialize};
 

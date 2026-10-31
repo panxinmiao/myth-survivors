@@ -14,12 +14,7 @@ use wow_import::{CharacterAppearanceRequest, DecodedModel, MageAppearanceRequest
 
 const APPEARANCE_CAPACITY: usize = 8;
 const ACTOR_CACHE_CAPACITY: usize = 96;
-#[derive(Clone, Debug)]
-pub struct NativeAppearance {
-    pub key: String,
-    pub model: Value,
-    pub decoded: Arc<DecodedModel>,
-}
+pub use menilla_assets::NativeAppearance;
 
 struct SourceState {
     chain: Chain,
@@ -345,6 +340,17 @@ impl WowSource {
             class_id,
             request,
         )?;
+        if let Some(rig) = decoded.source_rig.as_mut() {
+            if let Some(shared) = state.appearances.iter().find_map(|appearance| {
+                (appearance.model["source_m2"] == decoded.metadata["source_m2"]
+                    && appearance.model["animation_bindings"]
+                        == decoded.metadata["animation_bindings"])
+                    .then(|| appearance.decoded.source_rig.as_ref())
+                    .flatten()
+            }) {
+                *rig = shared.clone();
+            }
+        }
         decoded.metadata["appearance_request"] = serde_json::to_value(request)?;
         decoded.metadata["source_snapshot"] = json!(self.fingerprint);
         decoded.metadata["wardrobe_cache_key"] = json!(key);
@@ -443,7 +449,12 @@ mod tests {
         assert_eq!(attachments.len(), 3);
         let attachment_ids: Vec<_> = attachments
             .iter()
-            .map(|item| (item["display_id"].as_u64().unwrap(), item["attachment"].as_u64().unwrap()))
+            .map(|item| {
+                (
+                    item["display_id"].as_u64().unwrap(),
+                    item["attachment"].as_u64().unwrap(),
+                )
+            })
             .collect();
         assert_eq!(attachment_ids, [(26164, 6), (26164, 5), (563, 1)]);
         let cached = source.character_appearance(1, request).unwrap();

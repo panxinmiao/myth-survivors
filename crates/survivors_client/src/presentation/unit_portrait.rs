@@ -1,19 +1,20 @@
 //! Stock unit-frame portrait: native MPQ creature, authored M2 cameraLookup[0].
 //! The retained offscreen scene is presentation only and shares Myth's device.
-use super::wow_actor_pose::{PreparedAppearanceRig, PreparedPortraitCamera};
+use super::wow_actor_pose::PreparedAppearanceRig;
 use crate::assets::wow_assets::WowPackage;
 use benilla_formats::parse_m2_portrait_camera;
+use menilla_world::runtime::actor_pose::PreparedPortraitCamera;
 use myth::{
     prelude::*,
-    renderer::{renderer::FrameTime, view::ViewInstance, Renderer},
+    renderer::{Renderer, renderer::FrameTime, view::ViewInstance},
     resources::Input,
 };
 use std::{collections::BTreeMap, error::Error, sync::Arc};
 
 struct Model {
     prefab: PrefabHandle,
-    decoded: Arc<myth_wow_assets::DecodedModel>,
-    _lease: myth_wow_assets::PublishedModel,
+    decoded: Arc<menilla_assets::DecodedModel>,
+    _lease: menilla_assets::PublishedModel,
     idle: String,
     camera: Camera,
     camera_world: Affine3A,
@@ -25,9 +26,9 @@ struct Model {
 pub(crate) struct PlayerFormModels(BTreeMap<String, Model>);
 struct PendingAppearance {
     key: String,
-    decoded: Arc<myth_wow_assets::DecodedModel>,
+    decoded: Arc<menilla_assets::DecodedModel>,
     idle: String,
-    resource: myth_wow_assets::PublishedModel,
+    resource: menilla_assets::PublishedModel,
     camera: Camera,
     camera_world: Affine3A,
     authored: bool,
@@ -37,15 +38,16 @@ pub struct UnitPortrait {
     renderer: Renderer,
     scene: Scene,
     view: ViewInstance,
+    source_gamma: menilla_world::presentation::SourceGammaPresentation,
     models: BTreeMap<String, Model>,
     requested: Option<String>,
     loaded: Option<String>,
     root: Option<NodeHandle>,
     appearance_key: Option<String>,
-    appearance: Option<myth_wow_assets::PublishedModel>,
+    appearance: Option<menilla_assets::PublishedModel>,
     pending_appearance: Option<PendingAppearance>,
     frame: u64,
-    material_clock: super::wow_material_animation::SceneClock,
+    material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
 }
 fn convert(v: [f32; 3]) -> Vec3 {
     Vec3::new(-v[1], v[2], -v[0])
@@ -67,14 +69,16 @@ fn source_model(
     let source_camera =
         parse_m2_portrait_camera(&package.source.read_actor_source_bytes(source)?).map(Into::into);
     let (camera, camera_world) = portrait_framing(model, source_camera);
-    let lease = package.prefab_lease(&engine.assets, key)?;
+    let decoded = package
+        .models
+        .get(key)
+        .cloned()
+        .ok_or("portrait decoded model missing")?;
+    // Portraits use the explicit fullbright view lane, independent of world lights.
+    let lease = menilla_assets::publish_model_scoped(&engine.assets, &decoded)?;
     Ok(Some(Model {
         prefab: lease.handle,
-        decoded: package
-            .models
-            .get(key)
-            .cloned()
-            .ok_or("portrait decoded model missing")?,
+        decoded,
         _lease: lease,
         idle: model["clips"]["idle"].as_str().unwrap_or("idle").into(),
         camera,
@@ -132,11 +136,14 @@ impl UnitPortrait {
     /// A Web map transaction fills this catalog a model at a time before it
     /// replaces the visible portrait. Each model retains its own asset lease.
     pub(crate) fn empty(engine: &Engine) -> Result<Self, Box<dyn Error>> {
-        let renderer = engine.renderer.create_offscreen_view(128, 128)?;
+        let mut renderer = engine.renderer.create_offscreen_view(128, 128)?;
+        let mut source_gamma = menilla_world::presentation::SourceGammaPresentation::default();
+        source_gamma.prepare(&mut renderer);
         let mut scene = Scene::new();
-        scene
-            .background
-            .set_mode(BackgroundMode::color(0.025, 0.025, 0.025));
+        scene.background.set_mode(BackgroundMode::Color(
+            menilla_world::presentation::linear_to_source_gamma(Vec3::splat(0.025)).extend(1.),
+        ));
+        menilla_world::presentation::SourceGammaPresentation::configure_tone_mapping(&mut scene);
         scene.environment.set_ambient_light(Vec3::splat(0.65));
         let light = scene.add_light(Light::new_directional(Vec3::new(1., 0.96, 0.9), 2.));
         scene
@@ -147,6 +154,7 @@ impl UnitPortrait {
             renderer,
             scene,
             view: ViewInstance::new(),
+            source_gamma,
             models: BTreeMap::new(),
             requested: None,
             loaded: None,
@@ -155,7 +163,7 @@ impl UnitPortrait {
             appearance: None,
             pending_appearance: None,
             frame: 0,
-            material_clock: super::wow_material_animation::SceneClock::local(),
+            material_clock: menilla_world::runtime::wow_material_animation::SceneClock::local(),
         })
     }
 
@@ -204,7 +212,7 @@ impl UnitPortrait {
     pub fn queue_mage_appearance(
         &mut self,
         engine: &Engine,
-        appearance: &myth_wow_assets::NativeAppearance,
+        appearance: &menilla_assets::NativeAppearance,
     ) -> Result<(), Box<dyn Error>> {
         let model = self
             .models
@@ -222,7 +230,7 @@ impl UnitPortrait {
     pub fn queue_appearance_with_rig(
         &mut self,
         engine: &Engine,
-        appearance: &myth_wow_assets::NativeAppearance,
+        appearance: &menilla_assets::NativeAppearance,
         rig: &Arc<PreparedAppearanceRig>,
     ) -> Result<(), Box<dyn Error>> {
         rig.validate(appearance)?;
@@ -232,7 +240,7 @@ impl UnitPortrait {
     fn queue_appearance_inner(
         &mut self,
         engine: &Engine,
-        appearance: &myth_wow_assets::NativeAppearance,
+        appearance: &menilla_assets::NativeAppearance,
         rig: Option<&PreparedAppearanceRig>,
     ) -> Result<(), Box<dyn Error>> {
         if self.appearance_key.as_deref() == Some(appearance.key.as_str()) {
@@ -261,7 +269,7 @@ impl UnitPortrait {
             .as_str()
             .ok_or("mage portrait idle missing")?
             .to_owned();
-        let resource = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
+        let resource = menilla_assets::publish_appearance(&engine.assets, appearance)?;
         self.pending_appearance = Some(PendingAppearance {
             key: appearance.key.clone(),
             decoded: appearance.decoded.clone(),
@@ -299,25 +307,31 @@ impl UnitPortrait {
             if let Some(prefab) = replacement {
                 let pending = self.pending_appearance.take().unwrap();
                 let root = self.scene.instantiate(prefab.as_ref());
-                if let Err(error) = super::wow_material_animation::install(
+                if let Err(error) = menilla_world::runtime::actor_pose::offworld::install(
+                    &mut self.scene,
+                    root,
+                    &pending.decoded,
+                    &pending.idle,
+                    &self.material_clock,
+                ) {
+                    eprintln!("portrait source pose: {error}");
+                }
+                if let Err(error) = menilla_world::runtime::wow_material_animation::install(
                     &mut self.scene,
                     &engine.assets,
                     root,
                     &pending.decoded,
                     &self.material_clock,
-                    myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                    menilla_assets::material_animation::ModelAnimationKind::Unit,
                 ) {
                     eprintln!("portrait material animation: {error}");
                 }
-                if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
+                if let Err(error) = menilla_assets::billboard::attach_fixed(
                     &mut self.scene,
                     root,
                     pending.camera_world,
                 ) {
                     eprintln!("portrait_billboard={error:#}");
-                }
-                if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
-                    mixer.play(&pending.idle);
                 }
                 if let Some(old) = self.root.replace(root) {
                     self.scene.remove_node(old);
@@ -347,25 +361,29 @@ impl UnitPortrait {
                 self.scene.remove_node(old);
             }
             let root = self.scene.instantiate(prefab.as_ref());
-            if let Err(error) = super::wow_material_animation::install(
+            if let Err(error) = menilla_world::runtime::actor_pose::offworld::install(
+                &mut self.scene,
+                root,
+                &model.decoded,
+                &model.idle,
+                &self.material_clock,
+            ) {
+                eprintln!("portrait source pose: {error}");
+            }
+            if let Err(error) = menilla_world::runtime::wow_material_animation::install(
                 &mut self.scene,
                 &engine.assets,
                 root,
                 &model.decoded,
                 &self.material_clock,
-                myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                menilla_assets::material_animation::ModelAnimationKind::Unit,
             ) {
                 eprintln!("portrait material animation: {error}");
             }
-            if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
-                &mut self.scene,
-                root,
-                model.camera_world,
-            ) {
+            if let Err(error) =
+                menilla_assets::billboard::attach_fixed(&mut self.scene, root, model.camera_world)
+            {
                 eprintln!("portrait_billboard={error:#}");
-            }
-            if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
-                mixer.play(&model.idle);
             }
             self.root = Some(root);
             self.loaded = Some(role.clone());
@@ -382,7 +400,13 @@ impl UnitPortrait {
                 ..Default::default()
             },
         ) {
-            composer.render();
+            let source_gamma = &self.source_gamma;
+            composer
+                .add_custom_pass(
+                    myth::renderer::graph::core::HookStage::BeforePostProcess,
+                    move |graph, bb| source_gamma.wire(graph, bb),
+                )
+                .render();
         }
         self.frame += 1;
     }

@@ -1,7 +1,7 @@
 //! Visual-only adaptation of benilla's GO → live release-marker queue.
 //! Damage remains on the core's original distance/40 clock.
 use super::*;
-use crate::presentation::wow_actor_pose::MissileReleaseFrame;
+use menilla_world::runtime::actor_pose::MissileReleaseFrame;
 
 const RELEASE_WAIT_MAX: f32 = 0.25;
 const MAX_FLIGHT_SPEED: f32 = 100.;

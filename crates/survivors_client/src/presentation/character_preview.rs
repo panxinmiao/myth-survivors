@@ -3,7 +3,7 @@ use crate::assets::wow_assets::WowPackage;
 use myth::resources::Input;
 use myth::{
     prelude::*,
-    renderer::{renderer::FrameTime, view::ViewInstance, Renderer},
+    renderer::{Renderer, renderer::FrameTime, view::ViewInstance},
 };
 use std::{error::Error, sync::Arc};
 
@@ -21,42 +21,46 @@ pub struct CharacterPreview {
     renderer: Renderer,
     scene: Scene,
     view: ViewInstance,
+    source_gamma: menilla_world::presentation::SourceGammaPresentation,
     camera: Camera,
     camera_world: Affine3A,
     prefab: PrefabHandle,
-    _initial_lease: myth_wow_assets::PublishedModel,
+    _initial_lease: menilla_assets::PublishedModel,
     root: Option<NodeHandle>,
     idle: String,
     frame: u64,
     pending: Option<(
-        myth_wow_assets::PublishedModel,
+        menilla_assets::PublishedModel,
         String,
-        Arc<myth_wow_assets::DecodedModel>,
+        Arc<menilla_assets::DecodedModel>,
     )>,
-    appearance_lease: Option<myth_wow_assets::PublishedModel>,
-    framing_model: Option<Arc<myth_wow_assets::DecodedModel>>,
-    material_model: Arc<myth_wow_assets::DecodedModel>,
-    material_clock: super::wow_material_animation::SceneClock,
+    appearance_lease: Option<menilla_assets::PublishedModel>,
+    framing_model: Option<Arc<menilla_assets::DecodedModel>>,
+    material_model: Arc<menilla_assets::DecodedModel>,
+    material_clock: menilla_world::runtime::wow_material_animation::SceneClock,
 }
 impl CharacterPreview {
     pub fn new(engine: &Engine, package: &WowPackage) -> Result<Self, Box<dyn Error>> {
-        let renderer = engine.renderer.create_offscreen_view(832, 640)?;
+        let mut renderer = engine.renderer.create_offscreen_view(832, 640)?;
+        let mut source_gamma = menilla_world::presentation::SourceGammaPresentation::default();
+        source_gamma.prepare(&mut renderer);
         let model = &package.manifest["models"]["mage"];
         let key = model["asset_key"]
             .as_str()
             .ok_or("mage preview asset key")?;
-        let initial_lease = package.prefab_lease(&engine.assets, key)?;
         let framing_model = package
             .models
             .get(key)
             .cloned()
             .ok_or("mage preview decoded model")?;
+        // This view has its own explicit fullbright policy, separate from world lights.
+        let initial_lease = menilla_assets::publish_model_scoped(&engine.assets, &framing_model)?;
         let mut scene = Scene::new();
         scene
             .background
             .set_mode(BackgroundMode::color_with_alpha(0., 0., 0., 0.));
         scene.environment.set_ambient_light(Vec3::splat(0.7));
-        scene.tone_mapping.set_exposure(1.0);
+        menilla_world::presentation::SourceGammaPresentation::configure_tone_mapping(&mut scene);
         let light = scene.add_light(Light::new_directional(Vec3::new(1., 0.94, 0.82), 2.));
         scene
             .edit_node(light)
@@ -69,6 +73,7 @@ impl CharacterPreview {
             renderer,
             scene,
             view: ViewInstance::new(),
+            source_gamma,
             camera,
             camera_world,
             prefab: initial_lease.handle,
@@ -83,19 +88,19 @@ impl CharacterPreview {
             appearance_lease: None,
             framing_model: Some(framing_model.clone()),
             material_model: framing_model,
-            material_clock: super::wow_material_animation::SceneClock::local(),
+            material_clock: menilla_world::runtime::wow_material_animation::SceneClock::local(),
         })
     }
     pub fn queue_appearance(
         &mut self,
         engine: &Engine,
-        appearance: &myth_wow_assets::NativeAppearance,
+        appearance: &menilla_assets::NativeAppearance,
     ) -> Result<(), Box<dyn Error>> {
         let idle = appearance.model["clips"]["idle"]
             .as_str()
             .ok_or("appearance preview idle")?
             .to_owned();
-        let lease = myth_wow_assets::publish_appearance(&engine.assets, appearance)?;
+        let lease = menilla_assets::publish_appearance(&engine.assets, appearance)?;
         self.pending = Some((lease, idle, appearance.decoded.clone()));
         Ok(())
     }
@@ -115,25 +120,31 @@ impl CharacterPreview {
         if let Some((lease, idle, decoded)) = &self.pending {
             if let Some(prefab) = engine.assets.prefabs.get(lease.handle) {
                 let root = self.scene.instantiate(prefab.as_ref());
-                if let Err(error) = super::wow_material_animation::install(
+                if let Err(error) = menilla_world::runtime::actor_pose::offworld::install(
+                    &mut self.scene,
+                    root,
+                    decoded,
+                    idle,
+                    &self.material_clock,
+                ) {
+                    eprintln!("preview source pose: {error}");
+                }
+                if let Err(error) = menilla_world::runtime::wow_material_animation::install(
                     &mut self.scene,
                     &engine.assets,
                     root,
                     decoded,
                     &self.material_clock,
-                    myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                    menilla_assets::material_animation::ModelAnimationKind::Unit,
                 ) {
                     eprintln!("preview material animation: {error}");
                 }
-                if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
+                if let Err(error) = menilla_assets::billboard::attach_fixed(
                     &mut self.scene,
                     root,
                     self.camera_world,
                 ) {
                     eprintln!("character preview palette: {error}");
-                }
-                if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
-                    mixer.play(idle);
                 }
                 if let Some(old) = self.root.replace(root) {
                     self.scene.remove_node(old);
@@ -149,25 +160,31 @@ impl CharacterPreview {
         if self.root.is_none() {
             if let Some(prefab) = engine.assets.prefabs.get(self.prefab) {
                 let root = self.scene.instantiate(prefab.as_ref());
-                if let Err(error) = super::wow_material_animation::install(
+                if let Err(error) = menilla_world::runtime::actor_pose::offworld::install(
+                    &mut self.scene,
+                    root,
+                    &self.material_model,
+                    &self.idle,
+                    &self.material_clock,
+                ) {
+                    eprintln!("preview source pose: {error}");
+                }
+                if let Err(error) = menilla_world::runtime::wow_material_animation::install(
                     &mut self.scene,
                     &engine.assets,
                     root,
                     &self.material_model,
                     &self.material_clock,
-                    myth_wow_assets::material_animation::ModelAnimationKind::Unit,
+                    menilla_assets::material_animation::ModelAnimationKind::Unit,
                 ) {
                     eprintln!("preview material animation: {error}");
                 }
-                if let Err(error) = crate::presentation::wow_billboards::attach_fixed(
+                if let Err(error) = menilla_assets::billboard::attach_fixed(
                     &mut self.scene,
                     root,
                     self.camera_world,
                 ) {
                     eprintln!("character preview palette: {error}");
-                }
-                if let Some(mixer) = self.scene.animation_mixers.get_mut(root) {
-                    mixer.play(&self.idle);
                 }
                 self.root = Some(root);
             }
@@ -205,13 +222,19 @@ impl CharacterPreview {
                 ..Default::default()
             },
         ) {
-            composer.render();
+            let source_gamma = &self.source_gamma;
+            composer
+                .add_custom_pass(
+                    myth::renderer::graph::core::HookStage::BeforePostProcess,
+                    move |graph, bb| source_gamma.wire(graph, bb),
+                )
+                .render();
         }
         self.frame += 1;
     }
 }
 
-/// Measure the body geometry actually published for this outfit, after Myth's idle
+/// Measure the body geometry actually published for this outfit, after the source idle
 /// animation and exact billboard/parent-arm palette have run. The source idle
 /// metadata is an importer diagnostic, not the live renderer's framing bound.
 /// Indexed vertices only: hidden geosets have already been removed upstream,
@@ -221,7 +244,7 @@ impl CharacterPreview {
 fn posed_preview_points(
     scene: &Scene,
     root: NodeHandle,
-    model: &myth_wow_assets::DecodedModel,
+    model: &menilla_assets::DecodedModel,
 ) -> Option<Vec<Vec3>> {
     let root_inverse = scene.world_transform(root)?.inverse();
     let mut palette = Vec::with_capacity(model.bones.len());
@@ -257,17 +280,6 @@ fn posed_preview_points(
         if handheld {
             continue;
         }
-        let card = mesh.billboard.as_ref().filter(|_| !model.bones.is_empty());
-        let card_frame = if let Some(card) = card {
-            let name = format!("wow_billboard_{:?}_{}_{batch}", card.kind, card.bone);
-            let node = scene.find_node_by_name(&name)?;
-            Some((
-                root_inverse * scene.world_transform(node)?,
-                Vec3::new(-card.pivot[1], card.pivot[2], -card.pivot[0]),
-            ))
-        } else {
-            None
-        };
         let mut seen = vec![false; mesh.positions.len()];
         for &index in &mesh.indices {
             let index = index as usize;
@@ -276,9 +288,7 @@ fn posed_preview_points(
             }
             seen[index] = true;
             let original = Vec3::from(*mesh.positions.get(index)?);
-            let point = if let Some((frame, pivot)) = card_frame {
-                frame.transform_point3(original - pivot)
-            } else if palette.is_empty() {
+            let point = if palette.is_empty() {
                 original
             } else {
                 let joints = mesh.joints.get(index)?;
@@ -352,11 +362,7 @@ fn preview_framing(model: &serde_json::Value) -> Affine3A {
             v[1].as_f64().unwrap_or(fallback.y as f64) as f32,
             v[2].as_f64().unwrap_or(fallback.z as f64) as f32,
         );
-        if p.is_finite() {
-            p
-        } else {
-            fallback
-        }
+        if p.is_finite() { p } else { fallback }
     };
     let min = read("min", Vec3::new(-0.5, 0., -0.5));
     let max = read("max", Vec3::new(0.5, 2., 0.5));
@@ -439,7 +445,7 @@ mod tests {
 
     #[test]
     fn preview_measurement_uses_live_skin_scale_and_only_drawn_vertices() {
-        let mut model = myth_wow_assets::DecodedModel::static_mesh(
+        let mut model = menilla_assets::DecodedModel::static_mesh(
             "preview-fixture",
             vec![[-1., 0., 0.], [1., 0., 0.], [0., 4., 0.], [1000.; 3]],
             vec![[0., 0., 1.]; 4],
@@ -449,7 +455,7 @@ mod tests {
             [1, 1],
         )
         .unwrap();
-        model.bones = vec![myth_wow_assets::DecodedBone {
+        model.bones = vec![menilla_assets::DecodedBone {
             name: "m2_bone_0".into(),
             parent: None,
             translation: Vec3::ZERO,
@@ -459,22 +465,58 @@ mod tests {
         }];
         model.meshes[0].joints = vec![[0; 4]; 4];
         model.meshes[0].weights = vec![[1., 0., 0., 0.]; 4];
-        model.clips = vec![myth_wow_assets::DecodedClip {
-            name: "idle".into(),
-            times: vec![0., 1.],
-            events: vec![],
-            bones: vec![myth_wow_assets::DecodedBoneTrack {
-                translations: vec![Vec3::ZERO; 2],
-                rotations: vec![Quat::IDENTITY; 2],
-                scales: vec![Vec3::splat(0.5); 2],
+        let skeleton = benilla_formats::Skeleton {
+            bones: vec![benilla_formats::SkeletonBone {
+                parent: -1,
+                pivot: [0.; 3],
+                key_bone: -1,
+                billboard: None,
+                parent_arm: None,
             }],
-        }];
+        };
+        let idle = benilla_formats::ModelAnimation {
+            anim_id: 0,
+            seq_index: 0,
+            start_ms: 0,
+            end_ms: 1000,
+            duration: 1.,
+            looping: true,
+            move_speed: 0.,
+            blend_time: 0.,
+            bounds_center: [0.; 3],
+            bounds_radius: 1.,
+            bounds_min: [-1.; 3],
+            bounds_max: [1.; 3],
+            frequency: 1,
+            min_replay: 0,
+            max_replay: 0,
+            bones: vec![benilla_formats::BoneKeys {
+                bone: 0,
+                translation: vec![],
+                rotation: vec![],
+                scale: vec![(0., [0.5; 3])],
+            }],
+            events: vec![],
+        };
+        menilla_assets::set_model_source_rig(
+            &mut model,
+            menilla_assets::ModelRig {
+                skeleton: &skeleton,
+                globals: &[],
+                animations: vec![("idle".into(), &idle)],
+            },
+        )
+        .unwrap();
         let assets = myth::assets::AssetServer::new();
-        let prefab = myth_wow_assets::publish_model(&assets, &model).unwrap();
+        let prefab = menilla_assets::publish_model(&assets, &model).unwrap();
         let prefab = assets.prefabs.get(prefab).unwrap();
         let mut scene = Scene::new();
         let root = scene.instantiate(&prefab);
-        scene.animation_mixers.get_mut(root).unwrap().play("idle");
+        let clock = menilla_world::runtime::wow_material_animation::SceneClock::local();
+        menilla_world::runtime::actor_pose::offworld::install(
+            &mut scene, root, &model, "idle", &clock,
+        )
+        .unwrap();
         scene.update(&Default::default(), 0.01);
         let points = posed_preview_points(&scene, root, &model).unwrap();
         assert_eq!(
@@ -522,11 +564,12 @@ mod tests {
         } else {
             data
         };
-        assert!(data
-            .parent()
-            .unwrap()
-            .join("myth-survivors.bundle.json")
-            .is_file());
+        assert!(
+            data.parent()
+                .unwrap()
+                .join("myth-survivors.bundle.json")
+                .is_file()
+        );
         let source = myth_wow_assets::WowSource::open(&data).unwrap();
         let mut reports = vec![];
         for race_id in 1..=8 {
@@ -548,14 +591,18 @@ mod tests {
                     .unwrap();
                 let model = &appearance.decoded;
                 let assets = myth::assets::AssetServer::new();
-                let prefab = myth_wow_assets::publish_model(&assets, model).unwrap();
+                let prefab = menilla_assets::publish_model(&assets, model).unwrap();
                 let prefab = assets.prefabs.get(prefab).unwrap();
                 let mut scene = Scene::new();
                 let actor = scene.instantiate(&prefab);
                 let old_camera = preview_framing(&model.metadata);
-                crate::presentation::wow_billboards::attach_fixed(&mut scene, actor, old_camera)
-                    .unwrap();
-                scene.animation_mixers.get_mut(actor).unwrap().play("idle");
+                let clock = menilla_world::runtime::wow_material_animation::SceneClock::local();
+                menilla_world::runtime::actor_pose::offworld::install(
+                    &mut scene, actor, model, "idle", &clock,
+                )
+                .unwrap();
+                menilla_assets::billboard::attach_fixed(&mut scene, actor, old_camera).unwrap();
+                clock.advance(1. / 60.);
                 scene.update(&Default::default(), 1. / 60.);
                 let points = posed_preview_points(&scene, actor, model).unwrap();
                 let min = points

@@ -1,7 +1,9 @@
 //! Validated CPU package transport. Geometry is binary and bounded per message;
 //! source collision JSON is diagnostic input, not a second runtime geometry copy.
 use super::*;
-use myth_wow_assets::wire;
+#[cfg(target_arch = "wasm32")]
+use anyhow::Context;
+use menilla_assets::wire;
 use serde::{Deserialize, Serialize};
 
 const TRIANGLES_PER_PART: usize = 4096;
@@ -32,10 +34,29 @@ enum Part {
     Bins(usize, Vec<Vec<usize>>),
     Gameplay(usize, Vec<[[f32; 3]; 3]>),
     Camera(usize, Vec<[Vec3; 3]>),
+    #[cfg(target_arch = "wasm32")]
+    Environment(Arc<benilla_formats::environment::RegionEnvironment>),
+    #[cfg(target_arch = "wasm32")]
+    Lighting(Arc<benilla_formats::LightCatalog>),
 }
 impl PackagePart {
     pub(crate) fn encode(self) -> Result<(&'static str, String, Vec<u8>)> {
         Ok(match self.data {
+            #[cfg(target_arch = "wasm32")]
+            Part::Environment(environment) => (
+                "package_environment",
+                String::new(),
+                wire::encode(&(
+                    benilla_formats::environment::REGION_ENVIRONMENT_VERSION,
+                    environment.as_ref(),
+                ))?,
+            ),
+            #[cfg(target_arch = "wasm32")]
+            Part::Lighting(catalog) => (
+                "package_lighting",
+                String::new(),
+                wire::encode(catalog.as_ref())?,
+            ),
             Part::Header(header) => ("package_header", String::new(), wire::encode(&header)?),
             Part::Ground(offset, items) => (
                 "package_ground",
@@ -69,10 +90,17 @@ impl WowPackage {
         // The same parser backs native camera collision, so transfer preserves
         // every source M2/WMO triangle and its order, not projected gameplay boxes.
         let camera = camera_triangles(&self.collision)?;
-        Ok((
-            parts(self.manifest, self.ground, self.config, camera),
-            self.models,
-        ))
+        let mut output = parts(self.manifest, self.ground, self.config, camera);
+        output.push(PackagePart {
+            data: Part::Environment(self.environment.context("region environment missing")?),
+        });
+        output.push(PackagePart {
+            data: Part::Lighting(
+                self.lighting_catalog
+                    .context("region lighting catalog missing")?,
+            ),
+        });
+        Ok((output, self.models))
     }
 }
 
@@ -157,6 +185,8 @@ pub(crate) struct PackageReceiver {
     header: Option<Header>,
     gameplay: Vec<[[f32; 3]; 3]>,
     camera: Vec<[Vec3; 3]>,
+    environment: Option<Arc<benilla_formats::environment::RegionEnvironment>>,
+    lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
 }
 impl PackageReceiver {
     pub(crate) fn receive(&mut self, kind: &str, bytes: &[u8]) -> Result<()> {
@@ -199,6 +229,24 @@ impl PackageReceiver {
             .as_mut()
             .ok_or_else(|| invalid("worker package header missing"))?;
         match kind {
+            "package_environment" => {
+                require(self.environment.is_none(), "duplicate worker environment")?;
+                let (version, environment): (u32, benilla_formats::environment::RegionEnvironment) =
+                    wire::decode(bytes)?;
+                require(
+                    version == benilla_formats::environment::REGION_ENVIRONMENT_VERSION,
+                    "worker environment version mismatch",
+                )?;
+                environment.validate_transport()?;
+                self.environment = Some(Arc::new(environment));
+            }
+            "package_lighting" => {
+                require(
+                    self.lighting_catalog.is_none(),
+                    "duplicate worker lighting catalog",
+                )?;
+                self.lighting_catalog = Some(Arc::new(wire::decode(bytes)?));
+            }
             "package_ground" => {
                 let (offset, values): (usize, Vec<Triangle>) = wire::decode(bytes)?;
                 require(
@@ -276,10 +324,20 @@ impl PackageReceiver {
     }
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn finish(
-        self,
+        mut self,
         models: BTreeMap<String, Arc<DecodedModel>>,
         source: Arc<WowSource>,
     ) -> Result<WowPackage> {
+        let environment = Some(
+            self.environment
+                .take()
+                .context("worker environment missing")?,
+        );
+        let lighting_catalog = Some(
+            self.lighting_catalog
+                .take()
+                .context("worker lighting catalog missing")?,
+        );
         let (header, config, camera) = self.complete()?;
         Ok(WowPackage {
             manifest: header.manifest,
@@ -289,6 +347,8 @@ impl PackageReceiver {
             camera_solids: Some(camera),
             source,
             models,
+            environment,
+            lighting_catalog,
             ground: header.ground,
             config,
             prefabs: Arc::new(Mutex::new(Vec::new())),

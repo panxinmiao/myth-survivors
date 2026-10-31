@@ -11,8 +11,6 @@ pub(crate) mod unit_portrait;
 pub(crate) mod wow_actor_pose;
 pub(crate) mod wow_attachments;
 pub(crate) mod wow_audio;
-pub(crate) mod wow_billboards;
 pub(crate) mod wow_effect_pass;
 pub(crate) mod wow_ui;
 pub(crate) mod wow_world;
-pub(crate) mod wow_material_animation;

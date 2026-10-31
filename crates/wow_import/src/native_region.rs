@@ -16,12 +16,14 @@ use web_time::Instant;
 
 use crate::DecodedModel;
 use anyhow::{ensure, Context, Result};
+use benilla_formats::environment::{PlacementId, RegionEnvironment, WmoPlacement};
 use benilla_formats::{
     accumulate_wmo_group_camera_collision, accumulate_wmo_group_collision, adt_to_tile_mesh,
     load_m2_collision_hull, parse_wmo_root, Chain, ChunkMesh, CollisionMesh, Doodad, WmoInstance,
     CHUNK_SIZE, TERRAIN_LAYER_TILES, TILE_SIZE,
 };
 use glam::{Mat3, Quat, Vec3};
+use menilla_assets::environment_extract;
 use serde_json::{json, Value};
 
 mod interior;
@@ -307,6 +309,8 @@ pub struct NativeRegion {
     pub metadata: Value,
     pub collision: Value,
     pub models: BTreeMap<String, Arc<DecodedModel>>,
+    pub environment: Arc<RegionEnvironment>,
+    pub lighting_catalog: Arc<benilla_formats::LightCatalog>,
 }
 
 /// Source-space region identity for minimap/audio lookups that do not need any
@@ -426,6 +430,7 @@ fn decode_region_impl(
     let grid_side = (play_half * 2.) as usize + 1;
     let mut models = BTreeMap::new();
     let mut chunks = Vec::new();
+    let mut environment = RegionEnvironment::default();
     let mut doodads = BTreeMap::<u32, Doodad>::new();
     let mut wmos = BTreeMap::<u32, WmoInstance>::new();
     let adts: Vec<String> = source_metadata["adts"]
@@ -451,6 +456,7 @@ fn decode_region_impl(
     });
     for (i, path) in adts.iter().enumerate() {
         let tile = adt_to_tile_mesh(&chain.read(path)?)?;
+        environment_extract::append_terrain(&mut environment, path, &tile.chunks);
         chunks.extend(tile.chunks);
         for w in tile.wmos {
             wmos.entry(w.unique_id).or_insert(w);
@@ -863,6 +869,13 @@ fn decode_region_impl(
             building_models.insert(w.model.clone(), (file.clone(), validation.clone()));
             (file, validation)
         };
+        let environment_model = environment
+            .wmo_models
+            .iter()
+            .position(|model| model.source_path.eq_ignore_ascii_case(&w.model));
+        let mut fresh_environment_model = environment_model
+            .is_none()
+            .then(|| environment_extract::model(&w.model, &root_bytes, &root));
         let stem = w.model.trim_end_matches(".wmo").trim_end_matches(".WMO");
         let room_placement = rooms::Placement {
             source: &w.model,
@@ -874,6 +887,9 @@ fn decode_region_impl(
         };
         for group in 0..root.group_count() {
             let bytes = chain.read(&format!("{stem}_{group:03}.wmo"))?;
+            if let Some(model) = fresh_environment_model.as_mut() {
+                environment_extract::group(model, group, &bytes);
+            }
             if let Some(room) = room_placement.group(group, &bytes, &root) {
                 wmo_rooms.push(room);
             }
@@ -881,6 +897,21 @@ fn decode_region_impl(
                 source_liquids.push((liquid, p, rotation));
             }
         }
+        let environment_model = if let Some(index) = environment_model {
+            index
+        } else {
+            let mut model = fresh_environment_model.expect("new WMO environment");
+            environment_extract::finish_model(&mut model);
+            let index = environment.wmo_models.len();
+            environment.wmo_models.push(model);
+            index
+        };
+        environment.wmo_placements.push(WmoPlacement {
+            id: PlacementId(u64::from(w.unique_id)),
+            model: environment_model as u32,
+            name_set: w.name_set,
+            transform: environment_extract::source_transform(w.position, w.rotation, 1.),
+        });
         let physical = building_collision(chain, &w.model, false)?;
         let physical_positions: Vec<_> = physical
             .positions
@@ -1058,6 +1089,8 @@ fn decode_region_impl(
         metadata,
         collision,
         models,
+        environment: Arc::new(environment),
+        lighting_catalog: Arc::new(lights),
     })
 }
 

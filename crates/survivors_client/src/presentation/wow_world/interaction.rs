@@ -71,7 +71,7 @@ impl InteractionFeedback {
 
     fn restore(&mut self, scene: &mut Scene) {
         for root in self.animated_highlights.drain(..) {
-            crate::presentation::wow_material_animation::set_highlight(scene, root, Vec3::ZERO);
+            menilla_world::runtime::wow_material_animation::set_source_highlight(scene, root, false);
         }
         for (node, original) in self.lit.drain(..) {
             if let Some(mesh) = scene.mesh_mut(node) {
@@ -82,11 +82,8 @@ impl InteractionFeedback {
 
     fn brighten(&mut self, scene: &mut Scene, assets: &AssetServer, roots: &[NodeHandle]) {
         for &root in roots {
-            if crate::presentation::wow_material_animation::set_highlight(
-                scene,
-                root,
-                scene.environment.ambient,
-            ) && !self.animated_highlights.contains(&root)
+            if menilla_world::runtime::wow_material_animation::set_source_highlight(scene, root, true)
+                && !self.animated_highlights.contains(&root)
             {
                 self.animated_highlights.push(root);
             }
@@ -100,7 +97,7 @@ impl InteractionFeedback {
                 continue;
             }
             nodes.extend_from_slice(view.children());
-            if crate::presentation::wow_material_animation::controls_node(scene, node) {
+            if menilla_world::runtime::wow_material_animation::controls_node(scene, node) {
                 continue;
             }
             if self.lit.iter().any(|(n, _)| *n == node) {
@@ -121,7 +118,7 @@ impl InteractionFeedback {
                             .materials
                             .add(highlighted_physical(physical, scene.environment.ambient))
                     } else if let Some(surface) =
-                        source.as_custom::<myth_wow_assets::surface_material::WowSurfaceMaterial>()
+                        source.as_custom::<menilla_assets::surface_material::WowSurfaceMaterial>()
                     {
                         let highlighted = surface.clone();
                         highlighted.set_highlight(scene.environment.ambient.extend(0.));

@@ -698,6 +698,13 @@ impl BenillaEffects {
         let supplemental = myth_wow_assets::SupplementalSource::from_environment(&chain)?;
         Self::load_snapshot(data_dir, supplemental)
     }
+    /// Already decoded SpellVisualKit release facts; no render-thread MPQ read.
+    pub(crate) fn cast_animation_facts(&self) -> BTreeMap<u32, u16> {
+        self.spells.iter().filter_map(|spell| {
+            Some((spell.source["spell_id"].as_u64()?.try_into().ok()?,
+                spell.source["cast_animation"].as_u64()?.try_into().ok()?))
+        }).collect()
+    }
     pub fn load_with_source(data_dir: &Path, source: &myth_wow_assets::WowSource) -> Result<Self> {
         Self::load_snapshot(data_dir, source.supplemental_snapshot())
     }
@@ -779,7 +786,8 @@ impl BenillaEffects {
             visual.source = json!({"spell_id":id,"visual_id":spell.visual,
                 "dbc_speed":spell.speed,"missile_effect_id":stages.missile_model,
                 "missile_path":visuals.effect_path(stages.missile_model),
-                "cast_kit":stages.cast,"impact_kit":stages.impact});
+                "cast_kit":stages.cast,"impact_kit":stages.impact,
+                "cast_animation":visuals.kit(stages.cast).and_then(bf::VisualKit::positive_anim)});
             for (stage, kit_id) in [
                 (Stage::Precast, stages.precast),
                 (Stage::Cast, stages.cast),
@@ -1103,7 +1111,7 @@ impl BenillaEffects {
     }
     pub(crate) fn set_missile_release_frame(
         &mut self,
-        frame: crate::presentation::wow_actor_pose::MissileReleaseFrame,
+        frame: menilla_world::runtime::actor_pose::MissileReleaseFrame,
     ) {
         self.ranged_release.frame = frame;
     }

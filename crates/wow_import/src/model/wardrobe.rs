@@ -1,19 +1,23 @@
-//! Actual ItemDisplayInfo wardrobe, independent of core state and Bevy.
-//! Body composition/geosets and item paths follow pinned benilla. Item models
-//! are sampled at their own idle time zero, then ride the body's live bones.
+//! Survivors outfit policy over Menilla's source appearance assembler.
+//! Cosmetic fallback and the verified hood repair remain game-owned.
 use super::Dressed;
 #[cfg(test)]
 use super::{RACE, SEX};
 use anyhow::{ensure, Context, Result};
+use benilla_formats::{load_item_display_catalog, Chain, ItemDisplay, RenderSubmesh};
+#[cfg(test)]
 use benilla_formats::{
-    forearm_dressed, load_item_display_catalog, load_m2_mesh_skinned, parse_m2_animations,
-    parse_m2_attachments, parse_m2_global_sequence_bones, parse_m2_skeleton,
-    read_texture_mip_chain, Chain, CharSections, CharSkinSlot, CharacterGeosets, EquipGeosets,
-    ItemDisplay, ItemDisplayCatalog, RenderSubmesh,
+    load_m2_mesh_skinned, parse_m2_attachments, CharSections, CharSkinSlot, CharacterGeosets,
+    EquipGeosets,
 };
-use glam::{Mat4, Vec3};
-use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+#[cfg(test)]
+use glam::Vec3;
+#[cfg(test)]
+use menilla_assets::appearance::equipment::helmet_model;
+use menilla_assets::appearance::{dress_loadout as dress_source_loadout, EquipmentPolicy};
+use serde_json::json;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 pub(in crate::model) fn dress_loadout(
     chain: &mut Chain,
@@ -22,31 +26,13 @@ pub(in crate::model) fn dress_loadout(
     class_id: u8,
     meshes: &mut Vec<RenderSubmesh>,
 ) -> Result<Dressed> {
-    let crate::CharacterAppearanceRequest {
-        race_id: race,
-        sex,
-        skin,
-        face,
-        hair_style,
-        hair_color,
-        facial_hair,
-        display_ids,
-        weapon_sheathed: sheathed,
-        show_helmet,
-    } = request;
     ensure!(
         matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
         "Unsupported character class {class_id}"
     );
-    let sections = CharSections::load(chain)?;
-    let geosets = CharacterGeosets::load(chain)?;
-    let displays = load_item_display_catalog(chain)?;
-    let mut worn = [None; 8];
-    let mut starter_body = vec![];
-    let mut effective_displays = display_ids;
     let (starter_armor, starter_weapons) = super::super::class_outfits::class_outfit(class_id)
         .context("Missing original class outfit")?;
-    // Source tier-zero art is a cosmetic fallback; it grants no owned item or bonus.
+    let mut effective_displays = request.display_ids;
     for (slot, source) in starter_armor.into_iter().enumerate() {
         if effective_displays[slot] == 0 {
             effective_displays[slot] = source;
@@ -57,202 +43,57 @@ pub(in crate::model) fn dress_loadout(
             effective_displays[8 + hand] = weapon.display_id;
         }
     }
-    for (slot, body_slot) in [(2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6)] {
-        let display = effective_displays[slot];
-        if display != 0 {
-            worn[body_slot] = Some(
-                displays
-                    .get(display)
-                    .with_context(|| format!("Missing class ItemDisplayInfo {display}"))?,
-            );
-            if display_ids[slot] == 0 {
-                starter_body.push(json!({"body_slot":body_slot,"display_id":display}));
-            }
-        }
-    }
-    // Source HIDE_HELM gates both the attachment and its hair/ear hide masks.
-    // The authoritative equipped item and its bonuses remain untouched.
-    let helm = if effective_displays[0] == 0 || !show_helmet {
-        None
-    } else {
-        Some(
-            displays
+    let starter_body = [(2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6)].into_iter()
+        .filter(|&(slot, _)| request.display_ids[slot] == 0 && effective_displays[slot] != 0)
+        .map(|(slot, body_slot)| json!({"body_slot":body_slot,"display_id":effective_displays[slot]})).collect();
+    let displays = load_item_display_catalog(chain)?;
+    let (helmet_visibility_override, helmet_visibility_repair) =
+        if request.show_helmet && effective_displays[0] != 0 {
+            let helm = displays
                 .get(effective_displays[0])
-                .context("Equipped head display is missing")?,
-        )
-    };
-    let source_helmet_vis = helm.and_then(ItemDisplay::worn_helm_vis);
-    let (helmet_vis, helmet_visibility_repair) = helm
-        .map(|item| resolved_helmet_vis(effective_displays[0], item, displays.get(25996)))
-        .unwrap_or((None, None));
-    let body = format!("composite://class-{class_id}-loadout/body");
-    let plan = sections
-        .composite_plan(
-            race,
-            sex,
-            skin,
-            face,
-            facial_hair,
-            hair_style,
-            hair_color,
-            worn,
-            None,
-            false,
-        )
-        .context("Character wardrobe composite plan is missing")?;
-    let mut sources = BTreeSet::new();
-    let mut unavailable_candidates = BTreeSet::new();
-    let atlas = plan.run(|path| {
-        let result = read_texture_mip_chain(chain, path);
-        if result.is_ok() {
-            sources.insert(path.to_owned());
+                .context("Equipped head display is missing")?;
+            resolved_helmet_vis(effective_displays[0], helm, displays.get(25996))
         } else {
-            unavailable_candidates.insert(path.to_owned());
-        }
-        result
-    })?;
-    let visible = geosets.visible_geosets(
-        race,
-        sex,
-        hair_style,
-        facial_hair,
-        &EquipGeosets {
-            bodyslots: worn.map(|d| d.map(|d| d.geoset_groups)),
-            forearm_dressed: forearm_dressed(&worn),
-            helm_vis: helmet_vis,
-            ..Default::default()
-        },
-    );
-    meshes.retain(|mesh| {
-        visible.contains(&mesh.geoset_id) && mesh.char_slot != Some(CharSkinSlot::Object)
-    });
-    let hair_visible = meshes
-        .iter()
-        .any(|m| m.char_slot == Some(CharSkinSlot::Hair));
-    for mesh in meshes.iter_mut() {
-        mesh.texture = match mesh.char_slot {
-            Some(CharSkinSlot::Body) => Some(body.clone()),
-            Some(CharSkinSlot::Hair) => Some(
-                sections
-                    .hair_mesh_texture(race, sex, hair_style, hair_color)
-                    .context("Hair texture missing")?
-                    .into(),
-            ),
-            Some(CharSkinSlot::SkinExtra) => Some(
-                sections
-                    .skin_extra_texture(race, sex, skin)
-                    .context("Skin extra texture missing")?
-                    .into(),
-            ),
-            Some(CharSkinSlot::Object) => unreachable!("Cloak filtered"),
-            None => mesh.texture.clone(),
+            (None, None)
         };
-        mesh.char_slot = None;
-    }
-    let body_geosets = meshes.iter().map(|m| m.geoset_id).collect::<BTreeSet<_>>();
-    // Equipment vertices must not shift the hero's foot-to-ground contract.
-    // WoW raw z is Myth y; use the actual dressed body before rigid attachments.
-    let body_bind_min_y = meshes
-        .iter()
-        .flat_map(|m| m.positions.iter())
-        .map(|p| p[2])
-        .fold(f32::INFINITY, f32::min);
-    let attachments = parse_m2_attachments(body_bytes)?;
-    let skeleton = parse_m2_skeleton(body_bytes)?;
-    let mut attached = vec![];
-    // Source equipment/mod.rs: head11, shoulder(left/right)6/5;
-    // staff placement() sheath2 -> back-lower-main30, drawn -> right-hand1.
-    let main = starter_weapons.first().copied();
-    let off = starter_weapons.get(1).copied();
-    // Auto Shot (75) has visual 0. Its GO release borrows the equipped
-    // ItemDisplayInfo column 10 visual, not a class-wide SpellCast animation.
-    let ranged_weapon_visual = if class_id == 3 {
-        Some(ranged_weapon_visual(
-            chain,
-            &displays,
-            effective_displays[8],
-        )?)
-    } else {
-        None
+    let policy = EquipmentPolicy {
+        effective_display_ids: effective_displays,
+        main_inventory_type: starter_weapons.first().map(|weapon| weapon.inventory_type),
+        off_inventory_type: starter_weapons.get(1).map(|weapon| weapon.inventory_type),
+        ranged_weapon_visual: class_id == 3,
+        helmet_visibility_override,
+        helmet_visibility_repair,
+        chest_material: None,
+        chest_material_source: "Outfit conversion does not supply authoritative chest material"
+            .into(),
+        starter_weapon_source:
+            "SHA-bound source class_outfits.rs; missing owned slots use cosmetic tier-zero art"
+                .into(),
+        starter_body,
     };
-    let main_attach = if sheathed {
-        30
-    } else if main.is_some_and(|w| w.inventory_type == 15) {
-        2
-    } else {
-        1
-    };
-    let off_shield = off.is_some_and(|w| w.inventory_type == 14);
-    for (slot, col, directory, attach, helmet) in [
-        (0, 0, "Head", 11, true),
-        (1, 0, "Shoulder", 6, false),
-        (1, 1, "Shoulder", 5, false),
-        (8, 0, "Weapon", main_attach, false),
-        (
-            9,
-            0,
-            if off_shield { "Shield" } else { "Weapon" },
-            if off_shield { 0 } else { 2 },
-            false,
-        ),
-    ] {
-        let display = effective_displays[slot];
-        if display == 0 || (helmet && !show_helmet) {
-            continue;
-        }
-        let record = append_item(
-            chain,
-            &displays,
-            display,
-            col,
-            directory,
-            attach,
-            helmet,
-            race,
-            sex,
-            &attachments,
-            skeleton.bones.len(),
-            meshes,
-        )?;
-        if let Some(record) = record {
-            attached.push(record);
-        }
-    }
+    let dressed = dress_source_loadout(
+        chain,
+        body_bytes,
+        menilla_assets::CharacterAppearanceRequest {
+            race_id: request.race_id,
+            sex: request.sex,
+            skin: request.skin,
+            face: request.face,
+            hair_style: request.hair_style,
+            hair_color: request.hair_color,
+            facial_hair: request.facial_hair,
+            display_ids: request.display_ids,
+            weapon_sheathed: request.weapon_sheathed,
+            show_helmet: request.show_helmet,
+        },
+        class_id,
+        meshes,
+        &policy,
+    )?;
     Ok(Dressed {
-        textures: HashMap::from([(body, atlas)]),
-        provenance: json!({
-            "source":"Equipped core display IDs -> ItemDisplayInfo + CharSections + helmet masks + source M2 attachment lookup",
-            "race":race,"sex":sex,"class":class_id,"skin":skin,"face":face,"hair_style":hair_style,"hair_color":hair_color,"facial_hair":facial_hair,
-            "display_ids":display_ids,"weapon_sheathed":sheathed,"body_texture_sources":sources,
-            "unavailable_body_texture_candidates":unavailable_candidates,
-            "effective_display_ids":effective_displays,"starter_body":starter_body,
-            "ranged_weapon_visual":ranged_weapon_visual,
-            "starter_weapon_source":"SHA-bound source class_outfits.rs; missing owned slots use cosmetic tier-zero art",
-            "show_helmet":show_helmet,"source_helmet_vis":source_helmet_vis,"helmet_vis":helmet_vis,
-            "helmet_visibility_repair":helmet_visibility_repair,"hair_visible":hair_visible,
-        "visible_geosets":body_geosets,"body_bind_min_y":body_bind_min_y,"attachments":attached,
-            "limits":["Attached item internal animation is baked at idle time zero; body bone animation remains live.",
-                "Weapon intrinsic ItemVisuals glow and attachment particles are not yet exported."]
-        }),
+        textures: dressed.textures,
+        provenance: dressed.provenance,
     })
-}
-
-fn ranged_weapon_visual(
-    chain: &mut Chain,
-    displays: &ItemDisplayCatalog,
-    display_id: u32,
-) -> Result<Value> {
-    let visual = displays
-        .get(display_id)
-        .context("Ranged display missing")?
-        .spell_visual;
-    let catalog = benilla_formats::load_spell_visual_catalog(chain)?;
-    let stages = catalog.stages(visual).copied().unwrap_or_default();
-    let animation = catalog.kit(stages.cast).and_then(|kit| kit.anim_id);
-    Ok(json!({"display_id":display_id,"spell_visual":visual,
-        "cast_kit":stages.cast,"cast_animation":animation,"precast_kit":stages.precast,
-        "source":"ItemDisplayInfo column 10 -> SpellVisual.cast -> SpellVisualKit.anim_id",
-        "auto_shot_timing":"source GO only; no invented START/load hold"}))
 }
 
 /// Display 8415 is an old brown cloth hood row whose authored visibility rows
@@ -281,143 +122,6 @@ fn resolved_helmet_vis(
         }
     }
     (authored, None)
-}
-
-/// Pinned benilla equipment/mod.rs ensure_item_model, including its authored
-/// vanilla race/sex suffixes. Reject unsupported identities rather than clamping
-/// them to a different race as a rendering fallback.
-fn helmet_model(model: &str, race: u8, sex: u8) -> Result<String> {
-    const PREFIX: [&str; 8] = ["Hu", "Or", "Dw", "Ni", "Sc", "Ta", "Gn", "Tr"];
-    ensure!(
-        (1..=8).contains(&race) && sex <= 1,
-        "Invalid helmet race/sex {race}/{sex}"
-    );
-    let stem = model.strip_suffix(".m2").unwrap_or(model);
-    let prefix = PREFIX[usize::from(race - 1)];
-    let letter = if sex == 1 { 'F' } else { 'M' };
-    Ok(format!("{stem}_{prefix}{letter}.m2"))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_item(
-    chain: &mut Chain,
-    catalog: &ItemDisplayCatalog,
-    display: u32,
-    col: usize,
-    dir: &str,
-    attach: u16,
-    helmet: bool,
-    race: u8,
-    sex: u8,
-    points: &[benilla_formats::M2Attachment],
-    bone_count: usize,
-    body_meshes: &mut Vec<RenderSubmesh>,
-) -> Result<Option<Value>> {
-    let item = catalog
-        .get(display)
-        .with_context(|| format!("Missing attachment display {display}"))?;
-    let Some(model) = item.model[col].as_ref() else {
-        return Ok(None);
-    };
-    let model = if helmet {
-        helmet_model(model, race, sex)?
-    } else {
-        model.clone()
-    };
-    let source = format!("Item\\ObjectComponents\\{dir}\\{model}");
-    let point = points
-        .iter()
-        .find(|point| point.id == attach)
-        .with_context(|| {
-            format!("Character race {race} sex {sex} lacks source attachment {attach}")
-        })?;
-    ensure!(
-        usize::from(point.bone) < bone_count,
-        "Attachment bone out of range"
-    );
-    let mut item_meshes = load_m2_mesh_skinned(chain, &source, &[None, None, None])
-        .with_context(|| format!("Loading equipped attachment {display}: {source}"))?;
-    let object_texture = item.model_texture[col]
-        .as_ref()
-        .map(|t| format!("Item\\ObjectComponents\\{dir}\\{t}.blp"));
-    let bytes = chain.read(&source)?;
-    let item_skeleton = parse_m2_skeleton(&bytes)?;
-    let animations = parse_m2_animations(&bytes);
-    let idle = animations
-        .iter()
-        .find(|a| a.anim_id == 0)
-        .or_else(|| animations.first());
-    let pose = idle
-        .map(|idle| {
-            super::super::sample_pose(
-                &item_skeleton,
-                &parse_m2_global_sequence_bones(&bytes),
-                idle,
-                0.0,
-            )
-        })
-        .transpose()?;
-    let offset = Vec3::from(point.position);
-    let mut vertex_count = 0;
-    let mesh_start = body_meshes.len();
-    let mesh_count = item_meshes.len();
-    for mesh in &mut item_meshes {
-        if mesh.char_slot == Some(CharSkinSlot::Object) {
-            mesh.texture = object_texture.clone();
-        }
-        ensure!(
-            mesh.texture.is_some()
-                || (mesh.char_slot.is_none() && mesh.skin_slot.is_none() && !mesh.icon_slot),
-            "Attachment {display} has unfilled texture slot {:?}",
-            mesh.char_slot
-        );
-        mesh.char_slot = None;
-        for i in 0..mesh.positions.len() {
-            let mut p = Vec3::from(mesh.positions[i]);
-            let mut n = mesh
-                .normals
-                .get(i)
-                .copied()
-                .map(Vec3::from)
-                .unwrap_or(Vec3::Z);
-            if let Some(pose) = &pose {
-                if let (Some(joints), Some(weights)) = (mesh.joints.get(i), mesh.weights.get(i)) {
-                    let mut vp = Vec3::ZERO;
-                    let mut vn = Vec3::ZERO;
-                    for k in 0..4 {
-                        if weights[k] == 0.0 {
-                            continue;
-                        }
-                        let j = usize::from(joints[k]);
-                        let matrix = *pose.get(j).context("Item animation bone out of range")?
-                            * Mat4::from_translation(-Vec3::from(item_skeleton.bones[j].pivot));
-                        vp += matrix.transform_point3(p) * weights[k];
-                        vn += matrix.transform_vector3(n) * weights[k];
-                    }
-                    p = vp;
-                    n = vn.normalize_or_zero();
-                }
-            }
-            // Actor skin matrices already subtract the body bind pivot. Adding
-            // the absolute source attachment position yields exactly its local
-            // `attachment.position - bone.pivot` offset under the live joint.
-            mesh.positions[i] = (p + offset).to_array();
-            if let Some(normal) = mesh.normals.get_mut(i) {
-                *normal = n.to_array();
-            }
-        }
-        vertex_count += mesh.positions.len();
-        mesh.joints = vec![[point.bone, 0, 0, 0]; mesh.positions.len()];
-        mesh.weights = vec![[1.0, 0.0, 0.0, 0.0]; mesh.positions.len()];
-    }
-    body_meshes.extend(item_meshes);
-    Ok(Some(
-        json!({"display_id":display,"side":col,"source_m2":source,
-        "object_texture":object_texture,"attachment":attach,"bone":point.bone,
-        "source_offset":point.position,"vertices":vertex_count,"mesh_start":mesh_start,"mesh_count":mesh_count,
-        "requires_live_palette":item_skeleton.bones.iter().any(|b| b.billboard.is_some() || b.parent_arm.is_some()),
-        "item_animation":"idle at0; live body bone"}),
-    ))
 }
 
 #[cfg(test)]

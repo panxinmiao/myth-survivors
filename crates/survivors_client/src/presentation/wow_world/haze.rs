@@ -1,4 +1,4 @@
-//! Outdoor visibility adapter using Myth's existing HDR fullscreen-pass API.
+//! Outdoor visibility adapter in the source scene's authored-gamma domain.
 //! The source terrain continues beyond the original battlefield. This is a
 //! bounded draw-distance treatment. Duskwood uses the sampled source fog color
 //! and start fraction within that limit; Elwynn retains its accepted appearance.
@@ -8,12 +8,12 @@ use myth::renderer::graph::core::{
     TextureDesc,
 };
 use myth::renderer::{
-    core::gpu::CommonSampler, pipeline::ShaderCompilationOptions, HDR_TEXTURE_FORMAT,
+    HDR_TEXTURE_FORMAT, core::gpu::CommonSampler, pipeline::ShaderCompilationOptions,
 };
 
 pub const START: f32 = 160.;
 pub const OPAQUE: f32 = 300.;
-// Match the horizon background exactly after the same HDR/tone-map pipeline.
+// Match the horizon background before their shared presentation decode.
 
 const SHADER: &str = r#"
 struct VertexOut { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> };
@@ -49,10 +49,11 @@ pub(super) fn create(
     lighting: super::lighting::RegionLighting,
 ) -> TemplateFullscreenPass {
     let mut options = ShaderCompilationOptions::default();
+    let fog = menilla_world::presentation::linear_to_source_gamma(lighting.fog);
     for (name, value) in [
-        ("FOG_R", lighting.fog.x),
-        ("FOG_G", lighting.fog.y),
-        ("FOG_B", lighting.fog.z),
+        ("FOG_R", fog.x),
+        ("FOG_G", fog.y),
+        ("FOG_B", fog.z),
         ("FOG_START", lighting.fog_start),
         ("FOG_END", lighting.fog_end),
     ] {

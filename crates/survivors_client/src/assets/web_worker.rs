@@ -11,9 +11,8 @@ use crate::presentation::{
     wow_audio::{PreparedRegionAudio, WowAudio},
 };
 use anyhow::{anyhow, Context, Result};
-use myth_wow_assets::{
-    wire, CharacterAppearanceRequest, DecodedModel, NativeAppearance, WowSource,
-};
+use menilla_assets::wire;
+use myth_wow_assets::{CharacterAppearanceRequest, DecodedModel, NativeAppearance, WowSource};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -27,12 +26,40 @@ use wasm_bindgen::{prelude::*, JsCast};
 enum Payload {
     Identity(String),
     RawBatch(Vec<(String, Vec<u8>)>),
-    Model(String, Arc<DecodedModel>),
+    Model(String, Arc<DecodedModel>, bool),
     Package(PackagePart),
     Effects(EffectWorkerPart),
     Audio(Vec<u8>),
     Appearance(Value),
     AppearanceRig(Arc<PreparedAppearanceRig>),
+}
+/// Same canonical model layout, borrowed so excluding shared source data never
+/// clones the mesh/texture buffers. World owns the rig on appearance transport.
+#[derive(serde::Serialize)]
+struct ModelWire<'a> {
+    meshes: &'a [benilla_formats::RenderSubmesh],
+    textures: &'a std::collections::HashMap<String, menilla_assets::DecodedTexture>,
+    bones: &'a [menilla_assets::DecodedBone],
+    clips: &'a [menilla_assets::DecodedClip],
+    source_rig: Option<&'a menilla_assets::PreparedRig>,
+    source_info: Option<&'a menilla_assets::ModelSourceInfo>,
+    #[serde(with = "menilla_assets::wire::json")]
+    metadata: &'a Value,
+}
+fn encode_model(model: &DecodedModel, include_source: bool) -> Result<Vec<u8>> {
+    wire::encode(&ModelWire {
+        meshes: &model.meshes,
+        textures: &model.textures,
+        bones: &model.bones,
+        clips: &model.clips,
+        source_rig: include_source
+            .then(|| model.source_rig.as_deref())
+            .flatten(),
+        source_info: include_source
+            .then(|| model.source_info.as_deref())
+            .flatten(),
+        metadata: &model.metadata,
+    })
 }
 thread_local! { static OUTPUT: RefCell<VecDeque<Payload>> = const {RefCell::new(VecDeque::new())}; }
 
@@ -156,7 +183,7 @@ fn prepare(request_json: &str) -> Result<()> {
                 output.extend(
                     models
                         .into_iter()
-                        .map(|(key, model)| Payload::Model(key, model)),
+                        .map(|(key, model)| Payload::Model(key, model, true)),
                 );
                 output.extend(package.into_iter().map(Payload::Package));
             }
@@ -172,6 +199,11 @@ fn prepare(request_json: &str) -> Result<()> {
                 appearance_contract::parse_request(&request, &source.fingerprint)?;
             output.push_back(Payload::Identity(source.fingerprint.clone()));
             let ready = appearance_runtime::decode_appearance(&source, class_id, appearance)?;
+            anyhow::ensure!(
+                ready.world.model == ready.world.decoded.metadata
+                    && ready.preview.model == ready.preview.decoded.metadata,
+                "Appearance producer model metadata differs from decoded source"
+            );
             let header = appearance_contract::header(
                 &source.fingerprint,
                 class_id,
@@ -180,8 +212,22 @@ fn prepare(request_json: &str) -> Result<()> {
                 &ready.preview,
             );
             append_raw_batches(&mut output);
-            output.push_back(Payload::Model("world".into(), ready.world.decoded));
-            output.push_back(Payload::Model("preview".into(), ready.preview.decoded));
+            anyhow::ensure!(
+                ready
+                    .world
+                    .decoded
+                    .source_rig
+                    .as_ref()
+                    .zip(ready.preview.decoded.source_rig.as_ref())
+                    .is_some_and(|(world, preview)| Arc::ptr_eq(world, preview)),
+                "Appearance world/preview must share one source rig"
+            );
+            output.push_back(Payload::Model("world".into(), ready.world.decoded, true));
+            output.push_back(Payload::Model(
+                "preview".into(),
+                ready.preview.decoded,
+                false,
+            ));
             output.push_back(Payload::AppearanceRig(ready.rig));
             output.push_back(Payload::Appearance(header));
         }
@@ -228,13 +274,13 @@ pub fn asset_worker_next() -> Result<JsValue, JsValue> {
         let (kind, key, bytes) = match payload {
             Payload::Identity(fingerprint) => ("identity", fingerprint, Vec::new()),
             Payload::RawBatch(files) => ("raw_batch", String::new(), wire::encode(&files)?),
-            Payload::Model(key, model) => ("model", key, wire::encode(model.as_ref())?),
+            Payload::Model(key, model, include_source) => {
+                ("model", key, encode_model(&model, include_source)?)
+            }
             Payload::Package(part) => part.encode()?,
             Payload::Effects(part) => part.encode()?,
             Payload::Audio(bytes) => ("audio", String::new(), bytes),
-            Payload::Appearance(value) => {
-                ("appearance", String::new(), serde_json::to_vec(&value)?)
-            }
+            Payload::Appearance(value) => ("appearance", String::new(), wire::encode_json(&value)?),
             Payload::AppearanceRig(rig) => ("appearance_rig", String::new(), rig.encode_worker()?),
         };
         let result = js_sys::Object::new();
@@ -453,8 +499,13 @@ impl MapReceiver {
                 );
             }
             Some(
-                kind @ ("package_header" | "package_ground" | "package_bins" | "package_gameplay"
-                | "package_camera"),
+                kind @ ("package_header"
+                | "package_ground"
+                | "package_bins"
+                | "package_gameplay"
+                | "package_camera"
+                | "package_environment"
+                | "package_lighting"),
             ) => self.package.receive(kind, &bytes(&event)?)?,
             Some(kind @ ("effects_header" | "effects_texture" | "effects_model")) => {
                 self.effects.receive(kind, &bytes(&event)?)?
@@ -512,7 +563,7 @@ struct AppearanceReceiver {
     class_id: survivors_core::ClassId,
     request: CharacterAppearanceRequest,
     verified_source: bool,
-    rig: Option<Arc<PreparedAppearanceRig>>,
+    rig: Option<Vec<u8>>,
 }
 impl AppearanceJob {
     pub fn start(
@@ -592,7 +643,9 @@ impl AppearanceReceiver {
             }
             Some("appearance") => {
                 anyhow::ensure!(self.header.is_none(), "Duplicate appearance header");
-                let header = serde_json::from_slice(&bytes(&event)?)?;
+                // Both copies of canonical metadata use the same exact binary
+                // value codec; JSON text parsing can round authored f64 values.
+                let header = wire::decode_json(&bytes(&event)?)?;
                 appearance_contract::validate_header(
                     &header,
                     &self.fingerprint,
@@ -603,31 +656,51 @@ impl AppearanceReceiver {
             }
             Some("appearance_rig") => {
                 anyhow::ensure!(self.rig.is_none(), "Duplicate appearance rig");
-                self.rig = Some(PreparedAppearanceRig::decode_worker(&bytes(&event)?)?);
+                self.rig = Some(bytes(&event)?);
             }
             Some("done") => {
                 let h = self.header.take().context("appearance header missing")?;
-                let mut take = |kind: &str| -> Result<NativeAppearance> {
-                    let decoded = self
-                        .models
-                        .remove(kind)
-                        .context("appearance model missing")?;
-                    anyhow::ensure!(
-                        decoded.metadata == h[kind],
-                        "Appearance {kind} binary model metadata differs from verified header"
-                    );
-                    Ok(NativeAppearance {
-                        key: h[format!("{kind}_key")]
-                            .as_str()
-                            .context("appearance key missing")?
-                            .into(),
-                        model: h[kind].clone(),
-                        decoded,
-                    })
-                };
-                let world = take("world")?;
-                let preview = take("preview")?;
-                let rig = self.rig.take().context("appearance rig missing")?;
+                let mut take =
+                    |kind: &str, world: Option<&NativeAppearance>| -> Result<NativeAppearance> {
+                        let mut decoded = self
+                            .models
+                            .remove(kind)
+                            .context("appearance model missing")?;
+                        if let Some(world) = world {
+                            anyhow::ensure!(
+                                decoded.source_rig.is_none() && decoded.source_info.is_none(),
+                                "Preview source data must be shared with world"
+                            );
+                            anyhow::ensure!(
+                                decoded.metadata["source_m2"] == world.model["source_m2"]
+                                    && decoded.metadata["animation_bindings"]
+                                        == world.model["animation_bindings"],
+                                "Appearance source rig identity differs"
+                            );
+                            let model = Arc::get_mut(&mut decoded)
+                                .context("Appearance model already shared before assembly")?;
+                            model.source_rig = world.decoded.source_rig.clone();
+                            model.source_info = world.decoded.source_info.clone();
+                        }
+                        anyhow::ensure!(
+                            decoded.metadata == h[kind],
+                            "Appearance {kind} binary model metadata differs from verified header"
+                        );
+                        Ok(NativeAppearance {
+                            key: h[format!("{kind}_key")]
+                                .as_str()
+                                .context("appearance key missing")?
+                                .into(),
+                            model: h[kind].clone(),
+                            decoded,
+                        })
+                    };
+                let world = take("world", None)?;
+                let preview = take("preview", Some(&world))?;
+                let rig = PreparedAppearanceRig::decode_worker_with_model(
+                    &self.rig.take().context("appearance rig missing")?,
+                    &world,
+                )?;
                 rig.validate(&world)?;
                 return Ok(Some((world, preview, rig)));
             }

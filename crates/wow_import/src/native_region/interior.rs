@@ -162,6 +162,7 @@ pub(super) fn decode(
     let rotation = placement_rotation(global.rotation);
     let root_bytes = chain.read(&global.model)?;
     let root = parse_wmo_root(&root_bytes)?;
+    let mut environment_model = environment_extract::model(&global.model, &root_bytes, &root);
     let terrain_key = format!("terrain/{}", identity.key());
     progress(RegionLoadProgress {
         stage: "wmo_geometry",
@@ -446,6 +447,7 @@ pub(super) fn decode(
     };
     for group in 0..root.group_count() {
         let bytes = chain.read(&format!("{stem}_{group:03}.wmo"))?;
+        environment_extract::group(&mut environment_model, group, &bytes);
         if let Some(room) = room_placement.group(group, &bytes, &root) {
             wmo_rooms.push(room);
         }
@@ -459,7 +461,14 @@ pub(super) fn decode(
         Some(benilla_formats::LightCatalog::load(chain)?)
     };
     let liquid_info = if let Some(lights) = &lights {
-        super::liquids::append(chain, identity, lights, &liquids, &mut models, &mut instances)?
+        super::liquids::append(
+            chain,
+            identity,
+            lights,
+            &liquids,
+            &mut models,
+            &mut instances,
+        )?
     } else {
         json!([])
     };
@@ -498,10 +507,21 @@ pub(super) fn decode(
             "heightfield_samples":heights.len(),"connected_floor_samples":connected,"ground_y_range":[min_y,max_y],
             "wmo_instances":1,"wmo_collision_triangles":physical.indices.len()/3,"static_instances":instances.len(),"effect_doodads":effect_doodads.len(),
             "projected_blockers":blockers.len(),"missing_heightfield_samples":heights.len()-connected},"limitations":limits});
+    environment_extract::finish_model(&mut environment_model);
+    let mut environment = RegionEnvironment::default();
+    environment.wmo_models.push(environment_model);
+    environment.wmo_placements.push(WmoPlacement {
+        id: environment_extract::GLOBAL_PLACEMENT,
+        model: 0,
+        name_set: global.name_set,
+        transform: environment_extract::source_transform(global.position, global.rotation, 1.),
+    });
     Ok(NativeRegion {
         metadata,
         collision,
         models,
+        environment: Arc::new(environment),
+        lighting_catalog: Arc::new(lights),
     })
 }
 

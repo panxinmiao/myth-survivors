@@ -16,6 +16,7 @@ benilla-blp.workspace = true
 benilla-adt.workspace = true
 benilla-wmo.workspace = true
 benilla-dbc.workspace = true
+menilla-assets.workspace = true
 
 
 sha2 = "0.10.9"

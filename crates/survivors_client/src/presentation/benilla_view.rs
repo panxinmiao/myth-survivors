@@ -121,6 +121,11 @@ impl BenillaView {
         self.install_region(package, attachments);
         Ok(())
     }
+    pub(crate) fn prepare_actor_animations(&self, world: &mut WowWorld) {
+        if world.needs_spell_release_animations() {
+            world.set_spell_release_animations(self.effects.cast_animation_facts());
+        }
+    }
     pub fn queue(&mut self, state: &Snapshot, events: &[Event], dt: f32, size: (u32, u32)) {
         self.pending.push((state.clone(), events.to_vec(), dt));
         self.ui.update(state, dt, size);
@@ -128,7 +133,8 @@ impl BenillaView {
 
     /// Native calls this during render, after Myth advanced its animation and world matrices.
     /// Headless calls it after each manual Engine::update, through the same API.
-    pub fn after_animation(&mut self, engine: &Engine, world: &WowWorld) {
+    pub fn after_animation(&mut self, engine: &Engine, world: &mut WowWorld) {
+        world.after_animation(engine);
         let (eye, target, vp) = world.view_frame(engine);
         self.effects.set_view(eye, target);
         self.effects
