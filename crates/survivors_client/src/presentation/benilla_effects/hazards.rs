@@ -320,6 +320,9 @@ mod tests {
         let mut fx = BenillaEffects::empty();
         fx.models.push(Model {
             path: "fixture".into(),
+            bounds: None,
+            owner_reach: 0.,
+            idle_seq: None,
             meshes: vec![],
             skeleton: Skeleton { bones: vec![] },
             globals: vec![],
@@ -344,7 +347,7 @@ mod tests {
         let mut s = snapshot();
         let ground = |_: Vec2| 0.;
         let bone = |_: Option<u64>, _: u16| Some(Mat4::from_translation(Vec3::new(2., 7., 3.)));
-        fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone);
+        fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone, None);
         assert_eq!(
             fx.instances
                 .iter()
@@ -367,7 +370,7 @@ mod tests {
         s.elapsed += 0.25;
         s.enemy_hazards[0].direction = Vec2::new(0., 1.);
         s.enemy_hazards[0].active_remaining = 4.75;
-        fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone);
+        fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone, None);
         assert_eq!(
             fx.spawned_instances, count,
             "damage tick must not restart source art"
@@ -381,7 +384,7 @@ mod tests {
         assert_eq!(beam.transform.w_axis.truncate(), frame.w_axis.truncate());
         let age = beam.age;
         s.phase = Phase::Paused;
-        fx.sync(&s, &[], 1., &ground, &bone);
+        fx.sync(&s, &[], 1., &ground, &bone, None);
         assert_eq!(
             fx.instances
                 .iter()
@@ -392,7 +395,7 @@ mod tests {
         );
         s.phase = Phase::Playing;
         s.enemies.clear();
-        fx.sync(&s, &[], 0.02, &ground, &bone);
+        fx.sync(&s, &[], 0.02, &ground, &bone, None);
         assert!(fx.instances.iter().all(|i| i.enemy_hazard.is_none()));
     }
 
@@ -401,6 +404,9 @@ mod tests {
         let mut fx = BenillaEffects::empty();
         fx.models.push(Model {
             path: "fixture ground".into(),
+            bounds: None,
+            owner_reach: 0.,
+            idle_seq: None,
             meshes: vec![],
             skeleton: Skeleton { bones: vec![] },
             globals: vec![],
@@ -436,6 +442,7 @@ mod tests {
             0.02,
             &|_| 4.,
             &|_, _| None,
+            None,
         );
         let area = fx
             .instances
@@ -461,7 +468,7 @@ mod tests {
             fx.clear_run();
             let mut s = snapshot();
             s.enemy_hazards[0].spell_id = spell;
-            fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone);
+            fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone, None);
             assert!(fx.instances.iter().any(|i| i.enemy_hazard == Some(91)
                 && fx.models[i.model].path.to_lowercase().ends_with(path)));
             // Dormant guardian lairs are real world-object State effects in
@@ -472,7 +479,7 @@ mod tests {
                 .all(|i| i.stage != Stage::State || i.world_object.is_some()));
             let count = fx.spawned_instances;
             s.enemy_hazards[0].direction = Vec2::new(0., -1.);
-            fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone);
+            fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone, None);
             assert_eq!(fx.spawned_instances, count);
         }
         assert!(fx.boss_spells[&2120].bindings.iter().any(|b| {

@@ -135,7 +135,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     world.resize(&mut engine, options.size.0 as f32 / options.size.1 as f32);
     let loading = Instant::now();
     loop {
-        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+        if let Some(view) = &benilla {
+            view.prepare_actor_animations(&mut world);
+        }
         world.sync(&mut engine, &simulation.snapshot(), &[], 0.0);
         engine.update(0.0);
         if let Some(error) = world.error(&engine) {
@@ -305,7 +307,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 || world.mage_appearance_key() != Some(world_appearance.key.as_str())
             {
                 engine.update(0.);
-                if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+                if let Some(view) = &benilla {
+                    view.prepare_actor_animations(&mut world);
+                }
                 world.sync(&mut engine, &simulation.snapshot(), &[], 0.);
                 preview.render(&engine, 0.4, 1. / 60.);
                 if let Some(error) = world.mage_appearance_error() {
@@ -364,7 +368,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 boss.defeated = true;
             }
         }
-        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+        if let Some(view) = &benilla {
+            view.prepare_actor_animations(&mut world);
+        }
         world.sync(&mut engine, &state, &[], 0.);
         engine.update(0.);
         if let Some(view) = &mut benilla {
@@ -411,7 +417,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         let frames = (options.capture_seconds * 60.).round() as usize;
         for frame in 0..=frames {
             let (state, events) = benilla_effects::preview_step(&base, skill, frame as f32 / 60.);
-            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+            if let Some(view) = &benilla {
+                view.prepare_actor_animations(&mut world);
+            }
             world.sync(&mut engine, &state, &events, survivors_core::FIXED_DT);
             engine.update(survivors_core::FIXED_DT);
             if let Some(benilla) = &mut benilla {
@@ -483,7 +491,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             }];
         }
         for _ in 0..60 {
-            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+            if let Some(view) = &benilla {
+                view.prepare_actor_animations(&mut world);
+            }
             world.sync(&mut engine, &state, &[], 1. / 60.);
             engine.update(1. / 60.);
         }
@@ -526,7 +536,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             .collect();
         }
         for _ in 0..120 {
-            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+            if let Some(view) = &benilla {
+                view.prepare_actor_animations(&mut world);
+            }
             world.sync(&mut engine, &state, &[], survivors_core::FIXED_DT);
             engine.update(survivors_core::FIXED_DT);
         }
@@ -542,7 +554,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 hazard.cast_time = 2.;
             }
         }
-        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+        if let Some(view) = &benilla {
+            view.prepare_actor_animations(&mut world);
+        }
         world.sync(&mut engine, &state, &events, 0.);
         engine.update(0.);
         if let Some(benilla) = &mut benilla {
@@ -561,7 +575,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             .expect("source equipment preview");
         state.phase = Phase::EquipmentChoice;
         state.equipment = equipment.snapshot();
-        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+        if let Some(view) = &benilla {
+            view.prepare_actor_animations(&mut world);
+        }
         world.sync(&mut engine, &state, &[], 0.0);
         engine.update(0.0);
         if let Some(benilla) = &mut benilla {
@@ -587,7 +603,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             state.racial.damage_bonus = 0.15;
             state.waiting_for_movement = false;
         }
-        if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+        if let Some(view) = &benilla {
+            view.prepare_actor_animations(&mut world);
+        }
         world.sync(&mut engine, &state, &simulation.drain_events(), 0.);
         if let Some(benilla) = &mut benilla {
             benilla.queue(&state, &[], 0., options.size);
@@ -617,7 +635,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             simulation.step(survivors_core::FIXED_DT);
             let events = simulation.drain_events();
             let state = simulation.snapshot();
-            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+            if let Some(view) = &benilla {
+                view.prepare_actor_animations(&mut world);
+            }
             world.sync(&mut engine, &state, &events, survivors_core::FIXED_DT);
             engine.update(survivors_core::FIXED_DT);
             if let Some(benilla) = &mut benilla {
@@ -637,7 +657,12 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                             game_ui.draw(root, &state)
                         });
                     }
-                    render_capture_frame(&mut engine, &mut world, &mut benilla, capture_ui.as_mut())?;
+                    render_capture_frame(
+                        &mut engine,
+                        &mut world,
+                        &mut benilla,
+                        capture_ui.as_mut(),
+                    )?;
                     let file = directory.join(format!("frame-{:04}.png", sequence_records.len()));
                     image::save_buffer(
                         &file,
@@ -786,7 +811,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             } else {
                 vec![]
             };
-            if let Some(view) = &benilla { view.prepare_actor_animations(&mut world); }
+            if let Some(view) = &benilla {
+                view.prepare_actor_animations(&mut world);
+            }
             world.sync(&mut engine, &state, &cast_events, 0.);
             if let Some(view) = &mut benilla {
                 view.queue(&state, &cast_events, survivors_core::FIXED_DT, options.size);
@@ -1066,15 +1093,33 @@ fn render_capture_frame(
     if let Some(ui) = ui.as_mut() {
         ui.upload(engine);
     }
+    let (far, near, stock_ui) = if let Some(view) = benilla.as_mut() {
+        let (far, near, stock_ui) = view.frame_parts();
+        (Some(far), Some(near), Some(stock_ui))
+    } else {
+        (None, None, None)
+    };
     engine
         .compose_frame()
         .ok_or("Myth frame unavailable")?
+        .add_custom_pass(HookStage::AfterTransparentDepth(-57_000), |graph, bb| {
+            if let Some(far) = far {
+                benilla_view::wire_hdr(far, graph, bb)
+            } else {
+                bb
+            }
+        })
         .add_custom_pass(HookStage::BeforePostProcess, |graph, bb| {
+            let bb = if let Some(near) = near {
+                benilla_view::wire_hdr(near, graph, bb)
+            } else {
+                bb
+            };
             world.wire_scene(graph, bb)
         })
         .add_custom_pass(HookStage::AfterPostProcess, |graph, bb| {
-            let bb = if let Some(benilla) = benilla {
-                benilla.wire(graph, bb)
+            let bb = if let Some(stock_ui) = stock_ui {
+                stock_ui.wire(graph, bb, None)
             } else {
                 bb
             };

@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
 //! Marker frame/arc/hole parameters are recovered from the original executable;
 //! positions always remain on the original ADT triangle. No floating height grid.
-use crate::presentation::wow_effect_pass::FxVertex;
+use menilla_assets::effects::FxVertex;
 use myth::prelude::Vec3;
 
 #[derive(Clone, Copy, Debug)]

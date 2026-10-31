@@ -166,11 +166,25 @@ impl WorkerReceiver {
                     model
                         .meshes
                         .iter()
-                        .all(|mesh| mesh.texture < header.texture_paths.len())
-                        && model
-                            .emitters
-                            .iter()
-                            .all(|emitter| emitter.texture < header.texture_paths.len())
+                        .all(|mesh| mesh.texture < header.texture_paths.len()
+                            && mesh
+                                .stage1_texture
+                                .is_none_or(|t| t < header.texture_paths.len()))
+                        && model.emitters.iter().all(|emitter| emitter.texture
+                            < header.texture_paths.len()
+                            && emitter
+                                .children
+                                .iter()
+                                .all(|child| child.texture < header.texture_paths.len())
+                            && emitter
+                                .geometry
+                                .as_ref()
+                                .is_none_or(|g| g
+                                    .meshes
+                                    .iter()
+                                    .all(|m| m.texture < header.texture_paths.len()
+                                        && m.stage1_texture
+                                            .is_none_or(|t| t < header.texture_paths.len()))))
                         && model
                             .ribbons
                             .iter()

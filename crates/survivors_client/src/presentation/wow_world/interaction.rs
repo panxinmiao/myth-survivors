@@ -3,7 +3,7 @@
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0.
 use super::markers::decal::{Geometry, Projector};
 use super::*;
-use crate::presentation::wow_effect_pass::{FxBatch, FxBlend, FxFrame, FxTexture};
+use menilla_assets::effects::{FxBatch, FxBlend, FxFrame, FxTexture};
 use benilla_formats::Chain;
 
 const RING_TEXTURE: &str = "Textures\\UnitSelectTexture.blp";

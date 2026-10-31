@@ -1,9 +1,10 @@
 //! Composition boundary: rules -> benilla presentation -> Myth, with no rule writes.
 use crate::{
     assets::wow_assets::WowPackage, presentation::benilla_effects::BenillaEffects,
-    presentation::wow_attachments::AttachmentLibrary, presentation::wow_effect_pass::WowEffectPass,
-    presentation::wow_ui::WowUi, presentation::wow_world::WowWorld,
+    presentation::wow_attachments::AttachmentLibrary, presentation::wow_ui::WowUi,
+    presentation::wow_world::WowWorld,
 };
+use menilla_assets::effects::{FxTexture, WowEffectPass};
 use myth::{
     prelude::*,
     renderer::graph::core::{GraphBlackboard, RenderGraph},
@@ -11,12 +12,32 @@ use myth::{
 use std::{error::Error, path::Path};
 use survivors_core::{Event, Snapshot};
 
+/// Application graph binding for the shared source-gamma HDR effect stream.
+pub(crate) fn wire_hdr<'a>(
+    pass: &'a mut WowEffectPass,
+    graph: &mut RenderGraph<'a>,
+    bb: GraphBlackboard,
+) -> GraphBlackboard {
+    let Some(color) = bb.scene_color else {
+        return bb;
+    };
+    let (color, depth) = pass
+        .wire_gamma_hdr_with_depth(graph, color, bb.scene_depth)
+        .expect("source world effect graph");
+    GraphBlackboard {
+        scene_color: Some(color),
+        scene_depth: depth,
+        ..bb
+    }
+}
+
 pub struct BenillaView {
     effects: BenillaEffects,
     pass: WowEffectPass,
+    far_pass: WowEffectPass,
     telegraph_texture_base: usize,
     selection_texture_base: usize,
-    hud_textures: Vec<crate::presentation::wow_effect_pass::FxTexture>,
+    hud_textures: Vec<FxTexture>,
     telegraph_texture_count: usize,
     attachments: AttachmentLibrary,
     pub ui: WowUi,
@@ -29,6 +50,7 @@ pub struct BenillaView {
 pub(crate) struct RetainedEffects {
     effects: BenillaEffects,
     pass: WowEffectPass,
+    far_pass: WowEffectPass,
     telegraph_texture_base: usize,
     selection_texture_base: usize,
 }
@@ -54,6 +76,7 @@ impl BenillaView {
         let selection = WowWorld::selection_textures(data)?;
         textures.extend(selection.iter().cloned());
         hud_textures.extend(selection);
+        let far_pass = WowEffectPass::new(textures.clone());
         let pass = WowEffectPass::new(textures);
         let attachments = AttachmentLibrary::load(&package.source, &package.manifest)?;
         let mut ui = WowUi::new(data, size)?;
@@ -61,6 +84,7 @@ impl BenillaView {
         Ok(Self {
             effects,
             pass,
+            far_pass,
             telegraph_texture_base,
             selection_texture_base,
             hud_textures,
@@ -79,7 +103,7 @@ impl BenillaView {
         self.ui.select_target(None);
     }
     pub(crate) fn textures_ready(&self) -> bool {
-        self.pass.textures_ready()
+        self.pass.textures_ready() && self.far_pass.textures_ready()
     }
     pub(crate) fn replace_effects(&mut self, mut effects: BenillaEffects) -> RetainedEffects {
         self.pending.clear();
@@ -89,6 +113,7 @@ impl BenillaView {
         textures.extend(self.hud_textures.iter().cloned());
         RetainedEffects {
             effects: std::mem::replace(&mut self.effects, effects),
+            far_pass: std::mem::replace(&mut self.far_pass, WowEffectPass::new(textures.clone())),
             pass: std::mem::replace(&mut self.pass, WowEffectPass::new(textures)),
             telegraph_texture_base: std::mem::replace(
                 &mut self.telegraph_texture_base,
@@ -104,6 +129,7 @@ impl BenillaView {
         self.pending.clear();
         self.effects = previous.effects;
         self.pass = previous.pass;
+        self.far_pass = previous.far_pass;
         self.telegraph_texture_base = previous.telegraph_texture_base;
         self.selection_texture_base = previous.selection_texture_base;
     }
@@ -153,6 +179,7 @@ impl BenillaView {
                 dt,
                 &|p| world.ground(p),
                 &|actor, tag| world.attachment_frame(engine, &self.attachments, actor, tag),
+                Some(world.source_scene()),
             );
         }
         self.ui.set_facing(world.hero_facing());
@@ -160,25 +187,29 @@ impl BenillaView {
         frame
             .batches
             .extend(world.selection_frame(self.selection_texture_base).batches);
-        frame.batches.extend(
-            self.effects
-                .frame(eye, target, &|min, max| world.ground_triangles(min, max))
-                .batches,
+        let light = world.effect_frame();
+        let (far, near) = self.effects.frames(
+            eye,
+            target,
+            &|min, max| world.ground_triangles(min, max),
+            Some(world.source_scene()),
+            light.as_ref(),
         );
+        frame.batches.extend(near.batches);
+        self.pass
+            .set_source_light(light.as_ref().map(|l| &l.header), eye, target);
+        self.far_pass
+            .set_source_light(light.as_ref().map(|l| &l.header), eye, target);
+        self.far_pass.set_frame(far, vp.to_cols_array_2d());
         self.pass.set_frame(frame, vp.to_cols_array_2d());
     }
 
-    pub fn wire<'a>(
-        &'a mut self,
-        graph: &mut RenderGraph<'a>,
-        bb: GraphBlackboard,
-    ) -> GraphBlackboard {
-        let (bb, gamma) = self.pass.wire(graph, bb);
-        self.ui.wire(graph, bb, gamma)
+    pub(crate) fn frame_parts(&mut self) -> (&mut WowEffectPass, &mut WowEffectPass, &mut WowUi) {
+        (&mut self.far_pass, &mut self.pass, &mut self.ui)
     }
 
     pub fn stats(&self) -> serde_json::Value {
-        serde_json::json!({"pin":"7a403d0506fc4958f9aedb1f358d8032e3720240","effects":self.effects.stats(),"combat_text":self.combat_text.stats(),"gpu":self.pass.stats(),"ui":self.ui.stats(),"attachments":self.attachments.stats(),"pose_timing":"after Myth animation, before frame composition"})
+        serde_json::json!({"pin":"03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3","effects":self.effects.stats(),"combat_text":self.combat_text.stats(),"gpu":self.pass.stats(),"far_gpu":self.far_pass.stats(),"ui":self.ui.stats(),"attachments":self.attachments.stats(),"pose_timing":"after Myth animation, before frame composition","composition":"source sky -> far effects -> liquids -> near effects -> weather/drift/glare -> FFX -> UI"})
     }
     pub fn draw_combat_text(
         &mut self,

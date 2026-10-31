@@ -462,9 +462,14 @@ impl AppHandler for Box<Game> {
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
-        let _perf = runtime_metrics::enabled().then(|| runtime_metrics::update(
-            self.phase, self.map_loading.active, engine.size(), native(window).has_focus(),
-        ));
+        let _perf = runtime_metrics::enabled().then(|| {
+            runtime_metrics::update(
+                self.phase,
+                self.map_loading.active,
+                engine.size(),
+                native(window).has_focus(),
+            )
+        });
         self.sync_appearance(engine);
         self.finish_capture(engine);
         if self.update_map_loading(engine, window, frame.dt) {
@@ -1004,14 +1009,19 @@ impl AppHandler for Box<Game> {
         self.ui
             .resolve_textures(composer.device(), composer.resource_manager());
         let ui = &mut self.ui;
-        let benilla = &mut self.benilla;
+        let (far, near, stock_ui) = self.benilla.frame_parts();
         let world = &mut self.world;
         composer
+            .add_custom_pass(
+                HookStage::AfterTransparentDepth(-57_000),
+                move |graph, bb| benilla_view::wire_hdr(far, graph, bb),
+            )
             .add_custom_pass(HookStage::BeforePostProcess, move |graph, bb| {
+                let bb = benilla_view::wire_hdr(near, graph, bb);
                 world.wire_scene(graph, bb)
             })
             .add_custom_pass(HookStage::AfterPostProcess, move |graph, blackboard| {
-                let blackboard = benilla.wire(graph, blackboard);
+                let blackboard = stock_ui.wire(graph, blackboard, None);
                 let surface_out = graph.add_pass("Survivors HUD", |builder| {
                     let target =
                         builder.mutate_texture(blackboard.surface_out, "Survivors HUD Output");
@@ -1029,7 +1039,11 @@ impl AppHandler for Box<Game> {
                 }
             })
             .render();
-        runtime_metrics::presented(engine, self.phase == Phase::Playing, self.map_loading.active);
+        runtime_metrics::presented(
+            engine,
+            self.phase == Phase::Playing,
+            self.map_loading.active,
+        );
         if !self.first_frame_logged {
             println!(
                 "first_surface_frame_ms={}",

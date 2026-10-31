@@ -2,7 +2,7 @@
 //! AzerothSurvivors executable. See artifacts/decal-restoration/source-bindings.json.
 //! These are not WoW BLP files. Keep float alpha through mip generation, as the
 //! original 0x1400e3a00 iterator does, and quantize only each upload level.
-use crate::presentation::wow_effect_pass::FxTexture;
+use menilla_assets::effects::FxTexture;
 
 const SIZES: [(u32, u32); 8] = [
     (512, 512),

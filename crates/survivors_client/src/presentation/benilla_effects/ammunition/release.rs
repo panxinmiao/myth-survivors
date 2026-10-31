@@ -308,6 +308,9 @@ mod tests {
         let mut fx = BenillaEffects::empty();
         fx.models.push(Model {
             path: "fixture".into(),
+            bounds: None,
+            owner_reach: 0.,
+            idle_seq: None,
             meshes: vec![],
             skeleton: Skeleton { bones: vec![] },
             globals: vec![],
@@ -343,7 +346,7 @@ mod tests {
         let initial_target = |actor: Option<u64>, _: u16| {
             actor.map(|_| Mat4::from_translation(Vec3::new(10., 2., 0.)))
         };
-        fx.sync(&snapshot, &[], 0.02, &|_| 0., &initial_target);
+        fx.sync(&snapshot, &[], 0.02, &|_| 0., &initial_target, None);
         assert!(
             fx.instances.is_empty(),
             "must wait for actual release marker"
@@ -354,10 +357,10 @@ mod tests {
         snapshot.phase = Phase::Paused;
         frame.markers.push(Vec3::new(1., 3., 0.));
         fx.set_missile_release_frame(frame.clone());
-        fx.sync(&snapshot, &[], 1., &|_| 0., &|_, _| None);
+        fx.sync(&snapshot, &[], 1., &|_| 0., &|_, _| None, None);
         assert!(fx.instances.is_empty());
         snapshot.phase = Phase::Playing;
-        fx.sync(&snapshot, &[], 0.02, &|_| 0., &|_, _| None);
+        fx.sync(&snapshot, &[], 0.02, &|_| 0., &|_, _| None, None);
         assert_eq!(fx.instances.len(), 2);
         let mut targets = Vec::new();
         for instance in &fx.instances {
@@ -375,11 +378,11 @@ mod tests {
         );
         snapshot.elapsed = 0.22;
         fx.set_missile_release_frame(frame);
-        fx.sync(&snapshot, &[], 0.02, &|_| 0., &|_, _| None);
+        fx.sync(&snapshot, &[], 0.02, &|_| 0., &|_, _| None, None);
         assert_eq!(fx.instances.len(), 2, "drained GO cannot replay");
         fx.clear_run();
         snapshot.phase = Phase::Menu;
-        fx.sync(&snapshot, &[], 0.02, &|_| 0., &|_, _| None);
+        fx.sync(&snapshot, &[], 0.02, &|_| 0., &|_, _| None, None);
         assert!(fx.instances.is_empty());
         assert_eq!(simulation.state_hash(), hash);
     }

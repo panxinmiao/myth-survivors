@@ -29,7 +29,7 @@ pub(super) struct WorldObjects {
     models: BTreeMap<u32, ObjectModel>,
     #[serde(with = "super::worker::json")]
     source: Vec<Value>,
-    doodads: Vec<(usize, Mat4, Clock, [f32; 4], bool)>,
+    doodads: Vec<(usize, Mat4, Clock, [f32; 4], bool, Option<String>)>,
 }
 
 impl WorldObjects {
@@ -83,6 +83,7 @@ impl BenillaEffects {
                         clock,
                         color.map(|n| f32::from(n) / 255.),
                         row["effect_only"].as_bool().unwrap_or(false),
+                        row["source_placement_key"].as_str().map(str::to_owned),
                     ));
                 }
                 Ok(())
@@ -184,20 +185,22 @@ impl BenillaEffects {
             {
                 continue;
             }
-            let (model, transform, clock, tint, draw_geometry) = if let Key::Scene(index) = key {
-                self.world_objects.doodads[index as usize]
-            } else {
-                let Some(source) = self.world_objects.models.get(&display) else {
-                    continue;
+            let (model, transform, clock, tint, draw_geometry, source_placement_key) =
+                if let Key::Scene(index) = key {
+                    self.world_objects.doodads[index as usize].clone()
+                } else {
+                    let Some(source) = self.world_objects.models.get(&display) else {
+                        continue;
+                    };
+                    (
+                        source.model,
+                        Mat4::from_translation(at(point, ground)),
+                        source.clock,
+                        [1.; 4],
+                        true,
+                        None,
+                    )
                 };
-                (
-                    source.model,
-                    Mat4::from_translation(at(point, ground)),
-                    source.clock,
-                    [1.; 4],
-                    true,
-                )
-            };
             let start = self.instances.len();
             self.spawn(model, Stage::State, transform, f32::MAX, None, None, None);
             if self.instances.len() > start {
@@ -208,6 +211,7 @@ impl BenillaEffects {
                 instance.ground_anchor = false;
                 instance.tint = tint;
                 instance.draw_geometry = draw_geometry;
+                instance.source_placement_key = source_placement_key;
             }
         }
     }
@@ -261,7 +265,7 @@ mod tests {
                 position: Vec2::new(index as f32 * 3., 0.),
             })
             .collect();
-        effects.sync(&state, &[], 0., &|_| 0., &|_, _| None);
+        effects.sync(&state, &[], 0., &|_| 0., &|_, _| None, None);
         assert_eq!(
             effects
                 .instances
@@ -271,7 +275,7 @@ mod tests {
             3
         );
         let spawned = effects.spawned_instances;
-        effects.sync(&state, &[], 0.1, &|_| 0., &|_, _| None);
+        effects.sync(&state, &[], 0.1, &|_| 0., &|_, _| None, None);
         assert_eq!(
             effects.spawned_instances, spawned,
             "persistent GO instances do not re-spawn each frame"
@@ -280,19 +284,19 @@ mod tests {
         assert!(frame.batches.iter().any(|batch| !batch.indices.is_empty()));
         let ages: Vec<_> = effects.instances.iter().map(|i| i.age).collect();
         state.phase = Phase::Paused;
-        effects.sync(&state, &[], 0.1, &|_| 0., &|_, _| None);
+        effects.sync(&state, &[], 0.1, &|_| 0., &|_, _| None, None);
         assert_eq!(
             effects.instances.iter().map(|i| i.age).collect::<Vec<_>>(),
             ages
         );
         state.runes.pickups.clear();
-        effects.sync(&state, &[], 0., &|_| 0., &|_, _| None);
+        effects.sync(&state, &[], 0., &|_| 0., &|_, _| None, None);
         assert!(!effects
             .instances
             .iter()
             .any(|i| matches!(i.world_object, Some(Key::Rune(_)))));
         state.phase = Phase::Menu;
-        effects.sync(&state, &[], 0., &|_| 0., &|_, _| None);
+        effects.sync(&state, &[], 0., &|_| 0., &|_, _| None, None);
         assert!(!effects.instances.iter().any(|i| i.world_object.is_some()));
         println!(
             "world_objects={}",

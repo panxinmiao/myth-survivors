@@ -3,7 +3,7 @@
 //! The core still owns collision and cast timing.
 use super::decal::{arc_segments, ring_hole, Geometry, Plane, Projector};
 use super::{CoreVec2, EnemyHazardSnapshot, HazardShape};
-use crate::presentation::wow_effect_pass::{FxBatch, FxBlend};
+use menilla_assets::effects::{FxBatch, FxBlend};
 use myth::prelude::Vec3;
 use serde_json::{json, Value};
 use std::f32::consts::{PI, TAU};
@@ -502,6 +502,7 @@ impl HazardDecal {
                     wrap_u: false,
                     wrap_v: false,
                     depth_bias: 32768,
+                    lighting: None,
                 });
             }
         }

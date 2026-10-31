@@ -8,11 +8,11 @@
 //! Core MissileVisual events identify the chosen hop order. Their .08-second
 //! damage staggering is deliberately independent of DBC visual bolt staggering.
 
-use crate::presentation::wow_effect_pass::{FxBatch, FxBlend, FxFrame, FxVertex};
 use anyhow::{Context, Result};
 use benilla_formats::{
     ChainEffect, ChainProc, SpellCatalog, SpellVisualCatalog, MISSILE_ATTACH_TABLE,
 };
+use menilla_assets::effects::{FxBatch, FxBlend, FxFrame, FxVertex};
 use myth::prelude::{Mat4, Vec3};
 use serde_json::{json, Value};
 use survivors_core::{EntityId, Event, Phase, SkillId, Snapshot, Vec2};

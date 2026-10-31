@@ -550,7 +550,8 @@ impl WowWorld {
         let source_scene = menilla_world::runtime::scene_state::SourceSceneState::new(
             package.environment.clone(), &package.manifest["region"], &package.models,
         );
-        let source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
+        let mut source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
+        source_renderer.register_effect_statics(&package.manifest["region"]);
         let environment = environment::WorldEnvironment::new(engine, &package, source_renderer.bindings())?;
         let terrain = package
             .terrain
@@ -813,6 +814,7 @@ impl WowWorld {
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
         };
+        menilla_world::environment::ffx::configure_source_scene(scene);
         #[cfg(target_arch = "wasm32")]
         let static_started = web_time::Instant::now();
         #[cfg(target_arch = "wasm32")]
@@ -2120,6 +2122,14 @@ impl WowWorld {
         (self.camera_eye, self.camera_target, vp)
     }
 
+    pub(crate) fn source_scene(&self) -> &menilla_world::runtime::scene_state::SourceSceneState {
+        &self.source_scene
+    }
+
+    pub(crate) fn effect_frame(&self) -> Option<menilla_world::effects::SourceEffectFrame> {
+        self.source_renderer.effect_frame()
+    }
+
     pub fn ground(&self, p: CoreVec2) -> f32 {
         self.package.ground.sample_visual(p)
     }
@@ -2135,14 +2145,14 @@ impl WowWorld {
     }
 
     /// Shared source mask atlas, appended after the spell effect textures.
-    pub fn telegraph_textures() -> Vec<crate::presentation::wow_effect_pass::FxTexture> {
+    pub fn telegraph_textures() -> Vec<menilla_assets::effects::FxTexture> {
         markers::WorldMarkers::textures()
     }
     /// No simulation or projection work occurs during render submission.
     pub fn telegraph_frame(
         &self,
         texture_base: usize,
-    ) -> crate::presentation::wow_effect_pass::FxFrame {
+    ) -> menilla_assets::effects::FxFrame {
         self.markers.frame(texture_base)
     }
 

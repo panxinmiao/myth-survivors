@@ -6,7 +6,7 @@ pub(super) mod decal;
 mod fx;
 #[path = "markers_masks.rs"]
 mod masks;
-use crate::presentation::wow_effect_pass::{FxFrame, FxTexture};
+use menilla_assets::effects::{FxFrame, FxTexture};
 use myth::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
