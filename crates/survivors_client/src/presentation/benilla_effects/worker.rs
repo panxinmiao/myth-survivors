@@ -14,6 +14,7 @@ struct Header {
     shake_data: ShakeData,
     world_objects: world_objects::WorldObjects,
     texture_paths: Vec<String>,
+    source_blob_texture: Option<usize>,
     model_count: usize,
     model_cache: BTreeMap<String, usize>,
     auto_shot_weapons: BTreeMap<u32, Spell>,
@@ -68,6 +69,7 @@ impl BenillaEffects {
                 shake_data: self.shake_data,
                 world_objects: self.world_objects,
                 texture_paths: self.texture_paths,
+                source_blob_texture: self.source_blob_texture,
                 model_count: self.models.len(),
                 model_cache: self.model_cache,
                 auto_shot_weapons: self.auto_shot_weapons,
@@ -119,6 +121,12 @@ impl WorkerReceiver {
                 anyhow::ensure!(
                     header.texture_paths.len() <= 32768 && header.model_count <= 32768,
                     "Worker effect catalog too large"
+                );
+                anyhow::ensure!(
+                    header
+                        .source_blob_texture
+                        .is_none_or(|index| index < header.texture_paths.len()),
+                    "Worker shadow texture index out of bounds"
                 );
                 self.textures.reserve(header.texture_paths.len());
                 self.models.reserve(header.model_count);
@@ -231,6 +239,7 @@ impl WorkerReceiver {
         out.world_objects = header.world_objects;
         out.textures = self.textures;
         out.texture_paths = header.texture_paths;
+        out.source_blob_texture = header.source_blob_texture;
         out.models = self.models;
         out.model_cache = header.model_cache;
         out.auto_shot_weapons = header.auto_shot_weapons;

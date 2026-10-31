@@ -130,7 +130,13 @@ impl WowWorld {
                     origin,
                     point: event_point(scene, root, &event)?,
                     environment,
-                    foley_material: None,
+                    foley_material: (kind == FootfallKind::Player)
+                        .then(|| {
+                            self.mage_asset.decoded.metadata["appearance"]["chest_material"]
+                                .as_u64()
+                                .and_then(|material| u32::try_from(material).ok())
+                        })
+                        .flatten(),
                     hover: false,
                     stealth: false,
                     ghost: false,

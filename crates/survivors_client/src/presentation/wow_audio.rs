@@ -196,6 +196,11 @@ fn manifest_area(manifest: &Value) -> u32 {
 /// with the drained event batch, and UI methods only after accepted interaction.
 pub(crate) struct WowAudio {
     engine: AudioEngine,
+    source_config: menilla_world::sound::host::SourceSoundConfig,
+    product_gains: menilla_world::sound::host::SoundGains,
+    applied_gains: Option<menilla_world::sound::host::SoundGains>,
+    focused: bool,
+    area_owners: menilla_world::effects::dynamic_object::Owners<u64>,
     model_sounds: menilla_world::sound::ModelSoundRuntime,
     model_emitters: model_sounds::ModelEmitters,
     model_dt: f32,
@@ -223,6 +228,7 @@ pub(crate) struct WowAudio {
     world_running: bool,
     now: f32,
     listener: [f32; 3],
+    listener_orientation: [f32; 4],
     loops: HashMap<LoopKey, LoopVoice>,
     channels: Vec<ChannelVoice>,
     visual_flights: HashMap<u64, MissileFlight>,
@@ -246,6 +252,8 @@ impl WowAudio {
         &mut self,
         rig: &crate::presentation::wow_actor_pose::PreparedAppearanceRig,
     ) {
+        self.melee
+            .set_player_chest_material(rig.footsteps().chest_material);
         self.footsteps.install_body(rig.footsteps());
         self.player_display = rig.footsteps().display_id;
         if let Some(voice) = self.voice_catalog.for_display(self.player_display) {
@@ -304,6 +312,7 @@ impl WowAudio {
         self.engine.stop_bus(Bus::Ambience);
         self.stopped_on_reset += self.loops.len() as u64;
         self.loops.clear();
+        self.area_owners.clear();
         self.channels
             .retain(|channel| self.engine.is_playing(channel.voice));
         self.visual_flights.clear();
@@ -332,7 +341,53 @@ impl WowAudio {
     }
 
     pub(crate) fn apply_settings(&mut self, settings: &crate::settings::AudioSettings) {
-        crate::settings::runtime::apply_audio(&mut self.engine, settings);
+        self.product_gains = menilla_world::sound::host::SoundGains {
+            master: settings.master,
+            sfx: settings.sfx,
+            music: settings.music,
+            ambience: settings.ambience,
+            ui: settings.ui,
+        };
+        self.apply_source_gains();
+    }
+
+    /// Shared read-only source CVars remain available to graphics/camera hosts.
+    pub(crate) fn sync_source_cvars(
+        &mut self,
+        script: &benilla_ui::script::UiScript,
+        focused: bool,
+    ) {
+        self.source_config = menilla_world::sound::host::SourceSoundConfig::read(script);
+        self.focused = focused;
+        self.music
+            .set_zone_music_no_delay(self.source_config.zone_music_no_delay);
+        self.apply_source_gains();
+    }
+
+    fn apply_source_gains(&mut self) {
+        let gains = self.source_config.gains(self.product_gains, self.focused);
+        if self.applied_gains == Some(gains) {
+            return;
+        }
+        crate::settings::runtime::apply_audio(
+            &mut self.engine,
+            &crate::settings::AudioSettings {
+                master: gains.master,
+                sfx: gains.sfx,
+                music: gains.music,
+                ambience: gains.ambience,
+                ui: gains.ui,
+            },
+        );
+        self.applied_gains = Some(gains);
+    }
+
+    pub(crate) fn source_listener(
+        &self,
+        character: Option<menilla_world::sound::host::CharacterListener>,
+        camera: menilla_world::sound::host::ListenerPose,
+    ) -> menilla_world::sound::host::ListenerPose {
+        self.source_config.listener(character, camera, false)
     }
     #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn new(data: &Path, manifest: &Value, audible: bool) -> Result<Self> {
@@ -399,6 +454,14 @@ impl WowAudio {
         }
         let mut out = Self {
             engine,
+            source_config: Default::default(),
+            product_gains: menilla_world::sound::host::SoundGains {
+                master: AudioConfig::default().master_volume,
+                ..Default::default()
+            },
+            applied_gains: None,
+            focused: true,
+            area_owners: Default::default(),
             model_sounds: Default::default(),
             model_emitters: Default::default(),
             model_dt: 0.,
@@ -425,6 +488,7 @@ impl WowAudio {
             world_running: false,
             now: 0.,
             listener: [0.; 3],
+            listener_orientation: [0., 0., 0., 1.],
             loops: HashMap::new(),
             channels: Vec::new(),
             visual_flights: HashMap::new(),
@@ -440,6 +504,7 @@ impl WowAudio {
             stopped_on_reset: 0,
             region_installs: 0,
         };
+        out.apply_source_gains();
         #[cfg(target_arch = "wasm32")]
         for name in UI_NAMES {
             if let Some(kit) = out.kits.interface_sound(name) {
@@ -946,6 +1011,7 @@ impl WowAudio {
                 self.engine.stop_bus(bus);
             }
             self.loops.clear();
+            self.area_owners.clear();
             self.channels.clear();
             self.visual_flights.clear();
             self.summon_flights.clear();
@@ -972,12 +1038,14 @@ impl WowAudio {
             self.play_combat_cue(cue);
         }
         self.listener = listener;
+        self.listener_orientation = orientation;
         self.engine.set_listener(listener, orientation);
         let ended = matches!(snapshot.phase, Phase::Menu | Phase::Won | Phase::Lost);
         if ended && !matches!(self.phase, Phase::Menu | Phase::Won | Phase::Lost) {
             self.engine.stop_bus(Bus::Sfx);
             self.engine.stop_bus(Bus::Ambience);
             self.loops.clear();
+            self.area_owners.clear();
             self.visual_flights.clear();
             self.summon_flights.clear();
             self.seen_missiles.clear();
@@ -1036,6 +1104,16 @@ impl WowAudio {
         let point = |p: Vec2| [p.x, y, p.z];
         let hero = point(snapshot.hero.position);
         let mut desired = HashSet::new();
+        let area_changes = self.area_owners.sync(
+            snapshot
+                .areas
+                .iter()
+                .filter(|_| !ended && !snapshot.waiting_for_movement)
+                .map(|area| area.id),
+        );
+        for id in area_changes.ended {
+            self.stop_loop(LoopKey::Area(id));
+        }
         if !ended && !snapshot.waiting_for_movement {
             // Arcane's GO packets all launch immediately. Their .12 s index
             // offset belongs only to core damage, not the visible/audio flight.
@@ -1179,7 +1257,6 @@ impl WowAudio {
             }
             for area in &snapshot.areas {
                 let key = LoopKey::Area(area.id);
-                desired.insert(key);
                 self.start_loop(
                     key,
                     self.spell(area.skill.definition().spell_id).area,
@@ -1217,8 +1294,8 @@ impl WowAudio {
             .iter()
             .filter_map(|(key, voice)| {
                 let stale = match key {
-                    LoopKey::Area(_)
-                    | LoopKey::Hazard(_, _)
+                    LoopKey::Area(_) => false,
+                    LoopKey::Hazard(_, _)
                     | LoopKey::Barrier
                     | LoopKey::Ambience
                     | LoopKey::Buff(_)
@@ -1346,6 +1423,15 @@ impl WowAudio {
                     // Auto-spells have already been released; don't invent a
                     // pre-cast charging loop that extends their rule timing.
                     self.once(sounds.cast, point(origin), Some(HERO_OWNER));
+                }
+                Event::SpellApplied {
+                    skill, position, ..
+                } if !ended => {
+                    self.once(
+                        self.spell(skill.definition().spell_id).impact,
+                        point(position),
+                        None,
+                    );
                 }
                 Event::Hit {
                     skill, position, ..
@@ -1532,6 +1618,9 @@ impl WowAudio {
             })
             .collect();
         json!({"backend":format!("{:?}",self.engine.status()),"stats":format!("{:?}",self.engine.stats()),
+            "source_cvars":self.source_config,"source_effective_gains":self.applied_gains,
+            "source_window_focused":self.focused,"source_listener_position":self.listener,
+            "source_listener_orientation":self.listener_orientation,
             "source_model_events":self.model_sounds.stats(),"source_model_output":self.model_emitters.stats(),
             "source_snapshot":self.source.fingerprint,
             "supplemental_dependencies":self.source.provenance["supplemental_dependencies"],

@@ -24,7 +24,7 @@ pub(super) struct InteractionFeedback {
 impl InteractionFeedback {
     pub fn load(
         manifest: &Value,
-        environment: Option<&benilla_formats::environment::RegionEnvironment>,
+        receivers: Option<Arc<menilla_assets::source_blob_shadow::SourceDecalReceivers>>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut footprints = BTreeMap::new();
         let mut footprint_fallbacks = Vec::new();
@@ -45,7 +45,7 @@ impl InteractionFeedback {
         Ok(Self {
             footprints,
             footprint_fallbacks,
-            ring: SourceTargetRing::prepare(environment, origin)?,
+            ring: SourceTargetRing::from_shared_receivers(receivers, origin),
             ..Default::default()
         })
     }

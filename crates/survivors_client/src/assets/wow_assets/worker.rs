@@ -26,6 +26,7 @@ struct Header {
     bin_count: usize,
     gameplay_count: usize,
     camera_count: usize,
+    body_count: usize,
     terrain_count: usize,
 }
 
@@ -37,7 +38,7 @@ enum Part {
     Ground(usize, Vec<Triangle>),
     Bins(usize, Vec<Vec<usize>>),
     Gameplay(usize, Vec<[[f32; 3]; 3]>),
-    Camera(usize, Vec<[Vec3; 3]>),
+    Camera(usize, Vec<([Vec3; 3], bool)>),
     #[cfg(target_arch = "wasm32")]
     TerrainFragment {
         tile: usize,
@@ -137,6 +138,7 @@ impl WowPackage {
             self.ground,
             self.config,
             camera,
+            camera_body_flags(&self.collision)?,
             self.terrain.len(),
         );
         for (index, tile) in self.terrain.into_iter().enumerate() {
@@ -191,6 +193,7 @@ fn parts(
     mut ground: Ground,
     config: Config,
     camera: Vec<[Vec3; 3]>,
+    body_flags: Vec<bool>,
     terrain_count: usize,
 ) -> Vec<PackagePart> {
     let ground_triangles = std::mem::take(&mut ground.triangles);
@@ -211,6 +214,7 @@ fn parts(
         bin_count: bins.len(),
         gameplay_count: config.ground_triangles.len(),
         camera_count: camera.len(),
+        body_count: body_flags.iter().filter(|&&body| body).count(),
         terrain_count,
     };
     let mut result = vec![PackagePart {
@@ -241,7 +245,11 @@ fn parts(
         });
     }
     append_parts(&mut result, config.ground_triangles, Part::Gameplay);
-    append_parts(&mut result, camera, Part::Camera);
+    append_parts(
+        &mut result,
+        camera.into_iter().zip(body_flags).collect(),
+        Part::Camera,
+    );
     result
 }
 fn append_parts<T>(
@@ -275,6 +283,7 @@ pub(crate) struct PackageReceiver {
     gameplay: Vec<[[f32; 3]; 3]>,
     camera: Vec<[Vec3; 3]>,
     environment: Option<Arc<benilla_formats::environment::RegionEnvironment>>,
+    body: Vec<[Vec3; 3]>,
     lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
     terrain: Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
     terrain_pending: Option<TerrainAssembly>,
@@ -303,7 +312,8 @@ impl PackageReceiver {
             require(
                 header.ground_count <= 8_000_000
                     && header.gameplay_count <= 8_000_000
-                    && header.camera_count <= 8_000_000,
+                    && header.camera_count <= 8_000_000
+                    && header.body_count <= header.camera_count,
                 "worker triangle count exceeds limit",
             )?;
             require(
@@ -324,6 +334,7 @@ impl PackageReceiver {
             header.ground.bins = Vec::with_capacity(header.bin_count);
             self.gameplay = Vec::with_capacity(header.gameplay_count);
             self.camera = Vec::with_capacity(header.camera_count);
+            self.body = Vec::with_capacity(header.body_count);
             self.header = Some(header);
             return Ok(());
         }
@@ -482,12 +493,28 @@ impl PackageReceiver {
                 append_checked(&mut self.gameplay, offset, values, header.gameplay_count)?;
             }
             "package_camera" => {
-                let (offset, values): (usize, Vec<[Vec3; 3]>) = wire::decode(bytes)?;
+                let (offset, values): (usize, Vec<([Vec3; 3], bool)>) = wire::decode(bytes)?;
                 require(
-                    values.iter().flatten().all(|v| v.is_finite()),
+                    values
+                        .iter()
+                        .all(|(tri, _)| tri.iter().all(|p| p.is_finite())),
                     "worker camera triangle is invalid",
                 )?;
-                append_checked(&mut self.camera, offset, values, header.camera_count)?;
+                append_checked(
+                    &mut self.camera,
+                    offset,
+                    values.iter().map(|(tri, _)| *tri).collect(),
+                    header.camera_count,
+                )?;
+                self.body.extend(
+                    values
+                        .into_iter()
+                        .filter_map(|(tri, body)| body.then_some(tri)),
+                );
+                require(
+                    self.body.len() <= header.body_count,
+                    "worker body triangle count exceeds header",
+                )?;
             }
             _ => return Err(invalid("unexpected worker package part").into()),
         }
@@ -499,6 +526,7 @@ impl PackageReceiver {
         Header,
         Config,
         Arc<Vec<[Vec3; 3]>>,
+        Arc<Vec<[Vec3; 3]>>,
         Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
     )> {
         let header = self
@@ -508,7 +536,8 @@ impl PackageReceiver {
             header.ground.triangles.len() == header.ground_count
                 && header.ground.bins.len() == header.bin_count
                 && self.gameplay.len() == header.gameplay_count
-                && self.camera.len() == header.camera_count,
+                && self.camera.len() == header.camera_count
+                && self.body.len() == header.body_count,
             "worker package geometry is incomplete",
         )?;
         require(
@@ -532,7 +561,13 @@ impl PackageReceiver {
             ground_triangles: self.gameplay,
             ..Config::for_content(ClassId::Mage, region)
         };
-        Ok((header, config, Arc::new(self.camera), self.terrain))
+        Ok((
+            header,
+            config,
+            Arc::new(self.camera),
+            Arc::new(self.body),
+            self.terrain,
+        ))
     }
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn finish(
@@ -560,13 +595,14 @@ impl PackageReceiver {
                 .context("worker lighting catalog missing")?,
         );
         let native_effects = std::mem::take(&mut self.native_effects).finish()?;
-        let (header, config, camera, terrain) = self.complete()?;
+        let (header, config, camera, body, terrain) = self.complete()?;
         Ok(WowPackage {
             manifest: header.manifest,
             // Source JSON is only consumed by native comparison tests. The Web
             // runtime uses exact Ground/config/camera geometry above instead.
             collision: json!({"schema":1,"transport":"validated_binary_geometry"}),
             camera_solids: Some(camera),
+            body_solids: Some(body),
             source,
             models,
             terrain,
@@ -630,7 +666,8 @@ mod tests {
         let camera_before = wire::encode(&camera).unwrap();
         let mut receiver = PackageReceiver::default();
         let mut camera_parts = 0;
-        for part in parts(manifest.clone(), ground, config, camera, 0) {
+        let flags = (0..camera.len()).map(|i| i % 2 == 0).collect();
+        for part in parts(manifest.clone(), ground, config, camera, flags, 0) {
             let (kind, _, bytes) = part.encode().unwrap();
             assert!(bytes.len() <= BIN_BYTES_PER_PART);
             if kind == "package_camera" {
@@ -639,7 +676,17 @@ mod tests {
             receiver.receive(kind, &bytes).unwrap();
         }
         assert!(camera_parts > 1);
-        let (header, config, camera, terrain) = receiver.complete().unwrap();
+        let (header, config, camera, body, terrain) = receiver.complete().unwrap();
+        assert_eq!(body.len() * 2, camera.len());
+        assert_eq!(
+            body.as_slice(),
+            camera
+                .iter()
+                .step_by(2)
+                .copied()
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
         assert!(terrain.is_empty());
         assert_eq!(header.manifest, manifest);
         assert_eq!(wire::encode(&header.ground).unwrap(), ground_before);
@@ -653,7 +700,8 @@ mod tests {
     #[test]
     fn missing_duplicate_out_of_order_and_invalid_geometry_are_rejected() {
         let (manifest, ground, config, camera) = fixture();
-        let encoded: Vec<_> = parts(manifest, ground, config, camera, 0)
+        let flags = vec![false; camera.len()];
+        let encoded: Vec<_> = parts(manifest, ground, config, camera, flags, 0)
             .into_iter()
             .map(|p| p.encode().unwrap())
             .collect();
@@ -665,7 +713,8 @@ mod tests {
         assert!(receiver.receive(&encoded[1].0, &encoded[1].2).is_err());
         let invalid_bin = wire::encode(&(0usize, vec![vec![usize::MAX]])).unwrap();
         assert!(receiver.receive("package_bins", &invalid_bin).is_err());
-        let invalid_camera = wire::encode(&(0usize, vec![[Vec3::splat(f32::NAN); 3]])).unwrap();
+        let invalid_camera =
+            wire::encode(&(0usize, vec![([Vec3::splat(f32::NAN); 3], true)])).unwrap();
         assert!(receiver.receive("package_camera", &invalid_camera).is_err());
         assert!(receiver.complete().is_err());
     }

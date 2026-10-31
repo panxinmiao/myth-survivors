@@ -659,20 +659,18 @@ impl AppHandler for Box<Game> {
         self.benilla.prepare_actor_animations(&mut self.world);
         self.world.sync(engine, &snapshot, &events, presentation_dt);
         if let Some(audio) = &mut self.audio {
+            audio.sync_source_cvars(self.benilla.ui.script(), native(window).has_focus());
             audio.source_audio_environment(self.world.source_audio_environment(engine));
             let (eye, target, _) = self.world.view_frame(engine);
             let orientation = Quat::from_mat4(&Mat4::look_at_rh(eye, target, Vec3::Y).inverse());
-            // Hero-centered listener, oriented with the freely orbiting camera.
+            let listener = audio.source_listener(self.world.source_listener_character(&snapshot),
+                menilla_world::sound::host::ListenerPose { position: eye, rotation: orientation });
             audio.sync(
                 &snapshot,
                 &events,
                 presentation_dt,
-                [
-                    snapshot.hero.position.x,
-                    snapshot.hero.ground_y + 1.6,
-                    snapshot.hero.position.z,
-                ],
-                orientation.to_array(),
+                listener.position.to_array(),
+                listener.rotation.to_array(),
             );
         }
         if locomotion_input_changed {

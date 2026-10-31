@@ -184,8 +184,16 @@ impl BenillaView {
         self.install_region(package, attachments);
         Ok(())
     }
-    pub(crate) fn prepare_actor_animations(&self, world: &mut WowWorld) {
+    pub(crate) fn prepare_actor_animations(&mut self, world: &mut WowWorld) {
         world.camera_cvars(|name| self.ui.cvar(name));
+        let level = self
+            .ui
+            .cvar("spellEffectLevel")
+            .map_or(2, |value| benilla_ui::script::s_str_to_int(&value));
+        self.effects.set_spell_effect_level(level);
+        self.native_effects.set_density(
+            menilla_world::effects::dynamic_object::spell_effect_scale(level.clamp(0, 2)),
+        );
         if world.needs_spell_visual_definitions() {
             world.set_spell_visual_definitions(self.effects.spell_visual_definitions());
         }
@@ -201,6 +209,8 @@ impl BenillaView {
         world.after_animation(engine);
         let (base_eye, body_yaw, now, suspended) = world.source_camera_shake_frame();
         self.effects.set_presentation_time(now);
+        self.effects
+            .consume_model_shakes(&world.drain_source_model_shakes(engine), base_eye);
         let (eye, target, _) = world.view_frame(engine);
         self.effects.set_view(eye, target);
         self.effects
@@ -227,9 +237,7 @@ impl BenillaView {
         self.effects.set_view(eye, target);
         self.ui.set_facing(world.hero_facing());
         let mut frame = world.telegraph_frame(self.telegraph_texture_base);
-        frame
-            .batches
-            .extend(world.selection_frame(self.selection_texture_base).batches);
+        let selection = world.selection_frame(self.selection_texture_base);
         let light = world.effect_frame();
         let (mut far, mut near) = self.effects.frames(
             eye,
@@ -238,6 +246,10 @@ impl BenillaView {
             Some(world.source_scene()),
             light.as_ref(),
         );
+        merge_native_frame(&mut far, selection, 0);
+        if let Some(texture) = self.effects.source_blob_texture() {
+            merge_native_frame(&mut far, world.source_blob_frame(engine, texture), 0);
+        }
         let trail_units = world.source_kit_owners().into_iter().filter_map(|owner| {
             Some(menilla_world::effects::weapon_trail::UnitFrame {
                 owner,

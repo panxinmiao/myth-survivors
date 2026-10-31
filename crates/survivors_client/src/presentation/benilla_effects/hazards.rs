@@ -183,19 +183,23 @@ impl BenillaEffects {
             // The source Area char-proc owns Blizzard/Rain shards, independently
             // of the cast/impact models. The visual RNG never touches core RNG.
             if let Some((model, rate)) = shard {
-                let fraction = self.hazard_fraction.entry(hazard.id).or_default();
-                *fraction += rate.max(0.) * dt;
-                let births = (*fraction as usize).min(32);
-                *fraction -= births as f32;
-                for _ in 0..births {
-                    let r =
-                        radius(hazard.shape).unwrap_or(0.) * emit::rand01(&mut self.serial).sqrt();
-                    let angle = std::f32::consts::TAU * emit::rand01(&mut self.serial);
-                    let position = hazard.position + Vec2::new(r * angle.cos(), r * angle.sin());
+                let owner = (true, hazard.id);
+                self.dynamic_objects.begin(
+                    owner,
+                    hazard.id.rotate_left(1) | 1,
+                    model,
+                    radius(hazard.shape).unwrap_or(0.),
+                    rate,
+                    self.spell_effect_level,
+                );
+                for birth in self
+                    .dynamic_objects
+                    .step(&owner, at(hazard.position, ground), dt)
+                {
                     self.spawn(
-                        model,
+                        birth.model,
                         Stage::Shard,
-                        Mat4::from_translation(at(position, ground)),
+                        Mat4::from_translation(birth.position),
                         0.,
                         None,
                         None,
@@ -204,12 +208,6 @@ impl BenillaEffects {
                 }
             }
         }
-        self.hazard_fraction.retain(|id, _| {
-            snapshot
-                .enemy_hazards
-                .iter()
-                .any(|h| h.id == *id && live(snapshot, h))
-        });
     }
 }
 
@@ -353,7 +351,8 @@ mod tests {
         );
         let mut s = snapshot();
         let ground = |_: Vec2| 0.;
-        let bone = |_: Option<u64>, _: Endpoint| Some(Mat4::from_translation(Vec3::new(2., 7., 3.)));
+        let bone =
+            |_: Option<u64>, _: Endpoint| Some(Mat4::from_translation(Vec3::new(2., 7., 3.)));
         fx.sync(&s, &[trigger(&s)], 0.02, &ground, &bone, None);
         assert_eq!(
             fx.instances
@@ -470,7 +469,8 @@ mod tests {
     fn installed_beam_and_grid_use_actual_source_models_and_no_state_aura() {
         let mut fx = BenillaEffects::load(Path::new(r"Data")).unwrap();
         let ground = |_: Vec2| 0.;
-        let bone = |_: Option<u64>, _: Endpoint| Some(Mat4::from_translation(Vec3::new(2., 2., 3.)));
+        let bone =
+            |_: Option<u64>, _: Endpoint| Some(Mat4::from_translation(Vec3::new(2., 2., 3.)));
         for (spell, path) in [
             (16396, "dragonflamebreath180.m2"),
             (26029, "cthuneeyeattack.m2"),

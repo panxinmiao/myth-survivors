@@ -729,7 +729,7 @@ fn decode_region_impl(
         }
         if camera_bounds(transformed.iter().copied()) {
             static_triangles += hull.indices.len() / 3;
-            static_meshes.push(json!({"source":d.model,"unique_id":d.unique_id,
+            static_meshes.push(json!({"source":d.model,"unique_id":d.unique_id,"kind":"m2",
                 "positions":transformed.iter().map(|p| p.to_array()).collect::<Vec<_>>(),"indices":hull.indices}));
         }
         instances.push(json!({"asset_key":file,"source":d.model,"unique_id":d.unique_id,"position":p.to_array(),

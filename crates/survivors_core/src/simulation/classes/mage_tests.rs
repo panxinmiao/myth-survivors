@@ -457,6 +457,48 @@ fn polymorph_boss_immunity_three_sheep_cap_and_explicit_egg_adapter_exclusion() 
 }
 
 #[test]
+fn polymorph_application_retains_identity_when_two_units_share_a_position() {
+    let mut s = fixture(SkillId::Polymorph);
+    let position = Vec2::new(2., 3.);
+    let first = target(&mut s, position);
+    let chosen = target(&mut s, position);
+    for _ in 0..300 {
+        s.cooldowns[SkillId::Polymorph.index()] = 0.;
+        s.try_polymorph(chosen);
+        if s.events
+            .iter()
+            .any(|event| matches!(event, Event::SpellApplied { target, .. } if *target==chosen))
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        s.enemies
+            .iter()
+            .find(|enemy| enemy.id == first)
+            .unwrap()
+            .polymorph_until,
+        0
+    );
+    assert!(
+        s.enemies
+            .iter()
+            .find(|enemy| enemy.id == chosen)
+            .unwrap()
+            .polymorph_until
+            > 0
+    );
+    let receipt = s.events.iter().position(|event|matches!(event, Event::SpellApplied { skill:SkillId::Polymorph,target,position:p } if *target==chosen && *p==position)).unwrap();
+    assert!(matches!(
+        s.events[receipt - 1],
+        Event::Cast {
+            skill: SkillId::Polymorph,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn legendary_hand_of_justice_repeats_real_casts_with_one_shared_cooldown() {
     let mut s = fixture(SkillId::Fireball);
     target(&mut s, Vec2::new(0.0, -10.0));

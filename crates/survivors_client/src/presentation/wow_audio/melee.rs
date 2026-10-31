@@ -86,6 +86,7 @@ pub(super) struct Melee {
     npc: BTreeMap<u64, NpcAttack>,
     start_cues: Vec<Cue>,
     player_voice: CreatureSounds,
+    player_chest_material: Option<u32>,
     npc_markers: u64,
     npc_cues: u64,
     impacts: Vec<combat::VictimImpact>,
@@ -115,6 +116,7 @@ impl Melee {
             npc: BTreeMap::new(),
             start_cues: Vec::new(),
             player_voice: Default::default(),
+            player_chest_material: None,
             npc_markers: 0,
             npc_cues: 0,
             impacts: Vec::new(),
@@ -126,6 +128,9 @@ impl Melee {
         self.npc.clear();
         self.start_cues.clear();
         self.impacts.clear();
+    }
+    pub fn set_player_chest_material(&mut self, material: Option<u32>) {
+        self.player_chest_material = material;
     }
     pub fn kit_ids(&self) -> Vec<u32> {
         let mut kits = vec![MISS_1H, MISS_2H];
@@ -199,7 +204,7 @@ impl Melee {
                 NpcAttack {
                     route,
                     voice,
-                    slot: catalog.player_impact_slot(None),
+                    slot: catalog.player_impact_slot(self.player_chest_material),
                     damage: *damage,
                     instance: None,
                     swung: false,

@@ -141,7 +141,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     world.resize(&mut engine, options.size.0 as f32 / options.size.1 as f32);
     let loading = Instant::now();
     loop {
-        if let Some(view) = &benilla {
+        if let Some(view) = &mut benilla {
             view.prepare_actor_animations(&mut world);
         }
         world.sync(&mut engine, &simulation.snapshot(), &[], 0.0);
@@ -317,7 +317,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 || world.mage_appearance_key() != Some(world_appearance.key.as_str())
             {
                 engine.update(0.);
-                if let Some(view) = &benilla {
+                if let Some(view) = &mut benilla {
                     view.prepare_actor_animations(&mut world);
                 }
                 world.sync(&mut engine, &simulation.snapshot(), &[], 0.);
@@ -384,7 +384,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 boss.defeated = true;
             }
         }
-        if let Some(view) = &benilla {
+        if let Some(view) = &mut benilla {
             view.prepare_actor_animations(&mut world);
         }
         world.sync(&mut engine, &state, &[], 0.);
@@ -439,7 +439,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         let frames = (options.capture_seconds * 60.).round() as usize;
         for frame in 0..=frames {
             let (state, events) = benilla_effects::preview_step(&base, skill, frame as f32 / 60.);
-            if let Some(view) = &benilla {
+            if let Some(view) = &mut benilla {
                 view.prepare_actor_animations(&mut world);
             }
             world.sync(&mut engine, &state, &events, survivors_core::FIXED_DT);
@@ -532,7 +532,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             }];
         }
         for _ in 0..60 {
-            if let Some(view) = &benilla {
+            if let Some(view) = &mut benilla {
                 view.prepare_actor_animations(&mut world);
             }
             world.sync(&mut engine, &state, &[], 1. / 60.);
@@ -577,7 +577,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             .collect();
         }
         for _ in 0..120 {
-            if let Some(view) = &benilla {
+            if let Some(view) = &mut benilla {
                 view.prepare_actor_animations(&mut world);
             }
             world.sync(&mut engine, &state, &[], survivors_core::FIXED_DT);
@@ -595,7 +595,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 hazard.cast_time = 2.;
             }
         }
-        if let Some(view) = &benilla {
+        if let Some(view) = &mut benilla {
             view.prepare_actor_animations(&mut world);
         }
         world.sync(&mut engine, &state, &events, 0.);
@@ -616,7 +616,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             .expect("source equipment preview");
         state.phase = Phase::EquipmentChoice;
         state.equipment = equipment.snapshot();
-        if let Some(view) = &benilla {
+        if let Some(view) = &mut benilla {
             view.prepare_actor_animations(&mut world);
         }
         world.sync(&mut engine, &state, &[], 0.0);
@@ -644,7 +644,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             state.racial.damage_bonus = 0.15;
             state.waiting_for_movement = false;
         }
-        if let Some(view) = &benilla {
+        if let Some(view) = &mut benilla {
             view.prepare_actor_animations(&mut world);
         }
         world.sync(&mut engine, &state, &simulation.drain_events(), 0.);
@@ -676,7 +676,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             simulation.step(survivors_core::FIXED_DT);
             let events = simulation.drain_events();
             let state = simulation.snapshot();
-            if let Some(view) = &benilla {
+            if let Some(view) = &mut benilla {
                 view.prepare_actor_animations(&mut world);
             }
             world.sync(&mut engine, &state, &events, survivors_core::FIXED_DT);
@@ -819,7 +819,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                     survivors_core::GUARDIAN_RETURN_SPEED * presentation_time.min(0.6),
                     0.,
                 );
-            if let Some(view) = &benilla {
+            if let Some(view) = &mut benilla {
                 view.prepare_actor_animations(&mut world);
             }
             world.sync(&mut engine, &state, &[], 1. / 60.);
@@ -904,7 +904,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             } else {
                 vec![]
             };
-            if let Some(view) = &benilla {
+            if let Some(view) = &mut benilla {
                 view.prepare_actor_animations(&mut world);
             }
             world.sync(

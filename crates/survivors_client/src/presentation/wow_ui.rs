@@ -433,7 +433,6 @@ impl WowUi {
         self.backend
             .script
             .hosted(&mut self.backend.host, |script| {
-                script.set_window_size(size.0 as f32, size.1 as f32);
                 script.set_minimap_player(Some((
                     self.backend.map_origin[0] - s.hero.position.z,
                     self.backend.map_origin[1] - s.hero.position.x,

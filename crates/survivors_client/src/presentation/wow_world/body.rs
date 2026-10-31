@@ -1,11 +1,63 @@
 //! Only the Game's actual aura identities/lifetimes are projected here.
 //! Source slot order, pins, body nodes and animation requests live in Menilla.
+use super::WowWorld;
 use menilla_assets::{
     source_auras::StateKit,
     spell_visual::{SpellVisualDefinition, SpellVisualStage},
 };
+use myth::prelude::{Scene, Vec3};
 use std::{collections::BTreeMap, sync::Arc};
 use survivors_core::{Event, Phase, SkillId, Snapshot};
+
+impl WowWorld {
+    pub(super) fn sync_source_conform(&mut self, scene: &mut Scene, dt: f32) {
+        let mut errors = Vec::new();
+        let source = &self.source_scene;
+        let mut apply =
+            |root: myth::prelude::NodeHandle,
+             body: &mut menilla_world::runtime::source_body_state::SourceBodyState,
+             pose: Option<&menilla_world::runtime::actor_pose::ActorPoseHandle>| {
+                if !body.needs_conform() {
+                    return;
+                }
+                let Some(pose) = pose else { return };
+                let Some(world) =
+                    menilla_world::runtime::source_visibility::live_world(scene, root)
+                else {
+                    return;
+                };
+                let feet = Vec3::from(world.translation);
+                let normal = source
+                    .cast_ground_hit(feet + Vec3::Y * 2., 6.)
+                    .map(|hit| hit.normal);
+                // These host actor drivers are not parked by a separate LOD owner.
+                match body.conform(scene, root, normal, dt, false) {
+                    Ok(carrier) => pose.set_conform_carrier(carrier),
+                    Err(error) => errors.push(format!("source conform: {error:#}")),
+                }
+            };
+        if let Some(hero) = &mut self.hero {
+            apply(hero.root, &mut hero.body, self.hero_pose.as_ref());
+        }
+        for actor in self
+            .enemies
+            .values_mut()
+            .chain(self.summons.values_mut())
+            .chain(self.talent_pet.iter_mut())
+            .chain(self.hero_form.iter_mut())
+            .chain(self.corpses.values_mut().map(|corpse| &mut corpse.actor))
+        {
+            apply(
+                actor.root,
+                &mut actor.body,
+                actor.source_animation.as_ref().map(|(pose, _)| pose),
+            );
+        }
+        if let Some(error) = errors.into_iter().next() {
+            self.load_error = Some(error);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct BodyAuras {

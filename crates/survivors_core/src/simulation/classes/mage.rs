@@ -41,6 +41,11 @@ impl Simulation {
             radius: skill.radius,
             duration: 10.0,
         });
+        self.events.push(Event::SpellApplied {
+            skill: SkillId::Polymorph,
+            target,
+            position,
+        });
     }
     pub(in crate::simulation) fn pop_polymorph(&mut self, position: Vec2, max_hp: f32) {
         let skill = self.skill(SkillId::Polymorph);

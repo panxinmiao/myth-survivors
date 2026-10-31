@@ -33,6 +33,7 @@ pub struct WowPackage {
     // Worker packages carry the exact validated triangles without duplicating
     // the source collision JSON and parsing it again on the browser UI thread.
     camera_solids: Option<Arc<Vec<[Vec3; 3]>>>,
+    body_solids: Option<Arc<Vec<[Vec3; 3]>>>,
     pub source: Arc<WowSource>,
     pub models: BTreeMap<String, Arc<DecodedModel>>,
     pub terrain: Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
@@ -142,6 +143,7 @@ impl WowPackage {
             manifest,
             collision: json!({"schema":1,"ground":{"positions":[],"indices":[]},"static_meshes":[],"projected_blockers":[]}),
             camera_solids: None,
+            body_solids: None,
             source,
             models,
             terrain: Vec::new(),
@@ -172,6 +174,14 @@ impl WowPackage {
             return Ok(solids.clone());
         }
         Ok(Arc::new(camera_triangles(&self.collision)?))
+    }
+
+    /// Physical M2 hulls only; raw WMO walk faces are supplied by Menilla.
+    pub fn body_solids(&self) -> Result<Arc<Vec<[Vec3; 3]>>> {
+        if let Some(solids) = &self.body_solids {
+            return Ok(solids.clone());
+        }
+        Ok(Arc::new(collision_triangles(&self.collision, true)?))
     }
 
     /// CPU-only work for a loading worker. Caller retains the completed Arc for
@@ -524,6 +534,7 @@ impl WowPackage {
             manifest,
             collision,
             camera_solids: None,
+            body_solids: None,
             source,
             models,
             terrain,
@@ -590,12 +601,42 @@ impl WowPackage {
 // Preserve the full M2/WMO camera hull, including overhangs and vertical faces.
 // On Web this conversion runs once in the Worker, before bounded binary transfer.
 fn camera_triangles(collision: &Value) -> Result<Vec<[Vec3; 3]>> {
+    collision_triangles(collision, false)
+}
+fn is_m2_hull(mesh: &Value) -> bool {
+    matches!(mesh["kind"].as_str(), Some("m2" | "wmo_doodad"))
+        || mesh["source"].as_str().is_some_and(|p| {
+            p.rsplit('.')
+                .next()
+                .is_some_and(|e| e.eq_ignore_ascii_case("m2") || e.eq_ignore_ascii_case("mdx"))
+        })
+}
+#[cfg(target_arch = "wasm32")]
+fn camera_body_flags(collision: &Value) -> Result<Vec<bool>> {
+    let mut flags = Vec::new();
+    for mesh in array(
+        &collision["static_meshes"],
+        "camera collision static meshes",
+    )? {
+        let indices = array(&mesh["indices"], "camera collision indices")?;
+        require(
+            indices.len().is_multiple_of(3),
+            "camera collision indices not triangles",
+        )?;
+        flags.extend(std::iter::repeat_n(is_m2_hull(mesh), indices.len() / 3));
+    }
+    Ok(flags)
+}
+fn collision_triangles(collision: &Value, body_only: bool) -> Result<Vec<[Vec3; 3]>> {
     let meshes = array(
         &collision["static_meshes"],
         "camera collision static meshes",
     )?;
     let mut triangles = Vec::new();
     for mesh in meshes {
+        if body_only && !is_m2_hull(mesh) {
+            continue;
+        }
         let positions = array(&mesh["positions"], "camera collision positions")?;
         let points = positions
             .iter()

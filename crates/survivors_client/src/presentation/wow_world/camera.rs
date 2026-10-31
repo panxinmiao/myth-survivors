@@ -5,7 +5,10 @@ use menilla_world::runtime::camera::{
     self as source, collision::CollisionWorld, CameraPose, CameraSubject, SubjectState,
 };
 
-pub(super) fn prepare_collision(package: &WowPackage) -> Result<CollisionWorld, Box<dyn Error>> {
+pub(super) fn prepare_collision(
+    package: &WowPackage,
+    body_solids: &[[Vec3; 3]],
+) -> Result<CollisionWorld, Box<dyn Error>> {
     let origin = array3(&package.manifest["region"]["center_wow"])
         .map(menilla_assets::wow_to_myth)
         .unwrap_or(Vec3::ZERO);
@@ -13,7 +16,7 @@ pub(super) fn prepare_collision(package: &WowPackage) -> Result<CollisionWorld, 
         package.environment.as_deref(),
         origin,
         &package.camera_solids()?,
-        &[],
+        body_solids,
     )?)
 }
 

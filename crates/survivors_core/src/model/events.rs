@@ -30,6 +30,13 @@ pub struct DamageTakenOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// Confirmed application to an actual unit. The Cast's destination remains
+    /// a point; presentation must not reconstruct identity from that point.
+    SpellApplied {
+        skill: SkillId,
+        target: EntityId,
+        position: Vec2,
+    },
     SummonAttack {
         summon: EntityId,
         target: EntityId,

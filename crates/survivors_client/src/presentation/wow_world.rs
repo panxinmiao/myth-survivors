@@ -1,7 +1,10 @@
 //! Myth view of the authoritative survivors snapshot using local WoW imports.
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
 mod body;
+mod audio_host;
+mod model_events;
 mod camera;
+mod blob_shadows;
 mod combat_text_binding;
 mod environment;
 mod interaction;
@@ -207,6 +210,7 @@ pub struct WowWorld {
     native_effect_assets: Vec<Arc<menilla_world::effects::native::NativeEffectAssets>>,
     native_effect_assets_seen: Vec<Arc<menilla_world::effects::native::NativeEffectAssets>>,
     source_scene: menilla_world::runtime::scene_state::SourceSceneState,
+    blob_shadows: menilla_world::runtime::source_blob_shadow::SourceBlobShadows,
     source_renderer: menilla_world::runtime::source_render::SourceRenderer,
     transitions: BTreeMap<String, u64>,
     corpses_created: u64,
@@ -495,7 +499,8 @@ impl WowWorld {
         drop(_static_timing);
         let _collision_timing =
             crate::presentation::loading_metrics::Stage::new("scene_camera_collision", "");
-        let camera_collision = camera::prepare_collision(&package)?;
+        let body_solids = package.body_solids()?;
+        let camera_collision = camera::prepare_collision(&package, &body_solids)?;
         drop(_collision_timing);
         let _gpu_timing = crate::presentation::loading_metrics::Stage::new("scene_views", "");
         let region_lighting = lighting::RegionLighting::from_region(&package.manifest["region"]);
@@ -578,15 +583,20 @@ impl WowWorld {
         drop(_gpu_timing);
         let _interaction_timing =
             crate::presentation::loading_metrics::Stage::new("scene_interaction", "");
-        let interaction = interaction::InteractionFeedback::load(
-            &package.manifest,
-            package.environment.as_deref(),
-        )?;
-        drop(_interaction_timing);
-        let source_scene = menilla_world::runtime::scene_state::SourceSceneState::new(
+        let source_scene = menilla_world::runtime::scene_state::SourceSceneState::new_with_body_geometry(
             package.environment.clone(),
             &package.manifest["region"],
             &package.models,
+            &body_solids,
+        );
+        let interaction = interaction::InteractionFeedback::load(
+            &package.manifest, source_scene.decal_receivers(),
+        )?;
+        drop(_interaction_timing);
+        let origin = array3(&package.manifest["region"]["center_wow"])
+            .map(menilla_assets::wow_to_myth).unwrap_or(Vec3::ZERO);
+        let blob_shadows = menilla_world::runtime::source_blob_shadow::SourceBlobShadows::new(
+            source_scene.decal_receivers(), origin,
         );
         let mut source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
         source_renderer.register_effect_statics(&package.manifest["region"]);
@@ -657,6 +667,7 @@ impl WowWorld {
             clock: 0.,
             material_clock,
             source_scene,
+            blob_shadows,
             source_renderer,
             transitions: BTreeMap::new(),
             corpses_created: 0,
@@ -1102,9 +1113,11 @@ impl WowWorld {
                         .set_rotation(Quat::from_rotation_y(
                             self.hero_locomotion.output().body_yaw,
                         ));
-                    if let Some(old) = self.hero.take() {
+                    let body = if let Some(mut old) = self.hero.take() {
+                        old.body.unbind_model(scene,old.root);
                         scene.remove_node(old.root);
-                    }
+                        old.body
+                    } else { Default::default() };
                     self.hero = Some(Actor {
                         role: "mage".into(),
                         root,
@@ -1114,7 +1127,7 @@ impl WowWorld {
                         clip: String::new(),
                         scale: pending.model.scale,
                         source_animation: None,
-                        body: Default::default(),
+                        body,
                         equipment: None,
                         equipment_bound: false,
                     });
@@ -1364,7 +1377,11 @@ impl WowWorld {
             if let (Some(driver), Some(pose)) = (&mut self.hero_animation, &self.hero_pose) {
                 bind_equipment(scene, hero);
                 hero.body.set_slots(body_slots.get(None));
-                hero.body.sync(scene, hero.root, driver, self.clock);
+                if self.hero_form.is_none()
+                    && crate::presentation::class_presentation::form_display(snapshot.hero.form_spell_id).is_none() {
+                    hero.body.set_model(&self.mage_asset.decoded);
+                    hero.body.sync(scene, hero.root, driver, self.clock);
+                }
                 let requested = requested_animation;
                 let melee_tick = cast_request.and_then(|request| request.1);
                 if let Some(intent) = requested_kit_intent {
@@ -1751,7 +1768,18 @@ impl WowWorld {
         if self.hero_form.as_ref().is_some_and(|actor| {
             Some(actor.role.as_str()) != form.map(|display| format!("display_{display}")).as_deref()
         }) {
-            if let Some(actor) = self.hero_form.take() {
+            if let Some(mut actor) = self.hero_form.take() {
+                actor.body.unbind_model(scene,actor.root);
+                if let Some(hero)=&mut self.hero {
+                    hero.body=actor.body;
+                    hero.body.set_slots(body_slots.get(None));
+                    if form.is_none() {
+                        hero.body.set_model(&self.mage_asset.decoded);
+                        if let Some(driver)=&mut self.hero_animation {
+                            hero.body.sync(scene,hero.root,driver,self.clock);
+                        }
+                    }
+                }
                 scene.remove_node(actor.root);
             }
         }
@@ -1776,6 +1804,11 @@ impl WowWorld {
                         {
                             self.load_error = Some(error.to_string());
                         }
+                        let body=if let Some(hero)=&mut self.hero {
+                            hero.body.unbind_model(scene,hero.root);
+                            if let Some(pose)=&self.hero_pose { pose.set_conform_carrier(None); }
+                            std::mem::take(&mut hero.body)
+                        } else { Default::default() };
                         self.hero_form = Some(Actor {
                             role,
                             root,
@@ -1788,7 +1821,7 @@ impl WowWorld {
                             clip: String::new(),
                             scale: 1.,
                             source_animation: None,
-                            body: Default::default(),
+                            body,
                             equipment: None,
                             equipment_bound: false,
                         });
@@ -2090,6 +2123,7 @@ impl WowWorld {
             minute,
             sky_density,
         );
+        self.sync_source_conform(scene,visual_dt);
         let doodad_camera = Affine3A::from_mat4(
             Mat4::look_at_rh(self.camera_eye, self.camera_target, Vec3::Y).inverse(),
         );
@@ -2354,7 +2388,7 @@ impl WowWorld {
             "actor_pose":self.hero_pose.as_ref().map(|pose|pose.stats()),
             "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.output().aim,"body_yaw":self.hero_locomotion.output().body_yaw,"yaw_gap":self.hero_locomotion.output().yaw_gap,"animation_flags":self.hero_locomotion.output().flags,"achieved_speed":self.hero_locomotion.output().speed,"airborne_direction_flags":self.hero_locomotion.output().airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
             "jump":{"enabled":true,"airborne":self.hero_jump.last.airborne,"falling_far":self.hero_jump.last.falling_far,"launch_speed":self.hero_jump.last.launch_speed,"launch_y":self.hero_jump.last.launch_y,"height":self.hero_jump.last.height,"vertical_speed":self.hero_jump.last.vertical_speed,"elapsed":self.hero_jump.last.elapsed,"sequence":self.hero_jump.sequence,"takeoffs":self.hero_jump.takeoffs,"landings":self.hero_jump.landings,"driver":"menilla source creature actions","authority":"survivors_core ground_y + jump.height"},
-            "source_render":self.source_renderer.diagnostics(),"source_body_alpha":self.source_body_alpha(None),"source_doodads":self.live_doodads.stats(),"source_environment":source_environment,
+            "source_render":self.source_renderer.diagnostics(),"source_body_alpha":self.source_body_alpha(None),"source_blob_shadows":self.blob_shadows.diagnostics(),"source_doodads":self.live_doodads.stats(),"source_environment":source_environment,
             "source_atmosphere":self.environment.diagnostics(),
             "last_sampled_animation_readback":self.pose_readback,"ground_position_samples":self.position_samples,"max_ground_position_error":self.max_ground_error,
             "models":{"mage":{"display_id":self.package.manifest["models"]["mage"]["display_id"],"scale":self.mage_asset.scale},"monster":{"display_id":self.package.manifest["models"]["monster"]["display_id"],"base_scale":self.monster_asset.scale,"radius_scale":"core radius / 0.45 clamped 0.75..2.2"}},"inspection":self.inspection_role,"load_error":self.load_error
@@ -2556,7 +2590,7 @@ impl WowWorld {
     }
 
     pub fn ground_triangles(&self, min: CoreVec2, max: CoreVec2) -> Vec<[[f32; 3]; 3]> {
-        self.package.ground.triangles_in_rect(min, max)
+        self.source_scene.decal_triangles_in_rect(Vec2::new(min.x, min.z), Vec2::new(max.x, max.z))
     }
     pub fn hero_facing(&self) -> f32 {
         self.hero.as_ref().map_or(0., |h| h.facing)
@@ -2756,6 +2790,7 @@ fn sync_unit_source_frame(
         .source_animation
         .as_mut()
         .expect("installed source animation");
+    actor.body.set_model(&model.decoded);
     actor.body.sync(scene, actor.root, driver, now as f32);
     for &intent in intents {
         driver.queue_kit_intent(intent);

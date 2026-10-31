@@ -226,7 +226,8 @@ fn decode_selected_models_inner(
                 .iter()
                 .find(|(role, _, _, _)| *role == name)
                 .unwrap();
-            let proxy = native::missing_egg(&source, name, *entry, display, *scale)?;
+            let mut proxy = native::missing_egg(&source, name, *entry, display, *scale)?;
+            menilla_assets::set_unit_display_metadata(&mut proxy, &catalog, display);
             result.insert(name.into(), proxy);
             eprintln!(
                 "Source resource absent: {source}; explicit egg/cocoon proxy constructed (display{display})"
@@ -397,6 +398,7 @@ fn decode_selected_models_inner(
             });
         }
         model.metadata = info;
+        menilla_assets::set_unit_display_metadata(&mut model, &catalog, display);
         menilla_assets::appearance::preserve_equipment_palettes(chain, &mut model)?;
         result.insert(name.into(), model);
     }

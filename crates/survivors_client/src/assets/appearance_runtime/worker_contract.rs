@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use survivors_core::ClassId;
 
-const SCHEMA: u8 = 1;
+const SCHEMA: u8 = 2;
 
 pub(crate) fn request(
     data: &str,
@@ -153,7 +153,7 @@ mod tests {
         bad["class"] = 264.into();
         assert!(parse_request(&bad, "bundle").is_err());
         bad = copied.clone();
-        bad["appearance_schema"] = 2.into();
+        bad["appearance_schema"] = (SCHEMA + 1).into();
         assert!(parse_request(&bad, "bundle").is_err());
         for field in [
             "race_id",
