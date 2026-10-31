@@ -297,6 +297,11 @@ impl Simulation {
             let Some(i) = self.enemies.iter().position(|e| e.id == actor) else {
                 continue;
             };
+            // Returning guardians have one movement owner. Retained combat
+            // controls/fear must not hold or redirect the disengaged return.
+            if self.move_dormant_guardian(actor) {
+                continue;
+            }
             if self.talent_stunned(actor) || self.racial_control_remaining(actor) > 0.0 {
                 // Stun suspends both movement and attacking; root only stops
                 // movement. Other timed controls continue to expire during it.
@@ -309,9 +314,6 @@ impl Simulation {
                 continue;
             }
             if self.class_move_feared(actor) {
-                continue;
-            }
-            if self.move_dormant_guardian(actor) {
                 continue;
             }
             if self.boss_movement_locked(actor) || self.guardian_movement_locked(actor) {

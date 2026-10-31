@@ -215,13 +215,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 | "reroll"
                 | "rotate-left"
                 | "rotate-right"
+                | "return-home"
         )
     }) || (options.capture_ui_motion.is_some() && options.capture_ui.is_none())
     {
         return Err(
-            "--capture-ui-motion reveal|hover|hover-cycle|select|reroll|rotate-left|rotate-right requires --capture-ui"
+            "--capture-ui-motion reveal|hover|hover-cycle|select|reroll|rotate-left|rotate-right|return-home requires --capture-ui"
                 .into(),
         );
+    }
+    if options.capture_ui_motion.as_deref() == Some("return-home")
+        && options.capture_ui.as_deref() != Some("guardian")
+    {
+        return Err("return-home captures require --capture-ui guardian".into());
     }
     if matches!(
         options.capture_ui_motion.as_deref(),

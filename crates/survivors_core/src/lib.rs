@@ -18,6 +18,7 @@ pub use simulation::boss_horde::{
 pub use simulation::equipment_runtime::{LootKind, LootPickupSnapshot, LootSnapshot};
 pub use simulation::guardians::{
     GuardianLairSnapshot, GuardianSnapshot, GuardianStatus, GUARDIAN_MODEL_SCALE,
+    GUARDIAN_RETURN_SPEED,
 };
 pub use simulation::Simulation;
 // Crate-private vocabulary for common rule implementations, never parallel state.

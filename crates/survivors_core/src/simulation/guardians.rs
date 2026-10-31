@@ -4,6 +4,9 @@ use super::boss_horde::{Ability, Action};
 use super::*;
 
 pub const GUARDIAN_MODEL_SCALE: f32 = 1.35;
+/// Game rule: disengaged guards return at 14 yd/s (twice the base hero run
+/// speed). This fast reset is a gameplay adjustment, not recovered WoW AI.
+pub const GUARDIAN_RETURN_SPEED: f32 = 14.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardianStatus {
     Dormant,
@@ -176,7 +179,7 @@ impl Simulation {
             l.move_until = l.move_until.max(self.ticks + seconds_to_ticks(movement));
         }
     }
-    /// Inactive guards walk home instead of chasing or making melee attacks.
+    /// Inactive guards run home instead of chasing or making melee attacks.
     pub(super) fn move_dormant_guardian(&mut self, id: EntityId) -> bool {
         let Some(l) = self.guardians.lairs.iter().find(|l| l.entity == Some(id)) else {
             return false;
@@ -191,7 +194,9 @@ impl Simulation {
             if delta.length() > 0.3 {
                 self.enemies[i].position = self.collide(
                     e.position,
-                    e.position + delta.normalized() * (e.speed * FIXED_DT).min(delta.length()),
+                    e.position
+                        + delta.normalized()
+                            * (GUARDIAN_RETURN_SPEED * FIXED_DT).min(delta.length()),
                     e.radius,
                 );
             }
@@ -336,6 +341,9 @@ impl Simulation {
                 e.casting_until = None;
                 cancel.push(id);
             } else if !lair.awake
+                // A retained periodic hit must not alternate wake/reset while
+                // its target is still outside the same leash that reset it.
+                && self.position.distance(lair.home) <= 97.5
                 && (e.hp < e.max_hp
                     || (e.position.distance(lair.home) <= 3.
                         && e.position.distance(self.position) <= 20.))
@@ -619,9 +627,18 @@ mod tests {
         s.tick_guardians();
         assert!(s.enemy_hazard_snapshots().is_empty());
         let before = s.enemies[0].position.distance(home);
+        let combat_speed = s.enemies[0].speed;
         let hp = s.hp;
-        assert!(s.move_dormant_guardian(id));
-        assert!(s.enemies[0].position.distance(home) < before);
+        // A control arriving after reset cannot seize movement from the return
+        // owner; the combat speed and ordinary control rules remain unchanged.
+        s.talent_stun(id, 4.);
+        s.enemies[0].root = 4.;
+        s.enemies[0].slow = 4.;
+        s.enemies[0].slow_mult = 0.1;
+        s.move_enemies();
+        let travelled = before - s.enemies[0].position.distance(home);
+        assert!((travelled - GUARDIAN_RETURN_SPEED * FIXED_DT).abs() < 1e-5);
+        assert_eq!(s.enemies[0].speed, combat_speed);
         assert_eq!(s.hp, hp);
     }
     #[test]

@@ -5,6 +5,7 @@ use crate::presentation::wow_actor_pose;
 mod hover_feedback;
 
 pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
+    let guardian_return = options.capture_ui_motion.as_deref() == Some("return-home");
     let capture_show_helmet = options
         .profile_directory
         .as_ref()
@@ -476,12 +477,21 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         enemy.hp = 2400.;
         enemy.max_hp = 4000.;
         enemy.position = state.hero.position + RuleVec2::new(0., -9.);
+        if guardian_return {
+            enemy.position.x -= 4.;
+            enemy.hp = enemy.max_hp;
+            enemy.root_remaining = 4.;
+        }
         state.guardians.lairs = vec![survivors_core::GuardianLairSnapshot {
             index: 0,
             archetype_id: 609,
             position: enemy.position,
             entity_id: Some(enemy.id),
-            status: survivors_core::GuardianStatus::Awake,
+            status: if guardian_return {
+                survivors_core::GuardianStatus::Dormant
+            } else {
+                survivors_core::GuardianStatus::Awake
+            },
             respawn_seconds: 0.,
             casting_remaining: 0.,
         }];
@@ -792,7 +802,24 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     let visual_start = state.clone();
     for frame in 0..ui_frames {
         let presentation_time = frame as f32 / 60.;
-        if matches!(
+        if guardian_return {
+            // Inject only the render trajectory; the Core leash test covers real
+            // simulation movement. This exercises the same source gait and stop
+            // transition without modifying gameplay or inventing an animation rate.
+            state.elapsed = visual_start.elapsed + presentation_time;
+            state.enemies[0].position = visual_start.enemies[0].position
+                + RuleVec2::new(
+                    survivors_core::GUARDIAN_RETURN_SPEED * presentation_time.min(0.6),
+                    0.,
+                );
+            if let Some(view) = &benilla {
+                view.prepare_actor_animations(&mut world);
+            }
+            world.sync(&mut engine, &state, &[], 1. / 60.);
+            if let Some(view) = &mut benilla {
+                view.queue(&state, &[], 1. / 60., options.size);
+            }
+        } else if matches!(
             options.capture_ui.as_deref(),
             Some("markers" | "decals" | "bosscast" | "castfx" | "feedback" | "boundary")
         ) {
@@ -846,7 +873,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 view.queue(&state, &cast_events, survivors_core::FIXED_DT, options.size);
             }
         }
-        engine.update(0.0);
+        engine.update(if guardian_return { 1. / 60. } else { 0. });
         let selected = benilla.as_ref().and_then(|view| view.ui.selected_target());
         let hovered = if options.capture_ui.as_deref() == Some("guardian") {
             selected.map(wow_world::WorldHover::Enemy)
@@ -1025,6 +1052,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         }
         render_capture_frame(&mut engine, &mut world, &mut benilla, capture_ui.as_mut())?;
         if frame % 3 == 0 {
+            if guardian_return {
+                world.refresh_animation_readback(&engine);
+            }
             if let Some(directory) = options
                 .capture_frames
                 .as_ref()
@@ -1073,7 +1103,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         )?;
     }
     world.refresh_animation_readback(&engine);
-    let picking_probe = if options.capture_ui.as_deref() == Some("guardian") {
+    let picking_probe = if options.capture_ui.as_deref() == Some("guardian") && !guardian_return {
         // Fixed guardian composition: this pixel is on the visible torso, not
         // a projection calculated by the picking code itself. Exercise the
         // same source unprojection/posed triangle/halo path used by mouse releases.
@@ -1102,7 +1132,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             "native_loading":options.package.as_ref().map(|p|p.manifest["native_loading"].clone()),
             "loading_ui_fixture":loading_preview.as_ref().map(|_| "Actual loading UI renderer, original BLPs; synthetic 4/9 ADT layer loading progress for visual inspection only"),
             "appearance_fixture":serde_json::json!({"show_helmet":capture_show_helmet,"equipped_display_ids":state.gear.equipped.map(|id| id.map_or(0, |v| v.definition().display_id)),"read_only_profile":options.profile_directory.is_some() && (options.capture_ui.is_none() || matches!(options.capture_ui.as_deref(),Some("armory-profile" | "ready")))}),
-            "fixture":if matches!(options.capture_ui.as_deref(),Some("guardian"|"bosscast"|"castfx")) {Some("presentation-only guardian HP, position and awake fixture; optional cloned cast/hazard timer and source event; no gameplay damage; actual source target portrait and FrameXML".to_owned())} else if options.capture_ui.as_deref()==Some("buffs") {Some("presentation-only shield156 and Perception6/10sec snapshot; original BuffFrame reads same native feed".to_owned())} else if options.capture_ui.as_deref()==Some("equipment") {Some("presentation-only frozen original equipment offer; real core UI command transactions tested separately".to_owned())} else if matches!(options.capture_ui.as_deref(), Some("markers"|"decals")) {Some("presentation-only synthetic four hazard shapes and three pickup kinds; no rule mutation or native interaction acceptance".to_owned())} else if options.fall_lab {Some("explicit 20-yard triangle platform above imported ground; real core contacts, no snapshot edits".to_owned())} else {options.effect.map(|s|format!("presentation-only synthetic {s:?}; no rule mutation"))},
+            "fixture":if guardian_return {Some("presentation-only guardian return trajectory at Core return speed, then stop; real source gait/pose/GPU; Core leash rules verified separately, no gameplay or OS input acceptance".to_owned())} else if matches!(options.capture_ui.as_deref(),Some("guardian"|"bosscast"|"castfx")) {Some("presentation-only guardian HP, position and awake fixture; optional cloned cast/hazard timer and source event; no gameplay damage; actual source target portrait and FrameXML".to_owned())} else if options.capture_ui.as_deref()==Some("buffs") {Some("presentation-only shield156 and Perception6/10sec snapshot; original BuffFrame reads same native feed".to_owned())} else if options.capture_ui.as_deref()==Some("equipment") {Some("presentation-only frozen original equipment offer; real core UI command transactions tested separately".to_owned())} else if matches!(options.capture_ui.as_deref(), Some("markers"|"decals")) {Some("presentation-only synthetic four hazard shapes and three pickup kinds; no rule mutation or native interaction acceptance".to_owned())} else if options.fall_lab {Some("explicit 20-yard triangle platform above imported ground; real core contacts, no snapshot edits".to_owned())} else {options.effect.map(|s|format!("presentation-only synthetic {s:?}; no rule mutation"))},
             "world_feedback_fixture":match options.capture_ui.as_deref() {
                 Some("feedback")=>Some("presentation-only three original rune models, two timed buffs, one new and one duplicate GearLooted notification; no rule or profile mutation"),
                 Some("boundary")=>Some("presentation-only hero at (0,-118), original circular zone beacons; no movement-rule validation"),
@@ -1121,7 +1151,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         options.size.1,
         image::ColorType::Rgba8,
     )?;
-    if matches!(options.capture_ui.as_deref(), Some("guardian" | "markers")) {
+    if matches!(options.capture_ui.as_deref(), Some("guardian" | "markers")) && !guardian_return {
         hover_feedback::verify(
             &mut engine,
             &mut world,

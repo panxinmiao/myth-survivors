@@ -224,3 +224,53 @@ impl Simulation {
         self.tick_class_summons(hits);
     }
 }
+
+#[cfg(test)]
+mod guardian_return_tests {
+    use super::*;
+
+    #[test]
+    fn retained_dot_cannot_reawaken_a_guardian_outside_its_leash() {
+        let mut sim = Simulation::with_config(
+            11,
+            Config {
+                class_id: ClassId::Warlock,
+                obstacles: vec![],
+                bosses: vec![],
+                ..Config::default()
+            },
+        );
+        sim.phase = Phase::Playing;
+        sim.waiting_for_movement = false;
+        sim.ticks = seconds_to_ticks(20.);
+        sim.tick_guardians();
+        let lair = sim.guardian_snapshot().lairs[0].clone();
+        let id = lair.entity_id.unwrap();
+        sim.position = lair.position;
+        sim.tick_guardians();
+        assert_eq!(sim.guardian_status(id), Some(GuardianStatus::Awake));
+        sim.skill_levels[SkillId::Corruption.index()] = 1;
+        sim.class_dot(SkillId::Corruption, id, 1., 2., 1., false);
+        let index = sim.enemies.iter().position(|enemy| enemy.id == id).unwrap();
+        sim.enemies[index].position = lair.position + Vec2::new(10., 0.);
+        sim.position = lair.position + Vec2::new(98., 0.);
+        sim.tick_guardians();
+        assert_eq!(sim.guardian_status(id), Some(GuardianStatus::Dormant));
+
+        // Exercise a real retained periodic hit, not an artificial HP reset.
+        sim.ticks += 1;
+        sim.tick_classes(&mut vec![]);
+        assert!(sim.enemies[index].hp < sim.enemies[index].max_hp);
+        sim.tick_guardians();
+        assert_eq!(sim.guardian_status(id), Some(GuardianStatus::Dormant));
+        let before = sim.enemies[index].position.distance(lair.position);
+        sim.move_enemies();
+        let travelled = before - sim.enemies[index].position.distance(lair.position);
+        assert!((travelled - GUARDIAN_RETURN_SPEED * FIXED_DT).abs() < 1e-5);
+
+        // Damaged-wakes still applies once the hero is back inside the leash.
+        sim.position = lair.position + Vec2::new(90., 0.);
+        sim.tick_guardians();
+        assert_eq!(sim.guardian_status(id), Some(GuardianStatus::Awake));
+    }
+}

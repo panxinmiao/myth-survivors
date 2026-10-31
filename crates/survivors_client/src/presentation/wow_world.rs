@@ -1383,7 +1383,10 @@ impl WowWorld {
                     .set_rotation(Quat::from_rotation_y(actor.facing));
                 // Proximity does not stop a moving source track. A moving attack
                 // belongs on the source upper lane while the gait keeps its rate.
-                let source_moving = moving && enemy.root_remaining <= 0.;
+                // Core has already resolved movement locks. An evading guard
+                // can move despite retained control; its actual displacement
+                // must keep the gait active rather than slide in an idle pose.
+                let source_moving = moving;
                 let speed = if source_moving { velocity.length() } else { 0. };
                 let cast_clip = if model.clips.contains_key("cast") {
                     "cast"
