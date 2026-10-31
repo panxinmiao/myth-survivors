@@ -45,6 +45,9 @@ struct RigWire {
 }
 
 impl PreparedAppearanceRig {
+    pub fn sound_kit_ids(&self) -> Vec<u32> {
+        self.pose.sound_kit_ids()
+    }
     pub fn prepare(
         source: &WowSource,
         class: survivors_core::ClassId,
@@ -185,9 +188,15 @@ impl PreparedAppearanceRig {
             fingerprint: self.fingerprint.clone(),
             key: self.key.clone(),
             source: self.pose.source.clone(),
-            cast_alias: self.pose.clips.get("cast").and_then(|cast| self.pose.clips.iter()
-                .find(|(name, clip)| name.as_str() != "cast" && clip.seq_index == cast.seq_index)
-                .map(|(name, _)| name.clone())),
+            cast_alias: self.pose.clips.get("cast").and_then(|cast| {
+                self.pose
+                    .clips
+                    .iter()
+                    .find(|(name, clip)| {
+                        name.as_str() != "cast" && clip.seq_index == cast.seq_index
+                    })
+                    .map(|(name, _)| name.clone())
+            }),
             attachments: self.attachments.clone(),
             portrait: self.portrait,
             footsteps: self.footsteps.clone(),
@@ -195,16 +204,37 @@ impl PreparedAppearanceRig {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn decode_worker_with_model(bytes: &[u8], appearance: &NativeAppearance) -> Result<Arc<Self>> {
+    pub(crate) fn decode_worker_with_model(
+        bytes: &[u8],
+        appearance: &NativeAppearance,
+    ) -> Result<Arc<Self>> {
         let wire: RigWire = menilla_assets::wire::decode(bytes)?;
-        let rig = appearance.decoded.source_rig.as_deref().context("canonical appearance rig missing")?;
-        let pose = ActorPoseSource::from_prepared_rig(&wire.source, &appearance.model,
-            wire.cast_alias.as_deref(), rig)?;
-        ensure!(wire.attachments.values().all(|(index, offset)|
-            *index < pose.skeleton.bones.len() && offset.iter().all(|v| v.is_finite())),
-            "prepared actor attachment is invalid");
-        let result = Arc::new(Self { fingerprint: wire.fingerprint, key: wire.key,
-            pose, attachments: wire.attachments, portrait: wire.portrait, footsteps: wire.footsteps });
+        let rig = appearance
+            .decoded
+            .source_rig
+            .as_deref()
+            .context("canonical appearance rig missing")?;
+        let pose = ActorPoseSource::from_prepared_rig(
+            &wire.source,
+            &appearance.model,
+            wire.cast_alias.as_deref(),
+            rig,
+        )?;
+        ensure!(
+            wire.attachments
+                .values()
+                .all(|(index, offset)| *index < pose.skeleton.bones.len()
+                    && offset.iter().all(|v| v.is_finite())),
+            "prepared actor attachment is invalid"
+        );
+        let result = Arc::new(Self {
+            fingerprint: wire.fingerprint,
+            key: wire.key,
+            pose,
+            attachments: wire.attachments,
+            portrait: wire.portrait,
+            footsteps: wire.footsteps,
+        });
         result.validate(appearance)?;
         Ok(result)
     }
@@ -228,5 +258,4 @@ impl PreparedAppearanceRig {
             footsteps: PreparedFootsteps::default(),
         })
     }
-
 }

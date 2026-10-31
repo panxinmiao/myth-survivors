@@ -42,7 +42,10 @@ fn main() -> Result<()> {
         "manifest must be outside both read-only input installations"
     );
     std::fs::create_dir_all(&staging)?;
-    let reference = Chain::open(&reference_path)?;
+    let mut reference = Chain::open(&reference_path)?;
+    // Use the same effective source table as the shipped runtime. File names
+    // embedded in this DBC are relative to DirectoryBase and need its parser.
+    let sound_kits = benilla_formats::load_sound_kit_catalog(&mut reference)?;
     let wow = Chain::open(&wow_path)?;
     let recovery = SupplementalSource::from_path(&reference, Some(&wow_path))?;
     let mut requests = BTreeMap::<String, Request>::new();
@@ -86,6 +89,7 @@ fn main() -> Result<()> {
     let mut missing = BTreeMap::<String, Value>::new();
     let mut errors = Vec::new();
     let mut tombstoned = Vec::new();
+    let mut model_sound_kit_gaps = Vec::new();
     while let Some(path) = queue.pop_front() {
         if !seen.insert(path.clone()) {
             continue;
@@ -98,7 +102,10 @@ fn main() -> Result<()> {
             missing.insert(path, json!({"reason":"reference_tombstone"}));
             continue;
         }
-        let result = resolve(&reference, &wow, &recovery, &path);
+        let model_sound = requests.get(&path).is_some_and(|request| {
+            request.owners.iter().any(|owner| owner.starts_with("m2-soundkit:"))
+        });
+        let result = resolve(&reference, &wow, &recovery, &path, model_sound);
         let resolved = match result {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
@@ -113,7 +120,7 @@ fn main() -> Result<()> {
                 continue;
             }
         };
-        let dependencies = embedded_paths(&path, &resolved.bytes);
+        let mut dependencies = embedded_paths(&path, &resolved.bytes);
         for dependency in &dependencies {
             request(
                 &mut requests,
@@ -123,6 +130,28 @@ fn main() -> Result<()> {
             );
             if !seen.contains(dependency) {
                 queue.push_back(dependency.clone());
+            }
+        }
+        if path.ends_with(".m2") || path.ends_with(".mdx") {
+            let ids = benilla_formats::parse_m2_animations(&resolved.bytes).iter()
+                .flat_map(|clip| &clip.events)
+                .filter(|event| matches!(&event.ident, b"$SND" | b"$DSO" | b"$DSL") && event.data != 0)
+                .map(|event| event.data).collect::<BTreeSet<_>>();
+            for id in ids {
+                let Some(kit) = sound_kits.get(id) else {
+                    model_sound_kit_gaps.push(json!({"model":path,"kit":id,
+                        "reason":"marker has no effective reference SoundEntries row"}));
+                    continue;
+                };
+                for (file, _) in &kit.files {
+                    let dependency = normalize(file).context("invalid M2 sound-kit file path")?;
+                    request(&mut requests, &dependency, true, &format!("m2-soundkit:{path}:{id}"));
+                    dependencies.insert(dependency.clone());
+                    // A name may have been visited earlier as an optional raw
+                    // string. The exact kit edge now authorizes its WoW source.
+                    if missing.remove(&dependency).is_some() { seen.remove(&dependency); }
+                    if !seen.contains(&dependency) { queue.push_back(dependency); }
+                }
             }
         }
         let staged_path = stage_path(&staging, &path);
@@ -174,7 +203,7 @@ fn main() -> Result<()> {
         "coverage":{"kind":"conservative-reference-superset","listed_reference_files":listed.len(),
             "seed_paths":seed_count,"visited_paths":seen.len(),
             "required_roots":"effective reference listfile entries, existing source literals and explicit requests",
-            "additional_paths":"audited supplemental allowlist and recursive embedded paths",
+            "additional_paths":"audited supplemental allowlist, recursive embedded paths, and exact SoundEntries files referenced by bundled M2 sound markers",
             "limitations":["Not a minimal or schema-complete closure; listfiles can omit names.",
                 "Embedded-path discovery cannot resolve every dynamic DBC/XML/Lua name construction.",
                 "Explicit runtime read requests and isolated standalone game verification are required before release.",
@@ -182,7 +211,8 @@ fn main() -> Result<()> {
         "summary":{"files":files.len(),"total_bytes":total_bytes,"selections":selections,
             "missing_required":missing_required.len(),"missing_optional":missing_optional.len(),"errors":errors.len()},
         "files":files.into_values().collect::<Vec<_>>(),"missing_required":missing_required,
-        "missing_optional":missing_optional,"errors":errors,"tombstoned":tombstoned});
+        "missing_optional":missing_optional,"errors":errors,"tombstoned":tombstoned,
+        "model_sound_kit_gaps":model_sound_kit_gaps});
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -210,6 +240,7 @@ fn resolve(
     wow: &Chain,
     recovery: &SupplementalSource,
     path: &str,
+    model_sound: bool,
 ) -> Result<Option<Resolved>> {
     if reference.contains(path) {
         let reference_bytes = reference.read(path)?;
@@ -259,6 +290,21 @@ fn resolve(
             archive: recovery
                 .archive(reference, path)
                 .context("recovery provenance absent")?,
+            reference_hash: None,
+        }));
+    }
+    // This is a build-time exact dependency of an already selected source M2,
+    // not a runtime fallback or permission to copy the source sound archive.
+    // Reference content and delete markers have already won above.
+    if model_sound && wow.contains(path) {
+        let bytes = wow.read(path)?;
+        return Ok(Some(Resolved {
+            wow_hash: Some(hash(&bytes)),
+            bytes,
+            kind: "wow_model_sound_dependency",
+            selection: "source_m2_soundkit_exact_addition",
+            archive: wow.find_file_archive(path)
+                .context("model sound dependency provenance absent")?.to_owned(),
             reference_hash: None,
         }));
     }

@@ -23,6 +23,7 @@ pub(super) struct LiveDoodads {
     clock: SceneClock,
     rng: AnimRng,
     sound_events: u64,
+    pending_sounds: Vec<menilla_world::sound::SourceSoundEvent>,
 }
 impl LiveDoodads {
     pub fn clock(&self) -> &SceneClock {
@@ -130,16 +131,41 @@ impl LiveDoodads {
         }
         self.hosts
             .update(scene, self.clock.now(), dt, camera, &mut self.rng, &gates)?;
-        // Audio's separate migration consumes these source kit events later.
-        // Drain the existing per-frame queue so an absent consumer cannot grow it.
-        self.sound_events += self.hosts.drain_sounds().len() as u64;
+        let sounds = self.hosts.drain_sounds();
+        self.sound_events += sounds.len() as u64;
+        self.pending_sounds.extend(sounds.into_iter().map(|event| {
+            menilla_world::sound::SourceSoundEvent {
+                owner: format!("{}:doodad", event.key),
+                ident: event.ident,
+                kit: event.kit,
+                position: event.position,
+            }
+        }));
         Ok(())
+    }
+    pub fn sound_owners(&self, scene: &Scene) -> Vec<String> {
+        self.placements
+            .iter()
+            .filter(|(root, _)| scene.node(**root).is_some())
+            .map(|(_, placement)| format!("{}:doodad", placement.key))
+            .collect()
+    }
+    pub fn drain_sound_events(
+        &mut self,
+        scene: &Scene,
+    ) -> Vec<menilla_world::sound::SourceSoundEvent> {
+        let live = self.sound_owners(scene);
+        std::mem::take(&mut self.pending_sounds)
+            .into_iter()
+            .filter(|event| live.contains(&event.owner))
+            .collect()
     }
     pub fn stats(&self) -> Value {
         let mut stats = self.hosts.stats();
         stats["placements"] = json!(self.placements.len());
         stats["free_clock_seconds"] = json!(self.clock.now());
-        stats["sound_events_pending_audio_migration"] = json!(self.sound_events);
+        stats["source_sound_events"] = json!(self.sound_events);
+        stats["pending_source_sound_events"] = json!(self.pending_sounds.len());
         stats
     }
 }

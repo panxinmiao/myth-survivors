@@ -2073,6 +2073,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "menilla-audio"
+version = "0.2.0"
+dependencies = [
+ "cpal",
+ "js-sys",
+ "kira",
+ "mint",
+ "serde",
+ "serde_json",
+ "symphonia",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "menilla-ffx"
 version = "0.2.0"
 dependencies = [
@@ -2227,21 +2242,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
-]
-
-[[package]]
-name = "myth_audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "js-sys",
- "kira",
- "mint",
- "serde",
- "serde_json",
- "symphonia",
- "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
@@ -3725,9 +3725,9 @@ dependencies = [
  "js-sys",
  "log",
  "menilla-assets",
+ "menilla-audio",
  "menilla-world",
  "myth-engine",
- "myth_audio",
  "myth_ui_native",
  "myth_wow_assets",
  "pollster",

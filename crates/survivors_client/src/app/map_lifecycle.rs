@@ -106,6 +106,11 @@ impl Game {
             } else {
                 if let Some(audio) = &mut self.audio {
                     audio.install_appearance_rig(&ready.rig);
+                    audio.preload_model_sounds(
+                        menilla_world::runtime::source_equipment::model_sound_kit_ids(
+                            &ready.world.decoded,
+                        ),
+                    );
                 }
                 self.world
                     .queue_native_effect_assets(ready.native_effects.clone());
@@ -432,6 +437,7 @@ impl Game {
         let previous_audio =
             if let (Some(audio), Some(region)) = (&mut self.audio, prepared.audio.take()) {
                 let previous = audio.install_region(region);
+                audio.preload_model_sounds(world.source_sound_kit_ids());
                 if let Some(rig) = &self.world_appearance_rig {
                     audio.install_appearance_rig(rig);
                 }

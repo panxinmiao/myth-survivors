@@ -8,6 +8,7 @@ mod markers;
 mod movement;
 use movement::SampledMovement;
 mod picking;
+mod source_sounds;
 pub(crate) use picking::WorldHover;
 use std::{
     collections::{BTreeMap, BTreeSet},

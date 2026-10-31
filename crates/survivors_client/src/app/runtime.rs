@@ -150,7 +150,8 @@ impl AppHandler for Box<Game> {
             &options.package.as_ref().unwrap().manifest,
             options.audio_enabled,
         ) {
-            Ok(audio) => {
+            Ok(mut audio) => {
+                audio.preload_model_sounds(world.source_sound_kit_ids());
                 println!("audio_boot={}", audio.evidence());
                 Some(audio)
             }
@@ -956,6 +957,8 @@ impl AppHandler for Box<Game> {
         self.benilla.after_animation(engine, &mut self.world);
         // Always drain; disabling audio must not queue stale attacks for later.
         let cast_events = self.world.drain_hero_cast_events(engine);
+        let model_events = self.world.drain_source_sound_events(engine);
+        let model_owners = self.world.source_sound_owners(engine);
         if let Some(audio) = &mut self.audio {
             let snapshot = self.simulation.snapshot();
             for event in cast_events {
@@ -977,6 +980,9 @@ impl AppHandler for Box<Game> {
                     self.world.hero_sound_event_point(engine, bone, offset)
                 });
             }
+        }
+        if let Some(audio) = &mut self.audio {
+            audio.source_model_events(model_events, &model_owners);
         }
         self.target_portrait.request(
             self.benilla

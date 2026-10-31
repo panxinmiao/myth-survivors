@@ -436,6 +436,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             }
             // Silent capture consumes the same one-shot pose queue as native render.
             world.drain_hero_cast_events(&engine);
+            world.drain_source_sound_events(&engine);
             preview_state = Some(state);
         }
     } else if matches!(
@@ -653,6 +654,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                 benilla.after_animation(&engine, &mut world);
             }
             world.drain_hero_cast_events(&engine);
+            world.drain_source_sound_events(&engine);
             if frame % 3 == 0 {
                 if let Some(directory) = options
                     .capture_frames

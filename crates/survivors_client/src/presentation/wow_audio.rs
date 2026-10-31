@@ -11,12 +11,15 @@ mod browser;
 mod footsteps;
 mod hazards;
 mod melee;
+mod model_sounds;
+#[cfg(not(target_arch = "wasm32"))]
+mod model_sounds_probe;
 mod music;
 mod rooms;
 
-use anyhow::Result;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use anyhow::Context;
+use anyhow::Result;
 use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
 use benilla_ui::script::{MusicRequest, SoundRequest};
 use myth_audio::{AudioConfig, AudioEngine, Bus, ClipId, Playback, VoiceId};
@@ -91,6 +94,7 @@ struct ChannelVoice {
     path: String,
     voice: VoiceId,
     lane: VoiceLane,
+    base_volume: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +102,7 @@ enum VoiceLane {
     Default,
     File,
     Footstep,
+    ModelPool,
 }
 
 struct MissileFlight {
@@ -184,6 +189,9 @@ fn manifest_area(manifest: &Value) -> u32 {
 /// with the drained event batch, and UI methods only after accepted interaction.
 pub(crate) struct WowAudio {
     engine: AudioEngine,
+    model_sounds: menilla_world::sound::ModelSoundRuntime,
+    model_emitters: model_sounds::ModelEmitters,
+    model_dt: f32,
     music: music::MusicController,
     footsteps: footsteps::Footsteps,
     source: Arc<WowSource>,
@@ -230,6 +238,7 @@ impl WowAudio {
         rig: &crate::presentation::wow_actor_pose::PreparedAppearanceRig,
     ) {
         self.footsteps.install_body(rig.footsteps());
+        self.preload_model_sounds(rig.sound_kit_ids());
         for kit in self.footsteps.kit_ids() {
             self.preload_kit(kit);
         }
@@ -264,6 +273,7 @@ impl WowAudio {
     pub(crate) fn install_region(&mut self, prepared: PreparedRegionAudio) -> PreparedRegionAudio {
         // Shared transport survives; a previous map's owner IDs must not keep
         // looping after switching regions. UI/music are owned by menu state.
+        self.model_sounds.release_all();
         self.engine.stop_bus(Bus::Sfx);
         self.engine.stop_bus(Bus::Ambience);
         self.stopped_on_reset += self.loops.len() as u64;
@@ -385,6 +395,9 @@ impl WowAudio {
         let melee = melee::Melee::new(&mut chain)?;
         let mut out = Self {
             engine,
+            model_sounds: Default::default(),
+            model_emitters: Default::default(),
+            model_dt: 0.,
             music: music::MusicController::new_with_source(data, source.supplemental_snapshot())?,
             footsteps: footsteps::Footsteps::new(data, manifest)?,
             source,
@@ -595,7 +608,8 @@ impl WowAudio {
         let key = sound_path_key(path);
         if (lane == VoiceLane::Footstep
             && self.channels.iter().filter(|s| s.lane == lane).count() >= FOOTSTEP_VOICES)
-            || (kit.flags & sound_kit_flags::NO_DUPLICATES != 0
+            || (lane != VoiceLane::ModelPool
+                && kit.flags & sound_kit_flags::NO_DUPLICATES != 0
                 && self.channels.iter().any(|s| s.path == key))
         {
             self.rejected += 1;
@@ -639,6 +653,7 @@ impl WowAudio {
                     path: sound_path_key(&path),
                     voice,
                     lane,
+                    base_volume: volume,
                 });
                 Some(voice)
             }
@@ -769,6 +784,7 @@ impl WowAudio {
                     path: sound_path_key(path),
                     voice,
                     lane: VoiceLane::File,
+                    base_volume: 1.,
                 }),
                 Err(_) => self.rejected += 1,
             }
@@ -899,9 +915,11 @@ impl WowAudio {
                 self.spells.insert(75, sound);
             }
         }
+        self.model_dt = dt.max(0.);
         let entering_world =
             self.run.is_some() && self.phase == Phase::Menu && snapshot.phase != Phase::Menu;
         if self.run != Some(snapshot.run_id) {
+            self.model_sounds.release_all();
             self.stopped_on_reset += self.loops.len() as u64;
             // The music controller owns its streams and source-authored fades.
             // Start increments run_id too: stopping Music here would truncate
@@ -1281,15 +1299,17 @@ impl WowAudio {
                 Event::Hit {
                     skill, position, ..
                 } if snapshot.phase != Phase::Menu
-                    && !matches!(skill, SkillId::ArcaneMissiles | SkillId::FaerieFire) => self
-                    .once(
+                    && !matches!(skill, SkillId::ArcaneMissiles | SkillId::FaerieFire) =>
+                {
+                    self.once(
                         self.spell(skill.definition().spell_id).impact,
                         point(position),
                         // A killing hit emits EnemyDied in the same batch. Only
                         // held sources belong to that actor; its impact one-shot
                         // must survive the actor cleanup to remain audible.
                         None,
-                    ),
+                    )
+                }
                 Event::SpellBurst {
                     skill, position, ..
                 } if !ended => self.once(
@@ -1456,6 +1476,7 @@ impl WowAudio {
             })
             .collect();
         json!({"backend":format!("{:?}",self.engine.status()),"stats":format!("{:?}",self.engine.stats()),
+            "source_model_events":self.model_sounds.stats(),"source_model_output":self.model_emitters.stats(),
             "source_snapshot":self.source.fingerprint,
             "supplemental_dependencies":self.source.provenance["supplemental_dependencies"],
             "loaded_clips":self.clips.len(),"failed_files":self.failures,"active_loops":self.loops.len(),
@@ -1577,6 +1598,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     let snapshot = sim.snapshot();
     let immutable = snapshot.clone();
     let source_behavior = verify_source_behavior(&mut audio, &snapshot, output)?;
+    let model_source_events = model_sounds_probe::verify(data, manifest, output)?;
     let rune_audio = verify_rune_audio(&mut audio, region, output)?;
     // Isolate every route: a background bed must not make a missing spell pass.
     audio.ambience = 0;
@@ -1840,7 +1862,8 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
         })
         .collect();
     let full_source_coverage = audio.failures.is_empty() && guardian_aggro_available;
-    let supported_routes_passed = ui_peak > 0.0001
+    let supported_routes_passed = model_source_events["passed"] == true
+        && ui_peak > 0.0001
         && spell_passed
         && peak(&sfx_pcm) > 0.0001
         && guardian_route_valid
@@ -1858,7 +1881,7 @@ pub(crate) fn verify(data: &Path, manifest: &Value, output: &Path, audible: bool
     let report = json!({"supported_routes_passed":supported_routes_passed,
         "region_id":region.key(),"fixture_class":"per-spell source owning class",
         "spell_route_scope":"104 synthetic Cast/Hit routes plus ground-area audio; not every talent proc, actual rule execution or human listening",
-        "source_behavior":source_behavior,"rune_audio":rune_audio,"missing_path_audit":source_file_audit,
+        "source_behavior":source_behavior,"model_source_events":model_source_events,"rune_audio":rune_audio,"missing_path_audit":source_file_audit,
         "full_source_coverage":full_source_coverage,"source_coverage_scope":"original archives plus exact pinned supplemental dependencies","missing_source_files":missing_source_files,
         "read_or_decode_failures":read_or_decode_failures,
         "coverage":"read-only MPQ decode + Kira offline PCM; optional bounded device exercise",
