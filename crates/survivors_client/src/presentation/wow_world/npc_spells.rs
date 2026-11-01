@@ -307,6 +307,7 @@ mod tests {
         snapshot.phase = Phase::Playing;
         let mut enemy = survivors_core::EnemySnapshot {
             id: 71,
+            level: 1,
             position: CoreVec2::ZERO,
             hp: 20.,
             max_hp: 20.,

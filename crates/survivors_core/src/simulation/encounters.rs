@@ -218,6 +218,8 @@ impl Simulation {
         self.enemies.push(Enemy {
             summoned_by: None,
             id,
+            // Survivors rule: ordinary NPCs keep the player's level at their spawn.
+            level: self.level,
             position,
             hp,
             max_hp: hp,
@@ -250,6 +252,7 @@ impl Simulation {
         self.enemies.push(Enemy {
             summoned_by: None,
             id,
+            level: 0,
             position,
             hp,
             max_hp: hp,

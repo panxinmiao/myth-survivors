@@ -698,8 +698,7 @@ fn enemy_state(e: &survivors_core::EnemySnapshot, region: survivors_core::Region
         name: Some(enemy_name(e, region)),
         health: display_health(e.hp),
         max_health: display_health(e.max_hp),
-        // Core provides no NPC level; source UnitLevel preserves an unknown level as zero.
-        level: 0,
+        level: e.level,
         rank: if e.boss {
             3
         } else if e.elite {

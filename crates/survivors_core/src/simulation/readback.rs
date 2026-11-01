@@ -41,6 +41,7 @@ impl Simulation {
                 .iter()
                 .map(|e| EnemySnapshot {
                     id: e.id,
+                    level: e.level,
                     position: e.position,
                     hp: e.hp,
                     max_hp: e.max_hp,

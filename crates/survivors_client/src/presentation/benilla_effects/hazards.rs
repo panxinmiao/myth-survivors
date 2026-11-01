@@ -263,6 +263,7 @@ mod tests {
         s.waiting_for_movement = false;
         s.enemies.push(survivors_core::EnemySnapshot {
             id: 81,
+            level: 1,
             position: Vec2::new(2., 3.),
             hp: 100.,
             max_hp: 100.,

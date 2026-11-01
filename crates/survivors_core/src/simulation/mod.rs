@@ -50,6 +50,7 @@ impl Rng {
 struct Enemy {
     summoned_by: Option<EntityId>,
     id: EntityId,
+    level: u32,
     position: Vec2,
     hp: f32,
     max_hp: f32,

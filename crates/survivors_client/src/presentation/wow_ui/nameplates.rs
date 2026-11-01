@@ -64,8 +64,7 @@ impl WowUi {
                     health: enemy.hp,
                     max_health: enemy.max_hp,
                     name: enemy_name(enemy, snapshot.region_id),
-                    // Core has no NPC level field. Do not turn the hero's level into an NPC fact.
-                    level: None,
+                    level: (enemy.level != 0).then_some(enemy.level),
                     reaction: 1,
                     friendly: false,
                     is_player: false,

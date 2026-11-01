@@ -402,6 +402,7 @@ mod tests {
         let mut snapshot = sim.snapshot();
         snapshot.enemies.push(survivors_core::EnemySnapshot {
             id: 71,
+            level: 1,
             position: snapshot.hero.position + Vec2::new(10., 0.),
             hp: 20.,
             max_hp: 20.,

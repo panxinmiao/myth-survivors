@@ -90,6 +90,7 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
         .map_or(0., |s| s.radius);
     snapshot.enemies = vec![EnemySnapshot {
         id: ENEMY,
+        level: 1,
         position: target,
         hp: 100.,
         max_hp: 100.,
@@ -3122,6 +3123,7 @@ mod tests {
         let actor = 700;
         snapshot.enemies.push(survivors_core::EnemySnapshot {
             id: actor,
+            level: 1,
             position: Vec2::new(0., -8.),
             hp: 100.,
             max_hp: 100.,

@@ -246,6 +246,10 @@ async function startupAssets(base) {
         const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', data)), b => b.toString(16).padStart(2, '0')).join('');
         if (hash !== file.sha256) throw new Error('Browser UI font integrity check failed');
         uiFont = data;
+      } else if (/\.(mp3|ogg|wav)$/i.test(file.name)) {
+        // Music uses the shared asynchronous audio reader, not Chain::read's
+        // WASM cache. Retain this bounded startup request for that exact URL.
+        window.__myth_audio_preload(url, data);
       } else entries.push([url, data]);
     },
     progress: ({done, total, bytes}) => {

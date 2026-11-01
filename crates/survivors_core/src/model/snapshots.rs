@@ -163,6 +163,8 @@ pub struct SkillSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnemySnapshot {
     pub id: EntityId,
+    /// Survivors NPC level captured from the player at spawn; zero if unspecified.
+    pub level: u32,
     pub position: Vec2,
     pub hp: f32,
     pub max_hp: f32,

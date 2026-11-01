@@ -16,6 +16,8 @@ if ($taskLock -notmatch '(?m)^name = "wasm-bindgen"\r?\nversion = "0\.2\.122"\r?
 $taskTarget = Join-Path $taskRoot 'target'
 $taskWasm = Join-Path $taskTarget 'wasm32-unknown-unknown\release\survivors_client.wasm'
 $taskDist = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $taskRoot 'web\dist' }
+$taskProviderPin = Get-Content -LiteralPath (Join-Path $taskRoot 'MENILLA.lock.json') -Raw | ConvertFrom-Json
+$taskSharedRuntime = Join-Path ([IO.Path]::GetFullPath((Join-Path $taskRoot $taskProviderPin.provider_path))) 'web\runtime'
 Push-Location -LiteralPath $taskRoot
 try {
     $taskArgs = @('build', '--release', '--locked', '--target', 'wasm32-unknown-unknown', '--target-dir', $taskTarget, '-p', 'survivors_client', '--lib')
@@ -25,8 +27,11 @@ try {
     New-Item -ItemType Directory -Force -Path $taskDist | Out-Null
     & $BindgenPath --target web --out-name myth_survivors --out-dir $taskDist $taskWasm
     if ($LASTEXITCODE -ne 0) { throw 'wasm-bindgen generation failed.' }
-    foreach ($taskName in @('index.html', 'boot.js', 'audio-bridge.js', 'audio-worker.js', 'audio-decode-worker.js', 'audio-worklet.js', 'asset-worker.js', 'asset-bridge.js', 'asset-prefetch.js')) {
+    foreach ($taskName in @('index.html', 'boot.js', 'audio-worker.js', 'audio-decode-worker.js', 'asset-worker.js', 'asset-bridge.js', 'asset-prefetch.js')) {
         Copy-Item -LiteralPath (Join-Path $taskRoot "web\$taskName") -Destination (Join-Path $taskDist $taskName) -Force
+    }
+    foreach ($taskName in @('audio-bridge.js', 'audio-worklet.js')) {
+        Copy-Item -LiteralPath (Join-Path $taskSharedRuntime $taskName) -Destination (Join-Path $taskDist $taskName) -Force
     }
     # Keep the optional browser CJK fallback and its license next to the client.
     Copy-Item -LiteralPath (Join-Path $taskRoot 'web\fonts') -Destination $taskDist -Recurse -Force

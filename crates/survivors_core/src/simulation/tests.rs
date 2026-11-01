@@ -22,6 +22,36 @@ fn empty_config() -> Config {
 }
 
 #[test]
+fn ordinary_npc_level_is_captured_at_spawn_and_survives_player_level_changes() {
+    let mut s = Simulation::with_config(42, empty_config());
+    let spec = s.config.enemy_types[0].clone();
+    s.level = 7;
+    let first = s.add_enemy(Vec2::ZERO, &spec);
+    s.level = 9;
+    let second = s.add_enemy(Vec2::new(3., 0.), &spec);
+    let snapshot = s.snapshot();
+    assert_eq!(snapshot.hero.level, 9);
+    assert_eq!(
+        snapshot
+            .enemies
+            .iter()
+            .find(|e| e.id == first)
+            .unwrap()
+            .level,
+        7
+    );
+    assert_eq!(
+        snapshot
+            .enemies
+            .iter()
+            .find(|e| e.id == second)
+            .unwrap()
+            .level,
+        9
+    );
+}
+
+#[test]
 fn extracted_spell_and_xp_reference_points_are_preserved() {
     assert_eq!(xp_to_next(1), 5.0);
     assert_eq!(xp_to_next(2), 9.0);
