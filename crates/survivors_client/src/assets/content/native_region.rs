@@ -705,7 +705,7 @@ fn decode_region_impl(
                 .next()
                 .unwrap_or("prop");
             let file = identity.static_asset_key("props", decoded_models.len(), stem);
-            let decoded = super::model::decode_placed_model(chain, &d.model)?;
+            let decoded = menilla_assets::model_prepare::decode_placed_model(chain, &d.model)?;
             let stats = decoded.metadata.clone();
             models.insert(file.clone(), Arc::new(decoded));
             decoded_models.insert(d.model.clone(), (file.clone(), stats.clone()));

@@ -11,8 +11,7 @@ pub mod wardrobe;
 pub use model::class_outfits::{class_outfit, class_weapon, WeaponPresentation};
 pub use model::{
     decode_character_appearance_with_identity, decode_pickup_models, decode_selected_models,
-    decode_selected_models_with_supplemental, decode_static_model, SupplementalSource,
-    SUPPLEMENTAL_ASSET_PATHS,
+    decode_selected_models_with_supplemental, SupplementalSource, SUPPLEMENTAL_ASSET_PATHS,
 };
 pub use region_actors::{region_actor_names, REGION_ACTOR_DISPLAYS};
 pub use source::WowSource;

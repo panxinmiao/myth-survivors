@@ -661,7 +661,7 @@ mod tests {
         let catalog = load_creature_catalog(&mut original).unwrap();
         for display in [10056, 16213, 9832] {
             let model = catalog.model(display).unwrap();
-            let source = model_path(&model.model_path);
+            let source = model_file_name(&model.model_path);
             assert!(recover(&mut original, &source, &model.textures, &off)
                 .unwrap()
                 .is_none());
@@ -713,7 +713,10 @@ mod tests {
         }
         let catalog = load_creature_catalog(&mut original).unwrap();
         let source = catalog.model(9832).unwrap();
-        assert_eq!(model_path(&source.model_path), ZIGGURAT_RECOVERY[0].0);
+        assert_eq!(
+            model_file_name(&source.model_path),
+            key(ZIGGURAT_RECOVERY[0].0)
+        );
         assert_eq!(source.textures[0].as_deref(), Some("ZigguratCrystal"));
         let bytes = on.read_actor(&original, ZIGGURAT_RECOVERY[0].0).unwrap();
         assert_eq!(

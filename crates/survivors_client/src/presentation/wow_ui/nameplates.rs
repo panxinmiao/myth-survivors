@@ -45,7 +45,7 @@ impl WowUi {
                 .iter()
                 .any(|unit| unit.id + 100 == previous.key)
             {
-                self.backend.script.set_unit_by_guid(previous.key, None);
+                self.backend.publish_world_unit(previous.key, None);
             }
         }
         self.nameplate_player_level = snapshot.hero.level;
@@ -55,8 +55,7 @@ impl WowUi {
             .map(|enemy| {
                 let key = enemy.id + 100;
                 self.backend
-                    .script
-                    .set_unit_by_guid(key, Some(enemy_state(enemy, snapshot.region_id)));
+                    .publish_world_unit(key, Some(enemy_state(enemy, snapshot.region_id)));
                 NameplateUnit {
                     key,
                     position: Vec3::ZERO,
@@ -118,7 +117,7 @@ impl WowUi {
                 camera_unit: centre,
                 player_level: self.nameplate_player_level,
                 target: self.selected_target.map(|id| id + 100),
-                hovered: None,
+                hovered: self.hovered_unit,
                 looking,
                 ground_targeting: false,
             },

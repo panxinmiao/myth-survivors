@@ -1,4 +1,4 @@
-use menilla_movement::{BodyWorld, Capsule, mover::MoverState, wrap_yaw};
+use menilla_movement::{mover::MoverState, wrap_yaw, BodyWorld, Capsule};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -144,6 +144,7 @@ pub struct Simulation {
     swim_state: menilla_movement::swim::SwimState,
     swim_control: menilla_movement::swim::Control,
     liquid_subject: menilla_movement::liquid_world::LiquidSubject,
+    hero_room_reach: Option<f32>,
     mover_ticks: u64,
     ground_y: f32,
     feet_y: f32,
@@ -321,6 +322,7 @@ impl Simulation {
             swim_state: Default::default(),
             swim_control: Default::default(),
             liquid_subject: Default::default(),
+            hero_room_reach: None,
             mover_ticks: 0,
             ground_y: 0.0,
             feet_y: 0.0,
@@ -377,6 +379,12 @@ impl Simulation {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Source body geometry fact supplied by the host; it changes neither the
+    /// authoritative position nor the capsule, movement rules or input state.
+    pub fn set_hero_room_reach(&mut self, reach: Option<f32>) {
+        self.hero_room_reach = reach.filter(|value| value.is_finite());
     }
 
     pub fn command(&mut self, command: Command) -> Result<(), CommandError> {
@@ -651,6 +659,7 @@ impl Simulation {
         self.swim_state = Default::default();
         self.swim_control = Default::default();
         self.liquid_subject = Default::default();
+        self.hero_room_reach = None;
         self.mover_ticks = 0;
         self.equipment.reset();
         self.loot = LootState::default();
@@ -903,7 +912,11 @@ fn seconds_to_ticks(seconds: f32) -> u64 {
 }
 
 fn axis_sign(axis: f32) -> f32 {
-    if axis == 0.0 { 0.0 } else { axis.signum() }
+    if axis == 0.0 {
+        0.0
+    } else {
+        axis.signum()
+    }
 }
 
 struct Fingerprint(u64);

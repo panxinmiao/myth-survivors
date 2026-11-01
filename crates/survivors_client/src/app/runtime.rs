@@ -672,6 +672,8 @@ impl AppHandler for Box<Game> {
                 println!("locomotion_input={}", locomotion_verify::input_json(input));
             }
         }
+        self.simulation
+            .set_hero_room_reach(self.world.hero_room_reach(engine));
         if smoke && self.simulation.snapshot().phase == Phase::Playing {
             // Accelerated validation still submits ordinary input before every
             // fixed step; no encounter timestamps or damage are skipped/patched.
@@ -859,6 +861,11 @@ impl AppHandler for Box<Game> {
         self.ui.end_frame(native(window), output);
         self.menu_drawn = snapshot.phase == Phase::Menu;
         self.wow_cursor.finish_frame(window);
+        self.benilla.ui.sync_world_hover(
+            &snapshot,
+            self.wow_cursor.hovered(),
+            self.camera_controls.dragging(),
+        );
         self.world.update_interaction_feedback(
             engine,
             &snapshot,

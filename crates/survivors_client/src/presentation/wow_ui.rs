@@ -114,6 +114,7 @@ pub struct WowUi {
     classes: benilla_formats::ChrClasses,
     races: benilla_formats::ChrRaces,
     selected_target: Option<u64>,
+    hovered_unit: Option<u64>,
     nameplate_units: Vec<menilla_world::ui::nameplates::NameplateUnit>,
     nameplate_player_level: u32,
     nameplate_flashes: HashSet<u64>,
@@ -242,6 +243,7 @@ impl WowUi {
             classes,
             races,
             selected_target: None,
+            hovered_unit: None,
             nameplate_units: Vec::new(),
             nameplate_player_level: 1,
             nameplate_flashes: HashSet::new(),
@@ -331,6 +333,33 @@ impl WowUi {
     }
     pub fn selected_target(&self) -> Option<u64> {
         self.selected_target
+    }
+    pub fn sync_world_hover(
+        &mut self,
+        snapshot: &Snapshot,
+        hover: Option<crate::presentation::wow_world::WorldHover>,
+        looking: bool,
+    ) {
+        use crate::presentation::wow_world::WorldHover;
+        let guid = (snapshot.phase == Phase::Playing && !looking)
+            .then(|| match hover {
+                Some(WorldHover::Enemy(id)) => Some(id + 100),
+                Some(WorldHover::Loot(_)) => None,
+                None => self.backend.hovered_nameplate(),
+            })
+            .flatten();
+        let unit = snapshot
+            .enemies
+            .iter()
+            .find(|enemy| Some(enemy.id + 100) == guid && enemy.hp > 0.);
+        self.hovered_unit = unit.map(|unit| unit.id + 100);
+        self.backend.sync_world_hover(unit.map(|enemy| {
+            menilla_world::ui::world_hover::UnitHover {
+                unit: enemy_state(enemy, snapshot.region_id),
+                // EnemySnapshot exposes no UNIT_FIELD_TARGET; do not infer it from AI.
+                target: 0,
+            }
+        }));
     }
     pub fn select_target(&mut self, target: Option<u64>) {
         if self.selected_target != target {
@@ -596,7 +625,7 @@ impl WowUi {
         self.backend.rebuild();
     }
     pub fn stats(&self) -> Value {
-        json!({"nameplates":self.backend.diagnostics()["nameplates"],"backend":"benilla FrameXML/Lua on Myth GPU","pin":PIN,"stock_files":self.backend.loaded_files,
+        json!({"world_hover":{"guid":self.backend.script.world_mouseover(),"hovered_unit":self.hovered_unit},"nameplates":self.backend.diagnostics()["nameplates"],"backend":"benilla FrameXML/Lua on Myth GPU","pin":PIN,"stock_files":self.backend.loaded_files,
             "stock_frames":self.backend.loaded_frames,"draw_quads":self.backend.draws.len(),"textures":self.backend.textures.len(),
             "glyphs":self.backend.font_atlas.stats()["glyph_cells"],"font_fallback":self.backend.font_atlas.stats(),"missing_textures":self.backend.missing,"script_errors":self.backend.errors,
             "portrait":"live native MPQ mage with source M2 camera","portrait_loaded":self.backend.render.has_player_portrait() && self.backend.player_portrait_ready,

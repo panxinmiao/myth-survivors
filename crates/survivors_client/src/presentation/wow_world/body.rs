@@ -10,6 +10,14 @@ use std::{collections::BTreeMap, sync::Arc};
 use survivors_core::{Phase, Snapshot};
 
 impl WowWorld {
+    /// The active displayed body supplies source bounds and its actual root
+    /// transform. Missing source bodies leave the pure query's minimum reach.
+    pub(crate) fn hero_room_reach(&self, engine: &myth::prelude::Engine) -> Option<f32> {
+        let actor = self.hero_form.as_ref().or(self.hero.as_ref())?;
+        self.source_renderer
+            .body_room_reach(engine.scene_manager.active_scene()?, actor.root)
+    }
+
     pub(super) fn sync_source_conform(&mut self, scene: &mut Scene, dt: f32) {
         let mut errors = Vec::new();
         let source = &self.source_scene;

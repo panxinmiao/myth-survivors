@@ -40,7 +40,7 @@ pub(crate) fn export_mage_loadout(
     Ok(metadata)
 }
 pub fn export_static_model(chain: &mut Chain, source: &str, destination: &Path) -> Result<Value> {
-    let model = model_content::decode_static_model(chain, source)?;
+    let model = menilla_assets::model_prepare::decode_static_model(chain, source)?;
     export_decoded_static_model(chain, &model, destination)
 }
 pub fn export_pickup_models(chain: &mut Chain, out: &Path) -> Result<Value> {
@@ -63,17 +63,6 @@ struct Rig {
 
 fn axes(v: [f32; 3]) -> [f32; 3] {
     [-v[1], v[2], -v[0]]
-}
-
-#[cfg(test)]
-fn model_path(source: &str) -> String {
-    let path = source.replace('/', "\\");
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".mdx") || lower.ends_with(".mdl") {
-        format!("{}.m2", &path[..path.len() - 4])
-    } else {
-        path
-    }
 }
 
 fn basis() -> Mat4 {
@@ -795,8 +784,10 @@ mod tests {
         let create = benilla_formats::CharCreateCatalog::load(&mut chain).unwrap();
         let display = create.body_display(1, 1).unwrap();
         assert_eq!(display, 50);
-        let source = model_path(&catalog.model(display).unwrap().model_path);
-        assert_eq!(source, r"Character\Human\Female\HumanFemale.m2");
+        let source = menilla_assets::model_prepare::model_file_name(
+            &catalog.model(display).unwrap().model_path,
+        );
+        assert_eq!(source, r"character\human\female\humanfemale.m2");
         let bytes = chain.read(&source).unwrap();
         let playable = parse_m2_playable_animation_lookup(&bytes).unwrap();
         let clips = parse_m2_animations(&bytes);

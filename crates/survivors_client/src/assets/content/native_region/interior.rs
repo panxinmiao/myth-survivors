@@ -353,7 +353,7 @@ pub(super) fn decode(
                 effect_sources.insert(d.model.clone(), (source, particles, ribbons));
             }
             let key = format!("buildings/{}/doodad-{}", identity.key(), assets.len());
-            match super::super::model::decode_placed_model(chain, &d.model) {
+            match menilla_assets::model_prepare::decode_placed_model(chain, &d.model) {
                 Ok(model) => {
                     models.insert(key.clone(), Arc::new(model));
                     assets.insert(d.model.clone(), key.clone());

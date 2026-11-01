@@ -81,7 +81,11 @@ impl Simulation {
         // pitch emitter/integration -> per-motion mouse handoff -> selected mover.
         let height = menilla_movement::mover::CAPSULE_HEIGHT;
         let liquids = &self.config.body_geometry.liquids;
-        let surface = liquids.surface_at(self.mover.pos.to_array(), &mut self.liquid_subject, 2.);
+        let surface = liquids.surface_at(
+            self.mover.pos.to_array(),
+            &mut self.liquid_subject,
+            self.hero_room_reach.unwrap_or(0.),
+        );
         self.swim_state.liquid_surface = surface;
         let swimming = menilla_movement::swim::update_swimming(
             &mut self.mover,

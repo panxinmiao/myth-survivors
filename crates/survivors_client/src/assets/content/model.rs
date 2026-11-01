@@ -15,6 +15,7 @@ mod native;
 #[path = "model/supplemental.rs"]
 mod supplemental;
 use crate::assets::content::region_actors::REGION_ACTOR_DISPLAYS;
+use menilla_assets::model_prepare::model_file_name;
 use menilla_assets::DecodedModel;
 pub use supplemental::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
 
@@ -172,7 +173,7 @@ fn decode_selected_models_inner(
         let creature = catalog
             .model(display)
             .context("required creature display missing")?;
-        let source = model_path(&creature.model_path);
+        let source = model_file_name(&creature.model_path);
         let recovered = if matches!(name, "enemy_9600" | "enemy_9605" | "enemy_9607") {
             supplemental::recover(chain, &source, &creature.textures, supplemental)?
         } else {
@@ -295,7 +296,9 @@ fn decode_selected_models_inner(
                 .as_array_mut()
                 .expect("appearance attachments")
                 .extend(virtual_items);
-            info["appearance"]["virtual_item_facts"] = json!("Core phase display ids only; class/subclass/material/sheath absent, source defaults retained");
+            info["appearance"]["virtual_item_facts"] = json!(
+                "Core phase display ids only; class/subclass/material/sheath absent, source defaults retained"
+            );
         }
         info["source_m2"] = json!(source);
         info["source_archive"] = json!(chain
@@ -426,32 +429,6 @@ pub fn decode_character_appearance_with_identity(
     .remove("mage")
     .context("decoded mage missing")
 }
-pub fn decode_static_model(chain: &mut Chain, source: &str) -> Result<DecodedModel> {
-    menilla_assets::model_prepare::decode_static_model(chain, &model_path(source))
-}
-
-/// Placed M2s share the viewer's live source rig and material preparation. WMO
-/// group geometry remains static; collision continues to use its authored hull.
-pub fn decode_placed_model(chain: &mut Chain, source: &str) -> Result<DecodedModel> {
-    if !model_path(source).to_ascii_lowercase().ends_with(".m2") {
-        return decode_static_model(chain, source);
-    }
-    let source_m2 = model_path(source);
-    let mut model = menilla_assets::decode_model(chain, &source_m2, &[], true)?;
-    // The canonical typed source_rig already owns skeleton and curves. Keep only
-    // the small lookup directory in metadata, never a second JSON curve payload.
-    if let Some(animation) = model
-        .metadata
-        .as_object_mut()
-        .and_then(|metadata| metadata.remove("source_doodad_animation"))
-    {
-        model.metadata["source_doodad_playable_lookup"] = animation["playable_lookup"].clone();
-    }
-    model.metadata["source"] = json!(source);
-    model.metadata["source_m2"] = json!(source_m2);
-    model.metadata["placed_model_live"] = json!(true);
-    Ok(model)
-}
 pub fn decode_pickup_models(chain: &mut Chain) -> Result<BTreeMap<String, DecodedModel>> {
     let catalog = benilla_formats::load_gameobject_catalog(chain)?;
     let source = catalog
@@ -462,22 +439,12 @@ pub fn decode_pickup_models(chain: &mut Chain) -> Result<BTreeMap<String, Decode
         source.to_ascii_lowercase().contains("treasurechest01"),
         "Unexpected chest source {source}"
     );
-    let mut model = decode_static_model(chain, &source)?;
-    model.metadata["source_m2"] = json!(model_path(&source));
+    let mut model = menilla_assets::model_prepare::decode_static_model(chain, &source)?;
+    model.metadata["source_m2"] = json!(model_file_name(&source));
     model.metadata["gameobject_display_id"] = json!(259);
     model.metadata["gameobject_entry"] = json!(9005);
     model.metadata["world_scale"] = json!(1.0);
     model.metadata["identity_source"] =
         json!("AzerothSurvivors SHA0258b8a4 VA1459543a0 + source GameObjectDisplayInfo.dbc row259");
     Ok(BTreeMap::from([("cache".into(), model)]))
-}
-
-fn model_path(source: &str) -> String {
-    let path = source.replace('/', "\\");
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".mdx") || lower.ends_with(".mdl") {
-        format!("{}.m2", &path[..path.len() - 4])
-    } else {
-        path
-    }
 }

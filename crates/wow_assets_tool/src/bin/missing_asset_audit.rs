@@ -4,9 +4,10 @@
 //! An MPQ listfile is not exhaustive: exact-path hash lookup is reported separately.
 use anyhow::{ensure, Context, Result};
 use benilla_formats::Chain;
+use menilla_assets::model_prepare::decode_static_model;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
-use survivors_client::assets::content::model::{decode_static_model, SUPPLEMENTAL_ASSET_PATHS};
+use survivors_client::assets::content::model::SUPPLEMENTAL_ASSET_PATHS;
 
 const MODEL_DBC: &str = r"DBFilesClient\CreatureModelData.dbc";
 const DISPLAY_DBC: &str = r"DBFilesClient\CreatureDisplayInfo.dbc";

@@ -134,5 +134,64 @@ pub(super) fn verify(
     if !passed {
         return Err(format!("hover GPU verification failed: {report}").into());
     }
+    if matches!(expected, wow_world::WorldHover::Enemy(_)) && benilla.is_some() {
+        // Reuse the real pick with no selected target, so selection cannot mask
+        // the world-hover UI input. The frozen fixture never submits a command.
+        let selected = benilla.as_ref().and_then(|view| view.ui.selected_target());
+        benilla.as_mut().unwrap().ui.select_target(None);
+        benilla.as_mut().unwrap().ui.probe_nameplates()?;
+        let mut samples = Vec::new();
+        for (name, hover) in [("off", None), ("on", actual), ("leave", None)] {
+            let view = benilla.as_mut().unwrap();
+            view.ui.sync_world_hover(state, hover, false);
+            view.after_animation(engine, world);
+            let script = view.ui.script();
+            let exists = script.eval::<bool>("return not not UnitExists('mouseover')")?;
+            let unit_name = script.eval::<String>("return UnitName('mouseover') or ''")?;
+            let tooltip = script.eval::<bool>("return not not GameTooltip:IsShown()")?;
+            if exists != hover.is_some() || (exists && (unit_name.is_empty() || !tooltip)) {
+                return Err(format!(
+                    "world-hover UI {name}: exists={exists}, name={unit_name:?}, tooltip={tooltip}"
+                )
+                .into());
+            }
+            let stats = view.ui.stats();
+            let wow_world::WorldHover::Enemy(id) = expected else {
+                unreachable!()
+            };
+            let plate = stats["nameplates"]["units"]
+                .as_array()
+                .and_then(|units| {
+                    units
+                        .iter()
+                        .find(|unit| unit["guid"].as_u64() == Some(id + 100))
+                })
+                .ok_or("world-hover fixture nameplate missing")?;
+            if plate["lit"].as_bool() != Some(hover.is_some()) {
+                return Err(format!(
+                    "world-hover UI {name}: unselected nameplate highlight {plate}"
+                )
+                .into());
+            }
+            samples.push(serde_json::json!({"stage":name,"mouseover_exists":exists,"unit_name":unit_name,"tooltip_shown":tooltip,"stock_ui":stats}));
+            if name == "on" {
+                render_capture_frame(engine, world, benilla, ui.as_mut())?;
+                image::save_buffer(
+                    parent.join(format!("{stem}-world-hover-on.png")),
+                    &engine.readback_pixels()?,
+                    options.size.0,
+                    options.size.1,
+                    image::ColorType::Rgba8,
+                )?;
+            }
+        }
+        benilla.as_mut().unwrap().ui.select_target(selected);
+        std::fs::write(
+            parent.join(format!("{stem}-world-hover-ui.json")),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"passed":true,"actual_pick":format!("{actual:?}"),"selected_during_probe":null,"samples":samples,"scope":"frozen Native source scene, actual world pick -> production Game binding -> shared StockUi token/tooltip; no OS input or gameplay command"}),
+            )?,
+        )?;
+    }
     Ok(())
 }
