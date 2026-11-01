@@ -171,78 +171,121 @@ impl WowUi {
                     .stats,
             )
             .combined(state.racial.stats);
-        let stats = [
-            ("生命值", format!("{:.0}", state.hero.max_hp)),
-            (
-                "伤害",
-                format!(
-                    "+{:.0}%",
-                    (0.03 * state.hero.level.saturating_sub(1) as f32 + bonus.damage) * 100.
+        // Formatting is pure; keep both original Lua writers after every tick.
+        // Stock PaperDoll events may overwrite the same widgets between frames.
+        let text_key: CharacterStatsKey = (
+            survivors_i18n::current_locale(),
+            [
+                bonus.damage.to_bits(),
+                bonus.cooldown_haste.to_bits(),
+                bonus.crit_chance.to_bits(),
+                bonus.crit_damage.to_bits(),
+                bonus.damage_reduction.to_bits(),
+                bonus.area.to_bits(),
+                bonus.extra_targets,
+                bonus.double_cast.to_bits(),
+                bonus.movement_speed.to_bits(),
+                bonus.regeneration.to_bits(),
+                bonus.pickup_multiplier.to_bits(),
+                bonus.lifesteal.to_bits(),
+                bonus.heal_on_kill.to_bits(),
+                bonus.melee_reflect.to_bits(),
+                bonus.experience.to_bits(),
+                bonus.gold.to_bits(),
+                bonus.luck.to_bits(),
+                bonus.buff_strength.to_bits(),
+                bonus.dot_haste.to_bits(),
+                state.hero.level,
+                state.hero.max_hp.to_bits(),
+                u32::from(state.equipment.revivals),
+            ],
+        );
+        if self
+            .character_stats_commands
+            .as_ref()
+            .is_none_or(|(key, _)| *key != text_key)
+        {
+            let stats = [
+                ("生命值", format!("{:.0}", state.hero.max_hp)),
+                (
+                    "伤害",
+                    format!(
+                        "+{:.0}%",
+                        (0.03 * state.hero.level.saturating_sub(1) as f32 + bonus.damage) * 100.
+                    ),
                 ),
-            ),
-            ("急速", format!("+{:.0}%", bonus.cooldown_haste * 100.)),
-            ("暴击", format!("{:.1}%", (0.05 + bonus.crit_chance) * 100.)),
-            (
-                "暴击伤害",
-                format!("{:.0}%", (2. + bonus.crit_damage) * 100.),
-            ),
-            (
-                "护甲",
-                format!("{:.0}%", bonus.damage_reduction.min(0.6) * 100.),
-            ),
-            ("范围", format!("+{:.0}%", bonus.area * 100.)),
-            ("目标数", format!("+{}", bonus.extra_targets)),
-            ("回响", format!("{:.0}%", bonus.double_cast * 100.)),
-            ("速度", format!("+{:.0}%", bonus.movement_speed * 100.)),
-            (
-                "回复",
-                format!(
-                    "{:.1}",
-                    0.8 + 0.08 * state.hero.level.saturating_sub(1) as f32 + bonus.regeneration
+                ("急速", format!("+{:.0}%", bonus.cooldown_haste * 100.)),
+                ("暴击", format!("{:.1}%", (0.05 + bonus.crit_chance) * 100.)),
+                (
+                    "暴击伤害",
+                    format!("{:.0}%", (2. + bonus.crit_damage) * 100.),
                 ),
-            ),
-            ("拾取", format!("{:.0}码", 9. * bonus.pickup_multiplier)),
-        ];
-        let args = stats
-            .iter()
-            .flat_map(|(name, value)| {
-                [
-                    serde_json::to_string(name).unwrap(),
-                    serde_json::to_string(value).unwrap(),
-                ]
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        if let Err(e) = self.backend.script.hosted(&mut self.backend.host, |s| {
-            s.run(&format!("MythSurvivorsCharacterStats({args})"))
-        }) {
-            self.backend.errors.push(e.to_string());
+                (
+                    "护甲",
+                    format!("{:.0}%", bonus.damage_reduction.min(0.6) * 100.),
+                ),
+                ("范围", format!("+{:.0}%", bonus.area * 100.)),
+                ("目标数", format!("+{}", bonus.extra_targets)),
+                ("回响", format!("{:.0}%", bonus.double_cast * 100.)),
+                ("速度", format!("+{:.0}%", bonus.movement_speed * 100.)),
+                (
+                    "回复",
+                    format!(
+                        "{:.1}",
+                        0.8 + 0.08 * state.hero.level.saturating_sub(1) as f32 + bonus.regeneration
+                    ),
+                ),
+                ("拾取", format!("{:.0}码", 9. * bonus.pickup_multiplier)),
+            ];
+            let args = stats
+                .iter()
+                .flat_map(|(name, value)| {
+                    [
+                        serde_json::to_string(name).unwrap(),
+                        serde_json::to_string(value).unwrap(),
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let character_command = format!("MythSurvivorsCharacterStats({args})");
+            let adventure = [
+                ("生命偷取", format!("{:.1}%", bonus.lifesteal * 100.)),
+                ("击杀治疗", format!("{:.1}", bonus.heal_on_kill)),
+                ("荆棘", format!("{:.0}%", bonus.melee_reflect * 100.)),
+                ("生命数", state.equipment.revivals.to_string()),
+                ("经验值", format!("+{:.0}%", bonus.experience * 100.)),
+                ("金币", format!("+{:.0}%", bonus.gold * 100.)),
+                ("幸运", format!("+{:.0}%", bonus.luck * 100.)),
+                ("增益强度", format!("+{:.0}%", bonus.buff_strength * 100.)),
+                ("持续伤害急速", format!("+{:.0}%", bonus.dot_haste * 100.)),
+            ];
+            let args = adventure
+                .iter()
+                .flat_map(|(name, value)| {
+                    [
+                        serde_json::to_string(name).unwrap(),
+                        serde_json::to_string(value).unwrap(),
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let adventure_command = format!("MythSurvivorsAdventureStats({args})");
+            self.character_stats_commands =
+                Some((text_key, [character_command, adventure_command]));
         }
-        let adventure = [
-            ("生命偷取", format!("{:.1}%", bonus.lifesteal * 100.)),
-            ("击杀治疗", format!("{:.1}", bonus.heal_on_kill)),
-            ("荆棘", format!("{:.0}%", bonus.melee_reflect * 100.)),
-            ("生命数", state.equipment.revivals.to_string()),
-            ("经验值", format!("+{:.0}%", bonus.experience * 100.)),
-            ("金币", format!("+{:.0}%", bonus.gold * 100.)),
-            ("幸运", format!("+{:.0}%", bonus.luck * 100.)),
-            ("增益强度", format!("+{:.0}%", bonus.buff_strength * 100.)),
-            ("持续伤害急速", format!("+{:.0}%", bonus.dot_haste * 100.)),
-        ];
-        let args = adventure
-            .iter()
-            .flat_map(|(name, value)| {
-                [
-                    serde_json::to_string(name).unwrap(),
-                    serde_json::to_string(value).unwrap(),
-                ]
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        if let Err(e) = self.backend.script.hosted(&mut self.backend.host, |s| {
-            s.run(&format!("MythSurvivorsAdventureStats({args})"))
-        }) {
-            self.backend.errors.push(e.to_string());
+        let commands = &self
+            .character_stats_commands
+            .as_ref()
+            .expect("character text prepared")
+            .1;
+        for command in commands {
+            if let Err(e) = self
+                .backend
+                .script
+                .hosted(&mut self.backend.host, |script| script.run(command))
+            {
+                self.backend.errors.push(e.to_string());
+            }
         }
     }
 }

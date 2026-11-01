@@ -108,6 +108,16 @@ impl UiHost for OfflineHost {
     }
 }
 
+// Only the pure host text is cached; the original Lua writers still run each frame.
+type RacialTextKey = (
+    survivors_core::RaceId,
+    survivors_i18n::Locale,
+    &'static str,
+    u32,
+    u32,
+);
+type CharacterStatsKey = (survivors_i18n::Locale, [u32; 22]);
+
 /// Original FrameXML owns the frames, scripts, textures and anchors. This host
 /// supplies their game data and converts their extracted draw list to Myth.
 pub struct WowUi {
@@ -127,6 +137,8 @@ pub struct WowUi {
     notifications: Notifications,
     last_region: Option<survivors_core::RegionId>,
     last_racial: Option<survivors_core::RaceId>,
+    racial_text_commands: Option<(RacialTextKey, [String; 2])>,
+    character_stats_commands: Option<(CharacterStatsKey, [String; 2])>,
     player_sex: u8,
     last_spells: Vec<String>,
     active_phase: Phase,
@@ -256,6 +268,8 @@ impl WowUi {
             notifications: Notifications::default(),
             last_region: None,
             last_racial: None,
+            racial_text_commands: None,
+            character_stats_commands: None,
             player_sex: 1,
             last_spells: Vec::new(),
             active_phase: Phase::Menu,
@@ -519,27 +533,35 @@ impl WowUi {
                     );
                     self.last_racial = Some(s.race_id);
                 }
-                let description = crate::ui::messages::format(
-                    "appearance.racial_tooltip",
-                    &[
-                        ("cooldown", format!("{:.1}", racial.cooldown)),
-                        ("duration", format!("{:.1}", racial.duration)),
-                        (
-                            "description",
-                            crate::ui::content_text::race_description(s.race_id),
-                        ),
-                    ],
+                // Cache pure text/escaping only. Re-run the original assignments
+                // every frame, retaining stock handler overwrite and tick order.
+                let text_key = (
+                    s.race_id,
+                    survivors_i18n::current_locale(),
+                    racial.definition.key,
+                    racial.cooldown.to_bits(),
+                    racial.duration.to_bits(),
                 );
-                if let Err(error) = script.run(&format!(
-                    "MythSurvivorsSetRacialSlot({},{}); ActionButton8:SetChecked({})",
-                    serde_json::to_string(survivors_i18n::text(&format!(
-                        "ability.{}.name",
-                        racial.definition.key
-                    )))
-                    .unwrap(),
-                    serde_json::to_string(&description).unwrap(),
-                    racial.active_remaining > 0.
-                )) {
+                if self.racial_text_commands.as_ref().is_none_or(|(key, _)| *key != text_key) {
+                    let description = crate::ui::messages::format(
+                        "appearance.racial_tooltip",
+                        &[
+                            ("cooldown", format!("{:.1}", racial.cooldown)),
+                            ("duration", format!("{:.1}", racial.duration)),
+                            ("description", crate::ui::content_text::race_description(s.race_id)),
+                        ],
+                    );
+                    let name = serde_json::to_string(survivors_i18n::text(&format!(
+                        "ability.{}.name", racial.definition.key,
+                    ))).unwrap();
+                    let description = serde_json::to_string(&description).unwrap();
+                    self.racial_text_commands = Some((text_key, [false, true].map(|active| {
+                        format!("MythSurvivorsSetRacialSlot({name},{description}); ActionButton8:SetChecked({active})")
+                    })));
+                }
+                let command = &self.racial_text_commands.as_ref().expect("racial text prepared").1
+                    [usize::from(racial.active_remaining > 0.)];
+                if let Err(error) = script.run(command) {
                     self.backend.errors.push(error.to_string());
                 }
                 let cooldown_changed = self

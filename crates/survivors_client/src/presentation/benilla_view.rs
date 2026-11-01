@@ -396,6 +396,12 @@ impl BenillaView {
 /// Keep authored layers stable while merging owners from both source runtimes.
 /// Unkeyed Game chains retain their terminal position within the near lane.
 fn merge_native_frame(frame: &mut FxFrame, mut native: FxFrame, texture_base: usize) {
+    // The source frame already has ascending owner keys followed by unkeyed
+    // chains, and every nonempty merge below preserves that stable order.
+    // An empty lane cannot change it, so avoid sorting the existing stream again.
+    if native.batches.is_empty() {
+        return;
+    }
     for batch in &mut native.batches {
         batch.texture += texture_base;
         if let Some(texture) = batch
