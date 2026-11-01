@@ -1089,12 +1089,14 @@ impl AppHandler for Box<Game> {
         let _perf = runtime_metrics::enabled().then(runtime_metrics::render);
         let source_timing =
             runtime_metrics::section(runtime_metrics::Section::SourceAfterAnimation);
+        let sound_timing = runtime_metrics::section(runtime_metrics::Section::SourceSoundGather);
         // Always drain; disabling audio must not queue stale attacks for later.
         let cast_events = self.world.drain_hero_cast_events(engine);
         let npc_combat_events = self.world.drain_npc_combat_events(engine);
         let mut model_events = self.world.drain_source_sound_events(engine);
         let mut model_owners = self.world.source_sound_owners(engine);
         let footfalls = self.world.drain_source_footfalls(engine);
+        drop(sound_timing);
         let snapshot = self.simulation.snapshot();
         let mut contacts = Vec::new();
         for event in cast_events {

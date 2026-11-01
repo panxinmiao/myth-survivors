@@ -55,10 +55,42 @@ struct Frame {
     presented: bool,
     renderer_frame: Option<u64>,
     vsync: bool,
-    sections_ms: [f64; 13],
+    sections_ms: [f64; 14],
     rdg_cpu_phase_ms: Vec<f64>,
     rdg_cpu_detail_ms: Vec<f64>,
     render_world: Option<RenderWorldSample>,
+    mesh_submissions: Option<MeshSubmissionsSample>,
+    mesh_cohorts: Option<MeshCohortsSample>,
+}
+
+#[derive(Serialize)]
+struct MeshSubmissionsSample {
+    cpu_indexed_draws: u32,
+    cpu_nonindexed_draws: u32,
+    gpu_indexed_indirect_draws: u32,
+    pipeline_sets: u32,
+    material_bind_group_sets: u32,
+    object_bind_group_sets: u32,
+    vertex_buffer_sets: u32,
+    index_buffer_sets: u32,
+}
+
+#[derive(Serialize)]
+struct MeshCohortsSample {
+    sampled: bool,
+    visible_items: u32,
+    custom_items: u32,
+    skinned_items: u32,
+    transparent_items: u32,
+    rigid_opaque_items: u32,
+    unavailable_materials: u32,
+    unique_geometries: u32,
+    unique_materials: u32,
+    exact_cohorts: u32,
+    optimistic_cohorts: u32,
+    exact_repeated_items: u32,
+    optimistic_repeated_items: u32,
+    largest_optimistic_cohorts: [u32; 8],
 }
 
 /// Copy existing transaction counters; names/reason formatting wait until final output.
@@ -124,8 +156,9 @@ pub(crate) enum Section {
     DoodadGatePrepare,
     DoodadPosePublish,
     WorldSourceSync,
+    SourceSoundGather,
 }
-const SECTION_NAMES: [&str; 13] = [
+const SECTION_NAMES: [&str; 14] = [
     "core_step",
     "world_sync",
     "view_queue",
@@ -139,6 +172,7 @@ const SECTION_NAMES: [&str; 13] = [
     "doodad_gate_prepare",
     "doodad_pose_publish",
     "world_source_sync",
+    "source_sound_gather",
 ];
 
 pub(crate) struct SectionGuard {
@@ -324,10 +358,12 @@ pub(super) fn update(phase: Phase, loading: bool, size: (u32, u32), focused: boo
             presented: false,
             renderer_frame: None,
             vsync: m.vsync,
-            sections_ms: [0.; 13],
+            sections_ms: [0.; 14],
             rdg_cpu_phase_ms: Vec::new(),
             rdg_cpu_detail_ms: Vec::new(),
             render_world: None,
+            mesh_submissions: None,
+            mesh_cohorts: None,
         });
     });
     Guard {
@@ -410,6 +446,36 @@ pub(super) fn presented(engine: &mut Engine, playing: bool, loading: bool) {
             #[cfg(feature = "performance")]
             if let Some(d) = diagnostic {
                 use myth::renderer::graph::core::{RdgDetailPhase, RdgFramePhase};
+                let cohorts = d.mesh_cohorts();
+                if cohorts.sampled {
+                    frame.mesh_cohorts = Some(MeshCohortsSample {
+                        sampled: cohorts.sampled,
+                        visible_items: cohorts.visible_items,
+                        custom_items: cohorts.custom_items,
+                        skinned_items: cohorts.skinned_items,
+                        transparent_items: cohorts.transparent_items,
+                        rigid_opaque_items: cohorts.rigid_opaque_items,
+                        unavailable_materials: cohorts.unavailable_materials,
+                        unique_geometries: cohorts.unique_geometries,
+                        unique_materials: cohorts.unique_materials,
+                        exact_cohorts: cohorts.exact_cohorts,
+                        optimistic_cohorts: cohorts.optimistic_cohorts,
+                        exact_repeated_items: cohorts.exact_repeated_items,
+                        optimistic_repeated_items: cohorts.optimistic_repeated_items,
+                        largest_optimistic_cohorts: cohorts.largest_optimistic_cohorts,
+                    });
+                }
+                let draws = d.mesh_submissions();
+                frame.mesh_submissions = Some(MeshSubmissionsSample {
+                    cpu_indexed_draws: draws.cpu_indexed_draws,
+                    cpu_nonindexed_draws: draws.cpu_nonindexed_draws,
+                    gpu_indexed_indirect_draws: draws.gpu_indexed_indirect_draws,
+                    pipeline_sets: draws.pipeline_sets,
+                    material_bind_group_sets: draws.material_bind_group_sets,
+                    object_bind_group_sets: draws.object_bind_group_sets,
+                    vertex_buffer_sets: draws.vertex_buffer_sets,
+                    index_buffer_sets: draws.index_buffer_sets,
+                });
                 frame.rdg_cpu_phase_ms = RdgFramePhase::ALL
                     .iter()
                     .map(|&p| d.phase_elapsed_ns(p) as f64 / 1_000_000.)

@@ -162,6 +162,9 @@ impl LiveDoodads {
         &mut self,
         scene: &Scene,
     ) -> Vec<menilla_world::sound::SourceSoundEvent> {
+        if self.pending_sounds.is_empty() {
+            return Vec::new();
+        }
         let live = self.sound_owners(scene);
         std::mem::take(&mut self.pending_sounds)
             .into_iter()
