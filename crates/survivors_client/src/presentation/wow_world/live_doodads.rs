@@ -85,6 +85,9 @@ impl LiveDoodads {
         camera: Affine3A,
         dt: f32,
     ) -> anyhow::Result<()> {
+        let gate_timing = crate::app::runtime_metrics::section(
+            crate::app::runtime_metrics::Section::DoodadGatePrepare,
+        );
         self.placements.retain(|root, placement| {
             if scene.node(*root).is_some() {
                 true
@@ -129,6 +132,10 @@ impl LiveDoodads {
                 drawn,
             });
         }
+        drop(gate_timing);
+        let pose_timing = crate::app::runtime_metrics::section(
+            crate::app::runtime_metrics::Section::DoodadPosePublish,
+        );
         self.hosts
             .update(scene, self.clock.now(), dt, camera, &mut self.rng, &gates)?;
         let sounds = self.hosts.drain_sounds();
@@ -141,6 +148,7 @@ impl LiveDoodads {
                 position: event.position,
             }
         }));
+        drop(pose_timing);
         Ok(())
     }
     pub fn sound_owners(&self, scene: &Scene) -> Vec<String> {

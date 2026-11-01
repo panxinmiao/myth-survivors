@@ -546,13 +546,9 @@ impl WowWorld {
         scene.bloom.set_strength(0.025);
         scene.bloom.set_radius(0.003);
         let mut sun = Light::new_directional(region_lighting.sun, region_lighting.sun_intensity);
-        sun.cast_shadows = true;
-        if let Some(shadow) = sun.shadow.as_mut() {
-            shadow.map_size = 2048;
-            shadow.cascade_count = 2;
-            shadow.max_shadow_distance = 95.;
-            shadow.normal_bias = 0.015;
-        }
+        // Source materials use Menilla's MCSH/probes and blob shadows. The
+        // remaining compatibility meshes also disable shadow reception.
+        sun.cast_shadows = false;
         let light = scene.add_light(sun);
         scene
             .edit_node(light)
@@ -2195,6 +2191,9 @@ impl WowWorld {
                 prop.visible = scene.node(root).is_some_and(|node| node.visible);
             }
         }
+        let source_timing = crate::app::runtime_metrics::section(
+            crate::app::runtime_metrics::Section::WorldSourceSync,
+        );
         self.source_renderer
             .sync(scene, &self.source_scene, visual_dt);
         // The camera's existing self fade composes with the body's RenderAlpha
@@ -2210,6 +2209,7 @@ impl WowWorld {
                 .sync_body_visibility(scene, &self.source_scene);
         }
         self.source_scene.publish_terrain(scene);
+        drop(source_timing);
         self.environment.sync(
             scene,
             &self.source_scene,

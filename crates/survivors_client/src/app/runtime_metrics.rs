@@ -18,6 +18,7 @@ struct Metrics {
     physical_size: (u32, u32),
     vsync: bool,
     render_path: String,
+    adapter: Option<Value>,
     previous_update: Option<Instant>,
     frame_started: Option<Instant>,
     pending: Option<Frame>,
@@ -54,7 +55,7 @@ struct Frame {
     presented: bool,
     renderer_frame: Option<u64>,
     vsync: bool,
-    sections_ms: [f64; 10],
+    sections_ms: [f64; 13],
     rdg_cpu_phase_ms: Vec<f64>,
     rdg_cpu_detail_ms: Vec<f64>,
     render_world: Option<RenderWorldSample>,
@@ -120,8 +121,11 @@ pub(crate) enum Section {
     SourceFxBuild,
     NativeModelFx,
     SourceUiPrepare,
+    DoodadGatePrepare,
+    DoodadPosePublish,
+    WorldSourceSync,
 }
-const SECTION_NAMES: [&str; 10] = [
+const SECTION_NAMES: [&str; 13] = [
     "core_step",
     "world_sync",
     "view_queue",
@@ -132,6 +136,9 @@ const SECTION_NAMES: [&str; 10] = [
     "source_fx_build",
     "native_model_fx",
     "source_ui_prepare",
+    "doodad_gate_prepare",
+    "doodad_pose_publish",
+    "world_source_sync",
 ];
 
 pub(crate) struct SectionGuard {
@@ -208,6 +215,17 @@ pub(super) fn initialize(launch_offset_ms: u128, engine: &Engine) {
             physical_size: engine.size(),
             vsync: engine.renderer.settings().vsync,
             render_path: format!("{:?}", engine.renderer.settings().path),
+            adapter: engine
+                .renderer
+                .wgpu_ctx()
+                .and_then(|ctx| ctx.adapter_info())
+                .map(|info| {
+                    json!({
+                        "name": info.name, "backend": format!("{:?}", info.backend),
+                        "driver": info.driver, "driver_info": info.driver_info,
+                        "device_type": format!("{:?}", info.device_type),
+                    })
+                }),
             previous_update: None,
             frame_started: None,
             pending: None,
@@ -306,7 +324,7 @@ pub(super) fn update(phase: Phase, loading: bool, size: (u32, u32), focused: boo
             presented: false,
             renderer_frame: None,
             vsync: m.vsync,
-            sections_ms: [0.; 10],
+            sections_ms: [0.; 13],
             rdg_cpu_phase_ms: Vec::new(),
             rdg_cpu_detail_ms: Vec::new(),
             render_world: None,
@@ -528,7 +546,7 @@ impl Metrics {
             "schema":2,"done":self.done,"startup_timed_out":self.timed_out,"measurement_completed":self.measurement_completed,"phase":self.frames.last().map(|f|f.phase),
             "elapsed_ms":self.elapsed_ms(),"launch_offset_ms":self.launch_offset_ms,
             "physical_size":{"width":self.physical_size.0,"height":self.physical_size.1},
-            "render_path":self.render_path,"vsync":self.vsync,"sample_seconds_after_present":self.duration_seconds,
+            "render_path":self.render_path,"adapter":self.adapter,"vsync":self.vsync,"sample_seconds_after_present":self.duration_seconds,
             "map_requested_ms":self.requested_ms,"map_ready_ms":self.ready_ms,"first_world_present_ms":self.presented_ms,
             "entry_to_present_ms":self.requested_ms.zip(self.presented_ms).map(|(a,b)|b-a),
             "entry_mode":if self.eager_region {"eager_prepared"} else {"dynamic_entry"},
@@ -536,7 +554,7 @@ impl Metrics {
             "frames":self.frames.len(),"discarded_frames":self.discarded,
             "unfocused_frames":self.frames.iter().filter(|f|!f.focused).count(),
             "playing":summary(&focused),"stable_playing_after_2s":summary(&stable),
-            "scope":"Independent update intervals; update-to-render includes engine update. Presented marks surface API presentation, not GPU/compositor completion. Focused Playing samples exclude pause/menus. The first six CPU sections are non-overlapping subsets, not the entire Engine update. The last four are child spans inside source_after_animation: do not sum them with that parent, and do not assume they cover the whole parent.",
+            "scope":"Independent update intervals; update-to-render includes engine update. Presented marks surface API presentation, not GPU/compositor completion. Focused Playing samples exclude pause/menus. The first six CPU sections are non-overlapping subsets, not the entire Engine update. Sections 6-9 are children of source_after_animation; sections 10-12 are children of world_sync. Do not sum children with parents or assume they cover the whole parent. interval_ms ends at this update start and therefore describes the preceding frame plus scheduling delay.",
             "observer":{"collect_ms":self.observer_collect_ms,"first_present_publish_ms":self.observer_publish_ms,"summary_schedule":"One lightweight first-present status; final summary after measurement stops. No per-second sorting/report serialization. Collection/timer overhead remains in wall intervals; collect_ms covers recorder bookkeeping, not every timer read."},
             "performance_feature":cfg!(feature="performance"),
             "gpu_supported":self.gpu_supported,"gpu_sampling_enabled":self.gpu_sampling,"last_gpu_renderer_frame":self.last_gpu_frame,

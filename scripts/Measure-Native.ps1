@@ -138,6 +138,8 @@ $taskRun = @{
     window_samples = $taskOsSamples.Count; foreground_pid_matching_samples = $taskForegroundSamples
     visible_not_minimized_samples = $taskVisibleSamples
     runtime_environment = @{
+        WGPU_BACKEND = $taskStart.Environment['WGPU_BACKEND']
+        RUST_LOG = $taskStart.Environment['RUST_LOG']
         RAYON_NUM_THREADS = $taskStart.Environment['RAYON_NUM_THREADS']
         RAYON_RS_NUM_CPUS = $taskStart.Environment['RAYON_RS_NUM_CPUS']
         logical_processor_count = [Environment]::ProcessorCount
