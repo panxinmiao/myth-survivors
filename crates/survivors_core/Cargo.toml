@@ -6,3 +6,4 @@ license = "MIT OR Apache-2.0"
 description = "Deterministic, renderer-free survivors simulation extracted from the benilla community mode"
 
 [dependencies]
+menilla-movement.workspace = true

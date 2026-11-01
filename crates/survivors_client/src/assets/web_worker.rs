@@ -523,6 +523,7 @@ impl MapReceiver {
                 kind @ ("package_header"
                 | "package_ground"
                 | "package_surface"
+                | "package_body_geometry"
                 | "package_bins"
                 | "package_gameplay"
                 | "package_camera"

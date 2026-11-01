@@ -14,44 +14,6 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
     }
     let level = s.hero.level.min(u8::MAX as u32) as u8;
     let mut auras = Vec::new();
-    // Stoneform owns part (or all) of the shared absorb pool. Its timed aura
-    // is emitted below; do not also label that absorption as a class spell.
-    let class_shield = (s.hero.shield - s.racial.shield_remaining).max(0.);
-    if class_shield > 0. {
-        let mage = s.class_id == survivors_core::ClassId::Mage;
-        // Warrior absorption comes from Shield Slam / its talents and amulet.
-        // The shared core shield total has no per-source provenance, so do not
-        // invent an Ice Barrier or an expiry for it.
-        let def = if s.class_id == survivors_core::ClassId::Priest {
-            SkillId::PowerWordShield
-        } else if mage {
-            SkillId::IceBarrier
-        } else {
-            SkillId::ShieldSlam
-        }
-        .definition();
-        auras.push(PlayerAura {
-            state: AuraState {
-                spell_id: def.spell_id,
-                name: Some(if mage { def.name_zh } else { "吸收护盾" }.into()),
-                icon: Some(format!(r"Interface\Icons\{}", def.icon)),
-                count: 1,
-                level,
-                helpful: true,
-                // The current core shield ends by absorption, not a timer.
-                until_cancelled: true,
-                ..Default::default()
-            },
-            description: if mage {
-                format!(
-                    "吸收接下来的 {:.0} 点伤害。护盾破碎后再次施放。",
-                    class_shield
-                )
-            } else {
-                format!("吸收接下来的 {:.0} 点伤害。", class_shield)
-            },
-        });
-    }
     if s.hero.battle_shout_remaining > 0. {
         let def = SkillId::BattleShout.definition();
         let duration = s
@@ -74,11 +36,30 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
             description: "战斗怒吼提高你造成的伤害。".into(),
         });
     }
-    for buff in &s.class_buffs {
-        if buff.remaining <= 0. || (buff.skill.definition().status == 7 && class_shield > 0.) {
+    // The same occupied facts drive model auras. A shared shield total does
+    // not identify a spell; timed class buffs retain their actual expiry.
+    for fact in crate::presentation::wow_auras::occupied(s).filter(|fact| fact.owner.is_none()) {
+        if auras
+            .iter()
+            .any(|aura| aura.state.spell_id == fact.spell_id)
+        {
             continue;
         }
-        let def = buff.skill.definition();
+        let Some(skill) = SkillId::ALL
+            .iter()
+            .find(|skill| skill.definition().spell_id == fact.spell_id)
+        else {
+            continue;
+        };
+        let def = skill.definition();
+        let buff = s
+            .class_buffs
+            .iter()
+            .find(|buff| buff.remaining > 0. && buff.skill.definition().spell_id == fact.spell_id);
+        let absorb = s.hero.absorb_aura_spell_id == Some(fact.spell_id);
+        if buff.is_none() && !absorb {
+            continue;
+        }
         auras.push(PlayerAura {
             state: AuraState {
                 spell_id: def.spell_id,
@@ -87,11 +68,19 @@ fn player_auras(s: &Snapshot, now: f64) -> Vec<PlayerAura> {
                 count: 1,
                 level,
                 helpful: true,
-                duration: buff.total.into(),
-                expiration_time: now + f64::from(buff.remaining),
+                duration: buff.map_or(0., |buff| f64::from(buff.total)),
+                expiration_time: buff.map_or(0., |buff| now + f64::from(buff.remaining)),
+                until_cancelled: buff.is_none(),
                 ..Default::default()
             },
-            description: def.name_zh.into(),
+            description: if absorb && buff.is_none() {
+                format!(
+                    "吸收接下来的 {:.0} 点伤害。",
+                    (s.hero.shield - s.racial.shield_remaining).max(0.)
+                )
+            } else {
+                def.name_zh.into()
+            },
         });
     }
     let racial = s.racial;
@@ -332,9 +321,10 @@ mod tests {
         sim.snapshot()
     }
     #[test]
-    fn aura_feed_uses_real_duration_and_does_not_invent_shield_expiry() {
+    fn aura_feed_uses_published_absorb_identity_and_real_duration() {
         let mut s = snapshot();
         s.hero.shield = 156.;
+        s.hero.absorb_aura_spell_id = Some(SkillId::IceBarrier.definition().spell_id);
         s.racial.active_remaining = 6.;
         s.racial.duration = 10.;
         s.racial.damage_bonus = 0.15;
@@ -346,6 +336,7 @@ mod tests {
         s.phase = Phase::Paused;
         assert_eq!(player_auras(&s, 40.)[1].state.expiration_time, 46.);
         s.hero.shield = 0.;
+        s.hero.absorb_aura_spell_id = None;
         s.racial.active_remaining = 0.;
         assert!(player_auras(&s, 40.).is_empty());
         s.phase = Phase::Menu;
@@ -353,19 +344,41 @@ mod tests {
         assert!(player_auras(&s, 40.).is_empty());
     }
     #[test]
-    fn warrior_absorption_is_not_a_mage_ice_barrier() {
+    fn shared_absorb_pool_does_not_invent_a_spell_identity() {
         let mut s = snapshot();
         s.class_id = survivors_core::ClassId::Warrior;
         s.hero.shield = 52.;
+        s.hero.absorb_aura_spell_id = None;
+        assert!(player_auras(&s, 0.).is_empty());
+        // Identity belongs to the snapshot, even if a host changes class.
+        s.hero.absorb_aura_spell_id = Some(SkillId::IceBarrier.definition().spell_id);
         let auras = player_auras(&s, 0.);
         assert_eq!(auras.len(), 1);
-        assert_eq!(auras[0].state.name.as_deref(), Some("吸收护盾"));
         assert_eq!(
             auras[0].state.spell_id,
-            SkillId::ShieldSlam.definition().spell_id
+            SkillId::IceBarrier.definition().spell_id
         );
         assert!(auras[0].state.until_cancelled);
         assert!(!auras[0].description.contains("再次施放"));
+    }
+    #[test]
+    fn a_timed_shield_uses_its_occupied_buff_expiry_once() {
+        let mut s = snapshot();
+        s.hero.shield = 52.;
+        let skill = SkillId::PowerWordShield;
+        s.hero.absorb_aura_spell_id = Some(skill.definition().spell_id);
+        s.class_buffs.push(survivors_core::ClassBuffSnapshot {
+            skill,
+            total: 12.,
+            remaining: 5.,
+            strength: 100.,
+        });
+        let auras = player_auras(&s, 40.);
+        assert_eq!(auras.len(), 1);
+        assert_eq!(auras[0].state.spell_id, skill.definition().spell_id);
+        assert_eq!(auras[0].state.duration, 12.);
+        assert_eq!(auras[0].state.expiration_time, 45.);
+        assert!(!auras[0].state.until_cancelled);
     }
     #[test]
     fn stoneform_absorption_has_only_its_own_timed_aura() {
@@ -526,6 +539,7 @@ mod tests {
         let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
         let mut s = snapshot();
         s.hero.shield = 156.;
+        s.hero.absorb_aura_spell_id = Some(SkillId::IceBarrier.definition().spell_id);
         s.racial.active_remaining = 6.;
         s.racial.duration = 10.;
         ui.update(&s, 0., (1600, 900));
@@ -619,6 +633,7 @@ mod tests {
             6.
         );
         s.hero.shield = 0.;
+        s.hero.absorb_aura_spell_id = None;
         s.racial.active_remaining = 0.;
         ui.update(&s, 0., (1600, 900));
         assert!(ui

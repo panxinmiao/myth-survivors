@@ -40,6 +40,11 @@ impl Output for WowAudio {
     fn available(&self) -> bool {
         true
     }
+    fn kit_looping(&self, kit: u32) -> bool {
+        self.kits
+            .get(kit)
+            .is_some_and(|k| k.flags & sound_kit_flags::LOOPING != 0)
+    }
     fn has_kit(&self, kit: u32) -> bool {
         self.kits.get(kit).is_some()
     }

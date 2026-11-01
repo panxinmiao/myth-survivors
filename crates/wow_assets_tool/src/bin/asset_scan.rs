@@ -3,17 +3,17 @@
 //! This deliberately retains the reference installation's effective named files,
 //! then adds exact audited recoveries, source literals and recursively discoverable
 //! embedded paths. It is not a minimum-size, schema-complete WoW dependency graph.
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use benilla_formats::Chain;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
 };
-use survivors_client::assets::content::model::{SUPPLEMENTAL_ASSET_PATHS, SupplementalSource};
+use survivors_client::assets::content::model::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
 use wow_assets_tool::asset_source::{
-    DeclaredChainTextureSources, DeclaredSoundSources, canonical_destination, embedded_paths, hash,
-    normalize, resolve_asset as resolve, stage, stage_path,
+    canonical_destination, embedded_paths, hash, normalize, resolve_asset as resolve, stage,
+    stage_path, DeclaredChainTextureSources, DeclaredSoundSources,
 };
 
 struct Options {
@@ -64,6 +64,13 @@ fn main() -> Result<()> {
     }
     let unit_behaviors = wow_assets_tool::unit_behaviors::collect(&mut reference)?;
     for (path, owners) in &unit_behaviors.files {
+        for owner in owners {
+            request(&mut requests, path, true, owner);
+        }
+    }
+    let gameobject_audio =
+        wow_assets_tool::gameobject_audio::collect_with_sound_kits(&mut reference, &sound_kits)?;
+    for (path, owners) in &gameobject_audio.files {
         for owner in owners {
             request(&mut requests, path, true, owner);
         }
@@ -123,7 +130,9 @@ fn main() -> Result<()> {
         }
         let model_sound = requests.get(&path).is_some_and(|request| {
             request.owners.iter().any(|owner| {
-                owner.starts_with("m2-soundkit:") || owner.starts_with("combat-soundkit:")
+                owner.starts_with("m2-soundkit:")
+                    || owner.starts_with("combat-soundkit:")
+                    || owner.starts_with("gameobject-soundkit:")
             })
         });
         let result = if model_sound && path.starts_with("sound\\") {
@@ -250,7 +259,7 @@ fn main() -> Result<()> {
         "coverage":{"kind":"conservative-reference-superset","listed_reference_files":listed.len(),
             "seed_paths":seed_count,"visited_paths":seen.len(),
             "required_roots":"effective reference listfile entries, existing source literals and explicit requests",
-            "additional_paths":"audited supplemental allowlist, recursive embedded paths, exact M2 marker SoundEntries and Game creature/weapon combat catalog closure",
+            "additional_paths":"audited supplemental allowlist, recursive embedded paths, exact M2 marker SoundEntries, declared Game rune GO sound slots and Game creature/weapon combat catalog closure",
             "limitations":["Not a minimal or schema-complete closure; listfiles can omit names.",
                 "Embedded-path discovery cannot resolve every dynamic DBC/XML/Lua name construction.",
                 "Explicit runtime read requests and isolated standalone game verification are required before release.",
@@ -262,7 +271,9 @@ fn main() -> Result<()> {
         "model_sound_kit_gaps":model_sound_kit_gaps,
         "combat_sound_kit_gaps":combat_audio.missing_kit_rows,
         "source_omissions":source_omissions,
-        "combat_sound_kits":combat_audio.kits.len()});
+        "combat_sound_kits":combat_audio.kits.len(),
+        "gameobject_sound_kits":gameobject_audio.kits.len(),
+        "gameobject_sound_displays":gameobject_audio.displays});
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
     }

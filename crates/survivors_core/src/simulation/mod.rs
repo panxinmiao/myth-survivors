@@ -1,4 +1,6 @@
+use menilla_movement::{mover::MoverState, wrap_yaw, BodyWorld, Capsule};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::ground::GroundSurface;
 use crate::*;
@@ -136,6 +138,10 @@ pub struct Simulation {
     locomotion: LocomotionSnapshot,
     position: Vec2,
     ground: GroundSurface,
+    body_world: Arc<BodyWorld>,
+    capsule: Capsule,
+    mover: MoverState,
+    mover_ticks: u64,
     ground_y: f32,
     feet_y: f32,
     jump: JumpSnapshot,
@@ -262,6 +268,8 @@ impl Simulation {
         });
         config.ground_triangles.retain(crate::ground::valid);
         let ground = GroundSurface::new(&config.ground_triangles, config.arena_half_size);
+        let body_world = BodyWorld::shared(&config.body_geometry)
+            .expect("authored source body geometry must be valid");
         let bosses = config
             .bosses
             .iter()
@@ -303,6 +311,10 @@ impl Simulation {
             locomotion: LocomotionSnapshot::default(),
             position: Vec2::ZERO,
             ground,
+            body_world,
+            capsule: Capsule::player(),
+            mover: MoverState::default(),
+            mover_ticks: 0,
             ground_y: 0.0,
             feet_y: 0.0,
             jump: JumpSnapshot::default(),
@@ -617,6 +629,8 @@ impl Simulation {
         self.jump = JumpSnapshot::default();
         self.jump_pending = false;
         self.air_direction_set = false;
+        self.mover = MoverState::default();
+        self.mover_ticks = 0;
         self.equipment.reset();
         self.loot = LootState::default();
         self.amulet_runtime = Default::default();
@@ -872,31 +886,6 @@ fn axis_sign(axis: f32) -> f32 {
     } else {
         axis.signum()
     }
-}
-
-fn wrap_yaw(yaw: f32) -> f32 {
-    use std::f32::consts::{PI, TAU};
-    // Keep already-normalized setters exact, including default yaw 0.
-    if yaw > -PI && yaw <= PI {
-        yaw
-    } else {
-        PI - (PI - yaw).rem_euclid(TAU)
-    }
-}
-
-// benilla player/mover.rs::fall_step: exact mean speed, including the portion
-// before a terminal-velocity clamp. No frame-rate-dependent Euler drift.
-fn fall_step(v0: f32, dt: f32) -> (f32, f32) {
-    let unclamped = v0 - GRAVITY * dt;
-    if unclamped >= -TERMINAL_FALL_SPEED {
-        return (unclamped, 0.5 * (v0 + unclamped));
-    }
-    if v0 <= -TERMINAL_FALL_SPEED {
-        return (-TERMINAL_FALL_SPEED, -TERMINAL_FALL_SPEED);
-    }
-    let t_c = (v0 + TERMINAL_FALL_SPEED) / GRAVITY;
-    let displacement = 0.5 * (v0 - TERMINAL_FALL_SPEED) * t_c - TERMINAL_FALL_SPEED * (dt - t_c);
-    (-TERMINAL_FALL_SPEED, displacement / dt)
 }
 
 struct Fingerprint(u64);

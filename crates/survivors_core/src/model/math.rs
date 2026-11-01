@@ -5,19 +5,11 @@ pub const FIXED_DT: f32 = 1.0 / 60.0;
 pub const MAX_SKILL_LEVEL: u32 = u32::MAX;
 pub const MAX_HERO_LEVEL: u32 = 99;
 pub const MAX_SPELL_SLOTS: usize = 6;
-/// Pinned benilla 7a403d05 player/state.rs, in yards and seconds.
-pub const JUMP_SPEED: f32 = 7.955_547;
-pub const GRAVITY: f32 = 19.291_105;
-pub const TERMINAL_FALL_SPEED: f32 = 60.148_003;
-pub const RUN_BACK_RATIO: f32 = 4.5 / 7.0;
-pub const WALK_RATIO: f32 = 2.5 / 7.0;
-pub const TURN_RATE: f32 = std::f32::consts::PI;
-pub const TURN_RATE_MOVING: f32 = 0.75;
+pub use menilla_movement::{
+    FALL_FAR_DROP, FALL_FAR_TIME, GRAVITY, JUMP_SPEED, RUN_BACK_RATIO, STEP_SLOPE_RATIO,
+    STEP_SNAP_SLACK, TERMINAL_FALL_SPEED, TURN_RATE, TURN_RATE_MOVING, WALK_RATIO,
+};
 pub const REROLLS_PER_RUN: u8 = 3;
-pub const FALL_FAR_DROP: f32 = 0.111_11;
-pub const FALL_FAR_TIME: f32 = 0.5;
-pub const STEP_SLOPE_RATIO: f32 = 1.849_399;
-pub const STEP_SNAP_SLACK: f32 = 0.027_777_8;
 pub type EntityId = u64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

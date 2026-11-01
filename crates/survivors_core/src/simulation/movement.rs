@@ -21,37 +21,23 @@ impl Simulation {
         self.locomotion.speed = 0.0;
     }
 
-    // Pinned benilla player/controller.rs: facing changes before local axes are
-    // rotated, diagonal directions normalize, walking precedes backward speed.
-    // Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
     pub(super) fn update_locomotion(&mut self) {
         if !self.locomotion.active {
             return;
         }
-        let translating = self.locomotion.forward != 0.0 || self.locomotion.strafe != 0.0;
-        if self.locomotion.turn != 0.0 {
-            let rate = TURN_RATE
-                * if translating || self.jump.airborne {
-                    TURN_RATE_MOVING
-                } else {
-                    1.0
-                };
-            self.locomotion.facing =
-                wrap_yaw(self.locomotion.facing + self.locomotion.turn * rate * FIXED_DT);
-        }
-        let (sin, cos) = self.locomotion.facing.sin_cos();
-        let forward = Vec2::new(-sin, -cos);
-        let right = Vec2::new(cos, -sin);
-        let ratio = if self.locomotion.walking {
-            WALK_RATIO
-        } else if self.locomotion.forward < 0.0 {
-            RUN_BACK_RATIO
-        } else {
-            1.0
-        };
-        self.movement = (forward * self.locomotion.forward + right * self.locomotion.strafe)
-            .normalized()
-            * ratio;
+        let step = menilla_movement::locomotion_step(
+            menilla_movement::LocomotionInput {
+                facing: self.locomotion.facing,
+                forward: self.locomotion.forward,
+                strafe: self.locomotion.strafe,
+                turn: self.locomotion.turn,
+                walking: self.locomotion.walking,
+                airborne: self.jump.airborne,
+            },
+            FIXED_DT,
+        );
+        self.locomotion.facing = step.facing;
+        self.movement = Vec2::new(step.movement[0], step.movement[1]);
     }
 
     pub(super) fn record_horizontal_velocity(&mut self, previous: Vec2) {
@@ -59,121 +45,131 @@ impl Simulation {
         self.locomotion.speed = self.locomotion.velocity.length();
     }
 
-    pub(super) fn begin_arc(&mut self, launch_speed: f32) {
-        self.jump = JumpSnapshot {
-            height: 0.0,
-            vertical_speed: launch_speed,
-            horizontal_velocity: self.movement * self.hero_speed(),
-            airborne: true,
-            elapsed: 0.0,
-            launch_y: self.feet_y,
-            launch_speed,
-            falling_far: false,
-            sequence: self.jump.sequence.wrapping_add(1),
-        };
-        self.air_direction_set = self.movement.length_squared() > 1e-8;
-    }
-
-    /// Jump/momentum adapted from pinned benilla player/mover.rs and state.rs.
-    /// Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
+    /// Core owns the fixed step and commits the shared source mover's result.
+    /// Game arena return, encounter time, combat and RNG remain outside the mover.
     pub(super) fn move_hero(&mut self, allow_control: bool) {
         let previous = self.position;
+        let launch_y = self.feet_y;
+        let previous_vertical = self.jump.vertical_speed;
+        let previous_far = self.jump.falling_far;
         if allow_control {
             self.update_locomotion();
         }
-        if allow_control && self.jump_pending {
-            self.jump_pending = false;
-            self.begin_arc(JUMP_SPEED);
-            self.events.push(Event::Jumped {
-                position: self.position,
-                ground_y: self.ground_y,
-                sequence: self.jump.sequence,
-            });
+        self.mover_ticks = self.mover_ticks.wrapping_add(1);
+        let now = (self.mover_ticks as f64 / 60.) as f32;
+        // Game-owned teleports/knockbacks and terminal outcomes commit before
+        // the next source step; no presentation state can move this body.
+        self.mover.pos = menilla_movement::Vec3::new(self.position.x, self.feet_y, self.position.z);
+        self.mover.vel_y = self.jump.vertical_speed;
+        if self.jump.airborne {
+            self.mover.horiz_vel = menilla_movement::Vec3::new(
+                self.jump.horizontal_velocity.x,
+                0.,
+                self.jump.horizontal_velocity.z,
+            );
         }
-        if !self.jump.airborne {
-            let desired = self.boundary_return(self.collide(
-                self.position,
-                self.position + self.movement * (self.hero_speed() * FIXED_DT),
-                HERO_RADIUS,
-            ));
-            // Source player step rise H=1. Full capsule/side-wall stepping is
-            // outside this slice; triangles describe support surfaces only.
-            let floor = self.floor_below(desired, self.feet_y + 1.0);
-            // Unknown lower geometry still blocks horizontal travel. A supported
-            // lower surface is different: elect a fall rather than teleport down.
-            if let Some(floor) = floor {
-                let snap = desired.distance(self.position) * STEP_SLOPE_RATIO + STEP_SNAP_SLACK;
-                if self.feet_y - floor > snap {
-                    self.begin_arc(0.0);
-                    self.events.push(Event::Fell {
-                        position: self.position,
-                        ground_y: self.feet_y,
-                        sequence: self.jump.sequence,
-                    });
-                } else {
-                    self.position = desired;
-                    self.ground_y = floor;
+        self.mover.arc_dirs_set = self.air_direction_set;
+        let want_jump = allow_control && self.jump_pending;
+        self.jump_pending = false;
+        let direction = menilla_movement::Vec3::new(self.movement.x, 0., self.movement.z);
+        let moving = direction.length_squared() > 1e-8;
+        let run_speed = self.hero_speed();
+        let speed = run_speed * self.movement.length();
+        let outcome = menilla_movement::mover::step(
+            &mut self.mover,
+            FIXED_DT,
+            &self.body_world,
+            &self.capsule,
+            moving,
+            direction,
+            speed,
+            want_jump,
+            false,
+            None,
+            None,
+            run_speed * WALK_RATIO,
+        );
+        if outcome.gated {
+            self.mover.skip_arc_time(FIXED_DT);
+        }
+        let edges = self.mover.advance_airborne_arc(
+            self.mover.airborne_prev,
+            outcome.jumped,
+            now,
+            launch_y,
+        );
+        self.position = Vec2::new(self.mover.pos.x, self.mover.pos.z);
+        self.feet_y = self.mover.pos.y;
+        // The rectangular/circular arena limits are intentional Survivors rules.
+        let limit = (self.config.arena_half_size - HERO_RADIUS).max(0.);
+        let bounded = self.boundary_return(Vec2::new(
+            self.position.x.clamp(-limit, limit),
+            self.position.z.clamp(-limit, limit),
+        ));
+        if bounded != self.position {
+            self.position = bounded;
+            if !self.mover.airborne_prev {
+                if let Some(floor) = self.floor(self.position) {
                     self.feet_y = floor;
                 }
             }
-            if !self.jump.airborne {
-                self.record_horizontal_velocity(previous);
-                return;
-            }
+            self.mover.pos =
+                menilla_movement::Vec3::new(self.position.x, self.feet_y, self.position.z);
+            self.mover.rest = None;
         }
-        // A moving jump keeps its launch momentum. Only a standstill jump may
-        // latch one later direction, at the reference's min(walk, run) speed.
-        if allow_control && !self.air_direction_set && self.movement.length_squared() > 1e-8 {
-            self.jump.horizontal_velocity =
-                self.movement.normalized() * (self.hero_speed() * WALK_RATIO);
-            self.air_direction_set = true;
+        self.ground_y = if self.mover.airborne_prev {
+            self.floor_below(self.position, launch_y.max(self.feet_y) + 1e-5)
+                .unwrap_or(self.feet_y)
+        } else {
+            self.feet_y
+        };
+        if edges.new_arc {
+            self.jump.sequence = self.jump.sequence.wrapping_add(1);
+            self.jump.launch_y = self.mover.fall_start_y;
+            self.jump.launch_speed = self.mover.jump_zspeed;
+            let position = previous;
+            let ground_y = launch_y;
+            let sequence = self.jump.sequence;
+            self.events.push(if outcome.jumped {
+                Event::Jumped {
+                    position,
+                    ground_y,
+                    sequence,
+                }
+            } else {
+                Event::Fell {
+                    position,
+                    ground_y,
+                    sequence,
+                }
+            });
         }
-        let (velocity, mean) = fall_step(self.jump.vertical_speed, FIXED_DT);
-        let next_y = self.feet_y + mean * FIXED_DT;
-        let desired = self.boundary_return(self.collide(
-            self.position,
-            self.position + self.jump.horizontal_velocity * FIXED_DT,
-            HERO_RADIUS,
-        ));
-        let floor = self.floor_below(desired, self.feet_y.max(next_y) + 1e-5);
-        if let Some(floor) = floor {
-            // A rising body cannot move into uphill ground higher than its feet.
-            // Walls remain the existing solid planar blockers in this slice.
-            if velocity <= 0.0 || floor <= next_y {
-                self.position = desired;
-                self.ground_y = floor;
-            }
-        }
-        self.feet_y = next_y;
-        self.jump.vertical_speed = velocity;
-        self.jump.elapsed += FIXED_DT;
-        if self.feet_y <= self.ground_y && velocity <= 0.0 {
-            self.feet_y = self.ground_y;
+        if edges.landed {
             self.events.push(Event::Landed {
                 position: self.position,
                 ground_y: self.ground_y,
-                impact_speed: -velocity,
+                impact_speed: (-previous_vertical).max(0.),
                 sequence: self.jump.sequence,
-                falling_far: self.jump.falling_far,
-                // Source arc.rs starts its clock on the first airborne frame.
-                air_time: (self.jump.elapsed - FIXED_DT).max(0.0),
+                falling_far: previous_far,
+                air_time: (self.jump.elapsed - FIXED_DT).max(0.),
             });
-            self.jump.height = 0.0;
-            self.jump.vertical_speed = 0.0;
-            self.jump.horizontal_velocity = Vec2::ZERO;
-            self.jump.airborne = false;
-            self.jump.elapsed = 0.0;
-            self.jump.falling_far = false;
-            self.air_direction_set = false;
-        } else {
-            self.jump.height = (self.feet_y - self.ground_y).max(0.0);
-            let far = if self.jump.launch_speed != 0.0 {
-                self.feet_y <= self.jump.launch_y - FALL_FAR_DROP
-            } else {
-                self.jump.elapsed - FIXED_DT >= FALL_FAR_TIME
-            };
-            self.jump.falling_far |= far;
         }
+        self.jump.airborne = self.mover.airborne_prev;
+        self.jump.height = (self.feet_y - self.ground_y).max(0.);
+        self.jump.vertical_speed = self.mover.vel_y;
+        self.jump.horizontal_velocity = if self.jump.airborne {
+            Vec2::new(self.mover.horiz_vel.x, self.mover.horiz_vel.z)
+        } else {
+            Vec2::ZERO
+        };
+        if !outcome.gated {
+            self.jump.elapsed = self
+                .mover
+                .airborne_since
+                .map_or(0., |t0| (now - t0).max(0.) + FIXED_DT);
+        }
+        self.jump.falling_far = self.jump.airborne && self.mover.fall_far;
+        self.air_direction_set = self.mover.arc_dirs_set;
         self.record_horizontal_velocity(previous);
     }
 

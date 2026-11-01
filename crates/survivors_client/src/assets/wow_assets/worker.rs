@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 const TRIANGLES_PER_PART: usize = 4096;
 const BIN_BYTES_PER_PART: usize = 256 * 1024;
 // Fixint bincode uses three u64 scalar fields plus one u64 slice length.
-#[cfg(target_arch = "wasm32")]
 const BINARY_FRAGMENT_BYTES: usize = BIN_BYTES_PER_PART - 4 * 8;
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +28,7 @@ struct Header {
     body_count: usize,
     terrain_count: usize,
     surface_required: bool,
+    body_geometry_bytes: usize,
 }
 
 pub(crate) struct PackagePart {
@@ -40,6 +40,11 @@ enum Part {
     Bins(usize, Vec<Vec<usize>>),
     Gameplay(usize, Vec<[[f32; 3]; 3]>),
     Camera(usize, Vec<([Vec3; 3], bool)>),
+    BodyGeometryFragment {
+        encoded: Arc<Vec<u8>>,
+        offset: usize,
+        end: usize,
+    },
     #[cfg(target_arch = "wasm32")]
     TerrainFragment {
         tile: usize,
@@ -69,6 +74,15 @@ enum Part {
 impl PackagePart {
     pub(crate) fn encode(self) -> Result<(&'static str, String, Vec<u8>)> {
         Ok(match self.data {
+            Part::BodyGeometryFragment {
+                encoded,
+                offset,
+                end,
+            } => (
+                "package_body_geometry",
+                offset.to_string(),
+                wire::encode(&(encoded.len(), offset, &encoded[offset..end]))?,
+            ),
             #[cfg(target_arch = "wasm32")]
             Part::NativeEffects(part) => part.encode("package_native_effects")?,
             #[cfg(target_arch = "wasm32")]
@@ -159,7 +173,7 @@ impl WowPackage {
             camera_body_flags(&self.collision)?,
             self.terrain.len(),
             surface_ground.is_some(),
-        );
+        )?;
         if let Some(data) = surface_ground {
             let encoded = Arc::new(wire::encode(data.as_ref())?);
             for offset in (0..encoded.len()).step_by(BINARY_FRAGMENT_BYTES) {
@@ -227,7 +241,8 @@ fn parts(
     body_flags: Vec<bool>,
     terrain_count: usize,
     surface_required: bool,
-) -> Vec<PackagePart> {
+) -> Result<Vec<PackagePart>> {
+    let body_geometry = Arc::new(wire::encode(config.body_geometry.as_ref())?);
     let ground_triangles = std::mem::take(&mut ground.triangles);
     let bins = std::mem::take(&mut ground.bins);
     let header = Header {
@@ -249,6 +264,7 @@ fn parts(
         body_count: body_flags.iter().filter(|&&body| body).count(),
         terrain_count,
         surface_required,
+        body_geometry_bytes: body_geometry.len(),
     };
     let mut result = vec![PackagePart {
         data: Part::Header(header),
@@ -283,7 +299,16 @@ fn parts(
         camera.into_iter().zip(body_flags).collect(),
         Part::Camera,
     );
-    result
+    for offset in (0..body_geometry.len()).step_by(BINARY_FRAGMENT_BYTES) {
+        result.push(PackagePart {
+            data: Part::BodyGeometryFragment {
+                end: (offset + BINARY_FRAGMENT_BYTES).min(body_geometry.len()),
+                encoded: body_geometry.clone(),
+                offset,
+            },
+        });
+    }
+    Ok(result)
 }
 fn append_parts<T>(
     output: &mut Vec<PackagePart>,
@@ -324,6 +349,8 @@ pub(crate) struct PackageReceiver {
     atmosphere_pending: Option<TerrainAssembly>,
     surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
     surface_pending: Option<TerrainAssembly>,
+    body_geometry_pending: Option<TerrainAssembly>,
+    body_geometry: Option<Arc<menilla_movement::BodyGeometry>>,
     #[cfg(target_arch = "wasm32")]
     native_effects: crate::assets::native_effect_assets::Receiver,
 }
@@ -378,6 +405,52 @@ impl PackageReceiver {
             .as_mut()
             .ok_or_else(|| invalid("worker package header missing"))?;
         match kind {
+            "package_body_geometry" => {
+                require(
+                    bytes.len() <= BIN_BYTES_PER_PART && self.body_geometry.is_none(),
+                    "body geometry fragment is too large or already complete",
+                )?;
+                let (total, offset, data): (usize, usize, Vec<u8>) = wire::decode(bytes)?;
+                require(
+                    total == header.body_geometry_bytes
+                        && total > 0
+                        && total <= wire::MAX_PAYLOAD
+                        && !data.is_empty(),
+                    "invalid body geometry byte count",
+                )?;
+                if self.body_geometry_pending.is_none() {
+                    require(offset == 0, "first body geometry fragment missing")?;
+                    self.body_geometry_pending = Some(TerrainAssembly {
+                        expected_bytes: total,
+                        bytes: Vec::with_capacity(total),
+                    });
+                }
+                let pending = self
+                    .body_geometry_pending
+                    .as_mut()
+                    .expect("body geometry assembly");
+                require(
+                    pending.expected_bytes == total
+                        && offset == pending.bytes.len()
+                        && offset
+                            .checked_add(data.len())
+                            .is_some_and(|end| end <= total),
+                    "body geometry fragment duplicate/out of order/too large",
+                )?;
+                pending.bytes.extend(data);
+                if pending.bytes.len() == total {
+                    let encoded = self
+                        .body_geometry_pending
+                        .take()
+                        .expect("completed body geometry");
+                    let geometry: menilla_movement::BodyGeometry = wire::decode(&encoded.bytes)?;
+                    require(
+                        geometry.resident,
+                        "ready package has incomplete body geometry",
+                    )?;
+                    self.body_geometry = Some(Arc::new(geometry));
+                }
+            }
             #[cfg(target_arch = "wasm32")]
             "package_native_effects" => self.native_effects.receive(bytes)?,
             "package_terrain" => {
@@ -642,6 +715,10 @@ impl PackageReceiver {
                 })
                 .collect(),
             ground_triangles: self.gameplay,
+            body_geometry: self
+                .body_geometry
+                .filter(|_| self.body_geometry_pending.is_none())
+                .ok_or_else(|| invalid("worker body geometry incomplete"))?,
             ..Config::for_content(ClassId::Mage, region)
         };
         Ok((
@@ -725,7 +802,7 @@ mod tests {
     use super::*;
     fn fixture() -> (Value, Ground, Config, Vec<[Vec3; 3]>) {
         let ground = Ground::from_json(&json!({"positions":[[-4.,-0.0,-4.],[4.,1.,-4.],[4.,2.,4.],[-4.,1.,4.]],"indices":[0,1,2,0,2,3]})).unwrap();
-        let config = Config {
+        let mut config = Config {
             ground_triangles: ground.triangles.iter().map(|t| t.p).collect(),
             obstacles: vec![Obstacle {
                 center: CoreVec2::new(2., 3.),
@@ -736,6 +813,23 @@ mod tests {
         // Two perpendicular vertical faces plus an overhang; repeating exceeds
         // one message and proves the whole camera hull survives bounded receive.
         let camera = camera_triangles(&json!({"static_meshes":[{"positions":[[0.,0.,0.],[0.,8.,0.],[0.,8.,4.],[4.,8.,4.]],"indices":[0,1,2,1,2,3]}]})).unwrap();
+        config.body_geometry = Arc::new(menilla_movement::BodyGeometry {
+            meshes: vec![menilla_movement::BodyMesh {
+                source_id: 42,
+                audience: menilla_movement::BodyAudience::M2,
+                shape: menilla_movement::BodyShape::Triangles(
+                    camera
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(10_000)
+                        .map(|tri| tri.map(|p| p.to_array()))
+                        .collect(),
+                ),
+            }],
+            resident: true,
+            ..Default::default()
+        });
         (
             json!({"region":{"loaded":true},"source":{"retained":"metadata"}}),
             ground,
@@ -749,18 +843,24 @@ mod tests {
         let ground_before = wire::encode(&ground).unwrap();
         let gameplay_before = wire::encode(&config.ground_triangles).unwrap();
         let camera_before = wire::encode(&camera).unwrap();
+        let body_before = wire::encode(config.body_geometry.as_ref()).unwrap();
         let mut receiver = PackageReceiver::default();
         let mut camera_parts = 0;
+        let mut body_parts = 0;
         let flags = (0..camera.len()).map(|i| i % 2 == 0).collect();
-        for part in parts(manifest.clone(), ground, config, camera, flags, 0, false) {
+        for part in parts(manifest.clone(), ground, config, camera, flags, 0, false).unwrap() {
             let (kind, _, bytes) = part.encode().unwrap();
             assert!(bytes.len() <= BIN_BYTES_PER_PART);
             if kind == "package_camera" {
                 camera_parts += 1;
             }
+            if kind == "package_body_geometry" {
+                body_parts += 1;
+            }
             receiver.receive(kind, &bytes).unwrap();
         }
         assert!(camera_parts > 1);
+        assert!(body_parts > 1);
         let (header, config, camera, body, terrain, surface_ground) = receiver.complete().unwrap();
         assert!(surface_ground.is_none());
         assert_eq!(body.len() * 2, camera.len());
@@ -781,6 +881,10 @@ mod tests {
             gameplay_before
         );
         assert_eq!(wire::encode(camera.as_ref()).unwrap(), camera_before);
+        assert_eq!(
+            wire::encode(config.body_geometry.as_ref()).unwrap(),
+            body_before
+        );
         assert_eq!(config.obstacles[0].center, CoreVec2::new(2., 3.));
     }
     #[test]
@@ -788,6 +892,7 @@ mod tests {
         let (manifest, ground, config, camera) = fixture();
         let flags = vec![false; camera.len()];
         let encoded: Vec<_> = parts(manifest, ground, config, camera, flags, 0, false)
+            .unwrap()
             .into_iter()
             .map(|p| p.encode().unwrap())
             .collect();
@@ -810,6 +915,7 @@ mod tests {
         let (manifest, ground, config, camera) = fixture();
         let flags = vec![false; camera.len()];
         let encoded: Vec<_> = parts(manifest, ground, config, camera, flags, 0, true)
+            .unwrap()
             .into_iter()
             .map(|p| p.encode().unwrap())
             .collect();

@@ -217,6 +217,12 @@ impl BenillaView {
         self.effects.take_missile_events()
     }
 
+    pub(crate) fn take_gameobject_sounds(
+        &mut self,
+    ) -> (Vec<menilla_world::sound::SourceSoundEvent>, Vec<String>) {
+        self.effects.take_gameobject_sounds()
+    }
+
     pub(crate) fn prepare_actor_animations(&mut self, world: &mut WowWorld) {
         world.set_source_environment_config(self.ui.source_environment_config());
         world.camera_cvars(|name| self.ui.cvar(name));

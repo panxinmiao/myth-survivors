@@ -424,6 +424,7 @@ struct Instance {
     source_placement_key: Option<String>,
     world_object: Option<world_objects::Key>,
     object_clock: Option<world_objects::Clock>,
+    object_sound: Option<world_objects::SoundSource>,
     model_events: kernel::model_events::ModelEventCursor,
     rune_aura: Option<survivors_core::RuneKind>,
     model: usize,
@@ -480,6 +481,7 @@ pub struct BenillaEffects {
     shake_groups: u64,
     supplemental: crate::assets::content::SupplementalSource,
     world_objects: world_objects::WorldObjects,
+    gameobject_sounds: Vec<menilla_world::sound::SourceSoundEvent>,
     textures: Vec<FxTexture>,
     texture_paths: Vec<String>,
     source_blob_texture: Option<usize>,
@@ -528,6 +530,7 @@ impl BenillaEffects {
     pub fn clear_run(&mut self) {
         self.ranged_release.clear();
         self.instances.clear();
+        self.gameobject_sounds.clear();
         self.aura_armed.clear();
         self.chains.clear_run();
         self.camera_shakes.clear();
@@ -554,6 +557,7 @@ impl BenillaEffects {
             shake_groups: 0,
             supplemental: Default::default(),
             world_objects: world_objects::WorldObjects::default(),
+            gameobject_sounds: Vec::new(),
             textures: vec![FxTexture {
                 width: 1,
                 height: 1,
@@ -886,6 +890,7 @@ impl BenillaEffects {
             source_placement_key: None,
             world_object: None,
             object_clock: None,
+            object_sound: None,
             model_events: Default::default(),
             rune_aura: None,
             model,
@@ -1142,6 +1147,7 @@ impl BenillaEffects {
         if self.run_id != snapshot.run_id {
             self.ranged_release.clear();
             self.instances.clear();
+            self.gameobject_sounds.clear();
             self.aura_armed.clear();
             self.chains.clear_run();
             self.camera_shakes.clear();
@@ -2056,12 +2062,24 @@ impl BenillaEffects {
                 self.eye,
                 self.target,
             );
+            let model_world_events = model_events::world_events(instance, &palette, &model_markers);
             self.camera_shakes.consume_model_events(
-                &model_events::world_events(instance, &palette, &model_markers),
+                &model_world_events,
                 &self.shake_data,
                 self.eye,
                 self.presentation_time,
             );
+            if let Some(source) = &instance.object_sound {
+                self.gameobject_sounds
+                    .extend(model_world_events.iter().filter_map(|event| {
+                        menilla_world::sound::gameobject::marker(
+                            source.owner.clone(),
+                            event.ident,
+                            &source.slots,
+                            event.point.to_array(),
+                        )
+                    }));
+            }
             let emitting = !instance.retiring
                 && (instance.decay_age.is_none() || model.has_live_decay(&instance.source()));
             for (emitter_index, (e, pool)) in

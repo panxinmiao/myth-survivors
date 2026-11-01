@@ -159,6 +159,23 @@ impl Simulation {
     /// Rules fingerprint. It excludes the presentation event queue: draining visual events
     /// cannot change deterministic replay. Includes RNG, pending work and current offers.
     pub fn state_hash(&self) -> u64 {
+        self.state_hash_fields(true)
+    }
+
+    /// The pre-movement cast oracle never advances physics. Keep its existing
+    /// cast/RNG/queue golden while refusing to hide any active source-mover state.
+    #[cfg(test)]
+    pub(in crate::simulation) fn cast_contract_hash(&self) -> u64 {
+        assert_eq!(self.mover_ticks, 0);
+        assert_eq!(self.mover, menilla_movement::mover::MoverState::default());
+        assert_eq!(
+            self.config.body_geometry.as_ref(),
+            &menilla_movement::BodyGeometry::flat_floor(136.)
+        );
+        self.state_hash_fields(false)
+    }
+
+    fn state_hash_fields(&self, include_source_mover: bool) -> u64 {
         let mut h = Fingerprint(0xcbf2_9ce4_8422_2325);
         h.u64(self.config.class_id.raw() as u64);
         h.u64(self.config.region_id.raw() as u64);
@@ -222,6 +239,9 @@ impl Simulation {
         h.u64(self.config.max_enemies as u64);
         h.f32(self.config.battlefield_radius.unwrap_or(0.0));
         h.u64(self.ground.fingerprint);
+        if include_source_mover {
+            h.u64(self.body_world.fingerprint());
+        }
         h.vec(self.config.start_position);
         for obstacle in &self.config.obstacles {
             h.vec(obstacle.center);
@@ -262,6 +282,52 @@ impl Simulation {
         h.u64(self.jump.sequence);
         h.u64(self.jump_pending as u64);
         h.u64(self.air_direction_set as u64);
+        if include_source_mover {
+            h.u64(self.mover_ticks);
+            for value in [
+                self.mover.vel_y,
+                self.mover.horiz_vel.x,
+                self.mover.horiz_vel.y,
+                self.mover.horiz_vel.z,
+                self.mover.mover_pitch,
+                self.mover.launch_vz,
+                self.mover.jump_zspeed,
+                self.mover.fall_start_y,
+            ] {
+                h.f32(value);
+            }
+            h.u64(self.mover.airborne_since.is_some() as u64);
+            if let Some(time) = self.mover.airborne_since {
+                h.f32(time);
+            }
+            for flag in [
+                self.mover.modes.rooted,
+                self.mover.modes.water_walking,
+                self.mover.modes.feather_fall,
+                self.mover.modes.hover,
+                self.mover.swimming,
+                self.mover.settling,
+                self.mover.airborne_prev,
+                self.mover.steep_support,
+                self.mover.wedged,
+                self.mover.arc_dirs_set,
+                self.mover.knock_arc,
+                self.mover.fall_far,
+            ] {
+                h.u64(flag as u64);
+            }
+            h.u64(u64::from(self.mover.wedge_still));
+            h.u64(self.mover.rest.is_some() as u64);
+            if let Some((position, ground)) = self.mover.rest {
+                for value in position.to_array() {
+                    h.f32(value);
+                }
+                h.u64(ground.is_some() as u64);
+                if let Some(ground) = ground {
+                    h.u64(ground);
+                }
+            }
+        }
         h.f32(self.hp);
         h.f32(self.hero_shield);
         h.u64(self.level as u64);

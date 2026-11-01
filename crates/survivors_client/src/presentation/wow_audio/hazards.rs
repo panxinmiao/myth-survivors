@@ -73,7 +73,8 @@ impl WowAudio {
         }
         let release = self.hazard_lifecycle.release(owner, spell);
         if release {
-            self.stop_loop(LoopKey::Cast(owner, spell));
+            self.stop_spell_hold(owner, Some(spell));
+            self.casting_sounds.remove(&owner);
         }
         let sounds = self.spell(spell);
         if release && !(remaining > 0. && holds_cast(shape)) {
@@ -82,17 +83,18 @@ impl WowAudio {
                 .iter()
                 .find(|e| e.id == owner)
                 .map_or(position, |enemy| enemy.position);
-            self.once(
+            self.spell_on(
+                owner,
+                spell,
                 sounds.cast,
                 space.at(Some(owner), [caster.x, caster.z]),
-                None,
             );
         }
         // No owner cleanup may cut off the final hit when the caster dies in
         // this same drained batch. Held sources are cancelled by the snapshot.
-        self.once(sounds.impact, point(position), None);
+        self.spell_at(sounds.impact, point(position));
         if remaining <= 0. {
-            self.once(sounds.area, point(position), None);
+            self.spell_at(sounds.area, point(position));
         }
     }
 }

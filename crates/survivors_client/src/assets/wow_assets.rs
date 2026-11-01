@@ -160,6 +160,7 @@ impl WowPackage {
                 start_position: CoreVec2::ZERO,
                 obstacles: Vec::new(),
                 ground_triangles: Vec::new(),
+                body_geometry: Arc::new(menilla_movement::BodyGeometry::default()),
                 ..Config::default()
             },
             prefabs: Arc::new(Mutex::new(Vec::new())),
@@ -332,6 +333,12 @@ impl WowPackage {
                 CoreVec2::new(-half - 1., -half - 1.),
                 CoreVec2::new(half + 1., half + 1.),
             ),
+            body_geometry: Arc::new(prepare_body_geometry(
+                environment.as_deref().expect("loaded source environment"),
+                &region["center_wow"],
+                &collision,
+                region["terrain_source"].as_str() == Some("wdt_global_wmo"),
+            )?),
             ..Config::for_content(ClassId::Mage, identity)
         };
         let obstacles = array(&region["obstacles"], "region obstacles")?;
@@ -641,38 +648,72 @@ fn collision_triangles(collision: &Value, body_only: bool) -> Result<Vec<[Vec3; 
         if body_only && !is_m2_hull(mesh) {
             continue;
         }
-        let positions = array(&mesh["positions"], "camera collision positions")?;
-        let points = positions
-            .iter()
-            .map(|value| {
-                let p = Vec3::new(
-                    finite(&value[0], "camera collision x")?,
-                    finite(&value[1], "camera collision y")?,
-                    finite(&value[2], "camera collision z")?,
-                );
-                Ok(p)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let indices = array(&mesh["indices"], "camera collision indices")?;
-        require(
-            indices.len().is_multiple_of(3),
-            "camera collision indices not triangles",
-        )?;
-        for tri in indices.as_chunks::<3>().0 {
-            let mut p = [Vec3::ZERO; 3];
-            for i in 0..3 {
-                let index = tri[i]
-                    .as_u64()
-                    .ok_or_else(|| invalid("camera collision index invalid"))?
-                    as usize;
-                p[i] = *points
-                    .get(index)
-                    .ok_or_else(|| invalid("camera collision index out of range"))?;
-            }
-            triangles.push(p);
-        }
+        triangles.extend(collision_mesh_triangles(mesh)?);
     }
     Ok(triangles)
+}
+fn collision_mesh_triangles(mesh: &Value) -> Result<Vec<[Vec3; 3]>> {
+    let mut triangles = Vec::new();
+    let positions = array(&mesh["positions"], "camera collision positions")?;
+    let points = positions
+        .iter()
+        .map(|value| {
+            let p = Vec3::new(
+                finite(&value[0], "camera collision x")?,
+                finite(&value[1], "camera collision y")?,
+                finite(&value[2], "camera collision z")?,
+            );
+            Ok(p)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let indices = array(&mesh["indices"], "camera collision indices")?;
+    require(
+        indices.len().is_multiple_of(3),
+        "camera collision indices not triangles",
+    )?;
+    for tri in indices.as_chunks::<3>().0 {
+        let mut p = [Vec3::ZERO; 3];
+        for i in 0..3 {
+            let index = tri[i]
+                .as_u64()
+                .ok_or_else(|| invalid("camera collision index invalid"))?
+                as usize;
+            p[i] = *points
+                .get(index)
+                .ok_or_else(|| invalid("camera collision index out of range"))?;
+        }
+        triangles.push(p);
+    }
+    Ok(triangles)
+}
+
+fn prepare_body_geometry(
+    environment: &benilla_formats::environment::RegionEnvironment,
+    center: &Value,
+    collision: &Value,
+    one_object_map: bool,
+) -> Result<menilla_movement::BodyGeometry> {
+    let origin = menilla_assets::wow_to_myth([
+        finite(&center[0], "body origin x")?,
+        finite(&center[1], "body origin y")?,
+        finite(&center[2], "body origin z")?,
+    ]);
+    let mut shapes = Vec::new();
+    for mesh in array(&collision["static_meshes"], "source physical meshes")? {
+        if is_m2_hull(mesh) {
+            let triangles = collision_mesh_triangles(mesh)?
+                .into_iter()
+                .map(|tri| tri.map(|p| p.to_array()))
+                .collect();
+            shapes.push(menilla_movement::BodyShape::Triangles(triangles));
+        }
+    }
+    menilla_assets::scene::movement::prepare_geometry(
+        environment,
+        origin.to_array(),
+        one_object_map,
+        shapes,
+    )
 }
 
 fn native_model<'a>(

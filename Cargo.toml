@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 survivors_core = { path = "crates/survivors_core" }
 survivors_i18n = { path = "crates/survivors_i18n" }
+menilla-movement = { path = "../menilla/crates/menilla-movement", version = "=0.2.0" }
 myth_audio = { package = "menilla-audio", path = "../menilla/crates/menilla-audio", version = "=0.2.0" }
 myth_ui_native = { path = "crates/myth_ui_native" }
 myth = { package = "myth-engine", path = "../myth-engine", default-features = false, features = ["winit", "egui"] }

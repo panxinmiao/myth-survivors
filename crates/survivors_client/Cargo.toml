@@ -18,6 +18,7 @@ myth_audio.workspace = true
 myth_ui_native.workspace = true
 menilla-assets.workspace = true
 menilla-world.workspace = true
+menilla-movement.workspace = true
 myth.workspace = true
 winit.workspace = true
 pollster.workspace = true

@@ -88,13 +88,13 @@ fn cast_digest(class: ClassId, tree: usize) -> u64 {
         let accepted = sim.cast_class_skill(skill, &mut hits);
         let pending = format!(
             "{skill:?}:{accepted}:{}:{hits:?}:{:?}",
-            sim.state_hash(),
+            cast_contract_hash(&sim, skill),
             sim.events
         );
         sim.apply_queued_hits(hits);
         let applied = format!(
             "{}:{:?}:{}",
-            sim.state_hash(),
+            cast_contract_hash(&sim, skill),
             sim.events,
             pre_race_snapshot_debug(&sim.snapshot())
         );
@@ -104,7 +104,7 @@ fn cast_digest(class: ClassId, tree: usize) -> u64 {
         let accepted = sim.cast_class_skill(skill, &mut repeated);
         let repeat = format!(
             "{accepted}:{}:{repeated:?}:{:?}",
-            sim.state_hash(),
+            cast_contract_hash(&sim, skill),
             sim.events
         );
         for byte in pending.bytes().chain(applied.bytes()).chain(repeat.bytes()) {
@@ -114,9 +114,27 @@ fn cast_digest(class: ClassId, tree: usize) -> u64 {
     digest
 }
 
-// This historical fixture hashes Debug text as well as the rules fingerprint.
-// Project only the additive race catalog fields out, retaining every original
-// field and golden. Never hide nonhuman behavior or nonzero new runtime state.
+fn cast_contract_hash(sim: &Simulation, skill: SkillId) -> u64 {
+    let snapshot = sim.snapshot();
+    // The direct fixture never runs pet AI, enemy level changes or timed ticks.
+    // Check the new producer identities at all three cast observation points,
+    // including the active barrier and its rejected repeated cast.
+    assert_eq!(
+        snapshot.hero.absorb_aura_spell_id,
+        (skill == SkillId::IceBarrier && snapshot.hero.shield > 0.)
+            .then_some(SkillId::IceBarrier.definition().spell_id),
+        "{skill:?}: occupied absorb identity"
+    );
+    assert!(snapshot.enemies.iter().all(|enemy| enemy.level == 30));
+    assert!(snapshot
+        .projectiles
+        .iter()
+        .all(|projectile| { projectile.caster == ProjectileCaster::Hero }));
+    sim.cast_contract_hash()
+}
+
+// The golden predates these producer readbacks. Their semantics are asserted
+// independently above; retain every original snapshot field and cast golden.
 fn pre_race_snapshot_debug(snapshot: &Snapshot) -> String {
     assert_eq!(snapshot.race_id, RaceId::Human);
     assert_eq!(snapshot.racial.race_id, RaceId::Human);
@@ -136,6 +154,26 @@ fn pre_race_snapshot_debug(snapshot: &Snapshot) -> String {
         }
     }
     let mut text = format!("{snapshot:?}");
+    let absorb = format!(
+        "absorb_aura_spell_id: {:?}, ",
+        snapshot.hero.absorb_aura_spell_id
+    );
+    assert_eq!(text.matches(&absorb).count(), 1);
+    text = text.replace(&absorb, "");
+    for enemy in &snapshot.enemies {
+        let current = format!(
+            "EnemySnapshot {{ id: {}, level: {}, ",
+            enemy.id, enemy.level
+        );
+        let original = format!("EnemySnapshot {{ id: {}, ", enemy.id);
+        assert_eq!(text.matches(&current).count(), 1);
+        text = text.replace(&current, &original);
+    }
+    assert_eq!(
+        text.matches("caster: Hero, ").count(),
+        snapshot.projectiles.len()
+    );
+    text = text.replace("caster: Hero, ", "");
     assert_eq!(text.matches("class_marks: [], ").count(), 1);
     text = text.replace("class_marks: [], ", "");
     assert_eq!(text.matches("race_id: Human, ").count(), 2);

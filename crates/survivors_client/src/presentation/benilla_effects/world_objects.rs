@@ -22,6 +22,12 @@ pub(super) struct Clock {
 struct ObjectModel {
     model: usize,
     clock: Clock,
+    sound_slots: [u32; 10],
+}
+
+pub(super) struct SoundSource {
+    pub owner: String,
+    pub slots: [u32; 10],
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -113,6 +119,7 @@ impl BenillaEffects {
     }
     pub(super) fn load_world_objects(&mut self, chain: &mut Chain) -> Result<()> {
         let catalog = bf::load_gameobject_catalog(chain)?;
+        let sounds = bf::load_gameobject_sounds(chain)?;
         for display in [
             crate::presentation::battlefield_boundary::DISPLAY_ID,
             5931,
@@ -128,33 +135,27 @@ impl BenillaEffects {
                 .read_file(&bf::m2_file_name(path).context("world object model path is not M2")?)?;
             let m2 = benilla_m2::parse_m2(&mut std::io::Cursor::new(&raw))?;
             let source = m2.model();
-            // READY settled -> Closed (147). Its missing-animation arms match
-            // benilla scan/sequence.rs go_remap/go_resolve_slot exactly.
-            let (requested, frozen) = if source.owns_animation(147) || source.owns_animation(146) {
-                (147, false)
-            } else if source.owns_animation(148) {
-                (148, true)
-            } else {
-                (0, false)
-            };
-            let resolved = source
-                .playable_animation_lookup
-                .get(requested as usize)
-                .map_or(requested, |p| p.resolved_id);
-            let slot = source
-                .animation_lookup
-                .get(resolved as usize)
-                .copied()
-                .filter(|&s| s != u16::MAX)
-                .map(usize::from);
+            let menilla_assets::source_gameobject::RestingAnimation {
+                requested,
+                resolved,
+                slot,
+                frozen,
+            } = menilla_assets::source_gameobject::resolve_rest(
+                source,
+                menilla_assets::source_gameobject::READY,
+            )
+            .context("GameObject READY rest animation missing")?;
+            let sound_slots = sounds.slots(display).copied().unwrap_or([0; 10]);
             self.world_objects.source.push(json!({"display":display,"path":path,
                 "ready_animation":requested,"resolved_animation":resolved,"slot":slot,"frozen":frozen,
+                "sound_slots":sound_slots,
                 "meshes":self.models[model].meshes.len(),"emitters":self.models[model].emitters.len(),"ribbons":self.models[model].ribbons.len(),"scale":1.0}));
             self.world_objects.models.insert(
                 display,
                 ObjectModel {
                     model,
                     clock: Clock { slot, frozen },
+                    sound_slots,
                 },
             );
         }
@@ -223,11 +224,21 @@ impl BenillaEffects {
                     )
                 };
             let start = self.instances.len();
+            let sound_slots = self
+                .world_objects
+                .models
+                .get(&display)
+                .map(|source| source.sound_slots)
+                .filter(|slots| slots.iter().any(|&kit| kit != 0));
             self.spawn(model, Stage::State, transform, f32::MAX, None, None, None);
             if self.instances.len() > start {
                 let instance = self.instances.last_mut().unwrap();
                 instance.world_object = Some(key);
                 instance.object_clock = Some(clock);
+                instance.object_sound = sound_slots.map(|slots| SoundSource {
+                    owner: format!("effect-go:{}:{}", self.run_id, self.spawned_instances),
+                    slots,
+                });
                 // GO geometry is its own object, not spell ground-quad projection.
                 instance.ground_anchor = false;
                 instance.tint = tint;
@@ -235,6 +246,22 @@ impl BenillaEffects {
                 instance.source_placement_key = source_placement_key;
             }
         }
+    }
+
+    pub(crate) fn take_gameobject_sounds(
+        &mut self,
+    ) -> (Vec<menilla_world::sound::SourceSoundEvent>, Vec<String>) {
+        let live = self
+            .instances
+            .iter()
+            .filter_map(|instance| {
+                instance
+                    .object_sound
+                    .as_ref()
+                    .map(|source| source.owner.clone())
+            })
+            .collect();
+        (std::mem::take(&mut self.gameobject_sounds), live)
     }
 
     pub(super) fn rune_collected(
@@ -312,10 +339,12 @@ mod tests {
         );
         state.runes.pickups.clear();
         effects.sync(&state, &[], 0., &|_| 0., &|_, _| None, None);
-        assert!(!effects
-            .instances
-            .iter()
-            .any(|i| matches!(i.world_object, Some(Key::Rune(_)))));
+        assert!(
+            !effects
+                .instances
+                .iter()
+                .any(|i| matches!(i.world_object, Some(Key::Rune(_))))
+        );
         state.phase = Phase::Menu;
         effects.sync(&state, &[], 0., &|_| 0., &|_, _| None, None);
         assert!(!effects.instances.iter().any(|i| i.world_object.is_some()));

@@ -24,6 +24,7 @@ impl RunSelection {
         config.start_position = terrain.start_position;
         config.obstacles = terrain.obstacles.clone();
         config.ground_triangles = terrain.ground_triangles.clone();
+        config.body_geometry = terrain.body_geometry.clone();
         config.hero_speed = terrain.hero_speed;
         config
     }

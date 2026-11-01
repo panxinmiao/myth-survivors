@@ -21,6 +21,83 @@ fn empty_config() -> Config {
     }
 }
 
+/// These floor-query fixtures used clockwise X/Z faces, since the old height
+/// sampler ignored winding. Publish their intended upward faces to the mover.
+fn with_body_floor(mut config: Config) -> Config {
+    use menilla_movement::{BodyAudience, BodyGeometry, BodyMesh, BodyShape};
+    config.body_geometry = Arc::new(BodyGeometry {
+        meshes: vec![BodyMesh {
+            source_id: 0,
+            audience: BodyAudience::Terrain,
+            shape: BodyShape::Triangles(
+                config
+                    .ground_triangles
+                    .iter()
+                    .map(|t| [t[0], t[2], t[1]])
+                    .collect(),
+            ),
+        }],
+        resident: true,
+        resident_bounds: None,
+        terrain_tiles: None,
+        world_origin_wow: [0.; 2],
+    });
+    config
+}
+
+fn with_box_obstacles(mut config: Config) -> Config {
+    use menilla_movement::{BodyAudience, BodyMesh, BodyShape};
+    let geometry = Arc::make_mut(&mut config.body_geometry);
+    for obstacle in &config.obstacles {
+        let x = [
+            obstacle.center.x - obstacle.half_size.x,
+            obstacle.center.x + obstacle.half_size.x,
+        ];
+        let z = [
+            obstacle.center.z - obstacle.half_size.z,
+            obstacle.center.z + obstacle.half_size.z,
+        ];
+        geometry.meshes.push(BodyMesh {
+            source_id: geometry.meshes.len() as u64,
+            audience: BodyAudience::M2,
+            shape: BodyShape::ConvexHull(
+                x.into_iter()
+                    .flat_map(|x| {
+                        [0., 10.]
+                            .into_iter()
+                            .flat_map(move |y| z.into_iter().map(move |z| [x, y, z]))
+                    })
+                    .collect(),
+            ),
+        });
+    }
+    config
+}
+
+fn capsule_support(sim: &Simulation) -> menilla_movement::collision::BodyHit {
+    use menilla_movement::{mover, Vec3};
+    let center = Vec3::new(
+        sim.position.x,
+        sim.feet_y + mover::CAPSULE_HEIGHT * 0.5,
+        sim.position.z,
+    );
+    let hit = sim
+        .body_world
+        .cast_mover(
+            &sim.capsule,
+            center,
+            Vec3::NEG_Y * mover::GROUND_PROBE,
+            mover::SKIN_WIDTH,
+        )
+        .expect("the settled capsule must have actual geometric support");
+    assert!(hit.face_normal.y >= mover::GROUND_COS);
+    assert_eq!(
+        hit.distance, 0.,
+        "the capsule must rest within source skin, not hover above its floor"
+    );
+    hit
+}
+
 #[test]
 fn ordinary_npc_level_is_captured_at_spawn_and_survives_player_level_changes() {
     let mut s = Simulation::with_config(42, empty_config());
@@ -374,7 +451,7 @@ fn movement_is_normalized_and_respects_boundaries_and_solid_obstacles() {
         center: Vec2::new(3.0, 0.0),
         half_size: Vec2::new(1.0, 2.0),
     });
-    let mut s = Simulation::with_config(1, config);
+    let mut s = Simulation::with_config(1, with_box_obstacles(config));
     s.command(Command::Start).unwrap();
     s.command(Command::Move(Vec2::new(1.0, 0.0))).unwrap();
     s.command(Command::Move(Vec2::ZERO)).unwrap();
@@ -383,7 +460,9 @@ fn movement_is_normalized_and_respects_boundaries_and_solid_obstacles() {
         s.step(FIXED_DT);
     }
     assert!(
-        s.position.x <= 1.5001 && s.position.x > 1.0,
+        (2. - s.position.x) >= menilla_movement::mover::CAPSULE_RADIUS
+            && (2. - s.position.x)
+                <= menilla_movement::mover::CAPSULE_RADIUS + menilla_movement::mover::SKIN_WIDTH,
         "solid wall must stop hero: {:?}",
         s.position
     );
@@ -577,10 +656,10 @@ fn slope_config(slope: f32) -> Config {
     let b = [20., 20. * slope, -20.];
     let c = [20., 20. * slope, 20.];
     let d = [-20., -20. * slope, 20.];
-    Config {
+    with_body_floor(Config {
         ground_triangles: vec![[a, b, c], [a, c, d]],
         ..empty_config()
-    }
+    })
 }
 
 #[test]
@@ -606,7 +685,8 @@ fn uphill_jump_is_ballistic_in_world_y_and_lands_on_exact_triangle() {
         s.step(FIXED_DT);
     }
     assert!(!s.jump.airborne);
-    assert!((s.feet_y - s.position.x * 0.2).abs() < 1e-5);
+    let support = capsule_support(&s);
+    assert!((support.point1.y - support.point1.x * 0.2).abs() < 1e-5);
 }
 
 #[test]
@@ -616,7 +696,7 @@ fn airborne_movement_respects_walls_and_missing_ground() {
         center: Vec2::new(2., 0.),
         half_size: Vec2::new(0.5, 4.),
     });
-    let mut s = Simulation::with_config(42, config);
+    let mut s = Simulation::with_config(42, with_box_obstacles(config));
     s.command(Command::Start).unwrap();
     s.command(Command::Move(Vec2::new(1.0, 0.0))).unwrap();
     s.command(Command::Move(Vec2::ZERO)).unwrap();
@@ -626,14 +706,16 @@ fn airborne_movement_respects_walls_and_missing_ground() {
         s.step(FIXED_DT);
     }
     assert!(
-        s.position.x <= 1.0001,
-        "jumping cannot bypass solid planar walls"
+        s.position.x < 1.2,
+        "the actual source capsule cannot pass through an authored solid wall"
     );
     let mut config = empty_config();
     config.ground_triangles = vec![
         [[-2., 3., -2.], [2., 3., -2.], [2., 3., 2.]],
         [[-2., 3., -2.], [2., 3., 2.], [-2., 3., 2.]],
     ];
+    let mut config = with_body_floor(config);
+    Arc::make_mut(&mut config.body_geometry).resident_bounds = Some([[-2., -2.], [2., 2.]]);
     let mut s = Simulation::with_config(42, config);
     assert_eq!(s.snapshot().hero.ground_y, 3.);
     s.command(Command::Start).unwrap();
@@ -648,8 +730,19 @@ fn airborne_movement_respects_walls_and_missing_ground() {
         s.position.x <= 2.0001,
         "unloaded/missing ground cannot be fabricated"
     );
-    assert_eq!(s.feet_y, 3.);
-    assert!(!s.jump.airborne);
+    assert!(s.feet_y >= 3.);
+    assert!(
+        s.jump.airborne,
+        "a refused airborne source query keeps FALLING"
+    );
+    let held = s.jump;
+    for _ in 0..30 {
+        s.step(FIXED_DT);
+    }
+    assert_eq!(
+        s.jump, held,
+        "missing terrain must hold the arc and its clock"
+    );
 }
 
 #[test]
@@ -898,7 +991,7 @@ fn local_movement_reports_collision_resolved_velocity() {
         center: Vec2::new(2., 0.),
         half_size: Vec2::new(0.5, 4.),
     });
-    let mut s = Simulation::with_config(42, config);
+    let mut s = Simulation::with_config(42, with_box_obstacles(config));
     s.command(Command::Start).unwrap();
     s.command(Command::Move(Vec2::new(1.0, 0.0))).unwrap();
     s.command(Command::Move(Vec2::ZERO)).unwrap();
@@ -906,7 +999,11 @@ fn local_movement_reports_collision_resolved_velocity() {
     for _ in 0..20 {
         s.step(FIXED_DT);
     }
-    assert!(s.position.x <= 1.0001);
+    let clearance = 1.5 - s.position.x;
+    assert!(clearance >= menilla_movement::mover::CAPSULE_RADIUS);
+    assert!(
+        clearance <= menilla_movement::mover::CAPSULE_RADIUS + menilla_movement::mover::SKIN_WIDTH
+    );
     assert_eq!(s.locomotion.velocity, Vec2::ZERO);
     assert_eq!(s.locomotion.speed, 0.);
     assert_eq!(s.locomotion.strafe, 1., "intent survives collision");
@@ -1073,7 +1170,7 @@ fn platform_config(height: f32) -> Config {
         [[-4., height, -4.], [0., height, -4.], [0., height, 4.]],
         [[-4., height, -4.], [0., height, 4.], [-4., height, 4.]],
     ];
-    config
+    with_body_floor(config)
 }
 
 #[test]
@@ -1087,14 +1184,22 @@ fn walking_off_twenty_yard_platform_starts_real_zero_speed_arc_and_lands_once() 
         "highest layered support wins over insertion order"
     );
     s.command(Command::Move(Vec2::new(1., 0.))).unwrap();
-    for _ in 0..3 {
+    let mut launch_y = s.feet_y;
+    for _ in 0..12 {
+        launch_y = s.feet_y;
         s.step(FIXED_DT);
+        if s.jump.airborne {
+            break;
+        }
     }
-    assert!(s.jump.airborne);
+    assert!(
+        s.jump.airborne,
+        "the actual capsule must leave the platform lip"
+    );
     assert_eq!(s.jump.launch_speed, 0.);
-    assert_eq!(s.jump.launch_y, 20.);
+    assert_eq!(s.jump.launch_y, launch_y);
     assert_eq!(s.ground_y, 0.);
-    near(s.feet_y, 20. - 0.5 * GRAVITY * FIXED_DT * FIXED_DT);
+    near(s.feet_y, launch_y - 0.5 * GRAVITY * FIXED_DT * FIXED_DT);
     let events = s.drain_events();
     assert_eq!(
         events
@@ -1105,6 +1210,7 @@ fn walking_off_twenty_yard_platform_starts_real_zero_speed_arc_and_lands_once() 
     );
     assert!(!events.iter().any(|e| matches!(e, Event::Jumped { .. })));
     let momentum = s.jump.horizontal_velocity;
+    near(momentum.x, s.hero_speed());
     s.command(Command::Move(Vec2::ZERO)).unwrap();
     for _ in 1..30 {
         s.step(FIXED_DT);
@@ -1127,7 +1233,7 @@ fn walking_off_twenty_yard_platform_starts_real_zero_speed_arc_and_lands_once() 
     while s.jump.airborne {
         s.step(FIXED_DT);
     }
-    assert_eq!(s.feet_y, 0.);
+    assert_eq!(capsule_support(&s).point1.y, 0.);
     assert!(!s.jump.falling_far);
     let events = s.drain_events();
     let lands: Vec<_> = events
@@ -1201,17 +1307,19 @@ fn snap_reach_and_unknown_geometry_keep_their_boundaries() {
     short.command(Command::Move(Vec2::new(1.0, 0.0))).unwrap();
     short.command(Command::Move(Vec2::ZERO)).unwrap();
     short.command(Command::Move(Vec2::new(1., 0.))).unwrap();
-    for _ in 0..4 {
+    for _ in 0..60 {
         short.step(FIXED_DT);
     }
     assert!(
         !short.jump.airborne,
         "a drop within source slope snap follows the ground"
     );
-    assert_eq!(short.feet_y, 0.);
+    assert_eq!(capsule_support(&short).point1.y, 0.);
     assert_eq!(short.jump.sequence, 0);
     let mut unknown_config = platform_config(20.);
     unknown_config.ground_triangles.drain(..2);
+    let mut unknown_config = with_body_floor(unknown_config);
+    Arc::make_mut(&mut unknown_config.body_geometry).resident_bounds = Some([[-4., -4.], [0., 4.]]);
     let mut unknown = Simulation::with_config(42, unknown_config);
     unknown.command(Command::Start).unwrap();
     unknown.command(Command::Move(Vec2::new(1.0, 0.0))).unwrap();
@@ -1232,6 +1340,7 @@ fn snap_reach_and_unknown_geometry_keep_their_boundaries() {
 fn layered_support_and_fall_do_not_depend_on_triangle_insertion_order() {
     let mut reordered = platform_config(20.);
     reordered.ground_triangles.rotate_left(2);
+    let reordered = with_body_floor(reordered);
     let mut a = Simulation::with_config(42, platform_config(20.));
     let mut b = Simulation::with_config(42, reordered);
     for sim in [&mut a, &mut b] {
@@ -1247,7 +1356,7 @@ fn layered_support_and_fall_do_not_depend_on_triangle_insertion_order() {
         assert_eq!(a.snapshot(), b.snapshot());
         assert_eq!(a.drain_events(), b.drain_events());
     }
-    assert_eq!(a.feet_y, 0.);
+    assert_eq!(capsule_support(&a).point1.y, 0.);
     assert_eq!(a.jump.sequence, 1, "the ledge must create a real arc");
 }
 
@@ -1278,7 +1387,7 @@ fn long_fall_replay_and_terminal_settle_remain_deterministic() {
         assert_eq!(a.state_hash(), b.state_hash());
     }
     assert_eq!(a.phase, Phase::Lost);
-    assert_eq!(a.feet_y, 0.);
+    assert_eq!(capsule_support(&a).point1.y, 0.);
     assert!(!a.jump.airborne);
 }
 

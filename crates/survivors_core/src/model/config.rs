@@ -1,5 +1,6 @@
 //! Renderer-free public domain contract.
 use crate::*;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Obstacle {
@@ -30,6 +31,9 @@ pub struct Config {
     /// Ground movement always selects the highest reachable support and falls
     /// when leaving a known ledge beyond the source slope-snap distance.
     pub ground_triangles: Vec<[[f32; 3]; 3]>,
+    /// Immutable source body geometry, including walls, roofs and authored
+    /// physical model faces. Source scene loading always supplies this explicitly.
+    pub body_geometry: Arc<menilla_movement::BodyGeometry>,
     pub victory_seconds: f32,
     /// Authoritative encounter schedule; short custom tables are useful for tests.
     pub bosses: Vec<BossEncounter>,
@@ -79,6 +83,7 @@ impl Default for Config {
                 },
             ],
             ground_triangles: Vec::new(),
+            body_geometry: Arc::new(menilla_movement::BodyGeometry::flat_floor(136.0)),
             victory_seconds: 960.0,
             bosses: elwynn_bosses(),
             enemy_types: elwynn_enemies(),

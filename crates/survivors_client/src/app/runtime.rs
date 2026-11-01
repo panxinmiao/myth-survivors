@@ -1031,8 +1031,8 @@ impl AppHandler for Box<Game> {
         // Always drain; disabling audio must not queue stale attacks for later.
         let cast_events = self.world.drain_hero_cast_events(engine);
         let npc_combat_events = self.world.drain_npc_combat_events(engine);
-        let model_events = self.world.drain_source_sound_events(engine);
-        let model_owners = self.world.source_sound_owners(engine);
+        let mut model_events = self.world.drain_source_sound_events(engine);
+        let mut model_owners = self.world.source_sound_owners(engine);
         let footfalls = self.world.drain_source_footfalls(engine);
         let snapshot = self.simulation.snapshot();
         let mut contacts = Vec::new();
@@ -1080,10 +1080,13 @@ impl AppHandler for Box<Game> {
             audio.source_contact_receipts(&snapshot, &contacts, &space);
             audio.source_footfall_events(&snapshot, footfalls);
         }
+        self.benilla.after_animation(engine, &mut self.world);
+        let (gameobject_events, gameobject_owners) = self.benilla.take_gameobject_sounds();
+        model_events.extend(gameobject_events);
+        model_owners.extend(gameobject_owners);
         if let Some(audio) = &mut self.audio {
             audio.source_model_events(model_events, &model_owners);
         }
-        self.benilla.after_animation(engine, &mut self.world);
         let missile_events = self.benilla.take_missile_events();
         if let Some(audio) = &mut self.audio {
             audio.source_missile_events(&missile_events);

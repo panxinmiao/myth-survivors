@@ -15,6 +15,7 @@ mod model_sounds;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_sounds_probe;
 mod music;
+mod spells;
 use menilla_world::effects::missile::SoundEvent;
 use menilla_world::sound::combat;
 use menilla_world::sound::rooms;
@@ -117,10 +118,6 @@ type CreatureSounds = combat::CreatureSounds;
 enum LoopKey {
     Missile(u64),
     Area(u64),
-    Barrier,
-    Buff(u32),
-    EnemyBuff(u64, u32),
-    Cast(u64, u32),
     Hazard(u64, u8),
     Ambience,
 }
@@ -129,8 +126,12 @@ struct LoopVoice {
     voice: VoiceId,
     until: f32,
     follow: Option<u64>,
+    looped: bool,
 }
 struct ChannelVoice {
+    kit: u32,
+    source: Option<u64>,
+    tracked: bool,
     path: String,
     voice: VoiceId,
     lane: VoiceLane,
@@ -245,6 +246,9 @@ pub(crate) struct WowAudio {
     listener: [f32; 3],
     listener_orientation: [f32; 4],
     loops: HashMap<LoopKey, LoopVoice>,
+    spell_audio: menilla_world::sound::spell::SpellSoundRouter,
+    aura_audio: menilla_world::sound::spell::AuraSounds,
+    casting_sounds: HashMap<u64, u32>,
     channels: Vec<ChannelVoice>,
     summon_flights: HashMap<(u64, u32, u64), Vec<f32>>,
     hazard_lifecycle: crate::presentation::benilla_effects::hazards::Lifecycle,
@@ -309,7 +313,7 @@ impl WowAudio {
                     }
                 }
                 SoundEvent::Stop { id } => self.stop_loop(LoopKey::Missile(id)),
-                SoundEvent::Impact { kit, position } => self.once(Some(kit), position, None),
+                SoundEvent::Impact { kit, position } => self.spell_at(Some(kit), position),
             }
         }
     }
@@ -354,6 +358,7 @@ impl WowAudio {
         self.engine.stop_bus(Bus::Ambience);
         self.stopped_on_reset += self.loops.len() as u64;
         self.loops.clear();
+        self.reset_spell_sounds();
         self.area_owners.clear();
         self.channels
             .retain(|channel| self.engine.is_playing(channel.voice));
@@ -541,6 +546,9 @@ impl WowAudio {
             listener: [0.; 3],
             listener_orientation: [0., 0., 0., 1.],
             loops: HashMap::new(),
+            spell_audio: Default::default(),
+            aura_audio: Default::default(),
+            casting_sounds: HashMap::new(),
             channels: Vec::new(),
             summon_flights: HashMap::new(),
             hazard_lifecycle: Default::default(),
@@ -719,12 +727,29 @@ impl WowAudio {
         lane: VoiceLane,
         volume_mult: f32,
     ) -> Option<VoiceId> {
+        self.try_play_kit_scaled(id, position, bus, owner, looped, lane, volume_mult)
+            .ok()
+            .flatten()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn try_play_kit_scaled(
+        &mut self,
+        id: u32,
+        position: Option<[f32; 3]>,
+        bus: Bus,
+        owner: Option<u64>,
+        looped: bool,
+        lane: VoiceLane,
+        volume_mult: f32,
+    ) -> Result<Option<VoiceId>> {
         if id == 0 {
-            return None;
+            return Ok(None);
         }
         self.channels.retain(|s| self.engine.is_playing(s.voice));
-        let selected = menilla_world::sound::kit::select(
-            self.kits.get(id)?,
+        let Some(selected) = menilla_world::sound::kit::select(
+            self.kits
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("unknown sound kit {id}"))?,
             self.pools.entry(id).or_default(),
             &mut self.rng,
             menilla_world::sound::kit::PlayRequest {
@@ -735,18 +760,31 @@ impl WowAudio {
                 volume_mult,
                 ..Default::default()
             },
-        )?;
+        ) else {
+            return Ok(None);
+        };
         if (lane == VoiceLane::Footstep
             && self.channels.iter().filter(|s| s.lane == lane).count() >= FOOTSTEP_VOICES)
             || (matches!(lane,VoiceLane::Combat(bus) if self.channels.iter().filter(|s|s.lane==lane).count()>=combat::bus_cap(bus)))
             || selected.duplicate_blocked(self.channels.iter().map(|s| s.path.as_str()))
         {
             self.rejected += 1;
-            return None;
+            return Ok(None);
         }
         let path = selected.path.clone();
-        let clip = self.clip(&path)?;
-        let parameters = selected.playback(self.engine.clip_info(clip)?.sample_rate, &mut self.rng);
+        let Some(clip) = self.clip(&path) else {
+            if let Some(error) = self.failures.get(&sound_path_key(&path)) {
+                return Err(anyhow::anyhow!("{error}"));
+            }
+            return Ok(None); // Browser clip/decoder transport is still pending.
+        };
+        let parameters = selected.playback(
+            self.engine
+                .clip_info(clip)
+                .ok_or_else(|| anyhow::anyhow!("missing decoded sound clip"))?
+                .sample_rate,
+            &mut self.rng,
+        );
         let volume = parameters.volume;
         let playback = Playback {
             bus,
@@ -764,16 +802,19 @@ impl WowAudio {
                 // NO_DUPLICATES walks every live file channel, including
                 // looping missiles and PlaySoundFile, not only one-shots.
                 self.channels.push(ChannelVoice {
+                    kit: id,
+                    source: owner,
+                    tracked: parameters.looped && owner.is_some(),
                     path: sound_path_key(&path),
                     voice,
                     lane,
                     base_volume: volume,
                 });
-                Some(voice)
+                Ok(Some(voice))
             }
-            Err(_) => {
+            Err(error) => {
                 self.rejected += 1;
-                None
+                Err(anyhow::Error::from(error))
             }
         }
     }
@@ -786,12 +827,6 @@ impl WowAudio {
 
     fn spell(&self, id: u32) -> SpellSounds {
         self.spells.get(&id).copied().unwrap_or_default()
-    }
-
-    fn once(&mut self, kit: Option<u32>, position: [f32; 3], owner: Option<u64>) {
-        if let Some(kit) = kit {
-            self.play_kit(kit, Some(position), Bus::Sfx, owner, false);
-        }
     }
 
     fn start_loop(
@@ -824,13 +859,15 @@ impl WowAudio {
                     .kits
                     .get(id)
                     .is_some_and(|k| k.flags & sound_kit_flags::LOOPING != 0);
+            let owner = looped.then_some(owner).flatten();
             if let Some(voice) = self.play_kit(id, position, bus, owner, looped) {
                 self.loops.insert(
                     key,
                     LoopVoice {
                         voice,
                         until,
-                        follow,
+                        follow: looped.then_some(follow).flatten(),
+                        looped,
                     },
                 );
             }
@@ -839,7 +876,9 @@ impl WowAudio {
 
     fn stop_loop(&mut self, key: LoopKey) {
         if let Some(voice) = self.loops.remove(&key) {
-            self.engine.stop_voice(voice.voice);
+            if voice.looped {
+                self.engine.stop_voice(voice.voice);
+            }
         }
     }
 
@@ -895,6 +934,9 @@ impl WowAudio {
                 },
             ) {
                 Ok(voice) => self.channels.push(ChannelVoice {
+                    kit: 0,
+                    source: None,
+                    tracked: false,
                     path: sound_path_key(path),
                     voice,
                     lane: VoiceLane::File,
@@ -1100,6 +1142,7 @@ impl WowAudio {
                 self.engine.stop_bus(bus);
             }
             self.loops.clear();
+            self.reset_spell_sounds();
             self.area_owners.clear();
             self.channels.clear();
             self.barks.clear();
@@ -1134,6 +1177,7 @@ impl WowAudio {
             self.engine.stop_bus(Bus::Sfx);
             self.engine.stop_bus(Bus::Ambience);
             self.loops.clear();
+            self.reset_spell_sounds();
             self.area_owners.clear();
             self.summon_flights.clear();
             self.hazard_lifecycle.clear();
@@ -1195,6 +1239,7 @@ impl WowAudio {
         let point = |p: Vec2| space.ground_origin([p.x, p.z]);
         let unit = |owner, p: Vec2| space.at(owner, [p.x, p.z]);
         let hero = unit(None, snapshot.hero.position);
+        self.sync_spell_facts(snapshot, ended, space);
         let mut desired = HashSet::new();
         let area_changes = self.area_owners.sync(
             snapshot
@@ -1215,71 +1260,6 @@ impl WowAudio {
                 f32::INFINITY,
                 None,
             );
-            for spell in snapshot
-                .class_buffs
-                .iter()
-                .filter(|buff| buff.remaining > 0.)
-                .map(|buff| buff.skill.definition().spell_id)
-                .chain(snapshot.hero.form_spell_id)
-            {
-                desired.insert(LoopKey::Buff(spell));
-                self.start_loop(
-                    LoopKey::Buff(spell),
-                    self.spell(spell).state,
-                    Some(hero),
-                    f32::INFINITY,
-                    Some(HERO_OWNER),
-                );
-            }
-            for dot in &snapshot.dot_effects {
-                if let Some(enemy) = snapshot
-                    .enemies
-                    .iter()
-                    .find(|enemy| enemy.id == dot.target && enemy.hp > 0. && dot.remaining > 0.)
-                {
-                    let spell = dot.skill.definition().spell_id;
-                    let key = LoopKey::EnemyBuff(dot.target, spell);
-                    desired.insert(key);
-                    self.start_loop(
-                        key,
-                        self.spell(spell).state,
-                        Some(unit(Some(enemy.id), enemy.position)),
-                        f32::INFINITY,
-                        Some(dot.target),
-                    );
-                }
-            }
-            for aura in &snapshot.enemy_auras {
-                if let Some(enemy) = snapshot
-                    .enemies
-                    .iter()
-                    .find(|e| e.id == aura.owner && e.hp > 0. && aura.remaining > 0.)
-                {
-                    let key = LoopKey::EnemyBuff(aura.owner, aura.spell_id);
-                    desired.insert(key);
-                    self.start_loop(
-                        key,
-                        self.spell(aura.spell_id).state,
-                        Some(unit(Some(enemy.id), enemy.position)),
-                        f32::INFINITY,
-                        Some(aura.owner),
-                    );
-                }
-            }
-            if crate::presentation::wow_auras::contains(
-                snapshot,
-                None,
-                SkillId::IceBarrier.definition().spell_id,
-            ) {
-                desired.insert(LoopKey::Barrier);
-                self.start_loop(
-                    LoopKey::Barrier,
-                    self.spell(SkillId::IceBarrier.definition().spell_id).state,
-                    Some(hero),
-                    f32::INFINITY,
-                    Some(HERO_OWNER),
-                );
-            }
             for area in &snapshot.areas {
                 let key = LoopKey::Area(area.id);
                 self.start_loop(
@@ -1300,15 +1280,8 @@ impl WowAudio {
             .filter_map(|(key, voice)| {
                 let stale = match key {
                     LoopKey::Area(_) => false,
-                    LoopKey::Hazard(_, _)
-                    | LoopKey::Barrier
-                    | LoopKey::Ambience
-                    | LoopKey::Buff(_)
-                    | LoopKey::EnemyBuff(_, _) => !desired.contains(key),
+                    LoopKey::Hazard(_, _) | LoopKey::Ambience => !desired.contains(key),
                     LoopKey::Missile(_) => voice.until <= self.now,
-                    LoopKey::Cast(owner, spell) => {
-                        voice.until <= self.now || !cast_active(snapshot, *owner, *spell)
-                    }
                 };
                 (stale
                     || voice.follow.is_some_and(|id| {
@@ -1362,10 +1335,11 @@ impl WowAudio {
                         .unit_origin(Some(crate::presentation::wow_actor_pose::TALENT_PET_OWNER))
                     {
                         let sounds = self.spell(skill.definition().spell_id);
-                        self.once(
+                        self.spell_on(
+                            crate::presentation::wow_actor_pose::TALENT_PET_OWNER,
+                            skill.definition().spell_id,
                             sounds.cast,
                             origin,
-                            Some(crate::presentation::wow_actor_pose::TALENT_PET_OWNER),
                         );
                     }
                     // The actual projectile ID owns the snapshot missile lane;
@@ -1383,10 +1357,11 @@ impl WowAudio {
                         .entry((summon, spell_id, target))
                         .or_default()
                         .push(self.now + duration + 3.);
-                    self.once(
+                    self.spell_on(
+                        summon,
+                        spell_id,
                         self.spell(spell_id).cast,
                         unit(Some(summon), origin),
-                        Some(summon),
                     );
                 }
                 Event::SummonHit {
@@ -1401,10 +1376,11 @@ impl WowAudio {
                         .get_mut(&(summon, spell_id, target))
                         .is_some_and(|times| times.pop().is_some())
                     {
-                        self.once(
+                        self.spell_on(
+                            target,
+                            spell_id,
                             self.spell(spell_id).impact,
                             unit(Some(target), position),
-                            None,
                         );
                     }
                 }
@@ -1415,8 +1391,8 @@ impl WowAudio {
                     ..
                 } if !ended => {
                     let sounds = self.spell(spell_id);
-                    self.once(sounds.cast, point(origin), None);
-                    self.once(sounds.impact, point(target), None);
+                    self.spell_at(sounds.cast, point(origin));
+                    self.spell_at(sounds.impact, point(target));
                 }
                 Event::DotApplied {
                     skill,
@@ -1424,17 +1400,24 @@ impl WowAudio {
                     position,
                     ..
                 } if snapshot.phase != Phase::Menu => {
-                    self.once(
+                    self.spell_on(
+                        target,
+                        skill.definition().spell_id,
                         self.spell(skill.definition().spell_id).impact,
                         unit(Some(target), position),
-                        None,
                     );
                 }
                 Event::Cast { skill, origin, .. } if !ended => {
                     let sounds = self.spell(skill.definition().spell_id);
                     // Auto-spells have already been released; don't invent a
                     // pre-cast charging loop that extends their rule timing.
-                    self.once(sounds.cast, unit(None, origin), Some(HERO_OWNER));
+                    self.stop_spell_hold(HERO_OWNER, Some(skill.definition().spell_id));
+                    self.spell_on(
+                        HERO_OWNER,
+                        skill.definition().spell_id,
+                        sounds.cast,
+                        unit(None, origin),
+                    );
                 }
                 Event::SpellApplied {
                     skill,
@@ -1442,10 +1425,11 @@ impl WowAudio {
                     position,
                     ..
                 } if !ended => {
-                    self.once(
+                    self.spell_on(
+                        target,
+                        skill.definition().spell_id,
                         self.spell(skill.definition().spell_id).impact,
                         unit(Some(target), position),
-                        None,
                     );
                 }
                 Event::Hit {
@@ -1456,56 +1440,56 @@ impl WowAudio {
                 } if snapshot.phase != Phase::Menu
                     && !matches!(skill, SkillId::ArcaneMissiles | SkillId::FaerieFire) =>
                 {
-                    self.once(
+                    self.spell_on(
+                        target,
+                        skill.definition().spell_id,
                         self.spell(skill.definition().spell_id).impact,
                         unit(Some(target), position),
-                        // A killing hit emits EnemyDied in the same batch. Only
-                        // held sources belong to that actor; its impact one-shot
-                        // must survive the actor cleanup to remain audible.
-                        None,
                     )
                 }
                 Event::SpellBurst {
                     skill, position, ..
-                } if !ended => self.once(
+                } if !ended => self.spell_at(
                     self.spell(skill.definition().spell_id).impact,
                     point(position),
-                    None,
                 ),
                 Event::RacialActivated {
                     spell_id, position, ..
-                } if !ended => self.once(
+                } if !ended => self.spell_on(
+                    HERO_OWNER,
+                    spell_id,
                     self.spell(spell_id).cast,
                     unit(None, position),
-                    Some(HERO_OWNER),
                 ),
                 Event::RacialHit {
                     spell_id,
                     target,
                     position,
                     ..
-                } if !ended => self.once(
+                } if !ended => self.spell_on(
+                    target,
+                    spell_id,
                     self.spell(spell_id).impact,
                     unit(Some(target), position),
-                    None,
                 ),
                 Event::RuneCollected { kind, .. } if !ended => {
                     // The original collector emits an immediate self-spell. Resolve
                     // its actual Cast/Impact sound kits; no generic pickup substitute.
                     // The three original rune spells have no looping sound stage.
                     let sounds = self.spell(kind.definition().spell_id);
-                    self.once(sounds.cast, hero, Some(HERO_OWNER));
-                    self.once(sounds.impact, hero, Some(HERO_OWNER));
+                    self.spell_on(HERO_OWNER, kind.definition().spell_id, sounds.cast, hero);
+                    self.spell_on(HERO_OWNER, kind.definition().spell_id, sounds.impact, hero);
                 }
                 Event::AmuletHit {
                     spell_id,
                     target,
                     position,
                     ..
-                } if !ended => self.once(
+                } if !ended => self.spell_on(
+                    target,
+                    spell_id,
                     self.spell(spell_id).impact,
                     unit(Some(target), position),
-                    None,
                 ),
                 Event::EnemyHazardHit {
                     spell_id,
@@ -1515,15 +1499,16 @@ impl WowAudio {
                 } if snapshot.phase != Phase::Menu => {
                     // Resolved environmental damage uses its source spell kit.
                     // Keep the one-shot alive if the same batch kills its owner/target.
-                    self.once(
+                    self.spell_on(
+                        target,
+                        spell_id,
                         self.spell(spell_id).impact,
                         unit(Some(target), position),
-                        None,
                     );
                 }
                 Event::AmuletBurst {
                     spell_id, position, ..
-                } if !ended => self.once(self.spell(spell_id).cast, point(position), None),
+                } if !ended => self.spell_at(self.spell(spell_id).cast, point(position)),
                 Event::BossAction {
                     id,
                     spell_id,
@@ -1539,29 +1524,13 @@ impl WowAudio {
                     ..
                 } if !ended => {
                     let sounds = self.spell(spell_id);
-                    let key = LoopKey::Cast(id, spell_id);
                     self.hazard_lifecycle.begin(id, spell_id, cast_time);
-                    self.stop_loop(key);
+                    self.stop_spell_hold(id, None);
                     if cast_time > 0. {
-                        if let Some(kit) = sounds.precast {
-                            if self
-                                .kits
-                                .get(kit)
-                                .is_some_and(|k| k.flags & sound_kit_flags::LOOPING != 0)
-                            {
-                                self.start_loop(
-                                    key,
-                                    Some(kit),
-                                    Some(unit(Some(id), position)),
-                                    self.now + cast_time,
-                                    Some(id),
-                                );
-                            } else {
-                                self.once(Some(kit), unit(Some(id), position), Some(id));
-                            }
-                        }
+                        self.casting_sounds.insert(id, spell_id);
+                        self.spell_on(id, spell_id, sounds.precast, unit(Some(id), position));
                     } else {
-                        self.once(sounds.cast, unit(Some(id), position), Some(id));
+                        self.spell_on(id, spell_id, sounds.cast, unit(Some(id), position));
                     }
                 }
                 Event::EnemyHazardTriggered {
@@ -1657,6 +1626,7 @@ impl WowAudio {
                 _ => {}
             }
         }
+        self.sync_aura_sound_facts(snapshot, ended, space);
         if self.hero_death.observe(snapshot.hero.hp > 0.) && snapshot.phase != Phase::Menu {
             let voice = self
                 .voice_catalog
@@ -1705,6 +1675,7 @@ impl WowAudio {
             "spell_stage_kits":bindings,"decoded_resources":clips,"ambience_kit":self.ambience,"area_id":self.area_id,
             "creature_voice_ids":self.creatures.keys().copied().collect::<std::collections::BTreeSet<_>>(),
             "queued_by_kit":self.plays,"rejected_by_adapter":self.rejected,"stopped_loops_on_reset":self.stopped_on_reset,
+            "spell_router":self.spell_audio.stats(),
             "source":"SoundEntries + Spell.dbc/SpellVisualKit + CreatureSoundData + AreaTable + M2 $FSD",
             "concurrency":{"no_duplicates":"all live file channels, ASCII case/slash folded", "same_kit_cap":null,
                 "play_sound_file_cap":SOUND_FILE_VOICES,"footstep_cap":FOOTSTEP_VOICES,
