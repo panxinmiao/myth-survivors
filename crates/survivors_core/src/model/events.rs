@@ -224,6 +224,9 @@ pub enum Event {
         position: Vec2,
         kind: EnemyAttackKind,
         outcome: DamageTakenOutcome,
+        /// Backward journal distance to the exact HeroHurt emitted by this
+        /// receive_damage call; stable when fixed-step event batches concatenate.
+        hurt_event_back: Option<u32>,
     },
     EnemyCastStarted {
         id: EntityId,

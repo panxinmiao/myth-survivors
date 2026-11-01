@@ -246,6 +246,7 @@ struct Game {
     survivors_ui: survivors_ui::SurvivorsUi,
     benilla: benilla_view::BenillaView,
     audio: Option<wow_audio::WowAudio>,
+    contacts: crate::presentation::source_contact::ContactHost,
     wow_cursor: wow_cursor::WowCursor,
     client_settings: settings::ClientSettings,
     settings_ui: settings::SettingsUi,

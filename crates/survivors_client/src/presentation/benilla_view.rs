@@ -47,6 +47,7 @@ pub struct BenillaView {
     pub ui: WowUi,
     pub combat_text: crate::presentation::combat_text::CombatText,
     pending: Vec<(Snapshot, Vec<Event>, f32)>,
+    pending_blood: Vec<menilla_world::effects::blood::BloodRequest>,
 }
 
 /// A map transaction retains the original GPU pass alongside its runtime.
@@ -109,6 +110,7 @@ impl BenillaView {
             ui,
             combat_text,
             pending: Vec::new(),
+            pending_blood: Vec::new(),
         })
     }
 
@@ -117,6 +119,7 @@ impl BenillaView {
         self.native_effects.clear_hosts();
         self.combat_text.clear_run();
         self.pending.clear();
+        self.pending_blood.clear();
         self.ui.select_target(None);
     }
     pub(crate) fn textures_ready(&self) -> bool {
@@ -124,6 +127,7 @@ impl BenillaView {
     }
     pub(crate) fn replace_effects(&mut self, mut effects: BenillaEffects) -> RetainedEffects {
         self.pending.clear();
+        self.pending_blood.clear();
         let mut textures = effects.take_textures();
         let telegraph_texture_base = textures.len();
         let selection_texture_base = textures.len() + self.telegraph_texture_count;
@@ -151,6 +155,7 @@ impl BenillaView {
     }
     pub(crate) fn restore_effects(&mut self, previous: RetainedEffects) {
         self.pending.clear();
+        self.pending_blood.clear();
         self.effects = previous.effects;
         self.pass = previous.pass;
         self.far_pass = previous.far_pass;
@@ -185,6 +190,7 @@ impl BenillaView {
         Ok(())
     }
     pub(crate) fn prepare_actor_animations(&mut self, world: &mut WowWorld) {
+        world.set_source_environment_config(self.ui.source_environment_config());
         world.camera_cvars(|name| self.ui.cvar(name));
         let level = self
             .ui
@@ -198,6 +204,13 @@ impl BenillaView {
             world.set_spell_visual_definitions(self.effects.spell_visual_definitions());
         }
     }
+    pub(crate) fn present_source_blood(
+        &mut self,
+        requests: &[menilla_world::effects::blood::BloodRequest],
+    ) {
+        self.pending_blood.extend_from_slice(requests);
+    }
+
     pub fn queue(&mut self, state: &Snapshot, events: &[Event], dt: f32, size: (u32, u32)) {
         self.pending.push((state.clone(), events.to_vec(), dt));
         self.ui.update(state, dt, size);
@@ -207,6 +220,8 @@ impl BenillaView {
     /// Headless calls it after each manual Engine::update, through the same API.
     pub fn after_animation(&mut self, engine: &mut Engine, world: &mut WowWorld) {
         world.after_animation(engine);
+        self.effects
+            .set_parent_frames(world.source_effect_parents(engine));
         let (base_eye, body_yaw, now, suspended) = world.source_camera_shake_frame();
         self.effects.set_presentation_time(now);
         self.effects
@@ -217,6 +232,7 @@ impl BenillaView {
             .set_missile_release_frame(world.hero_missile_release_frame(engine));
         self.combat_text.set_source_ui(self.ui.script());
         for (snapshot, events, dt) in self.pending.drain(..) {
+            self.ui.observe_nameplate_events(&events);
             self.combat_text.sync(&snapshot, &events, dt, &|actor| {
                 world.combat_text_anchor(engine, &self.attachments, actor)
             });
@@ -228,6 +244,9 @@ impl BenillaView {
                 &|actor, tag| world.attachment_frame(engine, &self.attachments, actor, tag),
                 Some(world.source_scene()),
             );
+        }
+        for request in self.pending_blood.drain(..) {
+            self.effects.play_blood(request);
         }
         let offset = self
             .effects
@@ -246,6 +265,20 @@ impl BenillaView {
             Some(world.source_scene()),
             light.as_ref(),
         );
+        let (surface_now, surface_dt) = world.source_surface_clock();
+        let config = self.ui.source_environment_config();
+        let (prepared, textures, surfaces) = self.effects.surface_resources();
+        let (prints, foam) = world.source_surface_frames(
+            engine,
+            surface_now,
+            surface_dt,
+            config.water_ripples,
+            prepared,
+            textures,
+            surfaces,
+        );
+        merge_native_frame(&mut far, prints, 0);
+        merge_native_frame(&mut near, foam, 0);
         merge_native_frame(&mut far, selection, 0);
         if let Some(texture) = self.effects.source_blob_texture() {
             merge_native_frame(&mut far, world.source_blob_frame(engine, texture), 0);
@@ -301,6 +334,8 @@ impl BenillaView {
         self.far_pass.set_frame(far, vp.to_cols_array_2d());
         self.pass.set_frame(frame, vp.to_cols_array_2d());
         self.ui.prepare_combat_text(&mut self.combat_text, &vp);
+        self.ui
+            .prepare_nameplates(engine, world, &self.attachments, &vp);
         self.ui.prepare_render(engine);
     }
 

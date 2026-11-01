@@ -13,6 +13,17 @@ pub(super) struct WorldEnvironment {
 }
 
 impl WorldEnvironment {
+    pub(super) fn set_source_config(
+        &mut self,
+        config: menilla_world::runtime::source_environment_config::SourceEnvironmentConfig,
+    ) {
+        if let Some(atmosphere) = &mut self.atmosphere {
+            atmosphere.set_source_config(config);
+        }
+    }
+    pub(super) fn surface_clock(&self) -> (f32, f32) {
+        (self.seconds as f32, self.delta)
+    }
     pub(super) fn new(
         engine: &mut Engine,
         package: &WowPackage,
@@ -143,5 +154,15 @@ impl WorldEnvironment {
     pub(super) fn diagnostics(&self) -> Value {
         json!({"active":self.active,"error":self.error,"minute":self.minute,"seconds":self.seconds,
             "source":self.atmosphere.as_ref().map(Atmosphere::audit)})
+    }
+}
+
+impl WowWorld {
+    pub(crate) fn set_source_environment_config(
+        &mut self,
+        config: menilla_world::runtime::source_environment_config::SourceEnvironmentConfig,
+    ) {
+        self.source_scene.set_view_distance(config.farclip);
+        self.environment.set_source_config(config);
     }
 }

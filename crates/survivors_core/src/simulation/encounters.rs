@@ -427,12 +427,15 @@ impl Simulation {
                 let position = self.enemies[i].position;
                 // Source reflects raw incoming melee damage before reduction/absorb.
                 self.amulet_melee_reflect(source, damage);
-                let outcome = self.receive_damage(damage, source);
+                let (outcome, hurt_event) = self.receive_damage_with_receipt(damage, source);
+                let hurt_event_back =
+                    hurt_event.and_then(|index| u32::try_from(self.events.len() - index).ok());
                 self.events.push(Event::EnemyAttackResolved {
                     id: source,
                     position,
                     kind: attack_kind,
                     outcome,
+                    hurt_event_back,
                 });
                 if self.hp == 0.0 {
                     return;

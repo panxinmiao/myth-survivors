@@ -91,9 +91,11 @@ pub fn embedded_paths(owner: &str, bytes: &[u8]) -> BTreeSet<String> {
         ".blp", ".m2", ".mdx", ".wmo", ".wav", ".mp3", ".ogg", ".xml", ".lua", ".ttf", ".tga",
         ".adt", ".wdt", ".toc",
     ];
-    const ROOTS: [&str; 11] = [
+    const ROOTS: [&str; 13] = [
         "interface\\",
         "textures\\",
+        "xtextures\\",
+        "particles\\",
         "creature\\",
         "world\\",
         "character\\",

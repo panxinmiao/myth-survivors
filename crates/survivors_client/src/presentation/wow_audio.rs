@@ -24,10 +24,10 @@ use crate::assets::content::WowSource;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use anyhow::Context;
 use anyhow::Result;
-use benilla_formats::{self as bf, Chain, SoundKitCatalog, sound_kit_flags};
+use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
 use benilla_ui::script::{MusicRequest, SoundRequest};
 use myth_audio::{AudioConfig, AudioEngine, Bus, ClipId, Playback, VoiceId};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
@@ -212,6 +212,8 @@ pub(crate) struct WowAudio {
     melee: melee::Melee,
     voice_catalog: bf::CreatureVoiceCatalog,
     player_display: u32,
+    barks: BTreeMap<u64, menilla_world::sound::bark::BarkSlot<VoiceId>>,
+    hero_death: menilla_world::sound::bark::DeathEdge,
     kits: SoundKitCatalog,
     areas: bf::AreaSoundCatalog,
     spells: HashMap<u32, SpellSounds>,
@@ -320,6 +322,8 @@ impl WowAudio {
         self.seen_missiles.clear();
         self.hazard_lifecycle.clear();
         self.melee.reset();
+        self.barks.clear();
+        self.hero_death = Default::default();
         let mut kits: HashSet<_> = prepared
             .creatures
             .values()
@@ -472,6 +476,8 @@ impl WowAudio {
             melee,
             voice_catalog: voice_table,
             player_display,
+            barks: Default::default(),
+            hero_death: Default::default(),
             kits,
             areas: zones,
             spells,
@@ -966,8 +972,42 @@ impl WowAudio {
             cue.volume_mult,
         );
     }
-    pub(crate) fn take_victim_impacts(&mut self) -> Vec<combat::VictimImpact> {
-        self.melee.take_impacts()
+    fn source_bark(
+        &mut self,
+        owner: u64,
+        voice: Option<menilla_world::sound::bark::BarkSounds>,
+        state: u8,
+        position: [f32; 3],
+    ) {
+        let engine = &self.engine;
+        // This offline host has no server-pushed object-sound route. Do not
+        // confuse authored $DSO one-shots or model DSL pools with that latch.
+        let transition = self
+            .barks
+            .entry(owner)
+            .or_default()
+            .request(voice, state, false, |id| engine.is_playing(id));
+        let Some(transition) = transition else { return };
+        if let Some(old) = transition.stop {
+            self.engine.stop_voice(old);
+        }
+        if let Some(played) = self.play_kit(transition.kit, Some(position), Bus::Sfx, None, false) {
+            self.barks
+                .entry(owner)
+                .or_default()
+                .latch(played, transition.state);
+        }
+    }
+    pub(crate) fn source_contact_receipts(
+        &mut self,
+        snapshot: &Snapshot,
+        receipts: &[menilla_world::sound::contact::ContactReceipt],
+    ) {
+        for &receipt in receipts {
+            for cue in self.melee.contact(snapshot, receipt, &mut self.rng) {
+                self.play_combat_cue(cue);
+            }
+        }
     }
     pub(crate) fn npc_animation_events(
         &mut self,
@@ -1013,6 +1053,8 @@ impl WowAudio {
             self.loops.clear();
             self.area_owners.clear();
             self.channels.clear();
+            self.barks.clear();
+            self.hero_death = Default::default();
             self.visual_flights.clear();
             self.summon_flights.clear();
             self.seen_missiles.clear();
@@ -1062,6 +1104,8 @@ impl WowAudio {
         #[cfg(target_arch = "wasm32")]
         self.admit_browser_clips();
         self.engine.update(dt.max(0.));
+        self.barks
+            .retain(|_, slot| slot.live(|voice| self.engine.is_playing(voice)));
         self.summon_flights.retain(|_, times| {
             times.retain(|time| *time > self.now);
             !times.is_empty()
@@ -1324,7 +1368,8 @@ impl WowAudio {
                 }
             }
         }
-        for event in events {
+        let melee_hurts = crate::presentation::source_contact::direct_melee_hurts(events);
+        for (event_index, event) in events.iter().enumerate() {
             // Actual non-melee damage facts own their injury vocal. Direct melee's
             // same-tick Hit is already associated with its source contact marker.
             if snapshot.phase != Phase::Menu {
@@ -1545,27 +1590,36 @@ impl WowAudio {
                 Event::GuardianAwakened {
                     id, archetype_id, ..
                 } if !ended => {
-                    let sound = self.creatures.get(&archetype_id).map_or(0, |c| c.aggro);
+                    let voice = self.creatures.get(&archetype_id).map(|c| {
+                        menilla_world::sound::bark::BarkSounds {
+                            aggro: c.aggro,
+                            death: c.death,
+                            ..Default::default()
+                        }
+                    });
                     let position = snapshot
                         .enemies
                         .iter()
                         .find(|e| e.id == id)
                         .map_or(hero, |e| point(e.position));
-                    self.play_kit(sound, Some(position), Bus::Sfx, Some(id), false);
+                    self.source_bark(id, voice, menilla_world::sound::bark::AGGRO, position);
                 }
                 Event::BossSpawned { id, boss_id } if !ended => {
-                    let sound = self
-                        .creatures
-                        .get(&boss_id.original_id())
-                        .map_or(0, |c| c.aggro);
+                    let voice = self.creatures.get(&boss_id.original_id()).map(|c| {
+                        menilla_world::sound::bark::BarkSounds {
+                            aggro: c.aggro,
+                            death: c.death,
+                            ..Default::default()
+                        }
+                    });
                     let position = snapshot
                         .enemies
                         .iter()
                         .find(|e| e.id == id)
                         .map_or(hero, |e| point(e.position));
-                    self.play_kit(sound, Some(position), Bus::Sfx, Some(id), false);
+                    self.source_bark(id, voice, menilla_world::sound::bark::AGGRO, position);
                 }
-                Event::HeroHurt { damage, .. } if !ended => {
+                Event::HeroHurt { damage, .. } if !ended && !melee_hurts.contains(&event_index) => {
                     if let Some(cue) = self.melee.hero_injury(snapshot, damage, &mut self.rng) {
                         self.play_combat_cue(cue);
                     }
@@ -1577,9 +1631,20 @@ impl WowAudio {
                     ..
                 } if snapshot.phase != Phase::Menu => {
                     self.engine.stop_owner(id);
-                    let sound = self.creatures.get(&archetype_id).map_or(0, |c| c.death);
-                    // Death's one-shot outlives the now-despawned actor.
-                    self.play_kit(sound, Some(point(position)), Bus::Sfx, None, false);
+                    let voice = self.creatures.get(&archetype_id).map(|c| {
+                        menilla_world::sound::bark::BarkSounds {
+                            aggro: c.aggro,
+                            death: c.death,
+                            ..Default::default()
+                        }
+                    });
+                    // The bark's own voice slot survives the despawned actor.
+                    self.source_bark(
+                        id,
+                        voice,
+                        menilla_world::sound::bark::DEATH,
+                        point(position),
+                    );
                 }
                 Event::LevelUp { .. } => self.ui("LevelUp"),
                 Event::UpgradeChosen { .. } => self.choice_committed(false),
@@ -1589,6 +1654,13 @@ impl WowAudio {
                 Event::RunEnded { won: true } => self.ui("QUESTCOMPLETED"),
                 _ => {}
             }
+        }
+        if self.hero_death.observe(snapshot.hero.hp > 0.) && snapshot.phase != Phase::Menu {
+            let voice = self
+                .voice_catalog
+                .for_display(display)
+                .map(menilla_world::sound::bark::BarkSounds::from_voice);
+            self.source_bark(HERO_OWNER, voice, menilla_world::sound::bark::DEATH, hero);
         }
     }
 
@@ -2110,7 +2182,7 @@ fn verify_rune_audio(
     region: survivors_core::RegionId,
     output: &Path,
 ) -> Result<Value> {
-    use survivors_core::{Config, FIXED_DT, RuneKind, Simulation};
+    use survivors_core::{Config, RuneKind, Simulation, FIXED_DT};
     let ambience = audio.ambience;
     audio.ambience = 0;
     let mut seen = HashSet::new();
@@ -2606,18 +2678,32 @@ fn verify_combat_behavior(
             position: at,
         })
         .collect::<Vec<_>>();
+    let mut contacts = crate::presentation::source_contact::ContactHost::default();
+    contacts.sync(&snapshot, &events);
     let before = audio.engine.stats().played;
     audio.npc_animation_events(&snapshot, markers.clone());
+    let receipts = markers
+        .iter()
+        .cloned()
+        .flat_map(|marker| contacts.npc_marker(marker))
+        .collect::<Vec<_>>();
+    audio.source_contact_receipts(&snapshot, &receipts);
     let played = audio.engine.stats().played - before;
     let pcm = audio.engine.render_offline_frames(48000)?;
     let after = audio.engine.stats().played;
-    audio.npc_animation_events(&snapshot, markers);
+    audio.npc_animation_events(&snapshot, markers.clone());
+    let repeated = markers
+        .into_iter()
+        .flat_map(|marker| contacts.npc_marker(marker))
+        .collect::<Vec<_>>();
+    audio.source_contact_receipts(&snapshot, &repeated);
     let no_replay = audio.engine.stats().played == after;
     write_wav(&output.join("npc-combat-markers.wav"), &pcm)?;
     let report = json!({"passed":played>0&&peak(&pcm)>0.0001&&no_replay&&sim.state_hash()==hash,
         "attacker":attacker,"role":role,"source_m2":row["source_m2"],"sequence":clip.seq_index,
         "authored_markers":ids.iter().map(|id|String::from_utf8_lossy(id).to_string()).collect::<Vec<_>>(),
         "real_core_events":format!("{events:?}"),"marker_voices":played,"pcm_peak":peak(&pcm),
+        "independent_contact_receipts":receipts.len(),"duplicate_receipts":repeated.len(),
         "duplicate_marker_did_not_replay":no_replay,"core_unchanged":sim.state_hash()==hash,
         "coverage":"real Core EnemyAttack/result + original attack marker identifiers injected into shared cue binding + Kira offline PCM; live M2 crossings/bone points are separate native runtime coverage",
         "human_listening_verified":false});
@@ -2666,7 +2752,7 @@ mod tests {
 
     #[test]
     fn audio_verification_uses_explicit_selected_region_rules() {
-        use survivors_core::{ClassId, Config, FIXED_DT, RegionId, Simulation};
+        use survivors_core::{ClassId, Config, RegionId, Simulation, FIXED_DT};
         for region in RegionId::ALL {
             let manifest = json!({"region":{"region_id":region.key()}});
             let selected = verification_region(&manifest).unwrap();
@@ -2679,13 +2765,11 @@ mod tests {
             assert_eq!(snapshot.region_id, region);
             assert!(!snapshot.guardians.lairs.is_empty());
             let entries = region.guardian_entries();
-            assert!(
-                snapshot
-                    .guardians
-                    .lairs
-                    .iter()
-                    .all(|lair| entries.contains(&lair.archetype_id))
-            );
+            assert!(snapshot
+                .guardians
+                .lairs
+                .iter()
+                .all(|lair| entries.contains(&lair.archetype_id)));
         }
         assert!(verification_region(&json!({"region":{"region_id":"unavailable"}})).is_err());
         assert!(verification_region(&json!({"region":{}})).is_err());
@@ -2694,7 +2778,7 @@ mod tests {
     #[test]
     #[ignore = "requires original local MPQs; validates two-map creature/ambience replacement without restarting transport"]
     fn installed_region_switch_replaces_creatures_and_ambience() {
-        use crate::assets::content::native_region::{RegionIdentity, region_source_metadata_for};
+        use crate::assets::content::native_region::{region_source_metadata_for, RegionIdentity};
         let data = std::env::var_os("MYTH_WOW_DATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(r"Data"));

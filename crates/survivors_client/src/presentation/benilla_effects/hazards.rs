@@ -165,6 +165,14 @@ impl BenillaEffects {
                     };
                     let attached = (!is_ground && binding.attachment != u16::MAX)
                         .then_some((Some(hazard.owner), binding.attachment));
+                    // Cast/channel models belong to the actual caster. Area
+                    // art is the independent DynamicObject, not its caster's body.
+                    let host = menilla_world::effects::host::EffectHost::new(
+                        (!is_ground).then_some(Some(hazard.owner)),
+                        binding.effect_id,
+                        binding.attachment,
+                    );
+                    self.replace_slot(host);
                     let start = self.instances.len();
                     self.spawn(
                         binding.model,
@@ -176,6 +184,7 @@ impl BenillaEffects {
                         None,
                     );
                     if let Some(instance) = self.instances.get_mut(start) {
+                        instance.host = host;
                         instance.enemy_hazard = Some(hazard.id);
                     }
                 }
@@ -337,6 +346,7 @@ mod tests {
             Spell {
                 bindings: [Stage::Cast, Stage::Channel, Stage::Area, Stage::State]
                     .map(|stage| Binding {
+                        effect_id: 0,
                         stage,
                         model: 0,
                         attachment: 15,
@@ -428,6 +438,7 @@ mod tests {
                     ..Default::default()
                 })),
                 bindings: vec![Binding {
+                    effect_id: 0,
                     stage: Stage::Area,
                     model: 0,
                     attachment: u16::MAX,

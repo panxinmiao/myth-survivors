@@ -3,8 +3,10 @@
 mod body;
 mod audio_host;
 mod model_events;
+mod contact;
 mod camera;
 mod blob_shadows;
+mod surface_feedback;
 mod combat_text_binding;
 mod environment;
 mod interaction;
@@ -211,6 +213,7 @@ pub struct WowWorld {
     native_effect_assets_seen: Vec<Arc<menilla_world::effects::native::NativeEffectAssets>>,
     source_scene: menilla_world::runtime::scene_state::SourceSceneState,
     blob_shadows: menilla_world::runtime::source_blob_shadow::SourceBlobShadows,
+    surface_feedback: menilla_world::runtime::source_surface_feedback::SurfaceFeedback,
     source_renderer: menilla_world::runtime::source_render::SourceRenderer,
     transitions: BTreeMap<String, u64>,
     corpses_created: u64,
@@ -598,6 +601,9 @@ impl WowWorld {
         let blob_shadows = menilla_world::runtime::source_blob_shadow::SourceBlobShadows::new(
             source_scene.decal_receivers(), origin,
         );
+        let surface_feedback = menilla_world::runtime::source_surface_feedback::SurfaceFeedback::new(
+            source_scene.liquid_surfaces().unwrap_or(&[]), source_scene.decal_receivers(), origin,
+        );
         let mut source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
         source_renderer.register_effect_statics(&package.manifest["region"]);
         let environment =
@@ -668,6 +674,7 @@ impl WowWorld {
             material_clock,
             source_scene,
             blob_shadows,
+            surface_feedback,
             source_renderer,
             transitions: BTreeMap::new(),
             corpses_created: 0,
@@ -2071,7 +2078,7 @@ impl WowWorld {
                     continue;
                 }
                 let visible = prop.position.distance(eye)
-                    <= menilla_world::runtime::scene_state::SOURCE_VIEW_DISTANCE + prop.radius;
+                    <= self.source_scene.view_distance() + prop.radius;
                 if visible != prop.visible {
                     if let Some(root) = prop.node {
                         if let Some(inputs) =
@@ -2378,7 +2385,7 @@ impl WowWorld {
             "interaction_feedback":self.interaction_stats(),
             "equipped_appearance":{"key":self.mage_appearance_key,"pending":self.pending_mage_appearance.as_ref().map(|p|&p.key),"error":self.mage_appearance_error,"body_anchor_y":self.mage_asset.min_y,"policy":"keep old actor until new prefab/clip/pose validation passes"},
             "static_instances_within_view_distance":self.statics.iter().filter(|prop|prop.visible).count(),
-            "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"farclip":menilla_world::runtime::scene_state::SOURCE_VIEW_DISTANCE,"fog":"same-frame source lighting; no additional fullscreen haze","active":self.inspection.is_none()},
+            "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"farclip":self.source_scene.view_distance(),"fog":"same-frame source lighting; no additional fullscreen haze","active":self.inspection.is_none()},
             "camera":{"projection":"perspective","focus_height":self.camera_rig.stats()["pivot"][0],"inspection_override":self.inspection.is_some(),"fov_y_degrees":self.camera_fov_y,"rig":self.camera_rig.stats(),"target":self.camera_target.to_array(),"eye":self.camera_eye.to_array(),"collision_limited":self.camera_collision_limited,"source_collision_triangles":self.camera_collision.counts[0],"body_collision_triangles":self.camera_collision.counts[1],"water_collision_triangles":self.camera_collision.counts[2]},
             "hero_loaded":self.hero.is_some(),"talent_pet":self.talent_pet.as_ref().map(|actor|json!({"role":actor.role,"scale":actor.scale,"clip":actor.clip,"position":actor.position.to_array()})),"live_monsters":self.enemies.len(),"visible_corpses":self.corpses.len(),"corpses_created":self.corpses_created,"gems":self.gems.len(),"animation_transitions":self.transitions,
             "encounter_models":self.enemy_assets.iter().map(|(role,model)| json!({"role":role,"display_id":self.package.manifest["models"][role]["display_id"],"scale":model.scale,"source_missing":self.package.manifest["models"][role]["source_missing"],"presentation_fallback":self.package.manifest["models"][role]["presentation_fallback"]})).collect::<Vec<_>>(),
@@ -2388,7 +2395,7 @@ impl WowWorld {
             "actor_pose":self.hero_pose.as_ref().map(|pose|pose.stats()),
             "locomotion":{"enabled":true,"aim_yaw":self.hero_locomotion.output().aim,"body_yaw":self.hero_locomotion.output().body_yaw,"yaw_gap":self.hero_locomotion.output().yaw_gap,"animation_flags":self.hero_locomotion.output().flags,"achieved_speed":self.hero_locomotion.output().speed,"airborne_direction_flags":self.hero_locomotion.output().airborne_dirs,"base_clip":self.hero.as_ref().map(|hero|hero.clip.as_str()),"source_bindings":&self.package.manifest["models"]["mage"]["animation_bindings"]},
             "jump":{"enabled":true,"airborne":self.hero_jump.last.airborne,"falling_far":self.hero_jump.last.falling_far,"launch_speed":self.hero_jump.last.launch_speed,"launch_y":self.hero_jump.last.launch_y,"height":self.hero_jump.last.height,"vertical_speed":self.hero_jump.last.vertical_speed,"elapsed":self.hero_jump.last.elapsed,"sequence":self.hero_jump.sequence,"takeoffs":self.hero_jump.takeoffs,"landings":self.hero_jump.landings,"driver":"menilla source creature actions","authority":"survivors_core ground_y + jump.height"},
-            "source_render":self.source_renderer.diagnostics(),"source_body_alpha":self.source_body_alpha(None),"source_blob_shadows":self.blob_shadows.diagnostics(),"source_doodads":self.live_doodads.stats(),"source_environment":source_environment,
+            "source_render":self.source_renderer.diagnostics(),"source_body_alpha":self.source_body_alpha(None),"source_blob_shadows":self.blob_shadows.diagnostics(),"source_surface_feedback":self.surface_feedback.diagnostics(),"source_doodads":self.live_doodads.stats(),"source_environment":source_environment,
             "source_atmosphere":self.environment.diagnostics(),
             "last_sampled_animation_readback":self.pose_readback,"ground_position_samples":self.position_samples,"max_ground_position_error":self.max_ground_error,
             "models":{"mage":{"display_id":self.package.manifest["models"]["mage"]["display_id"],"scale":self.mage_asset.scale},"monster":{"display_id":self.package.manifest["models"]["monster"]["display_id"],"base_scale":self.monster_asset.scale,"radius_scale":"core radius / 0.45 clamped 0.75..2.2"}},"inspection":self.inspection_role,"load_error":self.load_error

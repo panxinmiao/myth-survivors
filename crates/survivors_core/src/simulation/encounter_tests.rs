@@ -277,11 +277,10 @@ fn enemy_attack_receipt_distinguishes_melee_ranged_and_absorb_without_changing_s
         sim.enemies[0].attack_cd = 0.;
         if ranged {
             sim.move_enemies();
-            assert!(
-                !sim.events
-                    .iter()
-                    .any(|event| matches!(event, Event::EnemyAttack { .. }))
-            );
+            assert!(!sim
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::EnemyAttack { .. })));
             sim.ticks = sim.enemies[0].casting_until.unwrap();
         }
         sim.hero_shield = shield;
@@ -364,6 +363,17 @@ fn enemy_attack_receipt_distinguishes_melee_ranged_and_absorb_without_changing_s
             .position(|event| matches!(event, Event::EnemyAttackResolved { .. }))
             .unwrap();
         assert!(attack < hurt && hurt < resolved);
+        let Event::EnemyAttackResolved {
+            hurt_event_back, ..
+        } = actual.events[resolved]
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            hurt_event_back,
+            Some((resolved - hurt) as u32),
+            "receipt names this exact receive_damage journal write"
+        );
     }
 }
 
@@ -431,11 +441,10 @@ fn complete_original_timeline_uses_exact_ticks_and_final_death_can_leave_earlier
     for _ in 0..120 {
         sim.step(FIXED_DT);
     }
-    assert!(
-        !sim.drain_events()
-            .iter()
-            .any(|event| matches!(event, Event::BossSpawned { .. }))
-    );
+    assert!(!sim
+        .drain_events()
+        .iter()
+        .any(|event| matches!(event, Event::BossSpawned { .. })));
     assert_eq!(sim.elapsed(), 962.0);
     let final_id = sim.bosses.last().unwrap().entity_id.unwrap();
     let lethal = Hit {
@@ -476,11 +485,10 @@ fn complete_original_timeline_uses_exact_ticks_and_final_death_can_leave_earlier
     sim.command(Command::Restart).unwrap();
     assert_eq!(sim.elapsed(), 0.0);
     assert!(sim.waiting_for_movement && sim.enemies.is_empty());
-    assert!(
-        sim.bosses
-            .iter()
-            .all(|boss| !boss.spawned && !boss.defeated && boss.entity_id.is_none())
-    );
+    assert!(sim
+        .bosses
+        .iter()
+        .all(|boss| !boss.spawned && !boss.defeated && boss.entity_id.is_none()));
     assert!(sim.next_id >= old_id);
     assert_eq!(sim.next_elite_tick, 240 * 60);
     assert_eq!(sim.spawn_budget, 0.0);
@@ -567,24 +575,22 @@ fn extracted_traits_have_real_effects_and_legendary_applies_two_rank_steps_once(
     assert_eq!(sim.skill(id).target_count, preview.target_count);
     assert_eq!(sim.skill(id).damage, preview.damage);
     let hash = sim.state_hash();
-    assert!(
-        sim.command(Command::ChooseUpgrade {
+    assert!(sim
+        .command(Command::ChooseUpgrade {
             index: 0,
             offer_revision: 17
         })
-        .is_err()
-    );
+        .is_err());
     assert_eq!(sim.state_hash(), hash);
     sim.skill_levels[id.index()] = 40;
     sim.roll_offer();
-    assert!(
-        sim.offer
-            .as_ref()
-            .unwrap()
-            .choices
-            .iter()
-            .all(|choice| choice.kind != UpgradeKind::Heal)
-    );
+    assert!(sim
+        .offer
+        .as_ref()
+        .unwrap()
+        .choices
+        .iter()
+        .all(|choice| choice.kind != UpgradeKind::Heal));
     let rare_new =
         sim.describe_with_rarity(UpgradeKind::Skill(SkillId::Frostbolt), UpgradeRarity::Rare);
     assert!((rare_new.preview.as_ref().unwrap().damage - 36.5 * 1.4 * 1.25).abs() < 0.0001);
@@ -666,18 +672,16 @@ fn ranged_enemy_cast_uses_the_rule_clock_and_leaving_range_prevents_release_dama
     for _ in 0..20 {
         sim.step(FIXED_DT);
     }
-    assert!(
-        !sim.drain_events()
-            .iter()
-            .any(|event| matches!(event, Event::EnemyAttack { .. }))
-    );
+    assert!(!sim
+        .drain_events()
+        .iter()
+        .any(|event| matches!(event, Event::EnemyAttack { .. })));
     sim.position = Vec2::ZERO;
     for _ in 0..40 {
         sim.step(FIXED_DT);
     }
-    assert!(
-        sim.drain_events()
-            .iter()
-            .any(|event| matches!(event, Event::EnemyAttack { .. }))
-    );
+    assert!(sim
+        .drain_events()
+        .iter()
+        .any(|event| matches!(event, Event::EnemyAttack { .. })));
 }

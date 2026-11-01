@@ -107,7 +107,7 @@ impl LiveDoodads {
                     origin,
                     eye + origin,
                     forward,
-                    menilla_world::runtime::scene_state::SOURCE_VIEW_DISTANCE,
+                    source.view_distance(),
                 )
             });
             let drawn = verdict.is_some_and(|v| v.drawn);

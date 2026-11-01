@@ -15,6 +15,11 @@ struct Header {
     world_objects: world_objects::WorldObjects,
     texture_paths: Vec<String>,
     source_blob_texture: Option<usize>,
+    blood_catalog: menilla_assets::source_blood::BloodCatalog,
+    blood_models: BTreeMap<u32, usize>,
+    surface_prepared: menilla_world::runtime::source_surface_feedback::PreparedSurfaceFeedback,
+    surface_textures: menilla_world::runtime::source_surface_feedback::SurfaceTextures,
+    surface_ground: Option<menilla_world::sound::footsteps::FootstepData>,
     model_count: usize,
     model_cache: BTreeMap<String, usize>,
     auto_shot_weapons: BTreeMap<u32, Spell>,
@@ -53,7 +58,7 @@ impl WorkerPart {
 impl BenillaEffects {
     pub(crate) fn into_worker_parts(self) -> Result<Vec<WorkerPart>> {
         anyhow::ensure!(
-            self.instances.is_empty() && self.kit_plays == 0,
+            self.instances.is_empty() && self.aura_armed.is_empty() && self.kit_plays == 0,
             "Only cold effect assets can cross the loading Worker"
         );
         anyhow::ensure!(
@@ -70,6 +75,11 @@ impl BenillaEffects {
                 world_objects: self.world_objects,
                 texture_paths: self.texture_paths,
                 source_blob_texture: self.source_blob_texture,
+                blood_catalog: self.blood_catalog,
+                blood_models: self.blood_models,
+                surface_prepared: self.surface_prepared,
+                surface_textures: self.surface_textures,
+                surface_ground: self.surface_ground,
                 model_count: self.models.len(),
                 model_cache: self.model_cache,
                 auto_shot_weapons: self.auto_shot_weapons,
@@ -128,6 +138,33 @@ impl WorkerReceiver {
                         .is_none_or(|index| index < header.texture_paths.len()),
                     "Worker shadow texture index out of bounds"
                 );
+                anyhow::ensure!(
+                    header.surface_textures.ring < header.texture_paths.len()
+                        && header.surface_textures.wake < header.texture_paths.len()
+                        && header
+                            .surface_textures
+                            .inks
+                            .values()
+                            .all(|&index| index < header.texture_paths.len())
+                        && header
+                            .surface_prepared
+                            .inks
+                            .keys()
+                            .all(|id| header.surface_textures.inks.contains_key(id)),
+                    "Worker surface-feedback texture index invalid"
+                );
+                anyhow::ensure!(
+                    header
+                        .blood_models
+                        .values()
+                        .all(|&index| index < header.model_count)
+                        && header
+                            .blood_catalog
+                            .models()
+                            .all(|effect| header.blood_models.contains_key(&effect.effect_id)),
+                    "Worker blood model index invalid"
+                );
+                header.world_objects.validate_indices(header.model_count)?;
                 self.textures.reserve(header.texture_paths.len());
                 self.models.reserve(header.model_count);
                 self.header = Some(header);
@@ -240,6 +277,11 @@ impl WorkerReceiver {
         out.textures = self.textures;
         out.texture_paths = header.texture_paths;
         out.source_blob_texture = header.source_blob_texture;
+        out.blood_catalog = header.blood_catalog;
+        out.blood_models = header.blood_models;
+        out.surface_prepared = header.surface_prepared;
+        out.surface_textures = header.surface_textures;
+        out.surface_ground = header.surface_ground;
         out.models = self.models;
         out.model_cache = header.model_cache;
         out.auto_shot_weapons = header.auto_shot_weapons;
@@ -274,6 +316,28 @@ mod tests {
         original.spells[0].source = serde_json::json!({"id":133,"name":"火球术"});
         original.model_report = serde_json::json!({"models":[],"source":"owned MPQ"});
         original.shake_data.groups.insert(4, [15, 14, 15]);
+        original.models.push(Model {
+            path: "fixture.blood".into(),
+            bounds: None,
+            owner_reach: 0.,
+            meshes: vec![],
+            skeleton: Default::default(),
+            globals: vec![],
+            animations: vec![],
+            idle_seq: None,
+            emitters: vec![],
+            ribbons: vec![],
+        });
+        original.blood_catalog =
+            serde_json::from_value(serde_json::json!({"displays":{"1":1},"effects":{"1":[
+            [{"effect_id":42,"path":"fixture.blood"},null],[null,null]]}}))
+            .unwrap();
+        original.blood_models.insert(42, 0);
+        original
+            .surface_prepared
+            .inks
+            .insert(77, "fixture.ink".into());
+        original.surface_textures.inks.insert(77, 0);
         let mut receiver = WorkerReceiver::default();
         for part in original.into_worker_parts().unwrap() {
             let (kind, _, bytes) = part.encode().unwrap();
@@ -290,12 +354,32 @@ mod tests {
         );
         assert_eq!(decoded.textures[0].rgba, [255; 4]);
         assert_eq!(decoded.shake_data.groups.get(&4), Some(&[15, 14, 15]));
+        assert_eq!(decoded.blood_models.get(&42), Some(&0));
+        assert_eq!(
+            decoded
+                .blood_catalog
+                .effect(1, true, false)
+                .unwrap()
+                .effect_id,
+            42
+        );
+        assert_eq!(
+            decoded.surface_prepared.inks.get(&77).map(String::as_str),
+            Some("fixture.ink")
+        );
+        assert_eq!(decoded.surface_textures.inks.get(&77), Some(&0));
         assert!(decoded.camera_shakes.is_empty());
         assert!(decoded.instances.is_empty());
         assert_eq!(decoded.run_id, u64::MAX);
     }
     #[test]
     fn incomplete_duplicate_and_invalid_texture_parts_are_rejected() {
+        let mut live = BenillaEffects::empty();
+        live.aura_armed.insert((None, 118));
+        assert!(
+            live.into_worker_parts().is_err(),
+            "an armed owner is runtime state even if its model slot was replaced"
+        );
         let mut parts = BenillaEffects::empty()
             .into_worker_parts()
             .unwrap()
@@ -316,5 +400,27 @@ mod tests {
         .unwrap();
         assert!(receiver.receive("effects_texture", &invalid).is_err());
         assert!(receiver.finish().is_err());
+        let mut bad = BenillaEffects::empty();
+        bad.surface_textures.ring = 1;
+        let (kind, _, header) = bad
+            .into_worker_parts()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(WorkerReceiver::default().receive(kind, &header).is_err());
+        let mut bad = BenillaEffects::empty();
+        bad.blood_models.insert(42, 0);
+        let (kind, _, header) = bad
+            .into_worker_parts()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(WorkerReceiver::default().receive(kind, &header).is_err());
     }
 }

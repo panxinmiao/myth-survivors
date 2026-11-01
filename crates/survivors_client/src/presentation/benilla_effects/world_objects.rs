@@ -33,6 +33,17 @@ pub(super) struct WorldObjects {
 }
 
 impl WorldObjects {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn validate_indices(&self, model_count: usize) -> Result<()> {
+        anyhow::ensure!(
+            self.models
+                .values()
+                .all(|object| object.model < model_count)
+                && self.doodads.iter().all(|(model, ..)| *model < model_count),
+            "Worker world-object model index invalid"
+        );
+        Ok(())
+    }
     pub fn report(&self, instances: &[Instance]) -> Value {
         json!({"source":self.source,
             "active_boundary":instances.iter().filter(|i|matches!(i.world_object,Some(Key::Boundary(_)))).count(),
@@ -48,6 +59,21 @@ impl BenillaEffects {
         manifest: &Value,
     ) -> Result<()> {
         self.world_objects.doodads.clear();
+        self.surface_ground = None;
+        if manifest["region"]["loaded"].as_bool() == Some(true) {
+            let adts = manifest["region"]["adts"]
+                .as_array()
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|path| path.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            self.surface_ground = Some(source.with_chain(|chain| {
+                menilla_world::sound::footsteps::FootstepData::read(chain, &adts)
+            })?);
+        }
         if let Some(rows) = manifest["region"]["effect_doodads"].as_array() {
             source.with_chain(|chain| {
                 for row in rows {

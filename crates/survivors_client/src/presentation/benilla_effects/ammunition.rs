@@ -54,12 +54,14 @@ pub(super) fn load(
         {
             let model = fx.load_model(chain, &binding.path)?;
             spell.bindings.push(Binding {
+                effect_id: binding.effect_id,
                 stage: binding.stage,
                 model,
                 attachment: binding.attachment,
             });
         }
         spell.bindings.push(Binding {
+            effect_id: 0,
             stage: Stage::Missile,
             model: ammo[&ammo_display],
             attachment: u16::MAX,

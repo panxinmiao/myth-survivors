@@ -390,6 +390,7 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Binding {
+    effect_id: u32,
     stage: Stage,
     model: usize,
     attachment: u16,
@@ -403,6 +404,13 @@ struct Spell {
     definition: Option<Arc<SpellVisualDefinition>>,
 }
 struct Instance {
+    host: menilla_world::effects::host::EffectHost<Option<u64>>,
+    parent_alpha: f32,
+    parent_visible: bool,
+    owner_lost: bool,
+    retiring: bool,
+    frozen_age: f32,
+    frozen_emitters: Vec<Mat4>,
     tint: [f32; 4],
     draw_geometry: bool,
     source_placement_key: Option<String>,
@@ -442,7 +450,11 @@ impl Instance {
                 slot: c.slot,
                 frozen: c.frozen,
             }),
-            age: self.age,
+            age: if self.retiring {
+                self.frozen_age
+            } else {
+                self.age
+            },
             duration: self.duration,
             decay_age: self.decay_age,
             stage: self.stage,
@@ -482,6 +494,13 @@ pub struct BenillaEffects {
     textures: Vec<FxTexture>,
     texture_paths: Vec<String>,
     source_blob_texture: Option<usize>,
+    blood_catalog: menilla_assets::source_blood::BloodCatalog,
+    blood_models: BTreeMap<u32, usize>,
+    surface_prepared: menilla_world::runtime::source_surface_feedback::PreparedSurfaceFeedback,
+    surface_textures: menilla_world::runtime::source_surface_feedback::SurfaceTextures,
+    surface_ground: Option<menilla_world::sound::footsteps::FootstepData>,
+    parent_frames: Option<BTreeMap<Option<u64>, menilla_world::effects::host::ParentFrame>>,
+    aura_armed: BTreeSet<(Option<u64>, u32)>,
     models: Vec<Model>,
     model_cache: BTreeMap<String, usize>,
     auto_shot_weapons: BTreeMap<u32, Spell>,
@@ -520,6 +539,7 @@ impl BenillaEffects {
     pub fn clear_run(&mut self) {
         self.ranged_release.clear();
         self.instances.clear();
+        self.aura_armed.clear();
         self.chains.clear_run();
         self.camera_shakes.clear();
         self.weapon_trails.clear();
@@ -553,6 +573,13 @@ impl BenillaEffects {
             }],
             texture_paths: vec!["<white>".into()],
             source_blob_texture: None,
+            blood_catalog: Default::default(),
+            blood_models: Default::default(),
+            surface_prepared: Default::default(),
+            surface_textures: Default::default(),
+            surface_ground: None,
+            parent_frames: None,
+            aura_armed: Default::default(),
             models: Vec::new(),
             model_cache: BTreeMap::new(),
             auto_shot_weapons: BTreeMap::new(),
@@ -625,6 +652,30 @@ impl BenillaEffects {
         out.shake_data = ShakeData::load(&mut chain)?;
         out.source_blob_texture =
             Some(out.load_texture(&mut chain, Some(r"textures\shadowblob.blp"))?);
+        out.blood_catalog = menilla_assets::source_blood::BloodCatalog::load(&mut chain)?;
+        for effect in out.blood_catalog.models().cloned().collect::<Vec<_>>() {
+            let model = out.load_model(&mut chain, &effect.path)?;
+            out.blood_models.insert(effect.effect_id, model);
+        }
+        out.surface_prepared =
+            menilla_world::runtime::source_surface_feedback::PreparedSurfaceFeedback::read(
+                &mut chain,
+            )?;
+        out.surface_textures.ring =
+            out.load_texture(&mut chain, Some(r"xtextures\splash\splash.blp"))?;
+        out.surface_textures.wake =
+            out.load_texture(&mut chain, Some(r"xtextures\splash\wake.blp"))?;
+        let inks = out.surface_prepared.texture_paths().clone();
+        for (id, path) in inks {
+            let texture = out.load_texture(&mut chain, Some(&path))?;
+            out.surface_textures.inks.insert(id, texture);
+        }
+        for texture in std::iter::once(out.surface_textures.ring)
+            .chain(std::iter::once(out.surface_textures.wake))
+            .chain(out.surface_textures.inks.values().copied())
+        {
+            out.textures[texture].mipmaps.clear();
+        }
         out.supplemental = supplemental;
         for (skill, id) in SkillId::RUNTIME
             .into_iter()
@@ -673,6 +724,7 @@ impl BenillaEffects {
             for binding in &definition.bindings {
                 let model = out.load_model(&mut chain, &binding.path)?;
                 visual.bindings.push(Binding {
+                    effect_id: binding.effect_id,
                     stage: binding.stage,
                     model,
                     attachment: binding.attachment,
@@ -815,13 +867,26 @@ impl BenillaEffects {
         projectile: Option<u64>,
         area: Option<u64>,
     ) {
-        if self.instances.len() >= MAX_INSTANCES {
+        if self
+            .instances
+            .iter()
+            .filter(|instance| !instance.retiring)
+            .count()
+            >= MAX_INSTANCES
+        {
             self.dropped += 1;
             return;
         }
         let source = &self.models[model];
         self.serial = self.serial.wrapping_add(1);
         self.instances.push(Instance {
+            host: Default::default(),
+            parent_alpha: 1.,
+            parent_visible: true,
+            owner_lost: false,
+            retiring: false,
+            frozen_age: 0.,
+            frozen_emitters: Vec::new(),
             tint: [1.; 4],
             draw_geometry: true,
             source_placement_key: None,
@@ -858,6 +923,94 @@ impl BenillaEffects {
             routing_cached: false,
         });
         self.spawned_instances += 1;
+    }
+    pub fn set_parent_frames(
+        &mut self,
+        frames: BTreeMap<Option<u64>, menilla_world::effects::host::ParentFrame>,
+    ) {
+        self.parent_frames = Some(frames);
+        let parents = &self.parent_frames;
+        self.instances.retain_mut(|instance| {
+            let state = parent_verdict(&instance.host, parents);
+            instance.parent_alpha = state.alpha;
+            instance.parent_visible = state.visible;
+            state.exists
+        });
+    }
+    pub fn surface_resources(
+        &self,
+    ) -> (
+        &menilla_world::runtime::source_surface_feedback::PreparedSurfaceFeedback,
+        &menilla_world::runtime::source_surface_feedback::SurfaceTextures,
+        Option<&menilla_world::sound::footsteps::FootstepData>,
+    ) {
+        (
+            &self.surface_prepared,
+            &self.surface_textures,
+            self.surface_ground.as_ref(),
+        )
+    }
+    fn replace_slot(&mut self, host: menilla_world::effects::host::EffectHost<Option<u64>>) {
+        for old in &mut self.instances {
+            if !host.replaces(&old.host, old.decay_age.is_some(), old.retiring) {
+                continue;
+            }
+            let model = &self.models[old.model];
+            let (clip, t) = model.clock(&old.source());
+            let palette = pose::palette(
+                &model.skeleton,
+                &model.globals,
+                clip,
+                t,
+                old.age,
+                old.transform,
+                self.eye,
+                self.target,
+            );
+            old.frozen_emitters =
+                menilla_world::effects::host::emitter_frames(model, &palette, old.transform);
+            old.frozen_age = old.age;
+            old.retiring = true;
+            old.draw_geometry = false;
+            old.attached = None;
+            old.host = Default::default();
+            old.parent_alpha = 1.;
+            old.parent_visible = true;
+            old.trails.clear();
+        }
+    }
+    pub fn play_blood(&mut self, request: menilla_world::effects::blood::BloodRequest) {
+        let Some(play) = menilla_world::effects::blood::resolve(&self.blood_catalog, request)
+        else {
+            return;
+        };
+        let Some(&model) = self.blood_models.get(&play.effect.effect_id) else {
+            return;
+        };
+        let owner = if play.victim == 0 {
+            None
+        } else {
+            Some(play.victim)
+        };
+        let host = menilla_world::effects::host::EffectHost::new(
+            Some(owner),
+            play.effect.effect_id,
+            play.attachment,
+        );
+        self.replace_slot(host);
+        let start = self.instances.len();
+        self.spawn(
+            model,
+            Stage::Impact,
+            Mat4::from_translation(request.victim_position),
+            0.,
+            Some((owner, play.attachment)),
+            None,
+            None,
+        );
+        if self.instances.len() > start {
+            self.instances[start].host = host;
+        }
     }
     /// Source play_kit ordering: shake, unit CharProc lanes, then authored model slots.
     /// A world point is not a unit; it may shake without acquiring chain/trail owners.
@@ -909,11 +1062,18 @@ impl BenillaEffects {
             .into_iter()
             .filter(|b| b.stage == stage)
         {
+            let host =
+                menilla_world::effects::host::EffectHost::new(actor, b.effect_id, b.attachment);
+            self.replace_slot(host);
             let attached =
                 actor.and_then(|a| (b.attachment != u16::MAX).then_some((a, b.attachment)));
+            let start = self.instances.len();
             self.spawn(
                 b.model, stage, transform, duration, attached, projectile, area,
             );
+            if self.instances.len() > start {
+                self.instances[start].host = host;
+            }
         }
     }
     fn boss_stage(
@@ -942,20 +1102,23 @@ impl BenillaEffects {
             self.kit_side_effects(&definition, stage, transform, actor);
         }
         for b in bindings.into_iter().filter(|b| b.stage == stage) {
+            let host =
+                menilla_world::effects::host::EffectHost::new(actor, b.effect_id, b.attachment);
+            self.replace_slot(host);
             let attached =
                 actor.and_then(|a| (b.attachment != u16::MAX).then_some((a, b.attachment)));
+            let start = self.instances.len();
             self.spawn(b.model, stage, transform, duration, attached, None, None);
+            if self.instances.len() > start {
+                self.instances[start].host = host;
+            }
         }
     }
     fn aura(&mut self, skill: SkillId, actor: Option<u64>, transform: Mat4, live: bool) {
         if !live {
             return;
         }
-        if self.instances.iter().any(|instance| {
-            instance.aura == Some((skill, actor))
-                && instance.decay_age.is_none()
-                && instance.duration > instance.age
-        }) {
+        if !self.aura_armed.insert((actor, skill.definition().spell_id)) {
             return;
         }
         let start = self.instances.len();
@@ -983,6 +1146,7 @@ impl BenillaEffects {
         if self.run_id != snapshot.run_id {
             self.ranged_release.clear();
             self.instances.clear();
+            self.aura_armed.clear();
             self.chains.clear_run();
             self.camera_shakes.clear();
             self.weapon_trails.clear();
@@ -1018,6 +1182,26 @@ impl BenillaEffects {
         self.sync_world_objects(snapshot, ground);
         self.chains.sync(snapshot, events, dt, ground, attachments);
         self.hazard_lifecycle.retain(snapshot);
+        // Source aura watch removes before adding. Its armed set outlives the
+        // effect node: another spell replacing a slot must not rearm this aura.
+        self.aura_armed
+            .retain(|&(owner, spell)| live_aura(snapshot, owner, spell));
+        for instance in &mut self.instances {
+            let aura = instance
+                .aura
+                .map(|(skill, owner)| (owner, skill.definition().spell_id))
+                .or(instance.source_aura.map(|spell| (None, spell)))
+                .or(instance
+                    .enemy_aura
+                    .map(|(owner, spell)| (Some(owner), spell)));
+            if aura.is_some_and(|(owner, spell)| !live_aura(snapshot, owner, spell))
+                && instance.decay_age.is_none()
+                && !instance.retiring
+            {
+                instance.duration = instance.age;
+                instance.decay_age = Some(0.);
+            }
+        }
         for mark in &snapshot.class_marks {
             if let Some(enemy) = snapshot.enemies.iter().find(|enemy| {
                 enemy.id == mark.target && enemy.hp > 0. && snapshot.phase != Phase::Menu
@@ -1056,11 +1240,7 @@ impl BenillaEffects {
                 continue;
             };
             let key = (aura.owner, aura.spell_id);
-            if self
-                .instances
-                .iter()
-                .any(|i| i.enemy_aura == Some(key) && i.decay_age.is_none())
-            {
+            if !self.aura_armed.insert((Some(aura.owner), aura.spell_id)) {
                 continue;
             }
             let start = self.instances.len();
@@ -1084,11 +1264,7 @@ impl BenillaEffects {
             );
         }
         if let Some(spell) = snapshot.hero.form_spell_id {
-            if !self
-                .instances
-                .iter()
-                .any(|instance| instance.source_aura == Some(spell) && instance.decay_age.is_none())
-            {
+            if live_aura(snapshot, None, spell) && self.aura_armed.insert((None, spell)) {
                 let start = self.instances.len();
                 self.boss_stage(
                     spell,
@@ -1681,183 +1857,151 @@ impl BenillaEffects {
         let routing = source.and_then(kernel::routing::RoutingFrame::new);
         for instance in &mut self.instances {
             let model = &self.models[instance.model];
+            let parent = parent_verdict(&instance.host, &self.parent_frames);
+            instance.parent_alpha = parent.alpha;
+            instance.parent_visible = parent.visible;
+            if !parent.exists {
+                instance.owner_lost = true;
+                continue;
+            }
             let dt = if instance.object_clock.is_some_and(|clock| clock.frozen) {
                 0.
             } else {
                 dt
             };
             instance.age += dt;
-            if let Some(kind) = instance.rune_aura {
-                instance.duration = instance.age
-                    + snapshot
-                        .runes
-                        .buffs
-                        .iter()
-                        .find(|buff| buff.kind == kind)
-                        .map_or(0., |buff| buff.remaining);
-            }
-            if instance.stage == Stage::Precast
-                && instance.attached.is_some_and(|(actor, _)| {
-                    actor.is_some_and(|id| {
-                        !snapshot
-                            .enemies
+            if !instance.retiring {
+                if let Some(kind) = instance.rune_aura {
+                    instance.duration = instance.age
+                        + snapshot
+                            .runes
+                            .buffs
                             .iter()
-                            .any(|enemy| enemy.id == id && enemy.hp > 0.)
-                    })
-                })
-            {
-                // A slain caster cannot retain a floating hand/fire precast.
-                instance.duration = instance.age;
-            }
-            if let Some((skill, actor)) = instance.aura {
-                let live = match skill {
-                    SkillId::IceBarrier => snapshot.hero.shield > 0.0,
-                    SkillId::Polymorph => snapshot
-                        .enemies
-                        .iter()
-                        .any(|e| Some(e.id) == actor && e.polymorph_remaining > 0.0),
-                    SkillId::FaerieFire | SkillId::HuntersMark => {
-                        snapshot.phase != Phase::Menu
-                            && snapshot
-                                .class_marks
-                                .iter()
-                                .any(|mark| Some(mark.target) == actor && mark.skill == skill)
-                            && snapshot
+                            .find(|buff| buff.kind == kind)
+                            .map_or(0., |buff| buff.remaining);
+                }
+                if instance.stage == Stage::Precast
+                    && instance.attached.is_some_and(|(actor, _)| {
+                        actor.is_some_and(|id| {
+                            !snapshot
                                 .enemies
                                 .iter()
-                                .any(|e| Some(e.id) == actor && e.hp > 0.)
-                    }
-                    _ if actor.is_some() => snapshot.dot_effects.iter().any(|dot| {
-                        Some(dot.target) == actor && dot.skill == skill && dot.remaining > 0.
-                    }),
-                    _ => snapshot
-                        .class_buffs
-                        .iter()
-                        .any(|buff| buff.skill == skill && buff.remaining > 0.),
-                };
-                instance.duration = if live {
-                    instance.age + 0.1
-                } else {
-                    instance.age
-                };
-            }
-            if let Some(spell) = instance.source_aura {
-                instance.duration = if snapshot.hero.form_spell_id == Some(spell)
-                    && snapshot.hero.hp > 0.
-                    && snapshot.phase != Phase::Menu
-                {
-                    instance.age + 0.1
-                } else {
-                    instance.age
-                };
-            }
-            if let Some((owner, spell)) = instance.enemy_aura {
-                instance.duration = instance.age
-                    + snapshot
-                        .enemy_auras
-                        .iter()
-                        .find(|a| {
-                            a.owner == owner
-                                && a.spell_id == spell
-                                && snapshot.phase != Phase::Menu
-                                && snapshot.enemies.iter().any(|e| e.id == owner && e.hp > 0.)
+                                .any(|enemy| enemy.id == id && enemy.hp > 0.)
                         })
-                        .map_or(0., |a| a.remaining);
-            }
-            if let Some((actor, tag)) = instance.attached {
-                if let Some(m) = attachments(actor, Endpoint::Spell(tag)) {
-                    instance.transform =
-                        m * Mat4::from_scale(Vec3::splat(instance.attachment_scale));
-                    self.attachment_samples += 1;
-                } else {
-                    self.attachment_misses += 1;
-                    // A killed actor may disappear before its event is presented; preserve the event's world point.
-                    instance.attached = None;
+                    })
+                {
+                    // A slain caster cannot retain a floating hand/fire precast.
+                    instance.duration = instance.age;
                 }
-            }
-            hazards::update_instance(instance, snapshot, ground);
-            if let Some(volley) = &mut instance.volley {
-                if volley.remaining > 0.0 {
-                    if let Some(enemy) = snapshot
-                        .enemies
-                        .iter()
-                        .find(|e| Some(e.id) == volley.source.target_actor)
-                    {
-                        volley.target_position = enemy.position;
+                let aura = instance
+                    .aura
+                    .map(|(skill, owner)| (owner, skill.definition().spell_id))
+                    .or(instance.source_aura.map(|spell| (None, spell)))
+                    .or(instance
+                        .enemy_aura
+                        .map(|(owner, spell)| (Some(owner), spell)));
+                if let Some((owner, spell)) = aura {
+                    instance.duration = if live_aura(snapshot, owner, spell) {
+                        instance.age + 0.1
+                    } else {
+                        instance.age
+                    };
+                }
+                if let Some((actor, tag)) = instance.attached {
+                    if let Some(m) = attachments(actor, Endpoint::Spell(tag)) {
+                        instance.transform =
+                            m * Mat4::from_scale(Vec3::splat(instance.attachment_scale));
+                        self.attachment_samples += 1;
+                    } else {
+                        self.attachment_misses += 1;
+                        // A killed actor may disappear before its event is presented; preserve the event's world point.
+                        instance.attached = None;
                     }
-                    let flight_dt = if std::mem::take(&mut volley.hold_first_frame) {
-                        0.
-                    } else {
-                        dt
-                    };
-                    let step = (flight_dt / volley.remaining.max(0.001)).clamp(0.0, 1.0);
-                    volley.position =
-                        volley.position + (volley.target_position - volley.position) * step;
-                    volley.remaining = (volley.remaining - flight_dt).max(0.0);
-                    let endpoint = if let Some(m) = volley.source.target_actor.and_then(|id| {
-                        attachments(Some(id), Endpoint::MissileTarget(volley.source.target_tag))
-                    }) {
-                        self.missile_height_samples += 1;
-                        m.w_axis.truncate()
-                    } else {
-                        self.missile_height_fallbacks += 1;
-                        volley.source.last_target
-                    };
-                    volley.source.last_target = endpoint;
-                    instance.transform = missile_placement(
-                        volley.position,
-                        volley.target_position,
-                        volley.remaining,
-                        &volley.source,
-                        endpoint,
-                    );
-                    instance.duration = instance.age + volley.remaining;
-                    if volley.remaining == 0.0 {
-                        if let Some(skill) = volley.skill {
-                            visual_arrivals.push((
-                                skill,
-                                volley.source.target_actor,
-                                Mat4::from_translation(endpoint),
-                            ));
+                }
+                hazards::update_instance(instance, snapshot, ground);
+                if let Some(volley) = &mut instance.volley {
+                    if volley.remaining > 0.0 {
+                        if let Some(enemy) = snapshot
+                            .enemies
+                            .iter()
+                            .find(|e| Some(e.id) == volley.source.target_actor)
+                        {
+                            volley.target_position = enemy.position;
                         }
-                    }
-                }
-            } else if let Some(id) = instance.projectile {
-                if let Some(p) = snapshot.projectiles.iter().find(|p| p.id == id) {
-                    // The core owner decides arrival. A render-frame clock must not terminate
-                    // a missile one tick early or during a long/stalled simulation frame.
-                    instance.duration = instance.age + p.remaining.max(0.001);
-                    if let Some(flight) = self.flights.get_mut(&id) {
-                        let endpoint = if let Some(m) = flight.target_actor.and_then(|actor| {
-                            attachments(Some(actor), Endpoint::MissileTarget(flight.target_tag))
+                        let flight_dt = if std::mem::take(&mut volley.hold_first_frame) {
+                            0.
+                        } else {
+                            dt
+                        };
+                        let step = (flight_dt / volley.remaining.max(0.001)).clamp(0.0, 1.0);
+                        volley.position =
+                            volley.position + (volley.target_position - volley.position) * step;
+                        volley.remaining = (volley.remaining - flight_dt).max(0.0);
+                        let endpoint = if let Some(m) = volley.source.target_actor.and_then(|id| {
+                            attachments(Some(id), Endpoint::MissileTarget(volley.source.target_tag))
                         }) {
                             self.missile_height_samples += 1;
                             m.w_axis.truncate()
                         } else {
                             self.missile_height_fallbacks += 1;
-                            flight.last_target
+                            volley.source.last_target
                         };
-                        flight.last_target = endpoint;
+                        volley.source.last_target = endpoint;
                         instance.transform = missile_placement(
-                            p.position,
-                            p.target_position,
-                            p.remaining,
-                            flight,
+                            volley.position,
+                            volley.target_position,
+                            volley.remaining,
+                            &volley.source,
                             endpoint,
                         );
+                        instance.duration = instance.age + volley.remaining;
+                        if volley.remaining == 0.0 {
+                            if let Some(skill) = volley.skill {
+                                visual_arrivals.push((
+                                    skill,
+                                    volley.source.target_actor,
+                                    Mat4::from_translation(endpoint),
+                                ));
+                            }
+                        }
                     }
-                } else {
+                } else if let Some(id) = instance.projectile {
+                    if let Some(p) = snapshot.projectiles.iter().find(|p| p.id == id) {
+                        // The core owner decides arrival. A render-frame clock must not terminate
+                        // a missile one tick early or during a long/stalled simulation frame.
+                        instance.duration = instance.age + p.remaining.max(0.001);
+                        if let Some(flight) = self.flights.get_mut(&id) {
+                            let endpoint = if let Some(m) = flight.target_actor.and_then(|actor| {
+                                attachments(Some(actor), Endpoint::MissileTarget(flight.target_tag))
+                            }) {
+                                self.missile_height_samples += 1;
+                                m.w_axis.truncate()
+                            } else {
+                                self.missile_height_fallbacks += 1;
+                                flight.last_target
+                            };
+                            flight.last_target = endpoint;
+                            instance.transform = missile_placement(
+                                p.position,
+                                p.target_position,
+                                p.remaining,
+                                flight,
+                                endpoint,
+                            );
+                        }
+                    } else {
+                        instance.duration = instance.age;
+                    }
+                }
+                if instance.area.is_some_and(|id| !live_areas.contains(&id)) {
                     instance.duration = instance.age;
                 }
-            }
-            if instance.area.is_some_and(|id| !live_areas.contains(&id)) {
-                instance.duration = instance.age;
-            }
-            if instance.age >= instance.duration && instance.decay_age.is_none() {
-                instance.decay_age = Some(0.);
-            }
-            if let Some(t) = &mut instance.decay_age {
-                *t += dt;
+                if instance.age >= instance.duration && instance.decay_age.is_none() {
+                    instance.decay_age = Some(0.);
+                }
+                if let Some(t) = &mut instance.decay_age {
+                    *t += dt;
+                }
             }
             instance.policy = menilla_world::effects::EffectPolicy::default();
             instance.policy_material = None;
@@ -1879,9 +2023,12 @@ impl BenillaEffects {
             }
             // Source culled owners freeze pools/trails, without accumulating a
             // catch-up dt. Core-driven transform and lifetime facts remain live.
-            let exposed = instance.policy.visible && instance.policy.alpha > 0.;
+            let exposed = instance.policy.visible
+                && instance.policy.alpha > 0.
+                && instance.parent_visible
+                && instance.parent_alpha > 0.;
             let model_markers = model_events::sample(instance, model, exposed);
-            if !instance.policy.visible || instance.policy.alpha <= 0. {
+            if !exposed {
                 continue;
             }
             let (clip, t) = model.clock(&instance.source());
@@ -1902,14 +2049,23 @@ impl BenillaEffects {
                 self.eye,
                 self.presentation_time,
             );
-            let emitting = instance.decay_age.is_none() || model.has_live_decay(&instance.source());
-            for (e, pool) in model.emitters.iter().zip(&mut instance.pools) {
-                let transform = instance.transform
-                    * pose::basis()
-                    * palette
-                        .get(e.source.bone as usize)
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY);
+            let emitting = !instance.retiring
+                && (instance.decay_age.is_none() || model.has_live_decay(&instance.source()));
+            for (emitter_index, (e, pool)) in
+                model.emitters.iter().zip(&mut instance.pools).enumerate()
+            {
+                let transform = instance
+                    .frozen_emitters
+                    .get(emitter_index)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        instance.transform
+                            * pose::basis()
+                            * palette
+                                .get(e.source.bone as usize)
+                                .copied()
+                                .unwrap_or(Mat4::IDENTITY)
+                    });
                 let (births, dropped) = simulate_pool(
                     &e.source,
                     pool,
@@ -1961,6 +2117,15 @@ impl BenillaEffects {
             }
         }
         self.instances.retain(|i| {
+            if i.owner_lost {
+                return false;
+            }
+            if i.retiring {
+                return i
+                    .pools
+                    .iter()
+                    .any(|pool| kernel::recursive::live_count(pool) > 0);
+            }
             i.decay_age.is_none()
                 || self.models[i.model].has_live_decay(&i.source())
                 || (i.policy.visible
@@ -2030,6 +2195,10 @@ impl BenillaEffects {
         for index in ordered {
             let i = &mut self.instances[index];
             let model = &self.models[i.model];
+            let parent = parent_verdict(&i.host, &self.parent_frames);
+            if !parent.exists || !parent.visible || parent.alpha <= 0. {
+                continue;
+            }
             let mut policy = menilla_world::effects::EffectPolicy::default();
             let mut material = None;
             if let Some(routing) = &routing {
@@ -2107,13 +2276,20 @@ impl BenillaEffects {
                     }
                 }
             }
-            for (emitter, pool) in model.emitters.iter().zip(&i.pools) {
-                let transform = i.transform
-                    * pose::basis()
-                    * palette
-                        .get(emitter.source.bone as usize)
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY);
+            for (emitter_index, (emitter, pool)) in model.emitters.iter().zip(&i.pools).enumerate()
+            {
+                let transform = i
+                    .frozen_emitters
+                    .get(emitter_index)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        i.transform
+                            * pose::basis()
+                            * palette
+                                .get(emitter.source.bone as usize)
+                                .copied()
+                                .unwrap_or(Mat4::IDENTITY)
+                    });
                 if let Some(geometry) = &emitter.geometry {
                     geometry::append(
                         geometry,
@@ -2162,7 +2338,7 @@ impl BenillaEffects {
                     for (channel, tint) in vertex.color.iter_mut().zip(i.tint) {
                         *channel *= tint;
                     }
-                    vertex.color[3] *= policy.alpha;
+                    vertex.color[3] *= policy.alpha * parent.alpha;
                 }
             }
         }
@@ -2171,6 +2347,76 @@ impl BenillaEffects {
         near.batches.extend(self.chains.frame(eye, target).batches);
         (far, near)
     }
+}
+
+/// Current authoritative Game aura facts; their slot-edge owner is separate
+/// from whether a particular effect model still occupies its replace slot.
+fn live_aura(snapshot: &Snapshot, owner: Option<u64>, spell: u32) -> bool {
+    if let Some(id) = owner {
+        if snapshot.phase != Phase::Menu
+            && snapshot.enemies.iter().any(|e| e.id == id && e.hp > 0.)
+            && snapshot
+                .enemy_auras
+                .iter()
+                .any(|a| a.owner == id && a.spell_id == spell && a.remaining > 0.)
+        {
+            return true;
+        }
+    } else if snapshot.hero.form_spell_id == Some(spell)
+        && snapshot.hero.hp > 0.
+        && snapshot.phase != Phase::Menu
+    {
+        return true;
+    }
+    let Some(skill) = SkillId::RUNTIME
+        .into_iter()
+        .find(|skill| skill.definition().spell_id == spell)
+    else {
+        return false;
+    };
+    match skill {
+        SkillId::IceBarrier => owner.is_none() && snapshot.hero.shield > 0.,
+        SkillId::Polymorph => snapshot
+            .enemies
+            .iter()
+            .any(|e| Some(e.id) == owner && e.polymorph_remaining > 0.),
+        SkillId::FaerieFire | SkillId::HuntersMark => {
+            snapshot.phase != Phase::Menu
+                && snapshot
+                    .class_marks
+                    .iter()
+                    .any(|mark| Some(mark.target) == owner && mark.skill == skill)
+                && snapshot
+                    .enemies
+                    .iter()
+                    .any(|e| Some(e.id) == owner && e.hp > 0.)
+        }
+        _ if owner.is_some() => snapshot
+            .dot_effects
+            .iter()
+            .any(|dot| Some(dot.target) == owner && dot.skill == skill && dot.remaining > 0.),
+        _ => snapshot
+            .class_buffs
+            .iter()
+            .any(|buff| buff.skill == skill && buff.remaining > 0.),
+    }
+}
+
+fn parent_verdict(
+    host: &menilla_world::effects::host::EffectHost<Option<u64>>,
+    parents: &Option<BTreeMap<Option<u64>, menilla_world::effects::host::ParentFrame>>,
+) -> menilla_world::effects::host::HostVerdict {
+    // Standalone CPU fixtures explicitly have no loaded world; production
+    // publishes Some(map), including an empty map after all owners disappear.
+    let frame = if let Some(parents) = parents {
+        host.parent.and_then(|owner| parents.get(&owner).copied())
+    } else {
+        Some(menilla_world::effects::host::ParentFrame {
+            alpha: 1.,
+            visible: true,
+        })
+    };
+    host.sample(frame)
 }
 
 fn index(id: SkillId) -> usize {
@@ -2259,6 +2505,166 @@ fn simulate_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slot_model() -> Model {
+        let source = ParticleEmitterDef {
+            flags: 0,
+            position: [0.; 3],
+            bone: 0,
+            shape: bf::ParticleShape::Plane,
+            blend: bf::ParticleBlend::Alpha,
+            lit: false,
+            geometry_model: None,
+            recursion_model: None,
+            texture: None,
+            tile_rows: 1,
+            tile_cols: 1,
+            head_tail: 0,
+            timing: bf::EmitTiming::constant(0.),
+            params: bf::EmitParams::constant(bf::ParamsNow {
+                lifespan: 1.,
+                ..Default::default()
+            }),
+            drag: 0.,
+            tail_time: 0.,
+            angular_velocity_min: [0.; 3],
+            angular_velocity_max: [0.; 3],
+            inherit_scale: 0.,
+            follow_speed1: 0.,
+            follow_scale1: 0.,
+            follow_speed2: 0.,
+            follow_scale2: 0.,
+            twinkle_speed: 0.,
+            twinkle_percent: 1.,
+            twinkle_min: 0.,
+            twinkle_max: 0.,
+            spline: None,
+            spin: 0.,
+            over_life: bf::OverLife {
+                mid: 0.5,
+                color: [[1.; 4]; 3],
+                scale: [0.2; 3],
+                head_cells: [bf::CellRamp::new(0, 0); 2],
+                tail_cells: [bf::CellRamp::new(0, 0); 2],
+                repeat: [1.; 2],
+            },
+        };
+        Model {
+            path: "shared-record-fixture".into(),
+            bounds: None,
+            owner_reach: 0.,
+            meshes: vec![],
+            skeleton: Default::default(),
+            globals: vec![],
+            animations: vec![],
+            idle_seq: None,
+            emitters: vec![kernel::Emitter {
+                source,
+                texture: 0,
+                geometry: None,
+                children: vec![],
+            }],
+            ribbons: vec![],
+        }
+    }
+    #[test]
+    fn source_host_slot_replacement_retires_particles_owner_loss_frees_models_and_live_aura_does_not_rearm(
+    ) {
+        use menilla_world::effects::host::ParentFrame;
+        let mut fx = BenillaEffects::empty();
+        fx.models.push(slot_model());
+        fx.spells[index(SkillId::FaerieFire)]
+            .bindings
+            .push(Binding {
+                effect_id: 501,
+                stage: Stage::State,
+                model: 0,
+                attachment: 15,
+            });
+        fx.spells[index(SkillId::Moonfire)].bindings.push(Binding {
+            effect_id: 501,
+            stage: Stage::Impact,
+            model: 0,
+            attachment: 15,
+        });
+        let (mut snapshot, _) = preview_step(
+            &survivors_core::Simulation::new(42).snapshot(),
+            SkillId::FaerieFire,
+            0.,
+        );
+        snapshot.enemies.truncate(1);
+        let owner = snapshot.enemies[0].id;
+        snapshot.class_marks = vec![survivors_core::ClassMarkSnapshot {
+            skill: SkillId::FaerieFire,
+            target: owner,
+        }];
+        let attachments = |_, _| Some(Mat4::IDENTITY);
+        fx.sync(&snapshot, &[], 0.02, &|_| 0., &attachments, None);
+        assert_eq!(fx.instances.len(), 1);
+        fx.instances[0].pools[0].particles.push(Particle {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            age: 0.,
+            life: 0.03,
+            phase: 0,
+            fresh: true,
+            rotation: Quat::IDENTITY,
+            angular_velocity: Vec3::ZERO,
+        });
+        fx.set_parent_frames(BTreeMap::from([(
+            Some(owner),
+            ParentFrame {
+                alpha: 0.25,
+                visible: true,
+            },
+        )]));
+        assert_eq!(fx.instances[0].parent_alpha, 0.25);
+        fx.stage(
+            SkillId::Moonfire,
+            Stage::Impact,
+            Mat4::IDENTITY,
+            10.,
+            Some(Some(owner)),
+            None,
+            None,
+        );
+        assert_eq!(fx.instances.iter().filter(|i| !i.retiring).count(), 1);
+        let orphan = fx.instances.iter().find(|i| i.retiring).unwrap();
+        assert!(!orphan.draw_geometry && orphan.attached.is_none() && orphan.host.parent.is_none());
+        assert_eq!(kernel::recursive::live_count(&orphan.pools[0]), 1);
+        fx.set_parent_frames(BTreeMap::new());
+        assert_eq!(
+            fx.instances.len(),
+            1,
+            "parent loss frees the new model while replaced particles finish independently"
+        );
+        assert!(fx.instances[0].retiring);
+        let begun = fx.spawned_instances;
+        fx.sync(&snapshot, &[], 0.1, &|_| 0., &attachments, None);
+        assert!(
+            fx.instances.is_empty(),
+            "retired particle dies without a new birth or a Decay model"
+        );
+        fx.sync(&snapshot, &[], 0.1, &|_| 0., &attachments, None);
+        assert_eq!(
+            fx.spawned_instances, begun,
+            "a live aura is an edge owner, not a missing-model retry"
+        );
+        snapshot.class_marks.clear();
+        fx.sync(&snapshot, &[], 0.1, &|_| 0., &attachments, None);
+        snapshot
+            .class_marks
+            .push(survivors_core::ClassMarkSnapshot {
+                skill: SkillId::FaerieFire,
+                target: owner,
+            });
+        fx.sync(&snapshot, &[], 0.1, &|_| 0., &attachments, None);
+        assert_eq!(
+            fx.spawned_instances,
+            begun + 1,
+            "a real new aura edge arms once again"
+        );
+    }
 
     #[test]
     fn a_decoded_zero_model_kit_dispatches_shake_chain_and_real_blade_trail() {
@@ -2416,6 +2822,7 @@ mod tests {
         });
         for stage in [Stage::Impact, Stage::State] {
             fx.spells[index(SkillId::Polymorph)].bindings.push(Binding {
+                effect_id: 0,
                 stage,
                 model: 0,
                 attachment: 15,
@@ -2483,11 +2890,13 @@ mod tests {
         fx.spells[index(SkillId::FaerieFire)]
             .bindings
             .push(Binding {
+                effect_id: 0,
                 stage: Stage::State,
                 model: 0,
                 attachment: 15,
             });
         fx.spells[index(SkillId::Moonfire)].bindings.push(Binding {
+            effect_id: 0,
             stage: Stage::Impact,
             model: 0,
             attachment: 15,

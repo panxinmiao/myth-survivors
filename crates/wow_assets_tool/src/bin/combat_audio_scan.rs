@@ -1,29 +1,35 @@
 //! Read-only standalone closure, with optional exact missing-file staging.
 //! Never opens an output MPQ or changes the accepted bundle/installations.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use benilla_formats::Chain;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use wow_assets_tool::asset_source::{
-    DeclaredChainTextureSources, DeclaredSoundSources, canonical_destination, hash, resolve_asset,
-    stage, stage_path,
+    canonical_destination, hash, resolve_asset, stage, stage_path, DeclaredChainTextureSources,
+    DeclaredSoundSources,
 };
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
         args.len() >= 3,
-        "usage: combat_audio_scan BUNDLE.mpq REPORT.json REQUIRED_PATHS.txt [--stage-missing DIR --reference DATA --wow DATA] [--unit-behaviors]"
+        "usage: combat_audio_scan BUNDLE.mpq REPORT.json REQUIRED_PATHS.txt [--stage-missing DIR --reference DATA --wow DATA] [--unit-behaviors] [--final-feedback]"
     );
     let mut staging = None;
     let mut reference = None;
     let mut wow = None;
     let mut unit_behaviors = false;
+    let mut final_feedback = false;
     let mut index = 3;
     while index < args.len() {
         let flag = args[index].to_string_lossy();
         if flag == "--unit-behaviors" {
             unit_behaviors = true;
+            index += 1;
+            continue;
+        }
+        if flag == "--final-feedback" {
+            final_feedback = true;
             index += 1;
             continue;
         }
@@ -41,8 +47,8 @@ fn main() -> Result<()> {
         "staging requires --stage-missing, --reference and --wow together"
     );
     ensure!(
-        !unit_behaviors || reference.is_some(),
-        "--unit-behaviors requires the declared staging/reference/wow inputs"
+        !(unit_behaviors || final_feedback) || reference.is_some(),
+        "extra migration closures require the declared staging/reference/wow inputs"
     );
     let bundle_path = std::fs::canonicalize(&args[0])?;
     for output in [&args[1], &args[2]] {
@@ -89,6 +95,26 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let feedback_inputs = if final_feedback {
+        let mut original = Chain::open(reference.as_ref().context("reference absent")?)?;
+        let stock_path = wow.as_ref().context("wow absent")?;
+        let stock = Chain::open(stock_path)?;
+        let recovery = survivors_client::assets::content::SupplementalSource::from_path(
+            &original,
+            Some(stock_path),
+        )?;
+        let inputs = wow_assets_tool::final_feedback::collect(&mut original, &stock, &recovery)?;
+        for (path, owners) in &inputs.files {
+            closure
+                .files
+                .entry(path.clone())
+                .or_default()
+                .extend(owners.iter().cloned());
+        }
+        Some(inputs)
+    } else {
+        None
+    };
     let mut missing = Vec::new();
     let mut present = 0;
     for (path, owners) in &closure.files {
@@ -107,6 +133,14 @@ fn main() -> Result<()> {
         "qualification":"Game actors, supported player bodies/forms and primary weapon combat routes; source kit-row holes remain silent, never substituted"});
     if let Some(inputs) = behavior_inputs {
         report["unit_behaviors"] = json!({"chain_bindings":inputs.chain_bindings,"phase_items":inputs.phase_items,
+            "model_sound_kit_gaps":inputs.model_sound_kit_gaps,"required_paths":inputs.files});
+    }
+    if let Some(inputs) = feedback_inputs {
+        report["errors"]
+            .as_array_mut()
+            .unwrap()
+            .extend(inputs.errors.iter().cloned());
+        report["final_feedback"] = json!({"blood_models":inputs.blood_models,"footprint_inks":inputs.footprint_inks,
             "model_sound_kit_gaps":inputs.model_sound_kit_gaps,"required_paths":inputs.files});
     }
     if let (Some(staging), Some(reference), Some(wow)) = (staging, reference, wow) {

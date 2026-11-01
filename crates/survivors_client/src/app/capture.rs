@@ -58,6 +58,9 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     };
     if let Some(view) = &mut benilla {
         view.ui.set_player_sex(capture_appearance.sex);
+        if npc_spell_capture {
+            view.ui.probe_nameplates()?;
+        }
     }
     // Asset inspections must expose the inspected model without a Menu overlay.
     let mut capture_ui = options

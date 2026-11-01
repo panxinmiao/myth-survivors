@@ -2,6 +2,7 @@
 //! The production client has no dependency on this crate.
 pub mod asset_source;
 pub mod combat_audio;
+pub mod final_feedback;
 pub mod unit_behaviors;
 mod model;
 mod wardrobe;

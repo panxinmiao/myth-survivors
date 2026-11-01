@@ -202,6 +202,7 @@ impl AppHandler for Box<Game> {
             survivors_ui,
             benilla,
             audio,
+            contacts: Default::default(),
             wow_cursor,
             client_settings,
             settings_ui: settings::SettingsUi::default(),
@@ -325,7 +326,28 @@ impl AppHandler for Box<Game> {
                     .on_event(&motion, window.scale_factor() as f64);
             }
         }
-        let stock_consumed = route.stock
+        // Pointer ownership does not route keyboard events. Keep product game
+        // bindings ahead of stock WorldFrame bindings, but deliver other keys
+        // through the original UI walk. Releases/modifiers must reach its held
+        // state even if focus changed after the press.
+        let stock_keyboard = match event {
+            winit::event::WindowEvent::KeyboardInput { event, .. }
+                if event.state == winit::event::ElementState::Released =>
+            {
+                true
+            }
+            winit::event::WindowEvent::KeyboardInput { .. } => {
+                !gameplay_key && !consumed && !self.ui.context().egui_wants_keyboard_input()
+            }
+            winit::event::WindowEvent::ModifiersChanged(_) => true,
+            winit::event::WindowEvent::Ime(_) => {
+                !consumed
+                    && !self.ui.context().egui_wants_keyboard_input()
+                    && self.benilla.ui.script().has_keyboard_focus()
+            }
+            _ => false,
+        };
+        let stock_consumed = (route.stock || stock_keyboard)
             && self
                 .benilla
                 .ui
@@ -658,13 +680,19 @@ impl AppHandler for Box<Game> {
         });
         self.benilla.prepare_actor_animations(&mut self.world);
         self.world.sync(engine, &snapshot, &events, presentation_dt);
+        self.contacts.sync(&snapshot, &events);
         if let Some(audio) = &mut self.audio {
             audio.sync_source_cvars(self.benilla.ui.script(), native(window).has_focus());
             audio.source_audio_environment(self.world.source_audio_environment(engine));
             let (eye, target, _) = self.world.view_frame(engine);
             let orientation = Quat::from_mat4(&Mat4::look_at_rh(eye, target, Vec3::Y).inverse());
-            let listener = audio.source_listener(self.world.source_listener_character(&snapshot),
-                menilla_world::sound::host::ListenerPose { position: eye, rotation: orientation });
+            let listener = audio.source_listener(
+                self.world.source_listener_character(&snapshot),
+                menilla_world::sound::host::ListenerPose {
+                    position: eye,
+                    rotation: orientation,
+                },
+            );
             audio.sync(
                 &snapshot,
                 &events,
@@ -948,20 +976,26 @@ impl AppHandler for Box<Game> {
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         let _perf = runtime_metrics::enabled().then(runtime_metrics::render);
-        self.benilla.after_animation(engine, &mut self.world);
         // Always drain; disabling audio must not queue stale attacks for later.
         let cast_events = self.world.drain_hero_cast_events(engine);
         let npc_combat_events = self.world.drain_npc_combat_events(engine);
         let model_events = self.world.drain_source_sound_events(engine);
         let model_owners = self.world.source_sound_owners(engine);
         let footfalls = self.world.drain_source_footfalls(engine);
-        if let Some(audio) = &mut self.audio {
-            let snapshot = self.simulation.snapshot();
-            for event in cast_events {
-                if let Some(position) =
-                    self.world
-                        .hero_sound_event_point(engine, event.bone, event.offset)
-                {
+        let snapshot = self.simulation.snapshot();
+        let mut contacts = Vec::new();
+        for event in cast_events {
+            if let Some(position) =
+                self.world
+                    .hero_sound_event_point(engine, event.bone, event.offset)
+            {
+                contacts.extend(self.contacts.hero_marker(
+                    event.attack_id,
+                    event.instance,
+                    event.ident,
+                    position,
+                ));
+                if let Some(audio) = &mut self.audio {
                     audio.animation_event(
                         &snapshot,
                         event.attack_id,
@@ -971,14 +1005,33 @@ impl AppHandler for Box<Game> {
                     );
                 }
             }
+        }
+        for event in &npc_combat_events {
+            contacts.extend(self.contacts.npc_marker(event.clone()));
+        }
+        let wounds = contacts
+            .iter()
+            .filter(|receipt| receipt.result.damaging_melee())
+            .map(|receipt| menilla_world::sound::combat::VictimImpact {
+                victim: receipt.result.victim,
+                critical: receipt.result.critical,
+                kind: menilla_world::sound::combat::ImpactKind::Melee,
+                source_hand: None,
+                source_position: receipt.position,
+            })
+            .collect::<Vec<_>>();
+        self.world.queue_source_impacts(&wounds);
+        self.benilla
+            .present_source_blood(&self.world.source_blood_requests(engine, &contacts));
+        if let Some(audio) = &mut self.audio {
             audio.npc_animation_events(&snapshot, npc_combat_events);
-            let impacts = audio.take_victim_impacts();
-            self.world.queue_source_impacts(&impacts);
+            audio.source_contact_receipts(&snapshot, &contacts);
             audio.source_footfall_events(&snapshot, footfalls);
         }
         if let Some(audio) = &mut self.audio {
             audio.source_model_events(model_events, &model_owners);
         }
+        self.benilla.after_animation(engine, &mut self.world);
         let preview_context = menilla_world::presentation::preview::PreviewContext::from_scene(
             self.world.source_scene(),
             |name| self.benilla.ui.cvar(name),

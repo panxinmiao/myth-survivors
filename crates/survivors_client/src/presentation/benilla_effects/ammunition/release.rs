@@ -95,13 +95,19 @@ pub(in super::super) fn enqueue(
     ground: &dyn Fn(Vec2) -> f32,
     attachments: &dyn Fn(Option<u64>, Endpoint) -> Option<Mat4>,
 ) {
-    let target_tag = fx.spells[index(SkillId::AutoShot)].definition.as_deref()
+    let target_tag = fx.spells[index(SkillId::AutoShot)]
+        .definition
+        .as_deref()
         .and_then(|definition| definition.missile_attach);
     let endpoint = attachments(Some(projectile.target), Endpoint::MissileTarget(target_tag))
         .map(|m| m.w_axis.truncate())
         .unwrap_or_else(|| at(projectile.target_position, ground));
-    let origin = spatial_endpoint(attachments, None, Endpoint::MissileLaunch,
-        at(projectile.origin, ground));
+    let origin = spatial_endpoint(
+        attachments,
+        None,
+        Endpoint::MissileLaunch,
+        at(projectile.origin, ground),
+    );
     fx.ranged_release.push(Pending {
         id: projectile.id,
         target: projectile.target,
@@ -128,9 +134,12 @@ pub(in super::super) fn launch(
     {
         // Keep the confirmed GO target, even if it has died while waiting. Never
         // replace it with the nearest enemy (including coincident enemies).
-        let endpoint = attachments(Some(pending.target), Endpoint::MissileTarget(pending.target_tag))
-            .map(|m| m.w_axis.truncate())
-            .unwrap_or(pending.endpoint);
+        let endpoint = attachments(
+            Some(pending.target),
+            Endpoint::MissileTarget(pending.target_tag),
+        )
+        .map(|m| m.w_axis.truncate())
+        .unwrap_or(pending.endpoint);
         let duration = flight_duration(
             origin.distance(endpoint),
             pending.total,
@@ -305,6 +314,7 @@ mod tests {
             ribbons: vec![],
         });
         fx.spells[index(SkillId::AutoShot)].bindings.push(Binding {
+            effect_id: 0,
             stage: Stage::Missile,
             model: 0,
             attachment: u16::MAX,

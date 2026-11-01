@@ -9,6 +9,7 @@ mod fonts;
 mod gpu;
 #[cfg(test)]
 mod minimap;
+mod nameplates;
 mod status;
 
 use benilla_formats::Chain;
@@ -45,24 +46,26 @@ fn spell_binding(skill: SkillId) -> (u32, &'static str, &'static str) {
 /// replaced by Lua stubs or silently creating gameplay state.
 #[derive(Default)]
 struct OfflineHost {
+    source: menilla_world::ui::nameplates::SourceHostState,
     unavailable: HashSet<String>,
     action_uses: u64,
 }
 struct CombatRelations {
     target: Option<u64>,
+    enemies: HashSet<u64>,
 }
 impl benilla_ui::script::UnitRelations for CombatRelations {
     fn holds(&self, g: u64) -> bool {
-        g == 1 || self.target == Some(g)
+        g == 1 || self.target == Some(g) || self.enemies.contains(&g)
     }
     fn reaction(&self, a: u64, b: u64) -> Option<u8> {
-        (self.holds(a) && self.holds(b)).then_some(if a == b { 4 } else { 1 })
+        (self.holds(a) && self.holds(b)).then_some(if a == b || (a != 1 && b != 1) { 4 } else { 1 })
     }
     fn can_attack(&self, a: u64, b: u64) -> Option<bool> {
-        (self.holds(a) && self.holds(b)).then_some(a != b)
+        (self.holds(a) && self.holds(b)).then_some(a != b && (a == 1 || b == 1))
     }
     fn can_assist(&self, a: u64, b: u64) -> Option<bool> {
-        (self.holds(a) && self.holds(b)).then_some(a == b)
+        (self.holds(a) && self.holds(b)).then_some(a == b || (a != 1 && b != 1))
     }
     fn can_cooperate(&self, a: u64, b: u64) -> Option<bool> {
         self.can_assist(a, b)
@@ -73,6 +76,9 @@ impl benilla_ui::script::UnitRelations for CombatRelations {
 }
 impl CallHost for OfflineHost {
     fn apply(&mut self, _script: &mut UiScript, call: ScriptCall) -> Option<CallTail> {
+        if self.source.apply(&call) {
+            return Some(Box::new(|_| {}));
+        }
         if matches!(call, ScriptCall::UseAction(_)) {
             self.action_uses += 1;
         } else {
@@ -83,6 +89,12 @@ impl CallHost for OfflineHost {
 }
 
 impl UiHost for OfflineHost {
+    fn source_state(&self) -> &menilla_world::ui::nameplates::SourceHostState {
+        &self.source
+    }
+    fn source_state_mut(&mut self) -> &mut menilla_world::ui::nameplates::SourceHostState {
+        &mut self.source
+    }
     fn diagnostics(&self) -> Value {
         json!({"calls":self.action_uses,"unavailable_requests":self.unavailable})
     }
@@ -105,6 +117,10 @@ struct PlayerStatusKey {
 pub struct WowUi {
     backend: StockUi<OfflineHost>,
     selected_target: Option<u64>,
+    nameplate_units: Vec<menilla_world::ui::nameplates::NameplateUnit>,
+    nameplate_player_level: u32,
+    nameplate_looking: bool,
+    nameplate_flashes: HashSet<u64>,
     last_target: Option<u64>,
     target_run: Option<u64>,
     guardian_bar: Option<u64>,
@@ -219,6 +235,10 @@ impl WowUi {
         let mut ui = Self {
             backend,
             selected_target: None,
+            nameplate_units: Vec::new(),
+            nameplate_player_level: 1,
+            nameplate_looking: false,
+            nameplate_flashes: HashSet::new(),
             last_target: None,
             target_run: None,
             guardian_bar: None,
@@ -329,6 +349,7 @@ impl WowUi {
         }
     }
     pub fn update(&mut self, s: &Snapshot, dt: f32, size: (u32, u32)) {
+        self.feed_nameplates(s);
         self.backend.begin_frame();
         if self.target_run != Some(s.run_id) || s.phase == Phase::Menu {
             self.selected_target = None;
@@ -373,6 +394,7 @@ impl WowUi {
             .hosted(&mut self.backend.host, |script| {
                 script.set_unit_relations(Some(Rc::new(CombatRelations {
                     target: target.map(|e| e.id + 100),
+                    enemies: s.enemies.iter().map(|enemy| enemy.id + 100).collect(),
                 })));
                 script.set_unit(
                     "target",
@@ -607,7 +629,21 @@ impl WowUi {
                 }
             }
         }
-        self.backend.on_event(event, scale)
+        let taken = self.backend.on_event(event, scale);
+        match event {
+            WindowEvent::MouseInput {
+                state,
+                button: winit::event::MouseButton::Right,
+                ..
+            } => {
+                self.nameplate_looking = *state == ElementState::Pressed && !taken;
+            }
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                self.nameplate_looking = false
+            }
+            _ => {}
+        }
+        taken
     }
     /// Physical pixels; the caller divides by window DPI for egui logical rects.
     pub fn pointer_regions(&self) -> Vec<egui::Rect> {
@@ -624,7 +660,7 @@ impl WowUi {
         self.backend.rebuild();
     }
     pub fn stats(&self) -> Value {
-        json!({"backend":"benilla FrameXML/Lua on Myth GPU","pin":PIN,"stock_files":self.backend.loaded_files,
+        json!({"nameplates":self.backend.diagnostics()["nameplates"],"backend":"benilla FrameXML/Lua on Myth GPU","pin":PIN,"stock_files":self.backend.loaded_files,
             "stock_frames":self.backend.loaded_frames,"draw_quads":self.backend.draws.len(),"textures":self.backend.textures.len(),
             "glyphs":self.backend.font_atlas.stats()["glyph_cells"],"font_fallback":self.backend.font_atlas.stats(),"missing_textures":self.backend.missing,"script_errors":self.backend.errors,
             "portrait":"live native MPQ mage with source M2 camera","portrait_loaded":self.backend.render.has_player_portrait() && self.backend.player_portrait_ready,

@@ -172,12 +172,23 @@ impl Simulation {
         snapshot
     }
     pub(super) fn receive_damage(&mut self, amount: f32, source: EntityId) -> DamageTakenOutcome {
+        self.receive_damage_with_receipt(amount, source).0
+    }
+    /// Exact journal position of this call's HeroHurt; no extra rule execution.
+    pub(super) fn receive_damage_with_receipt(
+        &mut self,
+        amount: f32,
+        source: EntityId,
+    ) -> (DamageTakenOutcome, Option<usize>) {
         // Original status12 filters before shield consumption and hurt procs.
         if self.racial_immune() {
-            return DamageTakenOutcome {
-                immune: true,
-                ..Default::default()
-            };
+            return (
+                DamageTakenOutcome {
+                    immune: true,
+                    ..Default::default()
+                },
+                None,
+            );
         }
         let cap = if self.talents.warrior_rank(39) > 0 {
             0.7
@@ -196,6 +207,7 @@ impl Simulation {
         self.amulet_shield_absorbed(shield_before, absorbed);
         self.damage_taken += f64::from((damage - absorbed).min(self.hp));
         self.hp = (self.hp - (damage - absorbed)).max(0.0);
+        let hurt_event = self.events.len();
         self.events.push(Event::HeroHurt {
             damage: damage - absorbed,
             hp: self.hp,
@@ -214,11 +226,14 @@ impl Simulation {
             self.hp = self.max_hp() * 0.5;
             self.revival_pulse();
         }
-        DamageTakenOutcome {
-            damage: damage - absorbed,
-            absorbed,
-            immune: false,
-        }
+        (
+            DamageTakenOutcome {
+                damage: damage - absorbed,
+                absorbed,
+                immune: false,
+            },
+            Some(hurt_event),
+        )
     }
     fn revival_pulse(&mut self) {
         let position = self.position;
