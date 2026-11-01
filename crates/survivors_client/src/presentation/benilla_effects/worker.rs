@@ -57,7 +57,7 @@ impl WorkerPart {
 impl BenillaEffects {
     pub(crate) fn into_worker_parts(self) -> Result<Vec<WorkerPart>> {
         anyhow::ensure!(
-            self.instances.is_empty() && self.aura_armed.is_empty() && self.kit_plays == 0,
+            self.instances.is_empty() && self.aura_states.is_empty() && self.kit_plays == 0,
             "Only cold effect assets can cross the loading Worker"
         );
         anyhow::ensure!(
@@ -372,7 +372,17 @@ mod tests {
     #[test]
     fn incomplete_duplicate_and_invalid_texture_parts_are_rejected() {
         let mut live = BenillaEffects::empty();
-        live.aura_armed.insert((None, 118));
+        live.aura_states
+            .sync([menilla_world::effects::aura_state::AuraFact {
+                key: AuraKey {
+                    owner: None,
+                    spell_id: 118,
+                },
+                definition: Some(menilla_world::effects::aura_state::AuraDefinition {
+                    effects: true,
+                    ..Default::default()
+                }),
+            }]);
         assert!(
             live.into_worker_parts().is_err(),
             "an armed owner is runtime state even if its model slot was replaced"

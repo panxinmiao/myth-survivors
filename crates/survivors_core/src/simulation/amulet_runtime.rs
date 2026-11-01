@@ -357,6 +357,7 @@ impl Simulation {
                 if killed && self.ticks >= self.amulet_runtime.reset_ready =>
             {
                 self.cooldowns[hit.skill.index()] = 0.;
+                self.cooldown_written(hit.skill);
                 self.amulet_runtime.reset_ready = self.ticks + seconds_to_ticks(interval);
             }
             SpellAmuletProc::Splash { fraction, radius } => {

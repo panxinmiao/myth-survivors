@@ -10,6 +10,7 @@ pub struct LocomotionControls {
     held: BTreeMap<KeyCode, Action>,
     jump: bool,
     walking: bool,
+    pitch: [bool; 2],
     run_id: Option<u64>,
 }
 
@@ -24,6 +25,25 @@ impl LocomotionControls {
     pub fn cancel(&mut self) {
         self.held.clear();
         self.jump = false;
+        self.pitch = [false; 2];
+    }
+    pub fn source_pitch_input(&mut self, inputs: &[benilla_ui::script::BindingInput]) {
+        use benilla_ui::script::{BindingInput, HeldInput};
+        for input in inputs {
+            match input {
+                BindingInput::Start(HeldInput::PitchUp) => self.pitch[0] = true,
+                BindingInput::Stop(HeldInput::PitchUp) => self.pitch[0] = false,
+                BindingInput::Start(HeldInput::PitchDown) => self.pitch[1] = true,
+                BindingInput::Stop(HeldInput::PitchDown) => self.pitch[1] = false,
+                _ => {}
+            }
+        }
+    }
+    pub fn pitch_keys(&self) -> [bool; 2] {
+        self.pitch
+    }
+    pub fn clear_source_pitch(&mut self) {
+        self.pitch = [false; 2];
     }
     /// UI gates presses, but releases always reach this table. Edges are kept
     /// only until the next application update, never through a modal/focus loss.
@@ -98,25 +118,22 @@ impl LocomotionControls {
     }
     pub fn movement(&self, mouse_look: bool, both_buttons: bool, camera_yaw: f32) -> MovementInput {
         let held = |action| self.held.values().any(|a| *a == action);
-        let left = held(Action::TurnLeft);
-        let right = held(Action::TurnRight);
-        let fwd = held(Action::MoveForward);
-        let back = held(Action::MoveBackward);
-        let strafe = (held(Action::StrafeRight) as i8 - held(Action::StrafeLeft) as i8) as f32
-            + if mouse_look {
-                (right as i8 - left as i8) as f32
-            } else {
-                0.
-            };
+        let axes = menilla_movement::input::move_axes(menilla_movement::input::MoveButtons {
+            forward: held(Action::MoveForward),
+            backward: held(Action::MoveBackward),
+            strafe_left: held(Action::StrafeLeft),
+            strafe_right: held(Action::StrafeRight),
+            turn_left: held(Action::TurnLeft),
+            turn_right: held(Action::TurnRight),
+            mouse_look,
+            both_buttons,
+            ..Default::default()
+        });
         MovementInput {
-            forward: (fwd as i8 + both_buttons as i8 - back as i8).clamp(-1, 1) as f32,
-            strafe: strafe.clamp(-1., 1.),
-            turn: if mouse_look {
-                0.
-            } else {
-                (left as i8 - right as i8) as f32
-            },
-            facing: mouse_look.then_some(camera_yaw),
+            forward: axes.forward,
+            strafe: axes.strafe,
+            turn: axes.turn,
+            facing: axes.mouse_look.then_some(camera_yaw),
             walking: self.walking,
         }
     }

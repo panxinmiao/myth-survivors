@@ -12,6 +12,7 @@ impl Simulation {
     }
 
     pub(super) fn clear_held_movement(&mut self) {
+        self.swim_control = Default::default();
         self.movement = Vec2::ZERO;
         self.locomotion.forward = 0.0;
         self.locomotion.strafe = 0.0;
@@ -75,20 +76,114 @@ impl Simulation {
         let moving = direction.length_squared() > 1e-8;
         let run_speed = self.hero_speed();
         let speed = run_speed * self.movement.length();
-        let outcome = menilla_movement::mover::step(
+        let swim_multiplier = self.bonuses().movement_multiplier();
+        // Source controller order: room-scoped liquid -> swim latch/breach ->
+        // pitch emitter/integration -> per-motion mouse handoff -> selected mover.
+        let height = menilla_movement::mover::CAPSULE_HEIGHT;
+        let liquids = &self.config.body_geometry.liquids;
+        let surface = liquids.surface_at(self.mover.pos.to_array(), &mut self.liquid_subject, 2.);
+        self.swim_state.liquid_surface = surface;
+        let swimming = menilla_movement::swim::update_swimming(
             &mut self.mover,
-            FIXED_DT,
-            &self.body_world,
-            &self.capsule,
-            moving,
-            direction,
-            speed,
-            want_jump,
-            false,
-            None,
-            None,
-            run_speed * WALK_RATIO,
+            &mut self.swim_state,
+            surface,
+            height,
+            now,
         );
+        let breach = swimming && want_jump && !self.mover.modes.hover;
+        if breach {
+            self.mover.swimming = false;
+        }
+        let swimming = swimming && !breach;
+        let amounts = if allow_control && swimming && self.locomotion.active {
+            (self.locomotion.forward, self.locomotion.strafe)
+        } else if allow_control && swimming {
+            let (sin, cos) = self.locomotion.facing.sin_cos();
+            (
+                -sin * self.movement.x - cos * self.movement.z,
+                cos * self.movement.x - sin * self.movement.z,
+            )
+        } else {
+            (0., 0.)
+        };
+        menilla_movement::swim::pitch_emitter(
+            &mut self.swim_state,
+            self.swim_control,
+            allow_control,
+            swimming,
+        );
+        let pitch_moving = if swimming {
+            amounts.0 != 0. || amounts.1 != 0.
+        } else {
+            moving || self.mover.airborne_since.is_some()
+        };
+        menilla_movement::swim::integrate_pitch_keys(
+            &mut self.mover,
+            &self.swim_state,
+            TURN_RATE,
+            pitch_moving,
+            FIXED_DT,
+        );
+        if let Some(pitch) = self
+            .swim_control
+            .mouse_pitch
+            .take()
+            .filter(|_| allow_control)
+        {
+            menilla_movement::swim::hand_off_pitch(&mut self.mover, &mut self.swim_state, pitch);
+        }
+        let outcome = if breach {
+            menilla_movement::swim::breach_step(
+                &mut self.mover,
+                FIXED_DT,
+                &self.body_world,
+                &self.capsule,
+            )
+        } else if swimming {
+            let (sin, cos) = self.locomotion.facing.sin_cos();
+            menilla_movement::swim::drive_step(
+                &mut self.mover,
+                &mut self.swim_state,
+                FIXED_DT,
+                &self.body_world,
+                &self.capsule,
+                surface,
+                height,
+                (
+                    menilla_movement::Vec3::new(-sin, 0., -cos),
+                    menilla_movement::Vec3::new(cos, 0., -sin),
+                ),
+                amounts,
+                menilla_movement::swim::SwimSpeeds {
+                    forward: menilla_movement::swim::SWIM_SPEED * swim_multiplier,
+                    backward: menilla_movement::swim::SWIM_BACK_SPEED * swim_multiplier,
+                },
+                |feet| liquids.surface_in_claim(feet.to_array(), &self.liquid_subject),
+            )
+        } else {
+            self.swim_state.pitch = 0.;
+            self.swim_state.stroke_speed = 0.;
+            let water_floor = menilla_movement::mover::water_floor(
+                self.mover.modes.water_walking,
+                self.mover.swimming,
+                self.mover.mover_pitch,
+                surface,
+            );
+            menilla_movement::mover::step(
+                &mut self.mover,
+                FIXED_DT,
+                &self.body_world,
+                &self.capsule,
+                moving,
+                direction,
+                speed,
+                want_jump,
+                false,
+                None,
+                water_floor,
+                run_speed * WALK_RATIO,
+            )
+        };
         if outcome.gated {
             self.mover.skip_arc_time(FIXED_DT);
         }

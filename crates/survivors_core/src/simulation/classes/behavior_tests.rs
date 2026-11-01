@@ -154,6 +154,29 @@ fn pre_race_snapshot_debug(snapshot: &Snapshot) -> String {
         }
     }
     let mut text = format!("{snapshot:?}");
+    // These cast oracles have no liquid or pitch input. Keep that absence
+    // explicit while preserving their pre-migration combat snapshot bytes.
+    assert_eq!(snapshot.hero.swim, SwimSnapshot::default());
+    let swim = format!("swim: {:?}, ", snapshot.hero.swim);
+    assert_eq!(text.matches(&swim).count(), 1);
+    text = text.replace(&swim, "");
+    // Write receipts are UI delivery metadata; the timer values and all rules
+    // remain in this original oracle. Their write/expiry behavior has separate
+    // actual normal/reactive/racial contracts.
+    let mut revisions = std::collections::BTreeMap::<u64, usize>::new();
+    for revision in snapshot
+        .skills
+        .iter()
+        .map(|skill| skill.cooldown_revision)
+        .chain(std::iter::once(snapshot.racial.cooldown_revision))
+    {
+        *revisions.entry(revision).or_default() += 1;
+    }
+    for (revision, count) in revisions {
+        let field = format!("cooldown_revision: {revision}, ");
+        assert_eq!(text.matches(&field).count(), count);
+        text = text.replace(&field, "");
+    }
     let absorb = format!(
         "absorb_aura_spell_id: {:?}, ",
         snapshot.hero.absorb_aura_spell_id

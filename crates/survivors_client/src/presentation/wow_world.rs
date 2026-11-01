@@ -795,6 +795,9 @@ impl WowWorld {
     pub fn camera_facing_yaw(&self) -> f32 {
         self.camera_rig.facing_yaw()
     }
+    pub(crate) fn camera_movement_pitch(&self) -> f32 {
+        self.camera_rig.movement_pitch()
+    }
 
     pub fn turn_camera(&mut self, delta: f32) {
         self.camera_rig.turn_yaw(delta);
@@ -1381,8 +1384,17 @@ impl WowWorld {
             }
         }
         if let Some(hero) = &mut self.hero {
+            let mut movement = body_facing_frame(snapshot.hero.locomotion, snapshot.hero.jump);
+            if let Some(up) = snapshot.hero.swim.pitch_keys {
+                movement.move_flags |= if up { 0x40 } else { 0x80 };
+            }
+            if snapshot.hero.swim.swimming {
+                movement.move_flags |= menilla_assets::source_creature_animation::move_flags::SWIMMING;
+                movement.speed = snapshot.hero.swim.stroke_speed;
+                movement.airborne = None;
+            }
             self.hero_locomotion.update(
-                body_facing_frame(snapshot.hero.locomotion, snapshot.hero.jump),
+                movement,
                 visual_dt,
             );
             // Core remains the sole movement authority. Source animation consumes
@@ -1453,7 +1465,9 @@ impl WowWorld {
             scene
                 .edit_node(hero.root)
                 .set_position_vec(position)
-                .set_rotation(Quat::from_rotation_y(hero.facing));
+                .set_rotation(menilla_assets::source_creature_animation::select::swim_body_rotation(
+                    hero.facing, self.hero_locomotion.output().flags, snapshot.hero.swim.pitch,
+                ));
             freeze(scene, hero.root, !animate);
             self.position_samples += 1;
             self.max_ground_error = self.max_ground_error.max(
@@ -1855,8 +1869,10 @@ impl WowWorld {
                     scene
                         .edit_node(actor.root)
                         .set_position_vec(actor.position)
-                        .set_rotation(Quat::from_rotation_y(
+                        .set_rotation(menilla_assets::source_creature_animation::select::swim_body_rotation(
                             self.hero_locomotion.output().body_yaw,
+                            self.hero_locomotion.output().flags,
+                            snapshot.hero.swim.pitch,
                         ))
                         .set_scale(actor.scale);
                     if let Err(error) = sync_unit_animation(

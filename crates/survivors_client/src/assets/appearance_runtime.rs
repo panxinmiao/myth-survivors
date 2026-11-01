@@ -1,6 +1,4 @@
 //! Serial source decoding; browsers use isolated, cancellable asset Workers.
-#[cfg(test)]
-use crate::assets::content::MageAppearanceRequest;
 use crate::assets::content::WowSource;
 use crate::presentation::wow_actor_pose::PreparedAppearanceRig;
 use menilla_assets::{CharacterAppearanceRequest, NativeAppearance};
@@ -147,12 +145,18 @@ impl AppearanceRuntime {
         let displays = equipped.map(|id| id.map_or(0, |id| id.definition().display_id));
         self.request_for_identity(
             class_id,
-            MageAppearanceRequest {
+            menilla_assets::CharacterAppearanceRequest {
+                race_id: 1,
+                sex: 1,
+                skin: 0,
+                face: 0,
+                hair_style: 0,
+                hair_color: 0,
+                facial_hair: 0,
                 display_ids: displays,
                 weapon_sheathed: crate::presentation::class_presentation::weapon_sheathed(class_id),
                 show_helmet,
-            }
-            .canonical(),
+            },
         );
     }
     /// Full identity supplied by a caller that owns its race/customization
@@ -293,12 +297,18 @@ mod tests {
         )
     }
     fn base_request() -> CharacterAppearanceRequest {
-        MageAppearanceRequest {
+        menilla_assets::CharacterAppearanceRequest {
+            race_id: 1,
+            sex: 1,
+            skin: 0,
+            face: 0,
+            hair_style: 0,
+            hair_color: 0,
+            facial_hair: 0,
             display_ids: [0; 10],
             weapon_sheathed: true,
             show_helmet: true,
         }
-        .canonical()
     }
     fn ready(look: Look) -> AppearanceReady {
         let decoded = Arc::new(menilla_assets::DecodedModel {

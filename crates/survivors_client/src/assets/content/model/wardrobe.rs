@@ -214,9 +214,17 @@ mod tests {
             .hair_mesh_texture(RACE, SEX, 0, 0)
             .unwrap()
             .to_owned();
-        let naked = crate::assets::content::model::decode_mage_appearance(
+        let naked = crate::assets::content::model::decode_character_appearance_with_identity(
             &mut chain,
-            crate::assets::content::MageAppearanceRequest {
+            8,
+            menilla_assets::CharacterAppearanceRequest {
+                race_id: 1,
+                sex: 1,
+                skin: 0,
+                face: 0,
+                hair_style: 0,
+                hair_color: 0,
+                facial_hair: 0,
                 display_ids: [0; 10],
                 weapon_sheathed: true,
                 show_helmet: false,
@@ -265,18 +273,34 @@ mod tests {
                 .any(|m| set.contains(&m.geoset_id) && m.char_slot == Some(CharSkinSlot::Hair));
             let mut display_ids = [0; 10];
             display_ids[0] = head;
-            let shown = crate::assets::content::model::decode_mage_appearance(
+            let shown = crate::assets::content::model::decode_character_appearance_with_identity(
                 &mut chain,
-                crate::assets::content::MageAppearanceRequest {
+                8,
+                menilla_assets::CharacterAppearanceRequest {
+                    race_id: 1,
+                    sex: 1,
+                    skin: 0,
+                    face: 0,
+                    hair_style: 0,
+                    hair_color: 0,
+                    facial_hair: 0,
                     display_ids,
                     weapon_sheathed: true,
                     show_helmet: true,
                 },
             )
             .unwrap();
-            let hidden = crate::assets::content::model::decode_mage_appearance(
+            let hidden = crate::assets::content::model::decode_character_appearance_with_identity(
                 &mut chain,
-                crate::assets::content::MageAppearanceRequest {
+                8,
+                menilla_assets::CharacterAppearanceRequest {
+                    race_id: 1,
+                    sex: 1,
+                    skin: 0,
+                    face: 0,
+                    hair_style: 0,
+                    hair_color: 0,
+                    facial_hair: 0,
                     display_ids,
                     weapon_sheathed: true,
                     show_helmet: false,
@@ -459,10 +483,17 @@ fn all_class_outfits_decode_original_equipment_and_hands() {
                 display_ids[row["slot_index"].as_u64().unwrap() as usize] =
                     row["display_id"].as_u64().unwrap() as u32;
             }
-            let decoded = crate::assets::content::model::decode_character_appearance(
+            let decoded = crate::assets::content::model::decode_character_appearance_with_identity(
                 &mut chain,
                 class_id,
-                crate::assets::content::MageAppearanceRequest {
+                menilla_assets::CharacterAppearanceRequest {
+                    race_id: 1,
+                    sex: 1,
+                    skin: 0,
+                    face: 0,
+                    hair_style: 0,
+                    hair_color: 0,
+                    facial_hair: 0,
                     display_ids,
                     weapon_sheathed: false,
                     show_helmet: true,

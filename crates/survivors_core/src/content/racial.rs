@@ -183,6 +183,8 @@ impl RaceId {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RacialSnapshot {
+    /// Read-only receipt of actual racial timer writes.
+    pub cooldown_revision: u64,
     pub race_id: RaceId,
     pub definition: RacialDefinition,
     /// Effective cooldown for the next successful cast, including global haste.

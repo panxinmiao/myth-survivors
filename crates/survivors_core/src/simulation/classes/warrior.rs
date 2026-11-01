@@ -291,6 +291,7 @@ impl Simulation {
                     self.warrior.rage = 0.;
                     self.cooldowns[SkillId::Bloodrage.index()] =
                         self.skill(SkillId::Bloodrage).cooldown;
+                    self.cooldown_written(SkillId::Bloodrage);
                     self.warrior_secondary(hits);
                 }
             }
@@ -450,6 +451,7 @@ impl Simulation {
                 && self.ticks >= self.warrior.mortal_reset
             {
                 self.cooldowns[hit.skill.index()] = 0.;
+                self.cooldown_written(hit.skill);
                 self.warrior.mortal_reset = self.ticks + 60;
             }
             if self.talents.warrior_rank(17) > 0 {

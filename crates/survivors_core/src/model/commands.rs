@@ -26,6 +26,8 @@ pub enum Command {
     Move(Vec2),
     /// Local movement and independent authoritative facing, as in pinned benilla.
     Locomotion(MovementInput),
+    /// Actual source pitch input; the authoritative mover owns its swim latch.
+    SwimControl(menilla_movement::swim::Control),
     /// A press edge, consumed once on the next fixed step; not a held auto-hop.
     Jump,
     ChooseEquipment {

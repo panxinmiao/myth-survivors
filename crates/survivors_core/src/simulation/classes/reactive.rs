@@ -43,6 +43,7 @@ impl Simulation {
         self.classes
             .reactive_ready
             .insert(id, self.ticks + seconds_to_ticks(seconds));
+        self.cooldown_written(id);
     }
     pub(super) fn reactive_damage_multiplier(&self, id: SkillId) -> f32 {
         let b = self.talents.bonuses();
@@ -485,5 +486,22 @@ impl Simulation {
             });
             self.class_cast_visual(SkillId::Lightwell, position, &s);
         }
+    }
+}
+
+#[cfg(test)]
+mod cooldown_write_tests {
+    use super::*;
+    #[test]
+    fn cooldown_write_revisions_keep_reactive_natural_expiry_quiet() {
+        let mut sim = Simulation::new(4);
+        let id = SkillId::HuntersMark;
+        sim.reactive_delay(id, 1.);
+        assert_eq!(sim.skill(id).cooldown_revision, 1);
+        sim.ticks += 120;
+        assert_eq!(sim.skill(id).cooldown_remaining, 0.);
+        assert_eq!(sim.skill(id).cooldown_revision, 1);
+        sim.reactive_delay(id, 0.);
+        assert_eq!(sim.skill(id).cooldown_revision, 2);
     }
 }

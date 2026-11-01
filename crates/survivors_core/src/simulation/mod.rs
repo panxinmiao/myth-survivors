@@ -1,4 +1,4 @@
-use menilla_movement::{mover::MoverState, wrap_yaw, BodyWorld, Capsule};
+use menilla_movement::{BodyWorld, Capsule, mover::MoverState, wrap_yaw};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -141,6 +141,9 @@ pub struct Simulation {
     body_world: Arc<BodyWorld>,
     capsule: Capsule,
     mover: MoverState,
+    swim_state: menilla_movement::swim::SwimState,
+    swim_control: menilla_movement::swim::Control,
+    liquid_subject: menilla_movement::liquid_world::LiquidSubject,
     mover_ticks: u64,
     ground_y: f32,
     feet_y: f32,
@@ -170,6 +173,7 @@ pub struct Simulation {
     pending_levels: u32,
     skill_levels: [u32; crate::SKILL_STORAGE_COUNT],
     cooldowns: [f32; crate::SKILL_STORAGE_COUNT],
+    cooldown_revisions: [u64; crate::SKILL_STORAGE_COUNT],
     skill_order: Vec<SkillId>,
     skill_rarities: [UpgradeRarity; crate::SKILL_STORAGE_COUNT],
     skill_damage_bonus: [f32; crate::SKILL_STORAGE_COUNT],
@@ -314,6 +318,9 @@ impl Simulation {
             body_world,
             capsule: Capsule::player(),
             mover: MoverState::default(),
+            swim_state: Default::default(),
+            swim_control: Default::default(),
+            liquid_subject: Default::default(),
             mover_ticks: 0,
             ground_y: 0.0,
             feet_y: 0.0,
@@ -331,6 +338,7 @@ impl Simulation {
             pending_levels: 0,
             skill_levels: initial_skill_levels(class_id),
             cooldowns: [0.15; crate::SKILL_STORAGE_COUNT],
+            cooldown_revisions: [0; crate::SKILL_STORAGE_COUNT],
             skill_order: vec![class_id.initial_skill()],
             skill_rarities: [UpgradeRarity::Common; crate::SKILL_STORAGE_COUNT],
             skill_damage_bonus: [0.0; crate::SKILL_STORAGE_COUNT],
@@ -506,6 +514,16 @@ impl Simulation {
                     self.clear_held_movement();
                 }
             }
+            Command::SwimControl(input) => {
+                if input.mouse_pitch.is_some_and(|pitch| !pitch.is_finite()) {
+                    return Err(CommandError::InvalidMovement);
+                }
+                self.swim_control = if self.phase == Phase::Playing {
+                    input
+                } else {
+                    Default::default()
+                };
+            }
             Command::Jump => {
                 if self.phase != Phase::Playing {
                     return Err(CommandError::WrongPhase);
@@ -630,6 +648,9 @@ impl Simulation {
         self.jump_pending = false;
         self.air_direction_set = false;
         self.mover = MoverState::default();
+        self.swim_state = Default::default();
+        self.swim_control = Default::default();
+        self.liquid_subject = Default::default();
         self.mover_ticks = 0;
         self.equipment.reset();
         self.loot = LootState::default();
@@ -654,6 +675,7 @@ impl Simulation {
         self.warrior = Default::default();
         self.classes = Default::default();
         self.cooldowns = [0.15; crate::SKILL_STORAGE_COUNT];
+        self.cooldown_revisions = [0; crate::SKILL_STORAGE_COUNT];
         self.skill_order = vec![self.config.class_id.initial_skill()];
         self.skill_rarities = [UpgradeRarity::Common; crate::SKILL_STORAGE_COUNT];
         self.skill_damage_bonus = [0.0; crate::SKILL_STORAGE_COUNT];
@@ -881,11 +903,7 @@ fn seconds_to_ticks(seconds: f32) -> u64 {
 }
 
 fn axis_sign(axis: f32) -> f32 {
-    if axis == 0.0 {
-        0.0
-    } else {
-        axis.signum()
-    }
+    if axis == 0.0 { 0.0 } else { axis.signum() }
 }
 
 struct Fingerprint(u64);

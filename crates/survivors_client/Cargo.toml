@@ -32,7 +32,6 @@ benilla-blp.workspace = true
 benilla-ui.workspace = true
 anyhow.workspace = true
 wgpu.workspace = true
-bytemuck.workspace = true
 fontdue.workspace = true
 web-time.workspace = true
 glam.workspace = true
@@ -52,10 +51,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graph
 
 [dev-dependencies]
 menilla-world = { workspace = true, features = ["test-support"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-# Native-only retained real-asset material fixtures hash their source bytes.
-sha2 = "0.10.9"
 
 [build-dependencies]
 sha2 = "0.10.9"

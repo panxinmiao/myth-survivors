@@ -3,10 +3,11 @@ use anyhow::{ensure, Context, Result};
 use benilla_formats::{Chain, GlobalSeqBone, ModelAnimation, ModelBlend, RenderSubmesh, Skeleton};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use image::ImageEncoder;
+use menilla_assets::CharacterAppearanceRequest;
 use menilla_assets::DecodedModel;
 use serde_json::{json, Value};
 use std::{collections::HashMap, fs, path::Path};
-use survivors_client::assets::content::{model as model_content, wardrobe::MageAppearanceRequest};
+use survivors_client::assets::content::model as model_content;
 const SAMPLE_HZ: f32 = 30.;
 
 pub fn export_models(chain: &mut Chain, out: &Path) -> Result<Value> {
@@ -30,19 +31,10 @@ pub fn export_selected_models(
 pub(crate) fn export_mage_loadout(
     chain: &mut Chain,
     out: &Path,
-    displays: [u32; 10],
-    sheathed: bool,
-    show_helmet: bool,
+    request: CharacterAppearanceRequest,
 ) -> Result<Value> {
     fs::create_dir_all(out)?;
-    let model = model_content::decode_mage_appearance(
-        chain,
-        MageAppearanceRequest {
-            display_ids: displays,
-            weapon_sheathed: sheathed,
-            show_helmet,
-        },
-    )?;
+    let model = model_content::decode_character_appearance_with_identity(chain, 8, request)?;
     let mut metadata = export_decoded_model(chain, &model, &out.join("mage.glb"))?;
     metadata["glb"] = json!("mage.glb");
     Ok(metadata)

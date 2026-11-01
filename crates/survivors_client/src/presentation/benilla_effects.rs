@@ -5,6 +5,8 @@
 //! Original M2/BLP data is read from the caller's client; no generated alpha approximation.
 #[path = "benilla_effects/ammunition.rs"]
 mod ammunition;
+mod aura_state;
+use menilla_world::effects::aura_state::{AuraKey, AuraState};
 #[path = "benilla_effects/chains.rs"]
 mod chains;
 pub(crate) mod hazards;
@@ -438,9 +440,7 @@ struct Instance {
     attached: Option<(Option<u64>, u16)>,
     projectile: Option<u64>,
     area: Option<u64>,
-    aura: Option<(SkillId, Option<u64>)>,
-    source_aura: Option<u32>,
-    enemy_aura: Option<(u64, u32)>,
+    aura_state: Option<AuraKey<Option<u64>>>,
     enemy_hazard: Option<u64>,
     pools: Vec<Pool>,
     trails: Vec<Trail>,
@@ -491,7 +491,7 @@ pub struct BenillaEffects {
     surface_textures: menilla_world::runtime::source_surface_feedback::SurfaceTextures,
     surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
     parent_frames: Option<BTreeMap<Option<u64>, menilla_world::effects::host::ParentFrame>>,
-    aura_armed: BTreeSet<(Option<u64>, u32)>,
+    aura_states: AuraState<Option<u64>>,
     models: Vec<Model>,
     model_cache: BTreeMap<String, usize>,
     auto_shot_weapons: BTreeMap<u32, Spell>,
@@ -531,7 +531,7 @@ impl BenillaEffects {
         self.ranged_release.clear();
         self.instances.clear();
         self.gameobject_sounds.clear();
-        self.aura_armed.clear();
+        self.aura_states.clear();
         self.chains.clear_run();
         self.camera_shakes.clear();
         self.weapon_trails.clear();
@@ -572,7 +572,7 @@ impl BenillaEffects {
             surface_textures: Default::default(),
             surface_ground: None,
             parent_frames: None,
-            aura_armed: Default::default(),
+            aura_states: Default::default(),
             models: Vec::new(),
             model_cache: BTreeMap::new(),
             auto_shot_weapons: BTreeMap::new(),
@@ -908,9 +908,7 @@ impl BenillaEffects {
             attached,
             projectile,
             area,
-            aura: None,
-            source_aura: None,
-            enemy_aura: None,
+            aura_state: None,
             enemy_hazard: None,
             pools: source.emitters.iter().map(|_| Pool::default()).collect(),
             trails: source.ribbons.iter().map(|_| Trail::default()).collect(),
@@ -1083,17 +1081,7 @@ impl BenillaEffects {
         actor: Option<Option<u64>>,
     ) {
         let (definition, bindings) = self
-            .boss_spells
-            .get(&id)
-            // SourceSpellVisual also carries a class spell ID (for example
-            // Faerie Fire's 770 mark and 8921 neighbour impact). Reuse its
-            // already-loaded DBC kit rather than silently dropping the event.
-            .or_else(|| {
-                SkillId::RUNTIME
-                    .iter()
-                    .find(|skill| skill.definition().spell_id == id)
-                    .map(|skill| &self.spells[index(*skill)])
-            })
+            .visual_spell(id)
             .map(|s| (s.definition.clone(), s.bindings.clone()))
             .unwrap_or_default();
         if let Some(definition) = definition {
@@ -1110,19 +1098,6 @@ impl BenillaEffects {
             if self.instances.len() > start {
                 self.instances[start].host = host;
             }
-        }
-    }
-    fn aura(&mut self, skill: SkillId, actor: Option<u64>, transform: Mat4, live: bool) {
-        if !live {
-            return;
-        }
-        if !self.aura_armed.insert((actor, skill.definition().spell_id)) {
-            return;
-        }
-        let start = self.instances.len();
-        self.stage(skill, Stage::State, transform, 0.2, Some(actor), None, None);
-        for instance in &mut self.instances[start..] {
-            instance.aura = Some((skill, actor));
         }
     }
     pub(crate) fn take_missile_events(&mut self) -> Vec<SoundEvent> {
@@ -1148,7 +1123,7 @@ impl BenillaEffects {
             self.ranged_release.clear();
             self.instances.clear();
             self.gameobject_sounds.clear();
-            self.aura_armed.clear();
+            self.aura_states.clear();
             self.chains.clear_run();
             self.camera_shakes.clear();
             self.weapon_trails.clear();
@@ -1184,121 +1159,6 @@ impl BenillaEffects {
         self.sync_world_objects(snapshot, ground);
         self.chains.sync(snapshot, events, dt, ground, attachments);
         self.hazard_lifecycle.retain(snapshot);
-        // Source aura watch removes before adding. Its armed set outlives the
-        // effect node: another spell replacing a slot must not rearm this aura.
-        self.aura_armed
-            .retain(|&(owner, spell)| wow_auras::contains(snapshot, owner, spell));
-        for instance in &mut self.instances {
-            let aura = instance
-                .aura
-                .map(|(skill, owner)| (owner, skill.definition().spell_id))
-                .or(instance.source_aura.map(|spell| (None, spell)))
-                .or(instance
-                    .enemy_aura
-                    .map(|(owner, spell)| (Some(owner), spell)));
-            if aura.is_some_and(|(owner, spell)| !wow_auras::contains(snapshot, owner, spell))
-                && instance.decay_age.is_none()
-                && !instance.retiring
-            {
-                instance.duration = instance.age;
-                instance.decay_age = Some(0.);
-            }
-        }
-        for mark in &snapshot.class_marks {
-            if let Some(enemy) = snapshot.enemies.iter().find(|enemy| {
-                enemy.id == mark.target && enemy.hp > 0. && snapshot.phase != Phase::Menu
-            }) {
-                self.aura(
-                    mark.skill,
-                    Some(mark.target),
-                    Mat4::from_translation(at(enemy.position, ground)),
-                    true,
-                );
-            }
-        }
-        for dot in &snapshot.dot_effects {
-            if let Some(enemy) = snapshot
-                .enemies
-                .iter()
-                .find(|enemy| enemy.id == dot.target && enemy.hp > 0. && dot.remaining > 0.)
-            {
-                self.aura(
-                    dot.skill,
-                    Some(dot.target),
-                    Mat4::from_translation(at(enemy.position, ground)),
-                    true,
-                );
-            }
-        }
-        for aura in &snapshot.enemy_auras {
-            if aura.remaining <= 0. || snapshot.phase == Phase::Menu {
-                continue;
-            }
-            let Some(enemy) = snapshot
-                .enemies
-                .iter()
-                .find(|e| e.id == aura.owner && e.hp > 0.)
-            else {
-                continue;
-            };
-            let key = (aura.owner, aura.spell_id);
-            if !self.aura_armed.insert((Some(aura.owner), aura.spell_id)) {
-                continue;
-            }
-            let start = self.instances.len();
-            self.boss_stage(
-                aura.spell_id,
-                Stage::State,
-                Mat4::from_translation(at(enemy.position, ground)),
-                aura.remaining,
-                Some(Some(aura.owner)),
-            );
-            for instance in &mut self.instances[start..] {
-                instance.enemy_aura = Some(key);
-            }
-        }
-        for buff in &snapshot.class_buffs {
-            self.aura(
-                buff.skill,
-                None,
-                Mat4::from_translation(at(snapshot.hero.position, ground)),
-                buff.remaining > 0. && snapshot.hero.hp > 0.,
-            );
-        }
-        if let Some(spell) = snapshot.hero.absorb_aura_spell_id {
-            let cast_now = events.iter().any(|event| matches!(event, Event::Cast { skill, .. } if skill.definition().spell_id == spell));
-            if !cast_now
-                && wow_auras::contains(snapshot, None, spell)
-                && self.aura_armed.insert((None, spell))
-            {
-                let start = self.instances.len();
-                self.boss_stage(
-                    spell,
-                    Stage::State,
-                    Mat4::from_translation(at(snapshot.hero.position, ground)),
-                    0.2,
-                    Some(None),
-                );
-                for instance in &mut self.instances[start..] {
-                    instance.source_aura = Some(spell);
-                }
-            }
-        }
-        if let Some(spell) = snapshot.hero.form_spell_id {
-            if wow_auras::contains(snapshot, None, spell) && self.aura_armed.insert((None, spell)) {
-                let start = self.instances.len();
-                self.boss_stage(
-                    spell,
-                    Stage::State,
-                    Mat4::from_translation(at(snapshot.hero.position, ground)),
-                    0.2,
-                    Some(None),
-                );
-                for instance in &mut self.instances[start..] {
-                    instance.source_aura = Some(spell);
-                }
-            }
-        }
         for event in events {
             match event {
                 Event::SummonMissile {
@@ -1451,14 +1311,6 @@ impl BenillaEffects {
                     // Flamestrike has a channel kit in the shared visual table, but its
                     // persistent area is not an ongoing caster channel. Only the actual
                     // channeled Blizzard owns a hand-channel presentation here.
-                    if *skill == SkillId::IceBarrier {
-                        self.aura(
-                            *skill,
-                            None,
-                            m,
-                            wow_auras::contains(snapshot, None, skill.definition().spell_id),
-                        );
-                    }
                     if self.spells[index(*skill)]
                         .definition
                         .as_deref()
@@ -1483,7 +1335,7 @@ impl BenillaEffects {
                         None,
                         None,
                     );
-                    self.aura(*skill, Some(*target), frame, true);
+                    self.impact_state_side_effects(*skill, Some(*target), frame);
                 }
                 Event::MissileVisual {
                     id,
@@ -1764,6 +1616,8 @@ impl BenillaEffects {
                 _ => {}
             }
         }
+        // Pinned creature_anim orders cast/impact routing before the aura watcher.
+        self.sync_aura_states(snapshot, ground);
         let live_projectiles = snapshot
             .projectiles
             .iter()
@@ -1977,20 +1831,6 @@ impl BenillaEffects {
                 {
                     // A slain caster cannot retain a floating hand/fire precast.
                     instance.duration = instance.age;
-                }
-                let aura = instance
-                    .aura
-                    .map(|(skill, owner)| (owner, skill.definition().spell_id))
-                    .or(instance.source_aura.map(|spell| (None, spell)))
-                    .or(instance
-                        .enemy_aura
-                        .map(|(owner, spell)| (Some(owner), spell)));
-                if let Some((owner, spell)) = aura {
-                    instance.duration = if wow_auras::contains(snapshot, owner, spell) {
-                        instance.age + 0.1
-                    } else {
-                        instance.age
-                    };
                 }
                 if let Some((actor, tag)) = instance.attached {
                     if let Some(m) = attachments(actor, Endpoint::Spell(tag)) {
@@ -2725,6 +2565,71 @@ mod tests {
         );
     }
 
+    // Explicit shared-slot fixture: the source cast/impact route must finish
+    // before the occupied-aura watcher installs the persistent State owner.
+    #[test]
+    fn same_frame_impact_precedes_aura_state_and_refresh_keeps_the_state_owner() {
+        let skill = SkillId::FaerieFire;
+        let mut fx = BenillaEffects::empty();
+        fx.models.push(slot_model());
+        for stage in [Stage::Impact, Stage::State] {
+            fx.spells[index(skill)].bindings.push(Binding {
+                effect_id: 501,
+                stage,
+                model: 0,
+                attachment: 15,
+            });
+        }
+        let (mut snapshot, _) =
+            preview_step(&survivors_core::Simulation::new(42).snapshot(), skill, 0.);
+        snapshot.enemies.truncate(1);
+        let target = snapshot.enemies[0].id;
+        snapshot.class_marks = vec![survivors_core::ClassMarkSnapshot { skill, target }];
+        let event = Event::SpellApplied {
+            skill,
+            target,
+            position: snapshot.enemies[0].position,
+        };
+        fx.sync(
+            &snapshot,
+            &[event],
+            0.02,
+            &|_| 0.,
+            &|_, _| Some(Mat4::IDENTITY),
+            None,
+        );
+        let active = fx
+            .instances
+            .iter()
+            .filter(|i| !i.retiring)
+            .collect::<Vec<_>>();
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            active[0].stage,
+            Stage::State,
+            "the aura watcher follows the real impact, never the reverse"
+        );
+        let key = AuraKey {
+            owner: Some(target),
+            spell_id: skill.definition().spell_id,
+        };
+        assert_eq!(active[0].aura_state, Some(key));
+        let begun = fx.spawned_instances;
+        fx.sync(
+            &snapshot,
+            &[],
+            0.02,
+            &|_| 0.,
+            &|_, _| Some(Mat4::IDENTITY),
+            None,
+        );
+        assert_eq!(
+            fx.spawned_instances, begun,
+            "occupied refresh must not replace/restart the state model"
+        );
+        assert!(fx.aura_states.contains(&key));
+    }
+
     #[test]
     fn source_host_slot_replacement_retires_particles_owner_loss_frees_models_and_live_aura_does_not_rearm(
     ) {
@@ -3016,16 +2921,22 @@ mod tests {
         snapshot.enemies[1].position.x += 5.;
         fx.sync(&snapshot, &[], 1. / 60., &|_| 0., &attachment, None);
         assert_eq!(fx.spawned_instances, count);
-        assert!(fx
-            .instances
-            .iter()
-            .any(|i| i.aura == Some((SkillId::Polymorph, Some(id))) && i.decay_age.is_none()));
+        assert!(fx.instances.iter().any(|i| i.aura_state
+            == Some(AuraKey {
+                owner: Some(id),
+                spell_id: SkillId::Polymorph.definition().spell_id
+            })
+            && i.decay_age.is_none()));
         snapshot.enemies[1].polymorph_remaining = 0.;
         fx.sync(&snapshot, &[], 1. / 60., &|_| 0., &attachment, None);
         assert!(fx
             .instances
             .iter()
-            .filter(|i| i.aura == Some((SkillId::Polymorph, Some(id))))
+            .filter(|i| i.aura_state
+                == Some(AuraKey {
+                    owner: Some(id),
+                    spell_id: SkillId::Polymorph.definition().spell_id
+                }))
             .all(|i| i.decay_age.is_some()));
         assert_eq!(sim.state_hash(), before);
     }
@@ -3103,20 +3014,25 @@ mod tests {
         assert!(fx
             .instances
             .iter()
-            .filter(|i| i.aura == Some((SkillId::FaerieFire, Some(first))))
+            .filter(|i| i.aura_state
+                == Some(AuraKey {
+                    owner: Some(first),
+                    spell_id: SkillId::FaerieFire.definition().spell_id
+                }))
             .all(|i| i.decay_age.is_some()));
-        assert!(fx
-            .instances
-            .iter()
-            .any(|i| i.aura == Some((SkillId::FaerieFire, Some(second)))
-                && i.decay_age.is_none()
-                && i.transform.w_axis.x == 2.));
+        assert!(fx.instances.iter().any(|i| i.aura_state
+            == Some(AuraKey {
+                owner: Some(second),
+                spell_id: SkillId::FaerieFire.definition().spell_id
+            })
+            && i.decay_age.is_none()
+            && i.transform.w_axis.x == 2.));
         snapshot.enemies[1].hp = 0.;
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments, None);
         assert!(fx
             .instances
             .iter()
-            .filter(|i| i.aura.is_some())
+            .filter(|i| i.aura_state.is_some())
             .all(|i| i.decay_age.is_some()));
         fx.sync(
             &snapshot,
@@ -3239,18 +3155,23 @@ mod tests {
                 remaining: 4.,
             });
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments, None);
-        assert!(fx
-            .instances
-            .iter()
-            .any(|i| i.enemy_aura == Some((actor, 642))
-                && i.stage == Stage::State
-                && i.decay_age.is_none()));
+        assert!(fx.instances.iter().any(|i| i.aura_state
+            == Some(AuraKey {
+                owner: Some(actor),
+                spell_id: 642
+            })
+            && i.stage == Stage::State
+            && i.decay_age.is_none()));
         snapshot.enemy_auras.clear();
         fx.sync(&snapshot, &[], 1. / 60., &ground, &attachments, None);
         assert!(fx
             .instances
             .iter()
-            .filter(|i| i.enemy_aura == Some((actor, 642)))
+            .filter(|i| i.aura_state
+                == Some(AuraKey {
+                    owner: Some(actor),
+                    spell_id: 642
+                }))
             .all(|i| i.decay_age.is_some()));
         // Environmental damage still presents a resolved impact when the
         // target was removed in the same simulation batch. It cannot borrow

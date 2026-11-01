@@ -254,9 +254,16 @@ mod tests {
         assert!(!portrait.models.contains_key("display_892"));
         let appearance = menu
             .source
-            .character_appearance(
+            .character_appearance_with_identity(
                 ClassId::Druid.raw(),
-                crate::assets::content::MageAppearanceRequest {
+                menilla_assets::CharacterAppearanceRequest {
+                    race_id: 1,
+                    sex: 1,
+                    skin: 0,
+                    face: 0,
+                    hair_style: 0,
+                    hair_color: 0,
+                    facial_hair: 0,
                     display_ids: [0; 10],
                     weapon_sheathed: false,
                     show_helmet: true,

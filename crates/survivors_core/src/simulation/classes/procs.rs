@@ -345,6 +345,7 @@ impl Simulation {
                     }
                     10 if killed && e.matches(2, hit.skill) => {
                         self.cooldowns[hit.skill.index()] = 0.;
+                        self.cooldown_written(hit.skill);
                         self.classes
                             .ready
                             .insert(key, self.ticks + seconds_to_ticks(e.f(1)));

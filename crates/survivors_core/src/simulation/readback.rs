@@ -26,6 +26,13 @@ impl Simulation {
                 ground_y: self.ground_y,
                 jump: self.jump,
                 locomotion: self.locomotion,
+                swim: SwimSnapshot {
+                    swimming: self.mover.swimming,
+                    pitch_keys: self.swim_state.pitch_keys,
+                    pitch: self.swim_state.pitch,
+                    stroke_speed: self.swim_state.stroke_speed,
+                    liquid_surface: self.swim_state.liquid_surface,
+                },
                 hp: self.hp,
                 max_hp: self.max_hp(),
                 shield: self.hero_shield,

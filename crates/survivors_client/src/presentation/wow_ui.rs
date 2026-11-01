@@ -21,6 +21,7 @@ use benilla_ui::script::{ExtractedQuad, QuadContent};
 use menilla_assets::ui::CHARACTER_PREVIEW_TEXTURE;
 #[cfg(test)]
 use menilla_assets::ui::{Draw, TexturePixels, MINIMAP_COMPOSITE_TEXTURE};
+use menilla_world::ui::notifications::{CooldownFact, Notifications};
 use menilla_world::ui::{StockUi, UiHost};
 use myth::egui::egui;
 use serde_json::{json, Value};
@@ -49,6 +50,7 @@ struct OfflineHost {
     source: menilla_world::ui::nameplates::SourceHostState,
     unavailable: HashSet<String>,
     action_uses: u64,
+    binding_input: Vec<benilla_ui::script::BindingInput>,
 }
 struct CombatRelations {
     target: Option<u64>,
@@ -75,8 +77,13 @@ impl benilla_ui::script::UnitRelations for CombatRelations {
     }
 }
 impl CallHost for OfflineHost {
-    fn apply(&mut self, _script: &mut UiScript, call: ScriptCall) -> Option<CallTail> {
+    fn apply(&mut self, script: &mut UiScript, call: ScriptCall) -> Option<CallTail> {
         if self.source.apply(&call) {
+            return Some(Box::new(|_| {}));
+        }
+        if let ScriptCall::Input(input) = call {
+            self.binding_input.extend(script.take_binding_input());
+            self.binding_input.push(input);
             return Some(Box::new(|_| {}));
         }
         if matches!(call, ScriptCall::UseAction(_)) {
@@ -100,18 +107,6 @@ impl UiHost for OfflineHost {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PlayerStatusKey {
-    health: u32,
-    level: u32,
-    xp: u32,
-    xp_to_next: u32,
-    max_health: u32,
-    power: u32,
-    max_power: u32,
-    power_type: u8,
-}
-
 /// Original FrameXML owns the frames, scripts, textures and anchors. This host
 /// supplies their game data and converts their extracted draw list to Myth.
 pub struct WowUi {
@@ -122,13 +117,12 @@ pub struct WowUi {
     nameplate_units: Vec<menilla_world::ui::nameplates::NameplateUnit>,
     nameplate_player_level: u32,
     nameplate_flashes: HashSet<u64>,
-    last_target: Option<u64>,
     target_run: Option<u64>,
     guardian_bar: Option<u64>,
     status: status::StatusFeed,
     inventory: benilla_ui::script::InventorySlots,
     gear_icons: HashMap<u32, String>,
-    last_status: Option<PlayerStatusKey>,
+    notifications: Notifications,
     last_region: Option<survivors_core::RegionId>,
     last_racial: Option<survivors_core::RaceId>,
     player_sex: u8,
@@ -138,6 +132,13 @@ pub struct WowUi {
 }
 
 impl WowUi {
+    pub fn take_binding_input(&mut self) -> Vec<benilla_ui::script::BindingInput> {
+        self.backend
+            .host
+            .binding_input
+            .extend(self.backend.script.take_binding_input());
+        std::mem::take(&mut self.backend.host.binding_input)
+    }
     pub fn script(&self) -> &UiScript {
         &self.backend.script
     }
@@ -244,13 +245,12 @@ impl WowUi {
             nameplate_units: Vec::new(),
             nameplate_player_level: 1,
             nameplate_flashes: HashSet::new(),
-            last_target: None,
             target_run: None,
             guardian_bar: None,
             status: status::StatusFeed::new(data)?,
             inventory: Default::default(),
             gear_icons,
-            last_status: None,
+            notifications: Notifications::default(),
             last_region: None,
             last_racial: None,
             player_sex: 1,
@@ -280,7 +280,7 @@ impl WowUi {
     pub fn set_facing(&mut self, radians: f32) {
         self.backend.facing = radians;
     }
-    fn set_action_slots(&mut self, snapshot: &Snapshot) {
+    fn set_action_slots(&mut self, snapshot: &Snapshot) -> bool {
         let descriptions: Vec<_> = snapshot
             .skills
             .iter()
@@ -302,7 +302,7 @@ impl WowUi {
             .map(|(skill, description)| format!("{:?}:{description}", skill.id))
             .collect();
         if signature == self.last_spells {
-            return;
+            return false;
         }
         for i in 0..survivors_core::MAX_SPELL_SLOTS {
             let binding = snapshot.skills.get(i).map(|skill| spell_binding(skill.id));
@@ -314,7 +314,6 @@ impl WowUi {
                     ..Default::default()
                 }),
             );
-            self.backend.script.set_action_state((i + 1) as u32, None);
             let name = binding.map_or("", |(_, _, name)| name);
             let description = descriptions.get(i).map_or("", String::as_str);
             let command = format!(
@@ -327,10 +326,8 @@ impl WowUi {
                 self.backend.errors.push(e.to_string());
             }
         }
-        self.backend.script.hosted(&mut self.backend.host, |s| {
-            s.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(0)])
-        });
         self.last_spells = signature;
+        true
     }
     pub fn selected_target(&self) -> Option<u64> {
         self.selected_target
@@ -356,6 +353,9 @@ impl WowUi {
     pub fn update(&mut self, s: &Snapshot, dt: f32, size: (u32, u32)) {
         self.feed_nameplates(s);
         self.backend.begin_frame();
+        if self.target_run != Some(s.run_id) {
+            self.notifications.reset();
+        }
         if self.target_run != Some(s.run_id) || s.phase == Phase::Menu {
             self.selected_target = None;
             self.target_run = Some(s.run_id);
@@ -365,8 +365,6 @@ impl WowUi {
             .iter()
             .find(|e| Some(e.id) == self.selected_target && e.hp > 0.);
         self.selected_target = target.map(|e| e.id);
-        let changed = self.selected_target != self.last_target;
-        self.last_target = self.selected_target;
         let guardian = s
             .guardians
             .lairs
@@ -401,20 +399,11 @@ impl WowUi {
                     target: target.map(|e| e.id + 100),
                     enemies: s.enemies.iter().map(|enemy| enemy.id + 100).collect(),
                 })));
-                script.set_unit("target", target.map(|e| enemy_state(e, s.region_id)));
-                if changed {
-                    script.fire_event("PLAYER_TARGET_CHANGED", vec![]);
-                }
-                if target.is_some() {
-                    for event in [
-                        "UNIT_HEALTH",
-                        "UNIT_MAXHEALTH",
-                        "UNIT_LEVEL",
-                        "UNIT_FACTION",
-                    ] {
-                        script.fire_event(event, vec![ScriptValue::Str("target".into())]);
-                    }
-                }
+                self.notifications.publish_unit(
+                    script,
+                    "target",
+                    target.map(|e| enemy_state(e, s.region_id)),
+                );
                 if let Err(e) = script.run(&guardian_command) {
                     self.backend.errors.push(e.to_string());
                 }
@@ -453,7 +442,7 @@ impl WowUi {
             })
             .collect();
         self.backend.facing = s.hero.locomotion.facing;
-        self.set_action_slots(s);
+        let slots_changed = self.set_action_slots(s);
         self.backend
             .script
             .hosted(&mut self.backend.host, |script| {
@@ -464,8 +453,14 @@ impl WowUi {
                 script.set_minimap_player_facing(self.backend.facing);
                 let mut player = player_state(Some(s), &self.classes, &self.races);
                 player.sex = self.player_sex + 2;
-                script.set_unit("player", Some(player));
-                script.set_player_xp(s.hero.xp as u32, s.hero.xp_to_next as u32);
+                let player_changed =
+                    self.notifications
+                        .publish_unit(script, "player", Some(player));
+                let xp_changed = self.notifications.publish_xp(
+                    script,
+                    s.hero.xp as u32,
+                    s.hero.xp_to_next as u32,
+                );
                 if self.last_region != Some(s.region_id) {
                     let name = s.region_id.name_zh();
                     script.set_zone_texts(benilla_ui::script::ZoneTexts {
@@ -480,7 +475,8 @@ impl WowUi {
                 }
                 let now = script.now();
                 let racial = s.racial;
-                if self.last_racial != Some(s.race_id) {
+                let racial_changed = self.last_racial != Some(s.race_id);
+                if racial_changed {
                     script.set_action(
                         8,
                         Some(ActionSlot {
@@ -489,23 +485,8 @@ impl WowUi {
                             ..Default::default()
                         }),
                     );
-                    script.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(8)]);
                     self.last_racial = Some(s.race_id);
                 }
-                script.set_action_state(
-                    8,
-                    Some(ActionState {
-                        usable: true,
-                        spell: Some(racial.definition.spell_id),
-                        cooldown: Some((
-                            ((now - f64::from(racial.cooldown - racial.cooldown_remaining)) * 1000.)
-                                as i64,
-                            (racial.cooldown * 1000.) as u32,
-                            racial.cast_sequence > 0 && racial.cooldown_remaining > 0.,
-                        )),
-                        ..Default::default()
-                    }),
-                );
                 let description = crate::ui::messages::format(
                     "appearance.racial_tooltip",
                     &[
@@ -529,56 +510,23 @@ impl WowUi {
                 )) {
                     self.backend.errors.push(error.to_string());
                 }
-                for (index, skill) in s.skills.iter().enumerate() {
-                    let start = now - f64::from(skill.cooldown - skill.cooldown_remaining);
-                    script.set_action_state(
-                        (index + 1) as u32,
-                        Some(ActionState {
-                            usable: true,
-                            spell: Some(spell_binding(skill.id).0),
-                            cooldown: Some((
-                                (start * 1000.) as i64,
-                                (skill.cooldown * 1000.) as u32,
-                                skill.cooldown_remaining > 0.,
-                            )),
-                            ..Default::default()
-                        }),
-                    );
+                let cooldown_changed = self
+                    .notifications
+                    .stage_cooldowns(script, cooldown_facts(s, now));
+                if slots_changed {
+                    script.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(0)]);
                 }
-                let status = PlayerStatusKey {
-                    health: display_health(s.hero.hp),
-                    level: s.hero.level,
-                    xp: s.hero.xp as u32,
-                    xp_to_next: s.hero.xp_to_next as u32,
-                    max_health: display_health(s.hero.max_hp),
-                    power: s.hero.power.max(0.).round() as u32,
-                    max_power: s.hero.max_power.max(1.).round() as u32,
-                    power_type: s.hero.power_type,
-                };
-                if Some(status) != self.last_status {
-                    for event in [
-                        "UNIT_HEALTH",
-                        "UNIT_MAXHEALTH",
-                        "UNIT_LEVEL",
-                        "UNIT_MANA",
-                        "UNIT_RAGE",
-                        "UNIT_ENERGY",
-                        "UNIT_MAXMANA",
-                        "UNIT_MAXRAGE",
-                        "UNIT_MAXENERGY",
-                        "UNIT_DISPLAYPOWER",
-                        "PLAYER_XP_UPDATE",
-                    ] {
-                        script.fire_event(event, vec![ScriptValue::Str("player".into())]);
-                    }
+                if racial_changed {
+                    script.fire_event("ACTIONBAR_SLOT_CHANGED", vec![ScriptValue::Int(8)]);
+                }
+                Notifications::flush_cooldowns(script, cooldown_changed);
+                if player_changed || xp_changed {
                     if let Err(e) = script.run("MythSurvivorsRefreshBars()") {
                         self.backend
                             .errors
                             .push(format!("MythSurvivorsRefreshBars: {e}"));
                     }
-                    self.last_status = Some(status);
                 }
-                script.fire_event("ACTIONBAR_UPDATE_COOLDOWN", vec![]);
                 script.tick(if s.phase == Phase::Playing && !s.waiting_for_movement {
                     dt.clamp(0., 0.25)
                 } else {
@@ -664,6 +612,44 @@ impl WowUi {
             "active_cooldown_models":self.backend.script.visible_model_panes().iter().filter(|p|p.play.is_some_and(|h|h.anim_id==0)).count(),
             "selected_target":self.selected_target,"guardian_bar":self.guardian_bar,"gamma_blending":true,"gameplay_authority":"survivors_core"})
     }
+}
+
+fn cooldown_facts(s: &Snapshot, now: f64) -> Vec<CooldownFact> {
+    let mut facts: Vec<_> = s
+        .skills
+        .iter()
+        .enumerate()
+        .map(|(index, skill)| CooldownFact {
+            action: (index + 1) as u32,
+            revision: skill.cooldown_revision,
+            state: ActionState {
+                usable: true,
+                spell: Some(spell_binding(skill.id).0),
+                cooldown: Some((
+                    ((now - f64::from(skill.cooldown - skill.cooldown_remaining)) * 1000.) as i64,
+                    (skill.cooldown * 1000.) as u32,
+                    skill.cooldown_remaining > 0.,
+                )),
+                ..Default::default()
+            },
+        })
+        .collect();
+    let racial = s.racial;
+    facts.push(CooldownFact {
+        action: 8,
+        revision: racial.cooldown_revision,
+        state: ActionState {
+            usable: true,
+            spell: Some(racial.definition.spell_id),
+            cooldown: Some((
+                ((now - f64::from(racial.cooldown - racial.cooldown_remaining)) * 1000.) as i64,
+                (racial.cooldown * 1000.) as u32,
+                racial.cast_sequence > 0 && racial.cooldown_remaining > 0.,
+            )),
+            ..Default::default()
+        },
+    });
+    facts
 }
 
 fn enemy_names() -> &'static HashMap<(u8, u32), &'static str> {
@@ -808,6 +794,27 @@ mod preview_tests {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+    #[test]
+    fn typed_binding_inputs_keep_hosted_and_unheld_call_order() {
+        use benilla_ui::script::{BindingInput, HeldInput};
+        let mut script = UiScript::new().unwrap();
+        let mut host = OfflineHost::default();
+        script.run_binding("PitchUpStart()").unwrap();
+        script
+            .hosted(&mut host, |s| s.run_binding("PitchDownStart()"))
+            .unwrap();
+        script.run_binding("PitchUpStop()").unwrap();
+        host.binding_input.extend(script.take_binding_input());
+        assert_eq!(
+            host.binding_input,
+            [
+                BindingInput::Start(HeldInput::PitchUp),
+                BindingInput::Start(HeldInput::PitchDown),
+                BindingInput::Stop(HeldInput::PitchUp)
+            ]
+        );
+        assert!(host.unavailable.is_empty());
+    }
     #[test]
     fn unit_identity_uses_source_locale_names_and_tokens_without_guessed_rows() {
         let classes = benilla_formats::ChrClasses::from_rows([(8, "Source Mage", "SOURCE_MAGE")]);

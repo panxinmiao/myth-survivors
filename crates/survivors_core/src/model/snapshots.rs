@@ -33,6 +33,7 @@ pub struct HeroSnapshot {
     pub ground_y: f32,
     pub jump: JumpSnapshot,
     pub locomotion: LocomotionSnapshot,
+    pub swim: SwimSnapshot,
     pub hp: f32,
     pub max_hp: f32,
     pub shield: f32,
@@ -42,6 +43,15 @@ pub struct HeroSnapshot {
     pub level: u32,
     pub xp: f32,
     pub xp_to_next: f32,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwimSnapshot {
+    pub swimming: bool,
+    pub pitch_keys: Option<bool>,
+    /// Presented travel pitch, levelled by the source liquid cap; not a camera guess.
+    pub pitch: f32,
+    pub stroke_speed: f32,
+    pub liquid_surface: Option<f32>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct JumpSnapshot {
@@ -146,6 +156,8 @@ pub struct SkillSnapshot {
     pub id: SkillId,
     pub level: u32,
     pub cooldown_remaining: f32,
+    /// Read-only receipt of actual timer writes, never natural countdown/expiry.
+    pub cooldown_revision: u64,
     pub cooldown: f32,
     pub damage: f32,
     pub absorb: f32,

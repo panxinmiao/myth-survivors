@@ -266,7 +266,7 @@ impl BenillaView {
             .set_missile_release_frame(world.hero_missile_release_frame(engine));
         self.combat_text.set_source_ui(self.ui.script());
         for (snapshot, events, dt) in self.pending.drain(..) {
-            self.ui.observe_nameplate_events(&events);
+            self.ui.observe_events(&events);
             self.combat_text.sync(&snapshot, &events, dt, &|actor| {
                 world.combat_text_anchor(engine, &self.attachments, actor)
             });

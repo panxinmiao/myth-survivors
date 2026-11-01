@@ -18,52 +18,6 @@ use crate::assets::content::region_actors::REGION_ACTOR_DISPLAYS;
 use menilla_assets::DecodedModel;
 pub use supplemental::{SupplementalSource, SUPPLEMENTAL_ASSET_PATHS};
 
-// Recovered from the original executable's 104-byte boss records at file
-// offset 0x6cb4a00 (SHA0258b8a4...). These are display IDs, not boss IDs690..694.
-pub const BOSS_DISPLAYS: [(&str, u32, u32, f32); 5] = [
-    ("hogger", 690, 384, 3.5),
-    ("mother_fang", 691, 7536, 0.83),
-    ("rhahk_zor", 692, 14403, 2.98),
-    ("mr_smite", 693, 2026, 4.46),
-    ("edwin_van_cleef", 694, 2029, 8.24),
-];
-pub const ENEMY_DISPLAYS: [(&str, u32, u32, f32); 12] = [
-    ("enemy_600", 600, 26, 0.9),
-    ("enemy_601", 601, 165, 0.7),
-    ("enemy_602", 602, 31, 1.0),
-    ("enemy_603", 603, 163, 1.0),
-    ("enemy_604", 604, 2323, 1.0),
-    ("enemy_605", 605, 175, 1.1),
-    ("enemy_606", 606, 644, 1.3),
-    ("enemy_607", 607, 2315, 1.0),
-    ("enemy_608", 608, 2324, 1.25),
-    ("enemy_609", 609, 163, 2.03),
-    ("enemy_610", 610, 246, 1.62),
-    ("enemy_611", 611, 377, 2.97),
-];
-// Literal Duskwood roster from pinned SHA0258 zone row0x6cbf9f8.
-// Actors remain independently selectable; menu loading need not decode both maps.
-pub const DUSKWOOD_BOSS_DISPLAYS: [(&str, u32, u32, f32); 5] = [
-    ("naraxis", 790, 1091, 2.8),
-    ("mor_ladim", 791, 200, 5.0),
-    ("stitches", 792, 1061, 2.83),
-    ("lupos", 793, 1236, 6.2),
-    ("morbent_fel", 794, 16309, 2.86),
-];
-pub const DUSKWOOD_ENEMY_DISPLAYS: [(&str, u32, u32, f32); 12] = [
-    ("enemy_700", 700, 158, 1.0),
-    ("enemy_701", 701, 137, 1.0),
-    ("enemy_702", 702, 1091, 0.6),
-    ("enemy_703", 703, 203, 1.0),
-    ("enemy_704", 704, 1201, 1.1),
-    ("enemy_705", 705, 202, 1.0),
-    ("enemy_706", 706, 388, 0.35),
-    ("enemy_707", 707, 146, 1.0),
-    ("enemy_708", 708, 414, 1.5),
-    ("enemy_709", 709, 523, 1.2),
-    ("enemy_710", 710, 366, 1.7),
-    ("enemy_711", 711, 15961, 0.6),
-];
 pub const AUX_DISPLAYS: [(&str, u32, u32, f32); 12] = [
     ("sheep", 0, 856, 1.0),
     ("enemy_9600", 9600, 10056, 0.7),
@@ -452,19 +406,6 @@ pub fn decode_character_appearance_with_catalog(
     )?
     .remove("mage")
     .context("decoded mage missing")
-}
-pub fn decode_mage_appearance(
-    chain: &mut Chain,
-    request: crate::assets::content::MageAppearanceRequest,
-) -> Result<DecodedModel> {
-    decode_character_appearance(chain, 8, request)
-}
-pub fn decode_character_appearance(
-    chain: &mut Chain,
-    class_id: u8,
-    request: crate::assets::content::MageAppearanceRequest,
-) -> Result<DecodedModel> {
-    decode_character_appearance_with_identity(chain, class_id, request.canonical())
 }
 pub fn decode_character_appearance_with_identity(
     chain: &mut Chain,

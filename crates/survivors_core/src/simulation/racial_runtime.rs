@@ -13,6 +13,7 @@ struct RacialControl {
 #[derive(Clone, Debug)]
 pub(super) struct RacialRuntime {
     ready_tick: u64,
+    cooldown_revision: u64,
     active_until: u64,
     cast_sequence: u64,
     shield_remaining: f32,
@@ -23,6 +24,7 @@ impl Default for RacialRuntime {
     fn default() -> Self {
         Self {
             ready_tick: 30,
+            cooldown_revision: 0,
             active_until: 0,
             cast_sequence: 0,
             shield_remaining: 0.0,
@@ -68,6 +70,7 @@ impl Simulation {
         let bonuses = self.bonuses();
         let stats = self.racial_bonuses(bonuses.buff_strength);
         RacialSnapshot {
+            cooldown_revision: self.racial.cooldown_revision,
             race_id: self.config.race_id,
             definition,
             cooldown: (definition.base_cooldown * 1.4 * bonuses.cooldown_multiplier()).max(0.25),
@@ -165,6 +168,7 @@ impl Simulation {
         }
         if !self.try_cast_racial() {
             self.racial.ready_tick = self.ticks + 30;
+            self.racial.cooldown_revision = self.racial.cooldown_revision.wrapping_add(1);
         }
     }
     fn try_cast_racial(&mut self) -> bool {
@@ -242,6 +246,7 @@ impl Simulation {
         // Berserking reduces its own next cooldown, but not pending spell timers.
         let snapshot = self.racial_snapshot();
         self.racial.ready_tick = self.ticks + seconds_to_ticks(snapshot.cooldown);
+        self.racial.cooldown_revision = self.racial.cooldown_revision.wrapping_add(1);
         self.racial.cast_sequence = self.racial.cast_sequence.wrapping_add(1);
         self.events.push(Event::RacialActivated {
             spell_id: definition.spell_id,
@@ -310,6 +315,16 @@ impl Simulation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cooldown_write_revisions_include_racial_retry_but_not_clock_progress() {
+        let mut sim = fixture();
+        sim.config.race_id = RaceId::NightElf;
+        sim.ticks = 30;
+        sim.step_racial(); // full health refuses Shadowmeld, then writes the retry
+        assert_eq!(sim.racial_snapshot().cooldown_revision, 1);
+        sim.ticks += 1;
+        assert_eq!(sim.racial_snapshot().cooldown_revision, 1);
+    }
     fn fixture() -> Simulation {
         let mut sim = Simulation::with_config(
             93,

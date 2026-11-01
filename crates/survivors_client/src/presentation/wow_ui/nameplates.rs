@@ -15,7 +15,7 @@ impl WowUi {
         })?;
         Ok(())
     }
-    pub fn observe_nameplate_events(&mut self, events: &[survivors_core::Event]) {
+    pub fn observe_events(&mut self, events: &[survivors_core::Event]) {
         for event in events {
             if let survivors_core::Event::Hit { target, damage, .. }
             | survivors_core::Event::RacialHit { target, damage, .. }

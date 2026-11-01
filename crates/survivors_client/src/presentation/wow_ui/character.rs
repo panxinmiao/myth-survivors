@@ -79,7 +79,11 @@ impl WowUi {
                 quality: quality as i32,
                 inventory_type: Some(inventory_type),
                 bonding: 1,
-                link: Some(format!("|Hitem:{}:0:0:0|h[{}]|h", id.raw(), name)),
+                link: Some(menilla_world::ui::item_link::item_link(
+                    id.raw(),
+                    &name,
+                    quality,
+                )),
                 equip_slots: vec![slot as u8],
                 ..Default::default()
             });
@@ -132,7 +136,11 @@ impl WowUi {
                 quality: quality as i32,
                 inventory_type: Some(inventory_type),
                 bonding: 1,
-                link: Some(format!("|Hitem:{item_id}:0:0:0|h[{}]|h", def.name_zh)),
+                link: Some(menilla_world::ui::item_link::item_link(
+                    item_id,
+                    def.name_zh,
+                    quality,
+                )),
                 equip_slots: vec![slot as u8],
                 ..Default::default()
             });

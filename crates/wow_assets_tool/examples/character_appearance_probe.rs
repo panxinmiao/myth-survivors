@@ -7,7 +7,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
-use survivors_client::assets::content::wardrobe::MageAppearanceRequest;
 
 fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
@@ -125,12 +124,18 @@ fn main() -> Result<()> {
                     missing.push(json!({"path":name,"error":error}));
                 }
             }
-            let mut request = MageAppearanceRequest {
+            let mut request = menilla_assets::CharacterAppearanceRequest {
+                race_id: 1,
+                sex: 1,
+                skin: 0,
+                face: 0,
+                hair_style: 0,
+                hair_color: 0,
+                facial_hair: 0,
                 display_ids: [0; 10],
                 weapon_sheathed: false,
                 show_helmet: true,
-            }
-            .canonical();
+            };
             request.race_id = race_id;
             request.sex = sex;
             let baseline = decode(&mut chain, 1, request);

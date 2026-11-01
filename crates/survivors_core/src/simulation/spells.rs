@@ -1,6 +1,10 @@
 //! Shared skill projection, cast scheduling and confirmed incoming damage.
 use super::*;
 impl Simulation {
+    pub(in crate::simulation) fn cooldown_written(&mut self, id: SkillId) {
+        let revision = &mut self.cooldown_revisions[id.index()];
+        *revision = revision.wrapping_add(1);
+    }
     pub(super) fn skill_at_bonus(
         &self,
         id: SkillId,
@@ -85,6 +89,7 @@ impl Simulation {
             } else {
                 self.cooldowns[i].max(0.0)
             },
+            cooldown_revision: self.cooldown_revisions[i],
             cooldown: (d.cooldown
                 * 1.4
                 * self.skill_cooldown_mult[i]
@@ -308,9 +313,32 @@ impl Simulation {
                 self.talent_after_cast(hits);
             }
             self.cooldowns[i] = if fired { skill.cooldown } else { 0.2 };
+            self.cooldown_written(id);
         }
     }
     pub(super) fn cast_once(&mut self, id: SkillId, hits: &mut Vec<Hit>) -> bool {
         self.cast_class_skill(id, hits)
+    }
+}
+
+#[cfg(test)]
+mod cooldown_write_tests {
+    use super::*;
+    #[test]
+    fn cooldown_write_revisions_track_real_writes_but_not_ticks_or_free_casts() {
+        let mut sim = Simulation::new(4);
+        sim.begin();
+        let id = sim.config.class_id.initial_skill();
+        sim.cooldowns[id.index()] = 0.;
+        sim.cast_skills(&mut vec![]); // no target: the actual 0.2s retry write
+        let revision = sim.skill(id).cooldown_revision;
+        assert_eq!(revision, 1);
+        let remaining = sim.skill(id).cooldown_remaining;
+        sim.cast_skills(&mut vec![]);
+        assert!(sim.skill(id).cooldown_remaining < remaining);
+        assert_eq!(sim.skill(id).cooldown_revision, revision);
+        sim.add_enemy(Vec2::new(0., -2.), &EnemyArchetype::default());
+        assert!(sim.cast_once(id, &mut vec![]));
+        assert_eq!(sim.skill(id).cooldown_revision, revision);
     }
 }

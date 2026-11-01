@@ -2,7 +2,7 @@
 //! Camera algorithms, options, channels and collision queries live in Menilla.
 use super::*;
 use menilla_world::runtime::camera::{
-    self as source, collision::CollisionWorld, CameraPose, CameraSubject, SubjectState,
+    self as source, CameraPose, CameraSubject, SubjectState, collision::CollisionWorld,
 };
 
 pub(super) fn prepare_collision(
@@ -152,22 +152,15 @@ impl WowWorld {
             },
             |actor| actor.position,
         );
-        let surface = actor.and_then(|actor| {
-            self.source_renderer
-                .body_liquid(scene, &self.source_scene, actor.root)
-        });
-        let source_origin_y = self
-            .source_scene
-            .prepared_environment()
-            .map_or(0., |(_, origin)| origin.y);
         let mut subject = subject(
             snapshot,
             feet,
             model,
             scene.camera(self.camera).map_or(0.05, Camera::near),
-            surface.map(|liquid| liquid.surface_z - source_origin_y),
+            snapshot.hero.swim.liquid_surface,
         );
         subject.movement.move_flags = self.hero_locomotion.output().flags;
+        subject.movement.speed = self.hero_locomotion.output().speed;
         subject.movement.command = self.camera_rig.command_word();
         subject.pivot_height = source::model_pivot_height(
             &model.decoded,

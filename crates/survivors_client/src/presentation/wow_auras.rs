@@ -91,7 +91,3 @@ pub(crate) fn occupied(snapshot: &Snapshot) -> impl Iterator<Item = AuraFact> + 
                 }),
         )
 }
-
-pub(crate) fn contains(snapshot: &Snapshot, owner: Option<u64>, spell_id: u32) -> bool {
-    occupied(snapshot).any(|aura| aura.owner == owner && aura.spell_id == spell_id)
-}

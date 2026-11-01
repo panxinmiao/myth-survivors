@@ -586,6 +586,11 @@ impl AppHandler for Box<Game> {
             self.camera_controls.cancel();
             None
         };
+        self.locomotion_controls
+            .source_pitch_input(&self.benilla.ui.take_binding_input());
+        if before.phase != Phase::Playing || self.settings_ui.is_open() {
+            self.locomotion_controls.clear_source_pitch();
+        }
         let smoke = self.options.smoke.is_some();
         let mut locomotion_input_changed = false;
         if smoke {
@@ -635,6 +640,17 @@ impl AppHandler for Box<Game> {
                 self.world.camera_facing_yaw(),
             );
             self.submit(Command::Locomotion(input));
+            let [pitch_up, pitch_down] = self.locomotion_controls.pitch_keys();
+            let right_mouse = self.camera_controls.mouse_look();
+            let mouse_pitch = camera_action
+                .filter(|action| right_mouse && action.drag_pixels.iter().any(|v| *v != 0.))
+                .map(|_| self.world.camera_movement_pitch());
+            self.submit(Command::SwimControl(menilla_movement::swim::Control {
+                mouse_pitch,
+                right_mouse,
+                pitch_up,
+                pitch_down,
+            }));
             if self.locomotion_controls.take_jump() && !before.hero.jump.airborne {
                 self.submit(Command::Jump);
             }

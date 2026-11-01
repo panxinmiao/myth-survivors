@@ -1,5 +1,4 @@
 //! An opened MPQ snapshot and bounded, thread-safe CPU decode caches.
-use super::MageAppearanceRequest;
 use anyhow::{anyhow, Context, Result};
 use benilla_formats::Chain;
 use menilla_assets::{
@@ -314,15 +313,7 @@ impl WowSource {
         }
         Ok(state.pickups.as_ref().unwrap().clone())
     }
-    pub fn character_appearance(
-        &self,
-        class_id: u8,
-        request: MageAppearanceRequest,
-    ) -> Result<NativeAppearance> {
-        self.character_appearance_with_identity(class_id, request.canonical())
-    }
-    /// Explicit identity entry point. Legacy callers retain the source-zero
-    /// Human female fixture until their profile/UI contract is migrated.
+    /// Full source identity, including race, sex and customization.
     pub fn character_appearance_with_identity(
         &self,
         class_id: u8,
@@ -411,16 +402,23 @@ mod tests {
     fn class_is_part_of_native_identity_and_warrior_starter_is_not_mage_art() {
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let source = WowSource::open(Path::new(&data)).unwrap();
-        let request = MageAppearanceRequest {
+        let request = menilla_assets::CharacterAppearanceRequest {
+            race_id: 1,
+            sex: 1,
+            skin: 0,
+            face: 0,
+            hair_style: 0,
+            hair_color: 0,
+            facial_hair: 0,
             display_ids: [0; 10],
             weapon_sheathed: false,
             show_helmet: true,
         };
         let mage = source
-            .character_appearance_with_identity(8, request.canonical())
+            .character_appearance_with_identity(8, request)
             .unwrap();
         let warrior = source
-            .character_appearance_with_identity(1, request.canonical())
+            .character_appearance_with_identity(1, request)
             .unwrap();
         assert_ne!(mage.key, warrior.key);
         assert_eq!(mage.model["appearance"]["class"], json!(8));
@@ -453,18 +451,18 @@ mod tests {
             .collect();
         assert_eq!(attachment_ids, [(26164, 6), (26164, 5), (563, 1)]);
         let cached = source
-            .character_appearance_with_identity(1, request.canonical())
+            .character_appearance_with_identity(1, request)
             .unwrap();
         assert!(Arc::ptr_eq(&warrior.decoded, &cached.decoded));
         let explicit = source
-            .character_appearance_with_identity(8, request.canonical())
+            .character_appearance_with_identity(8, request)
             .unwrap();
         assert_eq!(explicit.key, mage.key);
         assert!(Arc::ptr_eq(&mage.decoded, &explicit.decoded));
         // Warlock (9) is supported by the nine-class catalog; 6 is not a
         // playable class ID in the fixed source version.
         assert!(source
-            .character_appearance_with_identity(6, request.canonical())
+            .character_appearance_with_identity(6, request)
             .is_err());
     }
 
@@ -473,12 +471,18 @@ mod tests {
     fn helmet_visibility_is_part_of_shared_native_appearance_identity() {
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let source = WowSource::open(Path::new(&data)).unwrap();
-        let mut request = MageAppearanceRequest {
+        let mut request = menilla_assets::CharacterAppearanceRequest {
+            race_id: 1,
+            sex: 1,
+            skin: 0,
+            face: 0,
+            hair_style: 0,
+            hair_color: 0,
+            facial_hair: 0,
             display_ids: [36440, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             weapon_sheathed: true,
             show_helmet: true,
-        }
-        .canonical();
+        };
         let visible = source
             .character_appearance_with_identity(8, request)
             .unwrap();
@@ -508,15 +512,22 @@ mod tests {
         let data = std::env::var_os("MYTH_WOW_DATA").expect("set MYTH_WOW_DATA");
         let source = WowSource::open(Path::new(&data)).unwrap();
         assert!(source.provenance["asset_bundle"].is_object());
-        let legacy = MageAppearanceRequest {
+        let legacy = menilla_assets::CharacterAppearanceRequest {
+            race_id: 1,
+            sex: 1,
+            skin: 0,
+            face: 0,
+            hair_style: 0,
+            hair_color: 0,
+            facial_hair: 0,
             display_ids: [0; 10],
             weapon_sheathed: false,
             show_helmet: true,
         };
         let original = source
-            .character_appearance_with_identity(1, legacy.canonical())
+            .character_appearance_with_identity(1, legacy)
             .unwrap();
-        let mut request = legacy.canonical();
+        let mut request = legacy;
         request.sex = 0;
         let male = source
             .character_appearance_with_identity(1, request)

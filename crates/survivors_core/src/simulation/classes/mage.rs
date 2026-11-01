@@ -30,6 +30,7 @@ impl Simulation {
             return;
         }
         self.cooldowns[i] = skill.cooldown;
+        self.cooldown_written(SkillId::Polymorph);
         if let Some(e) = self.enemies.iter_mut().find(|e| e.id == target) {
             e.polymorph_until = self.ticks + 600;
             e.casting_until = None;

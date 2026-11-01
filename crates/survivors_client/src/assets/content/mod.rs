@@ -16,4 +16,4 @@ pub use model::{
 };
 pub use region_actors::{region_actor_names, REGION_ACTOR_DISPLAYS};
 pub use source::WowSource;
-pub use wardrobe::{class_attack_animation, MageAppearanceRequest};
+pub use wardrobe::class_attack_animation;

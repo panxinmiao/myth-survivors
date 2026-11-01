@@ -1,7 +1,7 @@
 //! Survivors HUD/command binding over Menilla's source look session.
 use menilla_world::{
     runtime::{
-        camera::{follow_command, CameraInput},
+        camera::{follow_command, CameraInput, LookConfig},
         source_input::{LookButton, LookSession, PressGesture},
     },
     ui::cursor::CursorCapture,
@@ -40,7 +40,7 @@ impl Default for CameraControls {
             gesture: None,
             click: None,
             clock: Instant::now(),
-            look_rates: [0.003; 2],
+            look_rates: LookConfig::default().rates(),
             skip_motion: false,
         }
     }
@@ -77,10 +77,13 @@ impl CameraControls {
             .iter()
             .all(|v| v.is_finite())
         {
-            self.look_rates = [
-                0.003 * yaw_speed / 180. * sensitivity,
-                0.003 * pitch_speed / 90. * sensitivity,
-            ];
+            self.look_rates = LookConfig {
+                yaw_speed,
+                pitch_speed,
+                sensitivity,
+                ..Default::default()
+            }
+            .rates();
         }
     }
     pub fn relative_motion(&mut self, delta: [f32; 2]) {

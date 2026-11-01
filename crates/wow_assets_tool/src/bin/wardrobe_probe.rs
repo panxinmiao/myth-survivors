@@ -1,7 +1,6 @@
 //! Small real-MPQ wardrobe probe; never opens or alters a player profile.
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
-use survivors_client::assets::content::wardrobe::MageAppearanceRequest;
 use wow_assets_tool::export_mage_appearance;
 
 fn main() -> Result<()> {
@@ -33,7 +32,7 @@ fn main() -> Result<()> {
                     .collect::<Result<Vec<u32>, _>>()?;
                 displays = ids
                     .try_into()
-                    .map_err(|_| anyhow::anyhow!("Expected exactly nine display IDs"))?;
+                    .map_err(|_| anyhow::anyhow!("Expected exactly ten display IDs"))?;
             }
             _ => bail!("Unknown argument {arg}"),
         }
@@ -42,7 +41,14 @@ fn main() -> Result<()> {
     let result = export_mage_appearance(
         &data,
         &out,
-        MageAppearanceRequest {
+        menilla_assets::CharacterAppearanceRequest {
+            race_id: 1,
+            sex: 1,
+            skin: 0,
+            face: 0,
+            hair_style: 0,
+            hair_color: 0,
+            facial_hair: 0,
             display_ids: displays,
             weapon_sheathed: sheathed,
             show_helmet,

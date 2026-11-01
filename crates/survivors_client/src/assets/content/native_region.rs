@@ -1286,17 +1286,17 @@ mod tests {
                 "loading_texture":identity.loading_texture(),"loading_dimensions":[loading.mips[0].width,loading.mips[0].height],
                 "source_terrain":terrain_bytes,"completed_stages":stage_progress}));
         }
-        let roles: Vec<_> = crate::assets::content::model::DUSKWOOD_BOSS_DISPLAYS
+        let roles: Vec<_> = crate::assets::content::REGION_ACTOR_DISPLAYS
             .iter()
-            .chain(crate::assets::content::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .filter(|(_, id, _, _)| (700..800).contains(id))
             .map(|x| x.0)
             .collect();
         let actors =
             crate::assets::content::decode_selected_models(&mut chain, Some(&roles)).unwrap();
         assert_eq!(actors.len(), 17);
-        for (name, _, display, scale) in crate::assets::content::model::DUSKWOOD_BOSS_DISPLAYS
+        for (name, _, display, scale) in crate::assets::content::REGION_ACTOR_DISPLAYS
             .iter()
-            .chain(crate::assets::content::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .filter(|(_, id, _, _)| (700..800).contains(id))
         {
             let actor = &actors[*name];
             assert_eq!(actor.metadata["display_id"], *display);
@@ -1378,9 +1378,9 @@ mod tests {
     fn installed_duskwood_billboard_dependencies() {
         let mut chain = Chain::open(std::path::Path::new(r"Data")).unwrap();
         let catalog = benilla_formats::load_creature_catalog(&mut chain).unwrap();
-        for (name, _, display, _) in crate::assets::content::model::DUSKWOOD_BOSS_DISPLAYS
+        for (name, _, display, _) in crate::assets::content::REGION_ACTOR_DISPLAYS
             .iter()
-            .chain(crate::assets::content::model::DUSKWOOD_ENEMY_DISPLAYS.iter())
+            .filter(|(_, id, _, _)| (700..800).contains(id))
         {
             let model = catalog.model(*display).unwrap();
             let path = model

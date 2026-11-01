@@ -26,6 +26,7 @@ fn empty_config() -> Config {
 fn with_body_floor(mut config: Config) -> Config {
     use menilla_movement::{BodyAudience, BodyGeometry, BodyMesh, BodyShape};
     config.body_geometry = Arc::new(BodyGeometry {
+        liquids: Default::default(),
         meshes: vec![BodyMesh {
             source_id: 0,
             audience: BodyAudience::Terrain,

@@ -1,13 +1,13 @@
 //! Optional offline GLB wardrobe cache. Never used by the production client.
 use anyhow::{ensure, Context, Result};
 use benilla_formats::Chain;
+use menilla_assets::CharacterAppearanceRequest;
 use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
-use survivors_client::assets::content::wardrobe::MageAppearanceRequest;
 
 #[derive(Clone, Debug)]
 pub struct MageAppearanceExport {
@@ -21,7 +21,7 @@ pub struct MageAppearanceExport {
 pub fn export_mage_appearance(
     data: &Path,
     cache: &Path,
-    request: MageAppearanceRequest,
+    request: CharacterAppearanceRequest,
 ) -> Result<MageAppearanceExport> {
     ensure!(
         data.is_dir(),
@@ -29,19 +29,9 @@ pub fn export_mage_appearance(
         data.display()
     );
     let identity = source_identity(data)?;
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in b"myth-mage-wardrobe-v4-hood8415"
-        .iter()
-        .copied()
-        .chain(identity.bytes())
-        .chain(request.display_ids.into_iter().flat_map(u32::to_le_bytes))
-        .chain([u8::from(request.weapon_sheathed)])
-        .chain([u8::from(request.show_helmet)])
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let key = format!("mage-{hash:016x}");
+    let key =
+        survivors_client::assets::content::CharacterAppearanceCacheKey::new(&identity, 8, request)
+            .asset_key();
     let directory = std::path::absolute(cache)?.join(&key);
     let glb = directory.join("mage.glb");
     let record = directory.join("appearance.json");
@@ -56,13 +46,7 @@ pub fn export_mage_appearance(
     }
     fs::create_dir_all(&directory)?;
     let mut chain = Chain::open(data).context("Opening source MPQs for character wardrobe")?;
-    let mut model = super::model::export_mage_loadout(
-        &mut chain,
-        &directory,
-        request.display_ids,
-        request.weapon_sheathed,
-        request.show_helmet,
-    )?;
+    let mut model = super::model::export_mage_loadout(&mut chain, &directory, request)?;
     model["wardrobe_cache_key"] = json!(key);
     model["wardrobe_source_identity"] = json!(identity);
     fs::write(

@@ -60,12 +60,18 @@ mod tests {
     use super::*;
     #[test]
     fn every_appearance_and_source_input_separates_cpu_and_gpu_identity() {
-        let request = crate::assets::content::MageAppearanceRequest {
+        let request = menilla_assets::CharacterAppearanceRequest {
+            race_id: 1,
+            sex: 1,
+            skin: 0,
+            face: 0,
+            hair_style: 0,
+            hair_color: 0,
+            facial_hair: 0,
             display_ids: [0; 10],
             weapon_sheathed: true,
             show_helmet: true,
-        }
-        .canonical();
+        };
         let original = CharacterAppearanceCacheKey::new("bundle-a", 8, request);
         let baseline = original.asset_key();
         let mut variants = Vec::new();
