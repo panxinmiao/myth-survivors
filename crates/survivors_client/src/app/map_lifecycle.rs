@@ -322,22 +322,36 @@ impl Game {
         let _simulation_timing =
             crate::presentation::loading_metrics::Stage::new("simulation_config", "");
         let current = self.simulation.snapshot();
-        let mut simulation = Simulation::with_config(
-            self.options.seed,
-            self.options.selection.config(&prepared.package.config),
-        );
-        simulation
-            .restore_gear(current.gear)
-            .map_err(|e| format!("{e:?}"))?;
-        simulation
-            .restore_talents(current.talents.profile)
-            .map_err(|e| format!("{e:?}"))?;
-        simulation
-            .select_race(
-                survivors_core::RaceId::from_raw(self.saved_appearance.race_id)
-                    .ok_or_else(|| text("appearance.invalid_race").to_owned())?,
-            )
-            .map_err(|e| format!("{e:?}"))?;
+        let observe = runtime_metrics::enabled();
+        let config = {
+            let _timing = observe
+                .then(|| crate::presentation::loading_metrics::Stage::new("selection_config", ""));
+            self.options.selection.config(&prepared.package.config)
+        };
+        let mut simulation = {
+            let _timing = observe.then(|| {
+                crate::presentation::loading_metrics::Stage::new("simulation_construct", "")
+            });
+            Simulation::with_config_observed(self.options.seed, config, |name| {
+                observe.then(|| crate::presentation::loading_metrics::Stage::new(name, ""))
+            })
+        };
+        {
+            let _timing = observe
+                .then(|| crate::presentation::loading_metrics::Stage::new("restore_profile", ""));
+            simulation
+                .restore_gear(current.gear)
+                .map_err(|e| format!("{e:?}"))?;
+            simulation
+                .restore_talents(current.talents.profile)
+                .map_err(|e| format!("{e:?}"))?;
+            simulation
+                .select_race(
+                    survivors_core::RaceId::from_raw(self.saved_appearance.race_id)
+                        .ok_or_else(|| text("appearance.invalid_race").to_owned())?,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+        }
         drop(_simulation_timing);
         let mut options = self.options.clone();
         options.package = Some(prepared.package.clone());

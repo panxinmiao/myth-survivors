@@ -334,7 +334,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_inner_size(size.0, size.1)
         .with_settings(renderer_settings());
     crate::platform::configure_application_window(app).run::<Box<Game>>()?;
-    if smoke && SMOKE_STATUS.load(Ordering::Relaxed) != 1 {
+    if smoke
+        && !runtime_metrics::measurement_completed()
+        && SMOKE_STATUS.load(Ordering::Relaxed) != 1
+    {
         return Err(
             "Native smoke did not complete a victory and restart; see native-smoke.json".into(),
         );

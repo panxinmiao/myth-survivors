@@ -7,6 +7,9 @@ license.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+performance = ["dep:myth_render"]
+
 [[bin]]
 name = "myth-survivors"
 path = "src/main.rs"
@@ -20,6 +23,8 @@ menilla-assets.workspace = true
 menilla-world.workspace = true
 menilla-movement.workspace = true
 myth.workspace = true
+# Enable only renderer diagnostics, without the engine's Gaussian asset-validation tier.
+myth_render = { path = "../../../myth-engine/crates/myth_render", version = "=0.3.0", default-features = false, features = ["rdg_bench_support"], optional = true }
 winit.workspace = true
 pollster.workspace = true
 image.workspace = true

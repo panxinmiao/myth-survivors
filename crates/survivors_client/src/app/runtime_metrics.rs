@@ -26,8 +26,17 @@ struct Metrics {
     requested_ms: Option<f64>,
     ready_ms: Option<f64>,
     presented_ms: Option<f64>,
-    last_report: Instant,
-    force_report: bool,
+    eager_region: bool,
+    measurement_completed: bool,
+    observer_collect_ms: f64,
+    observer_publish_ms: f64,
+    gpu_supported: Option<bool>,
+    gpu_sampling: bool,
+    gpu_samples: Vec<GpuSample>,
+    last_gpu_frame: Option<u64>,
+    discarded_gpu_samples: usize,
+    rdg_phase_names: Vec<String>,
+    rdg_detail_names: Vec<String>,
     done: bool,
     timed_out: bool,
 }
@@ -43,6 +52,111 @@ struct Frame {
     loading: bool,
     focused: bool,
     presented: bool,
+    renderer_frame: Option<u64>,
+    vsync: bool,
+    sections_ms: [f64; 6],
+    rdg_cpu_phase_ms: Vec<f64>,
+    rdg_cpu_detail_ms: Vec<f64>,
+    render_world: Option<RenderWorldSample>,
+}
+
+/// Copy existing transaction counters; names/reason formatting wait until final output.
+#[derive(Clone, Copy)]
+struct RenderWorldSample(myth::renderer::graph::core::RdgRenderWorldSnapshot);
+impl Serialize for RenderWorldSample {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let w = self.0;
+        let mut state = serializer.serialize_struct("RenderWorldSample", 15)?;
+        state.serialize_field("scene_id", &w.scene_id())?;
+        state.serialize_field("revision", &w.revision())?;
+        state.serialize_field("mutation_count", &w.mutation_count())?;
+        state.serialize_field(
+            "hierarchy_dirty_roots_examined",
+            &w.hierarchy_dirty_roots_examined(),
+        )?;
+        state.serialize_field(
+            "hierarchy_dirty_parent_links_examined",
+            &w.hierarchy_dirty_parent_links_examined(),
+        )?;
+        state.serialize_field("hierarchy_nodes_visited", &w.hierarchy_nodes_visited())?;
+        state.serialize_field("hierarchy_nodes_updated", &w.hierarchy_nodes_updated())?;
+        state.serialize_field("hierarchy_full_traversal", &w.hierarchy_full_traversal())?;
+        state.serialize_field("render_item_count", &w.render_item_count())?;
+        state.serialize_field("render_items_examined", &w.render_items_examined())?;
+        state.serialize_field("render_items_updated", &w.render_items_updated())?;
+        state.serialize_field("render_items_reused", &w.render_items_reused())?;
+        state.serialize_field("render_items_rebuilt", &w.render_items_rebuilt())?;
+        state.serialize_field("gpu_members_rebuilt", &w.gpu_members_rebuilt())?;
+        state.serialize_field(
+            "rebuild_reason",
+            &w.rebuild_reason().map(|reason| format!("{reason:?}")),
+        )?;
+        state.end()
+    }
+}
+
+#[derive(Serialize)]
+struct GpuSample {
+    renderer_frame: u64,
+    observed_at_ms: f64,
+    sample_lag: u64,
+    gpu_total_ms: f64,
+    upload_prefix_ms: f64,
+    passes_ms: Vec<(&'static str, f64)>,
+    dropped_samples: u64,
+    map_errors: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Section {
+    CoreStep,
+    WorldSync,
+    ViewQueue,
+    UiLayout,
+    SourceAfterAnimation,
+    PreviewRender,
+}
+const SECTION_NAMES: [&str; 6] = [
+    "core_step",
+    "world_sync",
+    "view_queue",
+    "ui_layout",
+    "source_after_animation",
+    "preview_render",
+];
+
+pub(super) struct SectionGuard {
+    section: Section,
+    started: Instant,
+}
+pub(super) fn section(section: Section) -> Option<SectionGuard> {
+    enabled().then(|| SectionGuard {
+        section,
+        started: Instant::now(),
+    })
+}
+impl Drop for SectionGuard {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed().as_secs_f64() * 1000.;
+        record(|m| {
+            if let Some(frame) = &mut m.pending {
+                frame.sections_ms[self.section as usize] += elapsed;
+            }
+        });
+    }
+}
+
+/// Collection is timed separately; sorting/serialization happens after sampling.
+fn record(f: impl FnOnce(&mut Metrics)) {
+    METRICS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(m) = slot.as_mut().filter(|m| !m.done) {
+            let started = Instant::now();
+            f(m);
+            m.observer_collect_ms += started.elapsed().as_secs_f64() * 1000.;
+        }
+    });
 }
 
 pub(super) fn initialize(launch_offset_ms: u128, engine: &Engine) {
@@ -94,14 +208,49 @@ pub(super) fn initialize(launch_offset_ms: u128, engine: &Engine) {
             requested_ms: None,
             ready_ms: None,
             presented_ms: None,
-            last_report: now,
-            force_report: true,
+            eager_region: false,
+            measurement_completed: false,
+            observer_collect_ms: 0.,
+            observer_publish_ms: 0.,
+            gpu_supported: None,
+            gpu_sampling: false,
+            gpu_samples: Vec::new(),
+            last_gpu_frame: None,
+            discarded_gpu_samples: 0,
+            rdg_phase_names: Vec::new(),
+            rdg_detail_names: Vec::new(),
             done: false,
             timed_out: false,
         })
     });
     #[cfg(target_arch = "wasm32")]
     let _ = output;
+}
+
+/// Called after real video settings apply. Eager preparation is not a map request.
+pub(super) fn configured(engine: &mut Engine, eager_region: bool) {
+    if !enabled() {
+        return;
+    }
+    record(|m| {
+        m.vsync = engine.renderer.settings().vsync;
+        m.eager_region = eager_region;
+        #[cfg(feature = "performance")]
+        {
+            use myth::renderer::graph::core::{RdgDetailPhase, RdgFramePhase};
+            m.gpu_supported = Some(engine.renderer.rdg_gpu_timings_supported());
+            m.gpu_sampling = m.gpu_supported == Some(true)
+                && engine.renderer.set_rdg_gpu_timing_sample_interval(1);
+            m.rdg_phase_names = RdgFramePhase::ALL
+                .iter()
+                .map(|p| format!("{p:?}"))
+                .collect();
+            m.rdg_detail_names = RdgDetailPhase::ALL
+                .iter()
+                .map(|p| format!("{p:?}"))
+                .collect();
+        }
+    });
 }
 
 pub(super) fn enabled() -> bool {
@@ -114,34 +263,38 @@ pub(super) struct Guard {
 }
 pub(super) fn update(phase: Phase, loading: bool, size: (u32, u32), focused: bool) -> Guard {
     let now = Instant::now();
-    METRICS.with(|slot| {
-        if let Some(m) = slot.borrow_mut().as_mut() {
-            let interval_ms = m
-                .previous_update
-                .replace(now)
-                .map(|old| now.duration_since(old).as_secs_f64() * 1000.0);
-            m.frame_started = Some(now);
-            m.physical_size = size;
-            m.pending = Some(Frame {
-                at_ms: m.elapsed_ms(),
-                interval_ms,
-                game_update_ms: 0.0,
-                update_to_render_ms: 0.0,
-                render_ms: 0.0,
-                phase: match phase {
-                    Phase::Menu => "Menu",
-                    Phase::Playing => "Playing",
-                    Phase::LevelUp => "LevelUp",
-                    Phase::EquipmentChoice => "EquipmentChoice",
-                    Phase::Paused => "Paused",
-                    Phase::Won => "Won",
-                    Phase::Lost => "Lost",
-                },
-                loading,
-                focused,
-                presented: false,
-            });
-        }
+    record(|m| {
+        let interval_ms = m
+            .previous_update
+            .replace(now)
+            .map(|old| now.duration_since(old).as_secs_f64() * 1000.0);
+        m.frame_started = Some(now);
+        m.physical_size = size;
+        m.pending = Some(Frame {
+            at_ms: m.elapsed_ms(),
+            interval_ms,
+            game_update_ms: 0.0,
+            update_to_render_ms: 0.0,
+            render_ms: 0.0,
+            phase: match phase {
+                Phase::Menu => "Menu",
+                Phase::Playing => "Playing",
+                Phase::LevelUp => "LevelUp",
+                Phase::EquipmentChoice => "EquipmentChoice",
+                Phase::Paused => "Paused",
+                Phase::Won => "Won",
+                Phase::Lost => "Lost",
+            },
+            loading,
+            focused,
+            presented: false,
+            renderer_frame: None,
+            vsync: m.vsync,
+            sections_ms: [0.; 6],
+            rdg_cpu_phase_ms: Vec::new(),
+            rdg_cpu_detail_ms: Vec::new(),
+            render_world: None,
+        });
     });
     Guard {
         started: now,
@@ -150,11 +303,9 @@ pub(super) fn update(phase: Phase, loading: bool, size: (u32, u32), focused: boo
 }
 pub(super) fn render() -> Guard {
     let now = Instant::now();
-    METRICS.with(|slot| {
-        if let Some(m) = slot.borrow_mut().as_mut() {
-            if let (Some(frame), Some(started)) = (m.pending.as_mut(), m.frame_started) {
-                frame.update_to_render_ms = now.duration_since(started).as_secs_f64() * 1000.0;
-            }
+    record(|m| {
+        if let (Some(frame), Some(started)) = (m.pending.as_mut(), m.frame_started) {
+            frame.update_to_render_ms = now.duration_since(started).as_secs_f64() * 1000.0;
         }
     });
     Guard {
@@ -165,9 +316,7 @@ pub(super) fn render() -> Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
-        let report = METRICS.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let m = slot.as_mut()?;
+        record(|m| {
             if let Some(frame) = m.pending.as_mut() {
                 if self.render {
                     frame.render_ms = elapsed_ms;
@@ -183,60 +332,107 @@ impl Drop for Guard {
                         m.discarded += 1;
                     }
                 }
-                if m.force_report || m.last_report.elapsed().as_secs_f64() >= 1.0 {
-                    m.force_report = false;
-                    m.last_report = Instant::now();
-                    return Some(m.report(false));
-                }
             }
-            None
         });
-        if let Some(report) = report {
-            publish(&report);
-        }
     }
 }
 
 pub(super) fn map_requested() {
-    METRICS.with(|slot| {
-        if let Some(m) = slot.borrow_mut().as_mut().filter(|m| !m.done) {
-            if m.requested_ms.is_none() {
-                m.requested_ms = Some(m.elapsed_ms());
-                m.force_report = true;
-            }
+    record(|m| {
+        if m.requested_ms.is_none() {
+            m.requested_ms = Some(m.elapsed_ms());
+            m.eager_region = false;
         }
     });
 }
 pub(super) fn map_ready() {
-    METRICS.with(|slot| {
-        if let Some(m) = slot.borrow_mut().as_mut().filter(|m| !m.done) {
-            if m.ready_ms.is_none() {
-                m.ready_ms = Some(m.elapsed_ms());
-                m.force_report = true;
-            }
+    record(|m| {
+        if m.ready_ms.is_none() {
+            m.ready_ms = Some(m.elapsed_ms());
         }
     });
 }
-pub(super) fn presented(engine: &Engine, playing: bool, loading: bool) {
+pub(super) fn presented(engine: &mut Engine, playing: bool, loading: bool) {
     if !enabled() {
+        #[cfg(feature = "performance")]
+        METRICS.with(|slot| {
+            if let Some(m) = slot.borrow_mut().as_mut().filter(|m| m.gpu_sampling) {
+                engine.renderer.set_rdg_gpu_timing_sample_interval(0);
+                m.gpu_sampling = false;
+            }
+        });
         return;
     }
-    let presented = engine
-        .renderer
-        .latest_rdg_diagnostics()
-        .is_some_and(|d| d.presented());
-    METRICS.with(|slot| {
-        if let Some(m) = slot.borrow_mut().as_mut() {
-            if let Some(frame) = &mut m.pending {
-                frame.presented = presented;
-            }
-            if presented && playing && !loading && m.ready_ms.is_some() && m.presented_ms.is_none()
-            {
-                m.presented_ms = Some(m.elapsed_ms());
-                m.force_report = true;
+    let diagnostic = engine.renderer.latest_rdg_diagnostics();
+    let presented = diagnostic.is_some_and(|d| d.presented());
+    let mut first_present = false;
+    record(|m| {
+        m.vsync = engine.renderer.settings().vsync;
+        if let Some(frame) = &mut m.pending {
+            frame.presented = presented;
+            frame.vsync = m.vsync;
+            frame.renderer_frame = diagnostic.and_then(|d| d.renderer_frame());
+            frame.render_world = diagnostic.map(|d| RenderWorldSample(d.render_world()));
+            #[cfg(feature = "performance")]
+            if let Some(d) = diagnostic {
+                use myth::renderer::graph::core::{RdgDetailPhase, RdgFramePhase};
+                frame.rdg_cpu_phase_ms = RdgFramePhase::ALL
+                    .iter()
+                    .map(|&p| d.phase_elapsed_ns(p) as f64 / 1_000_000.)
+                    .collect();
+                frame.rdg_cpu_detail_ms = RdgDetailPhase::ALL
+                    .iter()
+                    .map(|&p| d.detail_elapsed_ns(p) as f64 / 1_000_000.)
+                    .collect();
             }
         }
+        #[cfg(feature = "performance")]
+        if let Some(sample) = engine.renderer.latest_rdg_gpu_timings().filter(|s| {
+            m.last_gpu_frame
+                .is_none_or(|last| s.renderer_frame() > last)
+        }) {
+            m.last_gpu_frame = Some(sample.renderer_frame());
+            if m.gpu_samples.len() < MAX_FRAMES {
+                m.gpu_samples.push(GpuSample {
+                    renderer_frame: sample.renderer_frame(),
+                    observed_at_ms: m.elapsed_ms(),
+                    sample_lag: sample.sample_lag(),
+                    gpu_total_ms: sample.gpu_total_ms(),
+                    upload_prefix_ms: sample.upload_prefix_ms(),
+                    passes_ms: sample
+                        .passes()
+                        .iter()
+                        .map(|p| (p.name(), p.duration_ms()))
+                        .collect(),
+                    dropped_samples: sample.dropped_samples(),
+                    map_errors: sample.map_errors(),
+                });
+            } else {
+                m.discarded_gpu_samples += 1;
+            }
+        }
+        if presented
+            && playing
+            && !loading
+            && (m.ready_ms.is_some() || m.eager_region)
+            && m.presented_ms.is_none()
+        {
+            m.presented_ms = Some(m.elapsed_ms());
+            first_present = true;
+        }
     });
+    if first_present {
+        let started = Instant::now();
+        let status = METRICS.with(|slot| {
+            let slot = slot.borrow();
+            let m = slot.as_ref().expect("enabled metrics");
+            json!({"schema":2,"done":false,"status_only":true,
+                "first_world_present_ms":m.presented_ms,"map_requested_ms":m.requested_ms,
+                "map_ready_ms":m.ready_ms,"vsync":m.vsync,"elapsed_ms":m.elapsed_ms()})
+        });
+        publish(&status);
+        record(|m| m.observer_publish_ms += started.elapsed().as_secs_f64() * 1000.);
+    }
 }
 
 /// Native auto-exit is opt-in and starts its sample window only after the world presents.
@@ -250,10 +446,15 @@ pub(super) fn should_exit(actual_exit: bool) -> bool {
             .presented_ms
             .is_some_and(|start| elapsed - start >= m.duration_seconds * 1000.0);
         m.timed_out = m.presented_ms.is_none()
-            && m.requested_ms.is_some_and(|start| elapsed - start >= 120_000.0);
+            && m.requested_ms
+                .is_some_and(|start| elapsed - start >= 120_000.0);
         if !m.done && (actual_exit || deadline || m.timed_out) {
             m.done = true;
-            let report = m.report(true);
+            m.measurement_completed = deadline && !actual_exit && !m.timed_out;
+            let report_started = Instant::now();
+            let mut report = m.report(true);
+            report["observer"]["final_report_build_ms"] =
+                json!(report_started.elapsed().as_secs_f64() * 1000.);
             #[cfg(not(target_arch = "wasm32"))]
             {
                 if let Some(parent) = m.output.parent() {
@@ -282,6 +483,16 @@ pub(super) fn should_exit(actual_exit: bool) -> bool {
     actual_exit
 }
 
+/// A bounded measurement deadline is not the smoke driver's win/restart result.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn measurement_completed() -> bool {
+    METRICS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|m| m.measurement_completed)
+    })
+}
+
 impl Metrics {
     fn elapsed_ms(&self) -> f64 {
         self.started.elapsed().as_secs_f64() * 1000.0
@@ -298,20 +509,30 @@ impl Metrics {
             .filter(|f| self.presented_ms.is_some_and(|s| f.at_ms >= s + 2000.0))
             .collect();
         let mut value = json!({
-            "schema":1,"done":self.done,"startup_timed_out":self.timed_out,"phase":self.frames.last().map(|f|f.phase),
+            "schema":2,"done":self.done,"startup_timed_out":self.timed_out,"measurement_completed":self.measurement_completed,"phase":self.frames.last().map(|f|f.phase),
             "elapsed_ms":self.elapsed_ms(),"launch_offset_ms":self.launch_offset_ms,
             "physical_size":{"width":self.physical_size.0,"height":self.physical_size.1},
             "render_path":self.render_path,"vsync":self.vsync,"sample_seconds_after_present":self.duration_seconds,
             "map_requested_ms":self.requested_ms,"map_ready_ms":self.ready_ms,"first_world_present_ms":self.presented_ms,
             "entry_to_present_ms":self.requested_ms.zip(self.presented_ms).map(|(a,b)|b-a),
+            "entry_mode":if self.eager_region {"eager_prepared"} else {"dynamic_entry"},
+            "section_names":SECTION_NAMES,"rdg_phase_names":self.rdg_phase_names,"rdg_detail_names":self.rdg_detail_names,
             "frames":self.frames.len(),"discarded_frames":self.discarded,
             "unfocused_frames":self.frames.iter().filter(|f|!f.focused).count(),
             "playing":summary(&focused),"stable_playing_after_2s":summary(&stable),
-            "scope":"Independent update intervals; update-to-render includes engine update; render is CPU encode/submit. Presented marks surface API presentation, not GPU/compositor completion. Startup is recorded separately; focused Playing samples exclude pause/menus.",
-            "gpu_ms":null,"gpu_note":"GPU timestamp sampling is not enabled by this standard-build observer."
+            "scope":"Independent update intervals; update-to-render includes engine update. Presented marks surface API presentation, not GPU/compositor completion. Focused Playing samples exclude pause/menus. CPU section timers are non-overlapping subsets, not the entire Engine update.",
+            "observer":{"collect_ms":self.observer_collect_ms,"first_present_publish_ms":self.observer_publish_ms,"summary_schedule":"One lightweight first-present status; final summary after measurement stops. No per-second sorting/report serialization. Collection/timer overhead remains in wall intervals; collect_ms covers recorder bookkeeping, not every timer read."},
+            "performance_feature":cfg!(feature="performance"),
+            "gpu_supported":self.gpu_supported,"gpu_sampling_enabled":self.gpu_sampling,"last_gpu_renderer_frame":self.last_gpu_frame,
+            "gpu_ms":if self.gpu_supported==Some(true) {Some(gpu_summary(&self.gpu_samples,&stable))} else {None},
+            "discarded_gpu_samples":self.discarded_gpu_samples,
+            "gpu_note":"Performance feature only. Asynchronous samples are deduplicated by renderer_frame and summary is matched to stable main-surface frames; missing samples are explicit. Total covers unified encoder staging prefix and live RDG passes, excludes queue uploads outside it and later readback. Preview attempts may appear in raw samples and are not summed into main-surface GPU time. No GPU wait is added.",
+            "draw_calls":null,"draw_call_note":"RDG pass/submission counts are not drawcall counts. No full-frame drawcall counter is provided by this bridge."
+            ,"capture_policy":"Automatic smoke PNG/readback requests are skipped while this observer is active; gameplay, input driver and fixed steps are unchanged."
         });
         if raw {
             value["raw_frames"] = json!(&self.frames);
+            value["raw_gpu_samples"] = json!(&self.gpu_samples);
         }
         value
     }
@@ -336,7 +557,23 @@ fn summary(frames: &[&Frame]) -> Value {
     json!({"interval_ms":distribution(frames.iter().filter_map(|f|f.interval_ms).collect(), true),
         "game_update_ms":distribution(frames.iter().map(|f|f.game_update_ms).collect(), false),
         "update_to_render_ms":distribution(frames.iter().map(|f|f.update_to_render_ms).collect(), false),
-        "render_cpu_ms":distribution(frames.iter().map(|f|f.render_ms).collect(), false)})
+        "render_cpu_ms":distribution(frames.iter().map(|f|f.render_ms).collect(), false),
+        "sections_ms":SECTION_NAMES.iter().enumerate().map(|(i,name)|((*name).to_owned(),distribution(frames.iter().map(|f|f.sections_ms[i]).collect(),false))).collect::<serde_json::Map<_,_>>()})
+}
+
+fn gpu_summary(samples: &[GpuSample], frames: &[&Frame]) -> Value {
+    let serials: std::collections::BTreeSet<_> =
+        frames.iter().filter_map(|f| f.renderer_frame).collect();
+    let matched: Vec<_> = samples
+        .iter()
+        .filter(|s| serials.contains(&s.renderer_frame))
+        .collect();
+    json!({"main_surface_frames":serials.len(),"matched_samples":matched.len(),
+        "missing_main_surface_samples":serials.len().saturating_sub(matched.len()),
+        "gpu_total_ms":distribution(matched.iter().map(|s|s.gpu_total_ms).collect(),false),
+        "upload_prefix_ms":distribution(matched.iter().map(|s|s.upload_prefix_ms).collect(),false),
+        "last_dropped_samples":samples.last().map(|s|s.dropped_samples),
+        "last_map_errors":samples.last().map(|s|s.map_errors)})
 }
 fn publish(report: &Value) {
     #[cfg(not(target_arch = "wasm32"))]

@@ -2,7 +2,8 @@
 param(
     [switch]$Offline,
     [string]$BindgenPath = '',
-    [string]$OutputDirectory = ''
+    [string]$OutputDirectory = '',
+    [string]$Features = ''
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -21,6 +22,7 @@ $taskSharedRuntime = Join-Path ([IO.Path]::GetFullPath((Join-Path $taskRoot $tas
 Push-Location -LiteralPath $taskRoot
 try {
     $taskArgs = @('build', '--release', '--locked', '--target', 'wasm32-unknown-unknown', '--target-dir', $taskTarget, '-p', 'survivors_client', '--lib')
+    if ($Features) { $taskArgs += @('--features', $Features) }
     if ($Offline) { $taskArgs += '--offline' }
     & cargo @taskArgs
     if ($LASTEXITCODE -ne 0) { throw 'Web/WASM client build failed.' }

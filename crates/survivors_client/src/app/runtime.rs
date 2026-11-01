@@ -177,6 +177,13 @@ impl AppHandler for Box<Game> {
             settings_runtime::resolve_locale(options.locale, client_settings.locale);
         survivors_i18n::set_locale(client_settings.locale);
         settings_runtime::apply_video(engine, window, &client_settings.video);
+        runtime_metrics::configured(
+            engine,
+            options
+                .package
+                .as_ref()
+                .is_some_and(|package| package.region_ready()),
+        );
         survivors_ui.set_control_hint(client_settings.bindings.movement_hint());
         if let Some(audio) = &mut audio {
             audio.apply_settings(&client_settings.audio);
@@ -603,24 +610,26 @@ impl AppHandler for Box<Game> {
         let input_camera_pitch = self.world.camera_movement_pitch();
         let mut locomotion_input_changed = false;
         if smoke {
-            let label = match before.phase {
-                Phase::Menu => "menu",
-                Phase::LevelUp => "upgrade",
-                Phase::Won => "victory",
-                Phase::Lost => "defeat",
-                _ => "",
-            };
-            if self.phase_age > 0.16 && !label.is_empty() {
-                self.capture_scene(engine, label);
-            }
-            if before.phase == Phase::Playing && before.elapsed > 15.0 {
-                self.capture_scene(engine, "combat");
-            }
-            if before.enemies.iter().any(|enemy| enemy.boss) {
-                self.capture_scene(engine, "boss");
-                for boss in &before.bosses {
-                    if boss.spawned && !boss.defeated {
-                        self.capture_scene(engine, &format!("boss-{}", boss.id.key()));
+            if !runtime_metrics::enabled() {
+                let label = match before.phase {
+                    Phase::Menu => "menu",
+                    Phase::LevelUp => "upgrade",
+                    Phase::Won => "victory",
+                    Phase::Lost => "defeat",
+                    _ => "",
+                };
+                if self.phase_age > 0.16 && !label.is_empty() {
+                    self.capture_scene(engine, label);
+                }
+                if before.phase == Phase::Playing && before.elapsed > 15.0 {
+                    self.capture_scene(engine, "combat");
+                }
+                if before.enemies.iter().any(|enemy| enemy.boss) {
+                    self.capture_scene(engine, "boss");
+                    for boss in &before.bosses {
+                        if boss.spawned && !boss.defeated {
+                            self.capture_scene(engine, &format!("boss-{}", boss.id.key()));
+                        }
                     }
                 }
             }
@@ -688,6 +697,7 @@ impl AppHandler for Box<Game> {
         }
         self.simulation
             .set_hero_room_reach(self.world.hero_room_reach(engine));
+        let core_timing = runtime_metrics::section(runtime_metrics::Section::CoreStep);
         if smoke && self.simulation.snapshot().phase == Phase::Playing {
             // Accelerated validation still submits ordinary input before every
             // fixed step; no encounter timestamps or damage are skipped/patched.
@@ -705,6 +715,7 @@ impl AppHandler for Box<Game> {
             self.smoke_accumulator = 0.;
             self.simulation.step(frame.dt);
         }
+        drop(core_timing);
         let snapshot = self.simulation.snapshot();
         let events = self.simulation.drain_events();
         for event in &events {
@@ -748,8 +759,10 @@ impl AppHandler for Box<Game> {
         });
         self.benilla
             .set_camera_looking(self.camera_controls.dragging());
+        let world_timing = runtime_metrics::section(runtime_metrics::Section::WorldSync);
         self.benilla.prepare_actor_animations(&mut self.world);
         self.world.sync(engine, &snapshot, &events, presentation_dt);
+        drop(world_timing);
         self.contacts.sync(&snapshot, &events);
         if let Some(audio) = &mut self.audio {
             audio.sync_source_cvars(self.benilla.ui.script(), native(window).has_focus());
@@ -782,8 +795,10 @@ impl AppHandler for Box<Game> {
                 "rules":locomotion_verify::snapshot(&snapshot),"camera":self.world.stats()["camera"]})
             );
         }
+        let view_timing = runtime_metrics::section(runtime_metrics::Section::ViewQueue);
         self.benilla
             .queue(&snapshot, &events, presentation_dt, engine.size());
+        drop(view_timing);
         // Drain even if audio initialization failed: FrameXML queues belong to
         // this frame and must never accumulate or replay after a later action.
         let sounds = self.benilla.ui.take_sounds();
@@ -823,6 +838,7 @@ impl AppHandler for Box<Game> {
                     r.max / window.scale_factor(),
                 )
             }));
+        let ui_timing = runtime_metrics::section(runtime_metrics::Section::UiLayout);
         let input = self.ui.begin_frame(native(window));
         let ((mut intent, settings_intent), output) =
             input.run(|root| {
@@ -878,6 +894,7 @@ impl AppHandler for Box<Game> {
                 (intent, settings_intent)
             });
         self.ui.end_frame(native(window), output);
+        drop(ui_timing);
         self.menu_drawn = snapshot.phase == Phase::Menu;
         self.wow_cursor.finish_frame(window);
         self.benilla.ui.sync_world_hover(
@@ -1070,6 +1087,8 @@ impl AppHandler for Box<Game> {
 
     fn render(&mut self, engine: &mut Engine, _window: &dyn Window) {
         let _perf = runtime_metrics::enabled().then(runtime_metrics::render);
+        let source_timing =
+            runtime_metrics::section(runtime_metrics::Section::SourceAfterAnimation);
         // Always drain; disabling audio must not queue stale attacks for later.
         let cast_events = self.world.drain_hero_cast_events(engine);
         let npc_combat_events = self.world.drain_npc_combat_events(engine);
@@ -1133,6 +1152,8 @@ impl AppHandler for Box<Game> {
         if let Some(audio) = &mut self.audio {
             audio.source_missile_events(&missile_events);
         }
+        drop(source_timing);
+        let preview_timing = runtime_metrics::section(runtime_metrics::Section::PreviewRender);
         let preview_context = menilla_world::presentation::preview::PreviewContext::from_scene(
             self.world.source_scene(),
             |name| self.benilla.ui.cvar(name),
@@ -1166,6 +1187,7 @@ impl AppHandler for Box<Game> {
             };
             self.character_preview.render(engine, rotation, 1. / 60.);
         }
+        drop(preview_timing);
         let Some(composer) = engine.compose_frame() else {
             return;
         };

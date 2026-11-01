@@ -206,7 +206,17 @@ impl Simulation {
         Self::with_config(seed, Config::default())
     }
 
-    pub fn with_config(seed: u64, mut config: Config) -> Self {
+    pub fn with_config(seed: u64, config: Config) -> Self {
+        Self::with_config_observed(seed, config, |_| ())
+    }
+
+    /// The host may observe immutable geometry preparation with scoped guards.
+    /// No clock or platform dependency is required by the simulation.
+    pub fn with_config_observed<G>(
+        seed: u64,
+        mut config: Config,
+        mut observe: impl FnMut(&'static str) -> G,
+    ) -> Self {
         let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
         config.arena_half_size = finite(config.arena_half_size, 136.0).clamp(8.0, 500.0);
         config.battlefield_radius = config
@@ -271,10 +281,14 @@ impl Simulation {
         config.obstacles.retain(|o| {
             o.center.finite() && o.half_size.finite() && o.half_size.x > 0.0 && o.half_size.z > 0.0
         });
+        let ground_stage = observe("ground_index");
         config.ground_triangles.retain(crate::ground::valid);
         let ground = GroundSurface::new(&config.ground_triangles, config.arena_half_size);
+        drop(ground_stage);
+        let body_stage = observe("body_world");
         let body_world = BodyWorld::shared(&config.body_geometry)
             .expect("authored source body geometry must be valid");
+        drop(body_stage);
         let bosses = config
             .bosses
             .iter()
@@ -366,6 +380,7 @@ impl Simulation {
             events: Vec::new(),
             result: None,
         };
+        let spawn_stage = observe("spawn_support");
         simulation.position = simulation.collide(
             simulation.config.start_position,
             simulation.config.start_position,
@@ -373,6 +388,7 @@ impl Simulation {
         );
         simulation.ground_y = simulation.floor(simulation.position).unwrap_or(0.0);
         simulation.feet_y = simulation.ground_y;
+        drop(spawn_stage);
         simulation.hp = simulation.max_hp();
         simulation
     }

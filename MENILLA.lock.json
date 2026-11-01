@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "provider_path": "../menilla",
-  "provider_commit": "f788377957705de0cf6e676c438f273f2337ea34",
-  "previous_consumer_commit": "527386ae7d7d3fa52ab1a66486a098f71d6982b1",
+  "provider_commit": "b1b23f3d211470bbbd97f2138c17be6d4b04648d",
+  "previous_consumer_commit": "efcbea77e714b3ca3616afd22e95de4ea9a0877a",
   "previous_ui_provider_commit": "3fa686a080224ad99dd09580576e1524f7564d46",
   "previous_lua_provider_commit": "4ed3b135fde9cf8c748ae45493c8efd38b1d4e7e",
   "upstream_revisions": {
@@ -1129,7 +1129,7 @@
     "crates/menilla-world/src/runtime/source_unit_display.PROVENANCE.json": "455a4c9a21a76b251fb7a944ad2b79df730bc22f75d42a0336e2c976fe6d42df",
     "crates/menilla-world/src/runtime/source_visibility.rs": "b155df6e05aaf319d6ff67c7cdfe8da0c0f27571b66e57ced3f88ce09fd1e9fe",
     "crates/menilla-world/src/runtime/source_world_queries.PROVENANCE.json": "c3266f2d01fcdb17f823d7d36cc0d3e2c4783df3b8de337899a45ee6fa6b25f4",
-    "crates/menilla-world/src/runtime/wow_material_animation.rs": "56fafeed73789cc1d8edac32ad71da86c0489ef941fff8871a6f0f7af1cfbe50",
+    "crates/menilla-world/src/runtime/wow_material_animation.rs": "d258e3db7c34639a895ebbe6885a91acd4227e199edf1957cb28fd962ae2112f",
     "crates/menilla-world/src/sound/PROVENANCE.json": "cbe62d55c6dd1a8b0b8f2eaf69f486ffc5a2e0e300632ceaf161577d59bd1744",
     "crates/menilla-world/src/sound/bark.rs": "bd5a5410dfc10702cd90a8cd6178e68a1849ebf4df012973424fcd70d0537909",
     "crates/menilla-world/src/sound/browser.rs": "a78a3476c8d043c3ffbfe9b01fb17c11dd5ca44da55d9ab3017576bc9ec6686f",
