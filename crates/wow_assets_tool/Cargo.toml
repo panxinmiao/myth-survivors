@@ -17,3 +17,6 @@ benilla-formats.workspace = true
 benilla-blp.workspace = true
 menilla-assets.workspace = true
 sha2 = "0.10.9"
+
+[dev-dependencies]
+benilla-m2.workspace = true

@@ -85,7 +85,7 @@ impl CameraControls {
     }
     pub fn relative_motion(&mut self, delta: [f32; 2]) {
         if std::mem::take(&mut self.skip_motion)
-            || !self.capture.captured()
+            || !self.capture.accepts_motion()
             || !self.session.wants_capture()
         {
             return;
