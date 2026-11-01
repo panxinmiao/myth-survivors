@@ -145,6 +145,7 @@ impl AppHandler for Box<Game> {
             Arc::clone(&options.package.as_ref().unwrap().source),
             &options.package.as_ref().unwrap().manifest,
             options.audio_enabled,
+            options.package.as_ref().unwrap().surface_ground.clone(),
         ) {
             Ok(mut audio) => {
                 audio.preload_model_sounds(world.source_sound_kit_ids());
@@ -678,10 +679,18 @@ impl AppHandler for Box<Game> {
             look_held: self.camera_controls.dragging(),
             enabled: snapshot.phase == Phase::Playing && self.client_settings.camera.auto_follow,
         });
+        self.benilla
+            .set_camera_looking(self.camera_controls.dragging());
         self.benilla.prepare_actor_animations(&mut self.world);
         self.world.sync(engine, &snapshot, &events, presentation_dt);
         self.contacts.sync(&snapshot, &events);
         if let Some(audio) = &mut self.audio {
+            for caster in [
+                survivors_core::ProjectileCaster::Hero,
+                survivors_core::ProjectileCaster::TalentPet,
+            ] {
+                audio.source_caster_origin(caster, self.world.source_caster_origin(engine, caster));
+            }
             audio.sync_source_cvars(self.benilla.ui.script(), native(window).has_focus());
             audio.source_audio_environment(self.world.source_audio_environment(engine));
             let (eye, target, _) = self.world.view_frame(engine);
@@ -985,10 +994,7 @@ impl AppHandler for Box<Game> {
         let snapshot = self.simulation.snapshot();
         let mut contacts = Vec::new();
         for event in cast_events {
-            if let Some(position) =
-                self.world
-                    .hero_sound_event_point(engine, event.bone, event.offset)
-            {
+            if let Some(position) = self.world.hero_event_point(engine, &event) {
                 contacts.extend(self.contacts.hero_marker(
                     event.attack_id,
                     event.instance,

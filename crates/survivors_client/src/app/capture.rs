@@ -500,6 +500,14 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         if matches!(options.capture_ui.as_deref(), Some("bosscast" | "castfx")) {
             let fire = options.capture_ui.as_deref() == Some("castfx");
             if fire {
+                // Presentation-only pet beside the hero; no Core talent/profile edit.
+                state.talents.pet = Some(survivors_core::TalentPetSnapshot {
+                    position: state.hero.position + RuleVec2::new(4., -2.),
+                    facing: 0.,
+                    display_id: 110,
+                    scale: 0.55,
+                });
+                state.projectiles.clear();
                 state.enemies[0].casting = Some(survivors_core::EnemyCastSnapshot {
                     spell_id: 133,
                     remaining: 1.6,
@@ -791,6 +799,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
     let mut ui_interaction = serde_json::Value::Null;
     let mut ui_sequence = Vec::new();
     let mut npc_marker_samples = Vec::new();
+    let mut pet_cast_samples = Vec::new();
     let rotation_direction = match options.capture_ui_motion.as_deref() {
         Some("rotate-left") => Some(-1.),
         Some("rotate-right") => Some(1.),
@@ -869,7 +878,30 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             if options.capture_ui.as_deref() == Some("decals") && sample_time >= 2.4 {
                 state.enemy_hazards.clear();
             }
-            let cast_events = if frame == 0 && npc_spell_capture {
+            if npc_spell_capture {
+                // Existing GO sample also launches one exact pet-caster projectile.
+                // Only this cloned render snapshot changes; no rule step or damage.
+                let pet = state.talents.pet.expect("castfx pet fixture");
+                let target = &state.enemies[0];
+                let total = (target.position - pet.position).length() / 20.;
+                let age = (sample_time - 1.6).max(0.);
+                state.projectiles = if frame >= 96 && age < total {
+                    vec![survivors_core::ProjectileSnapshot {
+                        id: 90_200,
+                        caster: survivors_core::ProjectileCaster::TalentPet,
+                        skill: survivors_core::SkillId::Frostbolt,
+                        target: target.id,
+                        origin: pet.position,
+                        total,
+                        position: pet.position + (target.position - pet.position) * (age / total),
+                        target_position: target.position,
+                        remaining: total - age,
+                    }]
+                } else {
+                    vec![]
+                };
+            }
+            let mut cast_events = if frame == 0 && npc_spell_capture {
                 state
                     .enemies
                     .first()
@@ -907,6 +939,17 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             } else {
                 vec![]
             };
+            if frame == 96 && npc_spell_capture {
+                let pet = state.talents.pet.expect("castfx pet fixture");
+                let target = &state.enemies[0];
+                cast_events.push(survivors_core::Event::TalentPetCast {
+                    skill: survivors_core::SkillId::Frostbolt,
+                    projectile: 90_200,
+                    target_id: target.id,
+                    origin: pet.position,
+                    target: target.position,
+                });
+            }
             if let Some(view) = &mut benilla {
                 view.prepare_actor_animations(&mut world);
             }
@@ -1100,6 +1143,21 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
         }
         render_capture_frame(&mut engine, &mut world, &mut benilla, capture_ui.as_mut())?;
         if npc_spell_capture {
+            if frame % 3 == 0 {
+                let owner = Some(wow_actor_pose::TALENT_PET_OWNER);
+                let fx = benilla.as_ref().map(|view| view.stats());
+                pet_cast_samples.push(serde_json::json!({
+                    "frame":frame,"presentation_time":presentation_time,
+                    "go":frame == 96,"spell_id":116,"projectile_id":90_200,
+                    "caster":"TalentPet","owner":owner,
+                    "owner_registered":world.source_kit_owners().contains(&owner),
+                    "root":world.source_caster_origin(&engine,survivors_core::ProjectileCaster::TalentPet),
+                    "animation_start_serial":world.source_animation_start_serial(owner),
+                    "actor":world.stats()["talent_pet"],
+                    "active_missiles":fx.as_ref().map(|v| &v["effects"]["active_missiles"]),
+                    "scope":"same-scene presentation fixture; actual pet source Kit intent/owner/FX, no Core mutation or invented Hit",
+                }));
+            }
             for event in world.drain_npc_combat_events(&engine) {
                 npc_marker_samples.push(serde_json::json!({
                     "presentation_time":presentation_time,"attacker":event.attacker,
@@ -1184,6 +1242,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
             "hero":[state.hero.position.x,state.hero.position.z],"scene":world.stats(),"picking_probe":picking_probe,
             "motion":motion_verify::snapshot(&state),"motion_scenario":options.motion_scenario,
             "npc_live_combat_markers":npc_marker_samples,
+            "pet_cast_fixture_samples":pet_cast_samples,
             "benilla":benilla.as_ref().map(|b|b.stats()),"target_portrait":target_portrait.as_ref().map(|p|p.stats()),
             "player_portrait":player_portrait.as_ref().map(|p|p.stats()),
             "native_assets":options.package.as_ref().map(|p|p.manifest["source"].clone()),

@@ -20,10 +20,10 @@ use benilla_ui::script::{
 use benilla_ui::script::{ExtractedQuad, QuadContent};
 use menilla_assets::ui::CHARACTER_PREVIEW_TEXTURE;
 #[cfg(test)]
-use menilla_assets::ui::{Draw, MINIMAP_COMPOSITE_TEXTURE, TexturePixels};
+use menilla_assets::ui::{Draw, TexturePixels, MINIMAP_COMPOSITE_TEXTURE};
 use menilla_world::ui::{StockUi, UiHost};
 use myth::egui::egui;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -119,7 +119,6 @@ pub struct WowUi {
     selected_target: Option<u64>,
     nameplate_units: Vec<menilla_world::ui::nameplates::NameplateUnit>,
     nameplate_player_level: u32,
-    nameplate_looking: bool,
     nameplate_flashes: HashSet<u64>,
     last_target: Option<u64>,
     target_run: Option<u64>,
@@ -237,7 +236,6 @@ impl WowUi {
             selected_target: None,
             nameplate_units: Vec::new(),
             nameplate_player_level: 1,
-            nameplate_looking: false,
             nameplate_flashes: HashSet::new(),
             last_target: None,
             target_run: None,
@@ -396,10 +394,7 @@ impl WowUi {
                     target: target.map(|e| e.id + 100),
                     enemies: s.enemies.iter().map(|enemy| enemy.id + 100).collect(),
                 })));
-                script.set_unit(
-                    "target",
-                    target.map(|e| enemy_state(e, s.hero.level, s.region_id)),
-                );
+                script.set_unit("target", target.map(|e| enemy_state(e, s.region_id)));
                 if changed {
                     script.fire_event("PLAYER_TARGET_CHANGED", vec![]);
                 }
@@ -629,21 +624,7 @@ impl WowUi {
                 }
             }
         }
-        let taken = self.backend.on_event(event, scale);
-        match event {
-            WindowEvent::MouseInput {
-                state,
-                button: winit::event::MouseButton::Right,
-                ..
-            } => {
-                self.nameplate_looking = *state == ElementState::Pressed && !taken;
-            }
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
-                self.nameplate_looking = false
-            }
-            _ => {}
-        }
-        taken
+        self.backend.on_event(event, scale)
     }
     /// Physical pixels; the caller divides by window DPI for egui logical rects.
     pub fn pointer_regions(&self) -> Vec<egui::Rect> {
@@ -708,11 +689,7 @@ fn enemy_name(e: &survivors_core::EnemySnapshot, region: survivors_core::RegionI
             .map_or_else(|| format!("生物 {}", e.archetype_id), |name| (*name).into())
     }
 }
-fn enemy_state(
-    e: &survivors_core::EnemySnapshot,
-    level: u32,
-    region: survivors_core::RegionId,
-) -> UnitState {
+fn enemy_state(e: &survivors_core::EnemySnapshot, region: survivors_core::RegionId) -> UnitState {
     UnitState {
         exists: true,
         has_object: true,
@@ -721,7 +698,8 @@ fn enemy_state(
         name: Some(enemy_name(e, region)),
         health: display_health(e.hp),
         max_health: display_health(e.max_hp),
-        level,
+        // Core provides no NPC level; source UnitLevel preserves an unknown level as zero.
+        level: 0,
         rank: if e.boss {
             3
         } else if e.elite {
@@ -802,7 +780,11 @@ fn player_state(s: Option<&Snapshot>) -> UnitState {
 }
 fn display_health(hp: f32) -> u32 {
     // Core health is fractional; reserve the stock integer zero for death.
-    if hp > 0. { hp.ceil().max(1.) as u32 } else { 0 }
+    if hp > 0. {
+        hp.ceil().max(1.) as u32
+    } else {
+        0
+    }
 }
 #[cfg(test)]
 fn character_preview_rect(pane: [f32; 4]) -> [f32; 4] {
@@ -836,8 +818,8 @@ mod target_tests {
     #[ignore = "reads installed original FrameXML and local fonts"]
     fn source_hud_keeps_living_health_and_core_resource_labels_across_all_classes_and_forms() {
         use survivors_core::{
-            ClassId, Command, Config, RegionId, Simulation, TalentProfile, TalentProfileSnapshot,
-            talents_for_class,
+            talents_for_class, ClassId, Command, Config, RegionId, Simulation, TalentProfile,
+            TalentProfileSnapshot,
         };
         fn entered(class: ClassId, form: Option<&str>) -> Snapshot {
             let mut simulation =
@@ -1022,53 +1004,50 @@ mod target_tests {
         let mut ui = WowUi::new(Path::new("Data"), (1600, 900)).unwrap();
         let mage = Simulation::new(42).snapshot();
         ui.update(&mage, 0., (1600, 900));
-        assert!(
-            ui.backend
-                .script
-                .eval::<bool>(
-                    r#"
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>(
+                r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             return UnitPowerType('player')==0 and b>r
               and MinimapZoneText:GetText()=='艾尔文森林'
               and PlayerFrameManaBarText:GetText()==string.format('%s 100 / 100',MANA)
         "#
-                )
-                .unwrap()
-        );
+            )
+            .unwrap());
         let mut warrior = Simulation::with_config(
             42,
             Config::for_content(ClassId::Warrior, RegionId::Duskwood),
         )
         .snapshot();
         ui.update(&warrior, 0., (1600, 900));
-        assert!(
-            ui.backend
-                .script
-                .eval::<bool>(
-                    r#"
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>(
+                r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             local _,class=UnitClass('player')
             return UnitPowerType('player')==1 and class=='WARRIOR' and r>b
               and GetZoneText()=='暮色森林' and MinimapZoneText:GetText()=='暮色森林'
               and PlayerFrameManaBarText:GetText()==string.format('%s 0 / 100',RAGE)
         "#
-                )
-                .unwrap()
-        );
+            )
+            .unwrap());
         // No health, XP or level change: rage alone must invalidate the bars.
         warrior.hero.power = 37.;
         ui.update(&warrior, 0., (1600, 900));
-        assert!(
-            ui.backend
-                .script
-                .eval::<bool>(
-                    r#"
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>(
+                r#"
             return UnitMana('player')==37 and PlayerFrameManaBar:GetValue()==37
               and PlayerFrameManaBarText:GetText()==string.format('%s 37 / 100',RAGE)
         "#
-                )
-                .unwrap()
-        );
+            )
+            .unwrap());
         for slot in [0, 2, 8] {
             let id =
                 survivors_core::GearId::from_parts_for_class(ClassId::Warrior, slot, 0).unwrap();
@@ -1078,18 +1057,17 @@ mod target_tests {
             );
         }
         ui.update(&mage, 0., (1600, 900));
-        assert!(
-            ui.backend
-                .script
-                .eval::<bool>(
-                    r#"
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>(
+                r#"
             local r,g,b=PlayerFrameManaBar:GetStatusBarColor()
             return UnitPowerType('player')==0 and b>r
               and MinimapZoneText:GetText()=='艾尔文森林'
         "#
-                )
-                .unwrap()
-        );
+            )
+            .unwrap());
         assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
 
@@ -1113,12 +1091,11 @@ mod target_tests {
         ui.update(&state, 0., (1600, 900));
         ui.select_target(Some(id));
         ui.update(&state, 0., (1600, 900));
-        assert!(
-            ui.backend
-                .script
-                .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
-                .unwrap()
-        );
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>("return TargetFrame:IsShown() and UnitExists('target')")
+            .unwrap());
         assert_eq!(
             ui.backend
                 .script
@@ -1144,12 +1121,11 @@ mod target_tests {
         );
         state.enemies.clear();
         ui.update(&state, 0., (1600, 900));
-        assert!(
-            ui.backend
-                .script
-                .eval::<bool>("return not TargetFrame:IsShown()")
-                .unwrap()
-        );
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>("return not TargetFrame:IsShown()")
+            .unwrap());
         assert!(ui.backend.errors.is_empty(), "{:?}", ui.backend.errors);
     }
 }

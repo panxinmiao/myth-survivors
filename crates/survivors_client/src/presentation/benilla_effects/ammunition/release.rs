@@ -1,10 +1,6 @@
 //! Visual-only adaptation of benilla's GO → live release-marker queue.
 //! Damage remains on the core's original distance/40 clock.
 use super::*;
-use menilla_world::runtime::actor_pose::MissileReleaseFrame;
-
-const RELEASE_WAIT_MAX: f32 = 0.25;
-const MAX_FLIGHT_SPEED: f32 = 100.;
 
 pub(in super::super) struct Pending {
     pub id: u64,
@@ -15,77 +11,14 @@ pub(in super::super) struct Pending {
     pub total: f32,
     pub go_time: f32,
     pub bindings: Vec<Binding>,
-    wait: bool,
-    saw_live: bool,
 }
 
-#[derive(Default)]
-pub(in super::super) struct ReleaseQueue {
-    pub frame: MissileReleaseFrame,
-    owner: Option<myth::prelude::NodeHandle>,
-    weapon: Option<u32>,
-    last_marker: Option<u64>,
-    pending: Vec<Pending>,
-}
-
-impl ReleaseQueue {
-    pub fn clear(&mut self) {
-        self.pending.clear();
-        self.owner = None;
-        self.weapon = None;
-        self.last_marker = None;
-    }
-
-    pub fn prepare(&mut self, weapon: Option<u32>, alive: bool) {
-        if !alive || self.owner != self.frame.owner || self.weapon != weapon {
-            self.clear();
-        }
-        self.owner = self.frame.owner;
-        self.weapon = weapon;
-    }
-
-    pub fn push(&mut self, mut pending: Pending) {
-        pending.wait = self.frame.owner.is_some() && self.frame.has_animation;
-        pending.saw_live = self.frame.live;
-        self.pending.push(pending);
-    }
-
-    /// An authored release flushes this caster's complete GO volley, once. Paused
-    /// frames neither age a queued GO (core elapsed is frozen) nor release it.
-    fn release(&mut self, elapsed: f32, playing: bool) -> Vec<(Pending, Vec3)> {
-        if !playing {
-            return Vec::new();
-        }
-        let marker = if self.last_marker != Some(self.frame.instance) {
-            self.frame.markers.first().copied()
-        } else {
-            None
-        };
-        if marker.is_some() {
-            self.last_marker = Some(self.frame.instance);
-        }
-        let mut released = Vec::new();
-        let mut waiting = Vec::new();
-        for mut pending in self.pending.drain(..) {
-            pending.saw_live |= self.frame.live;
-            let ended = !self.frame.live && (pending.saw_live || self.frame.ended);
-            let stalled = !pending.saw_live && elapsed - pending.go_time >= RELEASE_WAIT_MAX;
-            if !pending.wait || marker.is_some() || ended || stalled {
-                let origin = marker.or(self.frame.fallback).unwrap_or(pending.origin);
-                released.push((pending, origin));
-            } else {
-                waiting.push(pending);
-            }
-        }
-        self.pending = waiting;
-        released
-    }
-}
+pub(in super::super) type ReleaseQueue = menilla_world::effects::release::ReleaseQueue<Pending>;
 
 /// Preserve the GO deadline where possible; the source bounds visual catch-up
 /// to 100 yards/s when its animation has already exhausted that deadline.
 fn flight_duration(distance: f32, total: f32, queued: f32) -> f32 {
-    (total - queued).max(distance / MAX_FLIGHT_SPEED).max(0.001)
+    menilla_world::effects::release::catchup_duration(distance, total - queued).max(0.001)
 }
 
 pub(in super::super) fn enqueue(
@@ -108,7 +41,7 @@ pub(in super::super) fn enqueue(
         Endpoint::MissileLaunch,
         at(projectile.origin, ground),
     );
-    fx.ranged_release.push(Pending {
+    let pending = Pending {
         id: projectile.id,
         target: projectile.target,
         target_tag,
@@ -117,9 +50,9 @@ pub(in super::super) fn enqueue(
         total: projectile.total,
         go_time: snapshot.elapsed - (projectile.total - projectile.remaining).max(0.),
         bindings: fx.spells[index(SkillId::AutoShot)].bindings.clone(),
-        wait: false,
-        saw_live: false,
-    });
+    };
+    let (origin, go_time) = (pending.origin, pending.go_time);
+    fx.ranged_release.push(pending, origin, go_time);
 }
 
 pub(in super::super) fn launch(
@@ -189,20 +122,19 @@ pub(in super::super) fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use menilla_world::runtime::actor_pose::MissileReleaseFrame;
     use myth::prelude::{Node, Scene};
 
     fn queue() -> ReleaseQueue {
         let mut scene = Scene::new();
         let owner = scene.add_node(Node::new());
-        let mut queue = ReleaseQueue {
-            frame: MissileReleaseFrame {
-                owner: Some(owner),
-                instance: 1,
-                has_animation: true,
-                live: true,
-                fallback: Some(Vec3::Y),
-                ..Default::default()
-            },
+        let mut queue = ReleaseQueue::default();
+        queue.frame = MissileReleaseFrame {
+            owner: Some(owner),
+            instance: 1,
+            has_animation: true,
+            live: true,
+            fallback: Some(Vec3::Y),
             ..Default::default()
         };
         queue.prepare(Some(2786), true);
@@ -218,15 +150,13 @@ mod tests {
             total: 0.5,
             go_time,
             bindings: Vec::new(),
-            wait: false,
-            saw_live: false,
         }
     }
     #[test]
     fn marker_releases_full_original_volley_once_and_never_consumes_audio() {
         let mut queue = queue();
-        queue.push(pending(1, 0.));
-        queue.push(pending(2, 0.));
+        queue.push(pending(1, 0.), Vec3::ZERO, 0.);
+        queue.push(pending(2, 0.), Vec3::ZERO, 0.);
         assert!(queue.release(0.1, true).is_empty());
         queue.frame.markers.push(Vec3::new(2., 3., 4.));
         let volley = queue.release(0.2, true);
@@ -235,53 +165,54 @@ mod tests {
             vec![11, 12]
         );
         assert!(volley.iter().all(|p| p.1 == Vec3::new(2., 3., 4.)));
-        queue.push(pending(3, 0.2));
+        queue.push(pending(3, 0.2), Vec3::ZERO, 0.2);
         assert!(
             queue.release(0.21, true).is_empty(),
             "same marker cannot release a later GO"
         );
         assert_eq!(
             queue.frame.markers.len(),
-            1,
-            "readback is independent of audio and immutable"
+            0,
+            "only the independent visual readback is consumed"
         );
     }
     #[test]
     fn no_kit_is_immediate_natural_end_and_never_started_have_source_fallbacks() {
         let mut queue = queue();
         queue.frame.has_animation = false;
-        queue.push(pending(1, 0.));
+        queue.push(pending(1, 0.), Vec3::ZERO, 0.);
         assert_eq!(queue.release(0., true).len(), 1);
         queue.frame.has_animation = true;
-        queue.push(pending(2, 0.));
+        queue.push(pending(2, 0.), Vec3::ZERO, 0.);
         queue.frame.live = false;
         assert_eq!(
             queue.release(0.1, true).len(),
             1,
             "one-shot ended without release tag"
         );
-        queue.push(pending(3, 1.));
+        queue.push(pending(3, 1.), Vec3::ZERO, 1.);
         assert!(queue.release(1.24, true).is_empty());
-        assert_eq!(queue.release(1.25, true).len(), 1);
+        assert!(queue.release(1.25, true).is_empty());
+        assert_eq!(queue.release(1.251, true).len(), 1);
     }
     #[test]
     fn paused_release_and_equipment_owner_or_run_change_do_not_replay() {
         let mut queue = queue();
-        queue.push(pending(1, 0.));
+        queue.push(pending(1, 0.), Vec3::ZERO, 0.);
         queue.frame.markers.push(Vec3::X);
         assert!(queue.release(0., false).is_empty());
         assert_eq!(queue.release(0., true).len(), 1);
-        queue.push(pending(2, 0.));
+        queue.push(pending(2, 0.), Vec3::ZERO, 0.);
         queue.prepare(Some(6606), true);
         assert!(queue.release(1., true).is_empty());
-        queue.push(pending(3, 0.));
+        queue.push(pending(3, 0.), Vec3::ZERO, 0.);
         queue.frame.owner = None;
         queue.prepare(Some(6606), true);
         assert!(queue.release(1., true).is_empty());
-        queue.push(pending(4, 0.));
+        queue.push(pending(4, 0.), Vec3::ZERO, 0.);
         queue.prepare(Some(6606), false);
         assert!(queue.release(1., true).is_empty());
-        queue.push(pending(5, 0.));
+        queue.push(pending(5, 0.), Vec3::ZERO, 0.);
         queue.clear();
         assert!(queue.release(1., true).is_empty());
     }
@@ -290,7 +221,7 @@ mod tests {
         assert!((flight_duration(20., 0.5, 0.2) - 0.3).abs() < 1e-6);
         assert!((flight_duration(20., 0.5, 0.7) - 0.2).abs() < 1e-6);
         let mut queue = queue();
-        queue.push(pending(4, 0.));
+        queue.push(pending(4, 0.), Vec3::ZERO, 0.);
         queue.frame.markers.push(Vec3::X);
         let (pending, _) = queue.release(0.3, true).remove(0);
         assert_eq!(pending.target, 14);
@@ -328,6 +259,7 @@ mod tests {
             .into_iter()
             .map(|target| survivors_core::ProjectileSnapshot {
                 id: target + 100,
+                caster: survivors_core::ProjectileCaster::Hero,
                 skill: SkillId::AutoShot,
                 target,
                 origin: Vec2::ZERO,

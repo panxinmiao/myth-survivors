@@ -5,9 +5,6 @@ pub use menilla_world::ui::minimap::{grid, outdoor_key, tiles, TILE_YARDS};
 pub fn wow_position(origin: [f32; 2], local: Vec2) -> [f32; 2] {
     menilla_world::ui::minimap::wow_position(origin, myth::math::Vec2::new(local.x, local.z))
 }
-pub fn arrow_direction(yaw: f32) -> [f32; 2] {
-    [-yaw.sin(), -yaw.cos()]
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,7 +44,7 @@ mod tests {
         }
     }
     #[test]
-    fn cardinal_positions_and_heading_follow_north_up_source_axes() {
+    fn cardinal_positions_follow_north_up_source_axes() {
         let center = grid(ORIGIN);
         for (local, expected) in [
             (Vec2::new(100., 0.), [1., 0.]),
@@ -62,15 +59,6 @@ mod tests {
             ];
             assert!((d[0] - 100. * expected[0]).abs() < 0.003);
             assert!((d[1] - 100. * expected[1]).abs() < 0.003);
-        }
-        for (yaw, expected) in [
-            (0., [0., -1.]),
-            (std::f32::consts::FRAC_PI_2, [-1., 0.]),
-            (std::f32::consts::PI, [0., 1.]),
-            (-std::f32::consts::FRAC_PI_2, [1., 0.]),
-        ] {
-            let d = arrow_direction(yaw);
-            assert!((d[0] - expected[0]).abs() < 1e-6 && (d[1] - expected[1]).abs() < 1e-6);
         }
     }
     #[test]

@@ -22,12 +22,21 @@ pub use menilla_assets::NativeAppearance;
 
 struct SourceState {
     chain: Chain,
+    creatures: Option<Arc<benilla_formats::CreatureCatalog>>,
     spells: Option<Arc<menilla_assets::spell_visual::SourceSpellCatalog>>,
     actors: ModelCache,
-    statics: BTreeMap<String, Arc<DecodedModel>>,
     pickups: Option<BTreeMap<String, Arc<DecodedModel>>>,
     appearances: AppearanceCache,
 }
+fn cached_creatures(state: &mut SourceState) -> Result<Arc<benilla_formats::CreatureCatalog>> {
+    if let Some(catalog) = &state.creatures {
+        return Ok(catalog.clone());
+    }
+    let catalog = Arc::new(benilla_formats::load_creature_catalog(&mut state.chain)?);
+    state.creatures = Some(catalog.clone());
+    Ok(catalog)
+}
+
 pub struct WowSource {
     state: Mutex<SourceState>,
     supplemental: super::SupplementalSource,
@@ -57,9 +66,9 @@ impl WowSource {
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,
+                creatures: None,
                 spells: None,
                 actors: ModelCache::new(ACTOR_CACHE_CAPACITY),
-                statics: BTreeMap::new(),
                 pickups: None,
                 appearances: AppearanceCache::new(APPEARANCE_CAPACITY),
             }),
@@ -145,9 +154,9 @@ impl WowSource {
         Ok(Self {
             state: Mutex::new(SourceState {
                 chain,
+                creatures: None,
                 spells: None,
                 actors: ModelCache::new(ACTOR_CACHE_CAPACITY),
-                statics: BTreeMap::new(),
                 pickups: None,
                 appearances: AppearanceCache::new(APPEARANCE_CAPACITY),
             }),
@@ -182,6 +191,13 @@ impl WowSource {
         state.spells = Some(catalog.clone());
         Ok(catalog)
     }
+    pub fn creatures(&self) -> Result<Arc<benilla_formats::CreatureCatalog>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
+        cached_creatures(&mut state)
+    }
     pub fn read_actor_source_bytes(&self, path: &str) -> Result<Vec<u8>> {
         let state = self
             .state
@@ -207,10 +223,12 @@ impl WowSource {
         if let Some(model) = state.actors.get(name) {
             return Ok(model);
         }
-        let mut decoded = super::decode_selected_models_with_supplemental(
+        let creatures = cached_creatures(&mut state)?;
+        let mut decoded = super::model::decode_selected_models_with_catalog(
             &mut state.chain,
             Some(&[name]),
             &self.supplemental,
+            &creatures,
         )?;
         let model = Arc::new(
             decoded
@@ -259,10 +277,12 @@ impl WowSource {
             .filter(|name| !state.actors.contains_key(*name))
             .collect();
         if !missing.is_empty() {
-            for (key, model) in super::decode_selected_models_with_supplemental(
+            let creatures = cached_creatures(&mut state)?;
+            for (key, model) in super::model::decode_selected_models_with_catalog(
                 &mut state.chain,
                 Some(&missing),
                 &self.supplemental,
+                &creatures,
             )? {
                 state.actors.insert(key, Arc::new(model));
             }
@@ -279,19 +299,6 @@ impl WowSource {
             })
             .collect())
     }
-    pub fn static_model(&self, path: &str) -> Result<Arc<DecodedModel>> {
-        let key = path.replace('/', "\\").to_ascii_lowercase();
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow!("MPQ source lock poisoned"))?;
-        if let Some(model) = state.statics.get(&key) {
-            return Ok(model.clone());
-        }
-        let model = Arc::new(super::decode_static_model(&mut state.chain, path)?);
-        state.statics.insert(key, model.clone());
-        Ok(model)
-    }
     pub fn pickups(&self) -> Result<BTreeMap<String, Arc<DecodedModel>>> {
         let mut state = self
             .state
@@ -306,11 +313,6 @@ impl WowSource {
             );
         }
         Ok(state.pickups.as_ref().unwrap().clone())
-    }
-    /// Intended for the client's single background appearance worker. The shared
-    /// lock serializes MPQ decoding; at most eight completed looks stay resident.
-    pub fn mage_appearance(&self, request: MageAppearanceRequest) -> Result<NativeAppearance> {
-        self.character_appearance(8, request)
     }
     pub fn character_appearance(
         &self,
@@ -339,8 +341,13 @@ impl WowSource {
         if let Some(result) = state.appearances.get(&key) {
             return Ok(result);
         }
-        let mut decoded =
-            super::decode_character_appearance_with_identity(&mut state.chain, class_id, request)?;
+        let creatures = cached_creatures(&mut state)?;
+        let mut decoded = super::model::decode_character_appearance_with_catalog(
+            &mut state.chain,
+            class_id,
+            request,
+            &creatures,
+        )?;
         decoded.metadata["appearance_request"] = serde_json::to_value(request)?;
         decoded.metadata["source_snapshot"] = json!(self.fingerprint);
         decoded.metadata["wardrobe_cache_key"] = json!(key);
@@ -409,8 +416,12 @@ mod tests {
             weapon_sheathed: false,
             show_helmet: true,
         };
-        let mage = source.character_appearance(8, request).unwrap();
-        let warrior = source.character_appearance(1, request).unwrap();
+        let mage = source
+            .character_appearance_with_identity(8, request.canonical())
+            .unwrap();
+        let warrior = source
+            .character_appearance_with_identity(1, request.canonical())
+            .unwrap();
         assert_ne!(mage.key, warrior.key);
         assert_eq!(mage.model["appearance"]["class"], json!(8));
         assert_eq!(warrior.model["appearance"]["class"], json!(1));
@@ -441,10 +452,10 @@ mod tests {
             })
             .collect();
         assert_eq!(attachment_ids, [(26164, 6), (26164, 5), (563, 1)]);
-        let cached = source.character_appearance(1, request).unwrap();
+        let cached = source
+            .character_appearance_with_identity(1, request.canonical())
+            .unwrap();
         assert!(Arc::ptr_eq(&warrior.decoded, &cached.decoded));
-        let mage_wrapper = source.mage_appearance(request).unwrap();
-        assert!(Arc::ptr_eq(&mage.decoded, &mage_wrapper.decoded));
         let explicit = source
             .character_appearance_with_identity(8, request.canonical())
             .unwrap();
@@ -452,7 +463,9 @@ mod tests {
         assert!(Arc::ptr_eq(&mage.decoded, &explicit.decoded));
         // Warlock (9) is supported by the nine-class catalog; 6 is not a
         // playable class ID in the fixed source version.
-        assert!(source.character_appearance(6, request).is_err());
+        assert!(source
+            .character_appearance_with_identity(6, request.canonical())
+            .is_err());
     }
 
     #[test]
@@ -464,10 +477,15 @@ mod tests {
             display_ids: [36440, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             weapon_sheathed: true,
             show_helmet: true,
-        };
-        let visible = source.mage_appearance(request).unwrap();
+        }
+        .canonical();
+        let visible = source
+            .character_appearance_with_identity(8, request)
+            .unwrap();
         request.show_helmet = false;
-        let hidden = source.mage_appearance(request).unwrap();
+        let hidden = source
+            .character_appearance_with_identity(8, request)
+            .unwrap();
         assert_ne!(visible.key, hidden.key);
         assert_eq!(visible.model["appearance"]["hair_visible"], json!(false));
         assert_eq!(hidden.model["appearance"]["hair_visible"], json!(true));
@@ -477,7 +495,9 @@ mod tests {
             json!(request.display_ids)
         );
         request.show_helmet = true;
-        let restored = source.mage_appearance(request).unwrap();
+        let restored = source
+            .character_appearance_with_identity(8, request)
+            .unwrap();
         assert!(Arc::ptr_eq(&visible.decoded, &restored.decoded));
         assert_eq!(visible.key, restored.key);
     }
@@ -493,7 +513,9 @@ mod tests {
             weapon_sheathed: false,
             show_helmet: true,
         };
-        let original = source.character_appearance(1, legacy).unwrap();
+        let original = source
+            .character_appearance_with_identity(1, legacy.canonical())
+            .unwrap();
         let mut request = legacy.canonical();
         request.sex = 0;
         let male = source

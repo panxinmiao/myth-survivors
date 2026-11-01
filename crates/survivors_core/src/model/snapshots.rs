@@ -192,9 +192,16 @@ pub struct GemSnapshot {
     pub xp: f32,
     pub pulled: bool,
 }
+/// The real rule producer; clients must not infer a caster from skill or coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProjectileCaster {
+    Hero,
+    TalentPet,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectileSnapshot {
     pub id: EntityId,
+    pub caster: ProjectileCaster,
     pub skill: SkillId,
     /// Original GO identity and deadline; presentation must not infer the target.
     pub target: EntityId,

@@ -134,13 +134,28 @@ fn prepare(request_json: &str) -> Result<()> {
                 None => worker_contract::cached_manifest(&request, &source.fingerprint, region)?
                     .context("Cached region metadata missing")?,
             };
+            // A cache-hit Worker only prewarms source sound tables. The Window
+            // owns the real resident surface Arc and rebinds both consumers at
+            // publication; no ADT is read and no second surface payload returns.
+            let surface_ground = match &package {
+                Some(package) => package.surface_ground.clone(),
+                None => Some(Arc::new(source.with_chain(|chain| {
+                    menilla_world::sound::footsteps::FootstepData::from_chunks(
+                        chain,
+                        std::iter::empty::<&benilla_formats::ChunkMesh>(),
+                    )
+                })?)),
+            };
             emit_progress(RegionLoadProgress {
                 stage: "region_audio",
                 completed: 0,
                 total: 1,
             });
             let audio = if request["audio"].as_bool() == Some(true) {
-                Some(WowAudio::prepare_region(data, manifest)?.encode_worker()?)
+                Some(
+                    WowAudio::prepare_region(&source, manifest, surface_ground.clone())?
+                        .encode_worker()?,
+                )
             } else {
                 None
             };
@@ -156,7 +171,7 @@ fn prepare(request_json: &str) -> Result<()> {
                 total: 1,
             });
             let mut effects = BenillaEffects::load_with_source(data, &source)?;
-            effects.load_region_doodads(&source, manifest)?;
+            effects.load_region_doodads(&source, manifest, surface_ground)?;
             let effects = effects.into_worker_parts()?;
             emit_stage("region_effects", &mut stage_started);
             // Refresh the exact actor source dependencies needed by native
@@ -507,6 +522,7 @@ impl MapReceiver {
             Some(
                 kind @ ("package_header"
                 | "package_ground"
+                | "package_surface"
                 | "package_bins"
                 | "package_gameplay"
                 | "package_camera"
@@ -534,7 +550,11 @@ impl MapReceiver {
                             .finish(std::mem::take(&mut self.models), self.source.clone())?,
                     ),
                 };
-                let effects = std::mem::take(&mut self.effects).finish()?;
+                let mut effects = std::mem::take(&mut self.effects).finish()?;
+                effects.bind_surface_ground(package.surface_ground.clone());
+                if let Some(audio) = &mut self.audio {
+                    audio.bind_surface_ground(package.surface_ground.clone());
+                }
                 let prepared = PreparedMap {
                     package,
                     audio: self.audio.take(),

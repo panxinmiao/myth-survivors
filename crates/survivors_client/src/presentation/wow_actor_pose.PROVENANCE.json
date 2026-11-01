@@ -1,0 +1,41 @@
+{
+  "upstream_commit": "03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3",
+  "game_base": "321af6f",
+  "source_files": [
+    {
+      "path": "crates/benilla-app/src/entities/missile.rs",
+      "sha256": "1aff3d1e22bf9e7fc7b9e35f7d21323f8ef3cdd58130b44959ed44fbc998a52e"
+    },
+    {
+      "path": "crates/benilla-app/src/creature_anim/spell_visual.rs",
+      "sha256": "51581066f65c00be150befa826a26ca1461da17804ff16db5dc8b6537be69309"
+    },
+    {
+      "path": "crates/benilla-app/src/creature_anim/events.rs",
+      "sha256": "887b7f433aa5316351bec98d6aa0e503e70aa224e7632567c499cd484be684f5"
+    },
+    {
+      "path": "crates/benilla-app/src/creature_anim/select.rs",
+      "sha256": "be8ca82599974168c25dd1f8ea6e310e8f317367e5fa541a571bf05d70540072"
+    },
+    {
+      "path": "crates/benilla-app/src/net/motion.rs",
+      "sha256": "3568e501ea060bb6f20d44ec6f2ec155e7f80460bc518c4ace415cb46427556f"
+    }
+  ],
+  "contracts": {
+    "caster": "Core ProjectileCaster and TalentPetCast carry the real immutable producer, existing projectile ID and target ID. No additional serial, RNG, damage, cooldown or arrival clock. Hero class producers remain Hero; the talent projectile is TalentPet.",
+    "namespace": "TALENT_PET_OWNER is a named visual-only owner key for the unique talent pet, mapped directly to its actual Actor. It is not a Core enemy/target/entity ID. source_kit_actor/owners, parent alpha, ambient, visibility, props and typed attachments all share this mapping.",
+    "cast": "An accepted TalentPetCast selects the actual shared spell Cast AnimationIntent. It never queues a melee attack alias or an additional Hero Cast. FX Cast binds that pet; the projectile snapshot chooses its real launch.",
+    "impact": "TalentPetCast is GO, not impact. The old immediate pet Impact is removed. Existing confirmed Core Hit remains the unique victim Impact/audio trigger; it is not guessed back into a caster or a second arrival.",
+    "marker": "Hero event consumers pass the full CastAnimationEvent, including source_point, to source_attachments::event_point. Unavailable bones preserve the authored model point and do not discard a real contact receipt. The attachment-only missile fallback retains its independent bone/root cascade.",
+    "walk": "Active hero forms receive the same actual player walk-speed input as the human frame. Unarmed form/pet and dead-unit Wielded facts remain unchanged.",
+    "origin": "World unit roots use the source M2 origin: hero Core ground_y+jump.height, other units validated ground. No whole-unit bounds-min or body_bind_min_y translation. Prefab root and the WoW->Myth basis remain unchanged; bbox/equipment/preview metadata stays available for its own duties."
+  },
+  "verification": [
+    "Existing actual talent dispatcher fixture now proves event/projectile identity, exactly one existing serial, identical raw damage/crit RNG sequence and unchanged deadline.",
+    "Consumer FX fixture separates hero/pet launch points, asserts the real pet Cast parent and exactly one confirmed victim Impact.",
+    "Existing jump-origin fixture proves ground+jump once and that a low equipment child does not move the scaled unit root.",
+    "Root owns unified Native/Web validation; no local Cargo execution."
+  ]
+}

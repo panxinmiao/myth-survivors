@@ -7,7 +7,7 @@ use menilla_assets::{
 };
 use menilla_world::effects::chain::{ChainBinding, ChainPlay, ChainRuntime};
 use myth::prelude::{Mat4, Vec3};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
@@ -205,6 +205,19 @@ impl ChainBeams {
                         .entry((skill.definition().spell_id, None))
                         .or_default()
                         .push(Some(*target));
+                }
+                Event::TalentPetCast {
+                    skill, target_id, ..
+                } => {
+                    let caster = super::super::wow_actor_pose::caster_owner(
+                        survivors_core::ProjectileCaster::TalentPet,
+                    );
+                    let key = (skill.definition().spell_id, caster);
+                    self.groups
+                        .entry(key)
+                        .or_default()
+                        .push_back(vec![Some(*target_id)]);
+                    self.targets.entry(key).or_default().push(Some(*target_id));
                 }
                 Event::SummonMissile {
                     summon,

@@ -1,6 +1,6 @@
 //! Bounded Native PCM acceptance of a real placed-model clock and source kits.
 use super::*;
-use anyhow::{Context, ensure};
+use anyhow::{ensure, Context};
 use menilla_assets::source_creature_animation::AnimRng;
 use menilla_world::{
     runtime::source_doodads::{Doodads, Gate},
@@ -8,7 +8,12 @@ use menilla_world::{
 };
 use myth::prelude::{Affine3A, Scene};
 
-pub(super) fn verify(data: &Path, manifest: &Value, output: &Path) -> Result<Value> {
+pub(super) fn verify(
+    data: &Path,
+    manifest: &Value,
+    ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
+    output: &Path,
+) -> Result<Value> {
     const MODEL: &str = r"World\Generic\Human\Passive Doodads\Bellows\bellows.m2";
     const KEY: &str = "native-pcm-bellows";
     const DT: f32 = 1. / 60.;
@@ -58,7 +63,7 @@ pub(super) fn verify(data: &Path, manifest: &Value, output: &Path) -> Result<Val
         "real bellows did not arm a source host"
     );
     let mut rng = AnimRng::default();
-    let mut audio = WowAudio::new(data, manifest, false)?;
+    let mut audio = WowAudio::new(data, manifest, false, ground)?;
     let sound_files = expected
         .iter()
         .filter_map(|id| audio.kits.get(*id))

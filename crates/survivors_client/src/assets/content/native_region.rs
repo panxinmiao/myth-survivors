@@ -16,8 +16,7 @@ use anyhow::{ensure, Context, Result};
 use benilla_formats::environment::{PlacementId, RegionEnvironment, WmoPlacement};
 use benilla_formats::source_terrain::TerrainTile;
 use benilla_formats::{
-    accumulate_wmo_group_collision, load_m2_collision_hull, parse_wmo_root, Chain, ChunkMesh,
-    WmoInstance, CHUNK_SIZE, TILE_SIZE,
+    load_m2_collision_hull, Chain, ChunkMesh, WmoInstance, CHUNK_SIZE, TILE_SIZE,
 };
 use glam::Vec3;
 use menilla_assets::DecodedModel;
@@ -25,9 +24,7 @@ use menilla_assets::{
     coords::{local_position as local, placement_rotation},
     environment::atmosphere_assets::{load_environment_assets, EnvironmentAssets},
     environment_extract,
-    scene::{
-        append_wmo_groups, read_adts, read_wmo_collision, AdtSources, CollisionKind, RoomPlacement,
-    },
+    scene::{read_adts, AdtSources, PreparedWmo, RoomPlacement},
     terrain_packing::{build_tile_selected_cached, LayerCache},
 };
 use serde_json::{json, Value};
@@ -307,6 +304,7 @@ pub struct NativeRegion {
     pub environment: Arc<RegionEnvironment>,
     pub atmosphere: Arc<EnvironmentAssets>,
     pub lighting_catalog: Arc<benilla_formats::LightCatalog>,
+    pub surface_ground: Arc<menilla_world::sound::footsteps::FootstepData>,
 }
 
 /// Source-space region identity for minimap/audio lookups that do not need any
@@ -416,6 +414,7 @@ fn decode_region_impl(
             wdt.global_wmo()
                 .context("one-object WDT has no global WMO")?,
             progress,
+            None,
         );
     }
     let play_half = PLAY_HALF.max((identity.battlefield_radius() + 20.).ceil());
@@ -471,7 +470,11 @@ fn decode_region_impl(
             doodad_set: source.doodad_set,
             name_set: source.name_set,
         };
-        let mut region = interior::decode(chain, identity, &global, progress)?;
+        let surface_ground = Arc::new(menilla_world::sound::footsteps::FootstepData::from_chunks(
+            chain, &chunks,
+        )?);
+        let mut region =
+            interior::decode(chain, identity, &global, progress, Some(surface_ground))?;
         region.metadata["terrain_source"] = json!("adt_wmo");
         region.metadata["adts"] = json!(adts);
         region.metadata["world_placement_source"] = json!({"kind":"ADT MODF","unique_id":source.unique_id,
@@ -589,8 +592,10 @@ fn decode_region_impl(
         "shadow_bytes":tile.shadow_array.bytes.len()
     })).collect();
 
+    let mut wmo_prepared = BTreeMap::<String, PreparedWmo>::new();
     let connected_ground = interior::adt_ground(
         chain,
+        &mut wmo_prepared,
         &wmos,
         center,
         spawn_ground_wow - center_z,
@@ -760,8 +765,8 @@ fn decode_region_impl(
         });
         let p = local(w.position, center);
         let rotation = placement_rotation(w.rotation);
-        let root_bytes = chain.read(&w.model)?;
-        let root = parse_wmo_root(&root_bytes)?;
+        let prepared = prepared_wmo(&mut wmo_prepared, chain, &w.model)?;
+        let root = &prepared.root;
         // Instance origins can be thousands of yards from the visible room.
         // Test transformed MOGI bounds, never the origin alone (Monastery).
         let overlaps = root.group_infos().is_empty()
@@ -784,6 +789,7 @@ fn decode_region_impl(
         if !overlaps {
             continue;
         }
+        prepared.complete(chain)?;
         let (file, validation) = if let Some(decoded) = building_models.get(&w.model) {
             decoded.clone()
         } else {
@@ -796,7 +802,7 @@ fn decode_region_impl(
                 .next()
                 .unwrap_or("building");
             let file = identity.static_asset_key("buildings", building_models.len(), stem);
-            let decoded = super::model::decode_static_model(chain, &w.model)?;
+            let decoded = prepared.decode_model(chain)?;
             let validation = decoded.metadata.clone();
             models.insert(file.clone(), Arc::new(decoded));
             building_models.insert(w.model.clone(), (file.clone(), validation.clone()));
@@ -806,32 +812,20 @@ fn decode_region_impl(
             .wmo_models
             .iter()
             .position(|model| model.source_path.eq_ignore_ascii_case(&w.model));
-        let mut fresh_environment_model = environment_model
-            .is_none()
-            .then(|| environment_extract::model(&w.model, &root_bytes, &root));
         let room_placement = RoomPlacement {
             source: &w.model,
             unique_id: w.unique_id,
-            wmo_id: benilla_formats::wmo_root_id(&root_bytes),
+            wmo_id: benilla_formats::wmo_root_id(&prepared.root_bytes),
             name_set: w.name_set,
             position: p,
             rotation,
         };
-        append_wmo_groups(
-            chain,
-            &w.model,
-            &root,
-            fresh_environment_model.as_mut(),
-            &room_placement,
-            &mut wmo_rooms,
-        )?;
+        prepared.append_rooms(&room_placement, &mut wmo_rooms);
         let environment_model = if let Some(index) = environment_model {
             index
         } else {
-            let mut model = fresh_environment_model.expect("new WMO environment");
-            environment_extract::finish_model(&mut model);
             let index = environment.wmo_models.len();
-            environment.wmo_models.push(model);
+            environment.wmo_models.push(prepared.environment.clone());
             index
         };
         environment.wmo_placements.push(WmoPlacement {
@@ -840,7 +834,7 @@ fn decode_region_impl(
             name_set: w.name_set,
             transform: environment_extract::source_transform(w.position, w.rotation, 1.),
         });
-        let physical = read_wmo_collision(chain, &w.model, CollisionKind::Physical)?;
+        let physical = &prepared.physical;
         let physical_positions: Vec<_> = physical
             .positions
             .iter()
@@ -856,7 +850,7 @@ fn decode_region_impl(
                 "method":"one-yard occupied cells from original wall triangles intersecting the ground-relative body slab; horizontal floors excluded",
                 "walk_height_band":[0.35,WALK_HIGH]}));
         }
-        let hull = read_wmo_collision(chain, &w.model, CollisionKind::Camera)?;
+        let hull = &prepared.camera;
         let positions: Vec<_> = hull
             .positions
             .iter()
@@ -986,7 +980,7 @@ fn decode_region_impl(
         "source_encounter":identity.source_record(),
         "gameplay_bounds":{"shape":"circle","origin":[0.0,0.0],"radius":identity.battlefield_radius(),"boundary_buffer":10.0,"reentry_buffer":6.0,"source":"original movement code: distance > radius+10 projects to radius+6"},
         "playable_bounds":{"min":[-play_half,-play_half],"max":[play_half,play_half]},
-        "adts":adts,"chunks":source_chunks,"textures":texture_details,"instances":instances,"obstacles":blockers,"liquids":liquid_info,"wmo_rooms":wmo_rooms,
+        "adts":adts,"chunks":source_chunks,"textures":texture_details,"source_wmo_prepare":wmo_prepared.values().map(PreparedWmo::diagnostics).collect::<Vec<_>>(),"instances":instances,"obstacles":blockers,"liquids":liquid_info,"wmo_rooms":wmo_rooms,
         "validation":validation,
         "limitations":collision["limitations"],
         "rendering_limits":[
@@ -1007,7 +1001,22 @@ fn decode_region_impl(
         environment: Arc::new(environment),
         atmosphere: atmosphere_assets,
         lighting_catalog: Arc::new(lights),
+        surface_ground: Arc::new(menilla_world::sound::footsteps::FootstepData::from_chunks(
+            chain, &chunks,
+        )?),
     })
+}
+
+fn prepared_wmo<'a>(
+    cache: &'a mut BTreeMap<String, PreparedWmo>,
+    chain: &mut Chain,
+    source: &str,
+) -> Result<&'a mut PreparedWmo> {
+    let key = source.to_ascii_lowercase();
+    if !cache.contains_key(&key) {
+        cache.insert(key.clone(), PreparedWmo::root(chain, source)?);
+    }
+    Ok(cache.get_mut(&key).expect("prepared WMO inserted"))
 }
 
 fn source_liquid_metadata(environment: &RegionEnvironment) -> Value {

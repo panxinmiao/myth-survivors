@@ -48,6 +48,7 @@ pub struct BenillaView {
     pub combat_text: crate::presentation::combat_text::CombatText,
     pending: Vec<(Snapshot, Vec<Event>, f32)>,
     pending_blood: Vec<menilla_world::effects::blood::BloodRequest>,
+    camera_looking: bool,
 }
 
 /// A map transaction retains the original GPU pass alongside its runtime.
@@ -73,7 +74,11 @@ impl BenillaView {
         } else {
             BenillaEffects::empty()
         };
-        effects.load_region_doodads(&package.source, &package.manifest)?;
+        effects.load_region_doodads(
+            &package.source,
+            &package.manifest,
+            package.surface_ground.clone(),
+        )?;
         let mut textures = effects.take_textures();
         let telegraph_texture_base = textures.len();
         let mut hud_textures = WowWorld::telegraph_textures();
@@ -111,6 +116,7 @@ impl BenillaView {
             combat_text,
             pending: Vec::new(),
             pending_blood: Vec::new(),
+            camera_looking: false,
         })
     }
 
@@ -189,6 +195,10 @@ impl BenillaView {
         self.install_region(package, attachments);
         Ok(())
     }
+    pub(crate) fn set_camera_looking(&mut self, looking: bool) {
+        self.camera_looking = looking;
+    }
+
     pub(crate) fn prepare_actor_animations(&mut self, world: &mut WowWorld) {
         world.set_source_environment_config(self.ui.source_environment_config());
         world.camera_cvars(|name| self.ui.cvar(name));
@@ -335,7 +345,7 @@ impl BenillaView {
         self.pass.set_frame(frame, vp.to_cols_array_2d());
         self.ui.prepare_combat_text(&mut self.combat_text, &vp);
         self.ui
-            .prepare_nameplates(engine, world, &self.attachments, &vp);
+            .prepare_nameplates(engine, world, &self.attachments, &vp, self.camera_looking);
         self.ui.prepare_render(engine);
     }
 

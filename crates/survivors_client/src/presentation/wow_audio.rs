@@ -1,5 +1,5 @@
 //! Game sound/event routing over Menilla source selectors and its incubating audio runtime.
-//! Table interpretation follows pinned benilla 7a403d0506fc4958f9aedb1f358d8032e3720240.
+//! Table interpretation follows pinned benilla 03b99f4942a3f0f83497a9dfdc705d7a3c07a8d3.
 //! Copyright (c) 2026 Sam. SPDX-License-Identifier: MIT OR Apache-2.0
 //!
 //! The simulation owns every event. Audio has an independent variation RNG and
@@ -28,12 +28,13 @@ use benilla_formats::{self as bf, sound_kit_flags, Chain, SoundKitCatalog};
 use benilla_ui::script::{MusicRequest, SoundRequest};
 use myth_audio::{AudioConfig, AudioEngine, Bus, ClipId, Playback, VoiceId};
 use serde_json::{json, Value};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
     sync::Arc,
 };
-use survivors_core::{Command, Event, Phase, SkillId, Snapshot, Vec2};
+use survivors_core::{Command, Event, Phase, ProjectileCaster, SkillId, Snapshot, Vec2};
 
 const HERO_OWNER: u64 = u64::MAX;
 const AMBIENCE_OWNER: u64 = u64::MAX - 1;
@@ -159,6 +160,13 @@ pub(crate) struct PreparedRegionAudio {
 
 #[cfg(target_arch = "wasm32")]
 impl PreparedRegionAudio {
+    pub(crate) fn bind_surface_ground(
+        &mut self,
+        ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
+    ) {
+        self.footsteps.bind_surface_ground(ground);
+    }
+
     pub(crate) fn encode_worker(&self) -> Result<Vec<u8>> {
         menilla_assets::wire::encode(self)
     }
@@ -231,6 +239,7 @@ pub(crate) struct WowAudio {
     now: f32,
     listener: [f32; 3],
     listener_orientation: [f32; 4],
+    caster_origins: [Option<[f32; 3]>; 2],
     loops: HashMap<LoopKey, LoopVoice>,
     channels: Vec<ChannelVoice>,
     visual_flights: HashMap<u64, MissileFlight>,
@@ -280,14 +289,33 @@ impl WowAudio {
         self.footsteps.set_source_environment(frame);
     }
 
+    /// Current installed actor roots, supplied after world sync. A missing pet
+    /// remains absent rather than borrowing the hero's source position.
+    pub(crate) fn source_caster_origin(
+        &mut self,
+        caster: ProjectileCaster,
+        origin: Option<[f32; 3]>,
+    ) {
+        self.caster_origins[match caster {
+            ProjectileCaster::Hero => 0,
+            ProjectileCaster::TalentPet => 1,
+        }] = origin;
+    }
+
     /// CPU/archive work only. The host runs this on its map-loading worker and
     /// keeps the core in Menu until both the visual scene and this data are ready.
-    pub(crate) fn prepare_region(data: &Path, manifest: &Value) -> Result<PreparedRegionAudio> {
+    pub(crate) fn prepare_region(
+        source: &WowSource,
+        manifest: &Value,
+        ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
+    ) -> Result<PreparedRegionAudio> {
         anyhow::ensure!(
             manifest["region"]["loaded"].as_bool() != Some(false),
             "cannot prepare map audio from an unloaded menu region"
         );
+        let data = source.data.as_path();
         let mut chain = bf::open_chain(data)?;
+        let creatures = source.creatures()?;
         let voices = bf::load_creature_voice_catalog(&mut chain)?;
         let areas = bf::load_area_sound_catalog(&mut chain)?;
         let area_id = manifest_area(manifest);
@@ -296,7 +324,7 @@ impl WowAudio {
             .and_then(|area| area.ambience)
             .map_or(0, |row| row.kits[0]);
         Ok(PreparedRegionAudio {
-            footsteps: footsteps::Footsteps::new(data, manifest)?,
+            footsteps: footsteps::Footsteps::new(data, manifest, ground, &creatures)?,
             creatures: creature_bindings(manifest, &voices),
             area_id,
             ambience,
@@ -320,6 +348,7 @@ impl WowAudio {
         self.visual_flights.clear();
         self.summon_flights.clear();
         self.seen_missiles.clear();
+        self.caster_origins = [None; 2];
         self.hazard_lifecycle.clear();
         self.melee.reset();
         self.barks.clear();
@@ -394,13 +423,19 @@ impl WowAudio {
         self.source_config.listener(character, camera, false)
     }
     #[cfg(any(not(target_arch = "wasm32"), test))]
-    pub(crate) fn new(data: &Path, manifest: &Value, audible: bool) -> Result<Self> {
-        Self::new_with_source(Arc::new(WowSource::open(data)?), manifest, audible)
+    pub(crate) fn new(
+        data: &Path,
+        manifest: &Value,
+        audible: bool,
+        ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
+    ) -> Result<Self> {
+        Self::new_with_source(Arc::new(WowSource::open(data)?), manifest, audible, ground)
     }
     pub(crate) fn new_with_source(
         source: Arc<WowSource>,
         manifest: &Value,
         audible: bool,
+        ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
     ) -> Result<Self> {
         let data = source.data.as_path();
         let mut chain = bf::open_chain(data)?;
@@ -408,6 +443,7 @@ impl WowAudio {
         let definitions = source.spell_visuals()?;
         let voice_table = bf::load_creature_voice_catalog(&mut chain)?;
         let zones = bf::load_area_sound_catalog(&mut chain)?;
+        let creature_catalog = source.creatures()?;
         let mut spells = HashMap::new();
         for id in SkillId::RUNTIME
             .into_iter()
@@ -470,7 +506,7 @@ impl WowAudio {
             model_emitters: Default::default(),
             model_dt: 0.,
             music: music::new_with_source(data, source.supplemental_snapshot())?,
-            footsteps: footsteps::Footsteps::new(data, manifest)?,
+            footsteps: footsteps::Footsteps::new(data, manifest, ground, &creature_catalog)?,
             source,
             chain,
             melee,
@@ -495,6 +531,7 @@ impl WowAudio {
             now: 0.,
             listener: [0.; 3],
             listener_orientation: [0., 0., 0., 1.],
+            caster_origins: [None; 2],
             loops: HashMap::new(),
             channels: Vec::new(),
             visual_flights: HashMap::new(),
@@ -1146,6 +1183,16 @@ impl WowAudio {
         self.seen_missiles.retain(|_, until| *until > self.now);
         let y = snapshot.hero.ground_y + 1.;
         let point = |p: Vec2| [p.x, y, p.z];
+        let caster_origins = self.caster_origins;
+        let projectile_point = |caster, position: Vec2| match caster {
+            ProjectileCaster::Hero => Some(caster_origins[0].map_or_else(
+                || point(position),
+                |origin| [position.x, origin[1], position.z],
+            )),
+            ProjectileCaster::TalentPet => {
+                caster_origins[1].map(|origin| [position.x, origin[1], position.z])
+            }
+        };
         let hero = point(snapshot.hero.position);
         let mut desired = HashSet::new();
         let area_changes = self.area_owners.sync(
@@ -1313,20 +1360,23 @@ impl WowAudio {
                 if projectile.skill == SkillId::ArcaneMissiles {
                     continue;
                 }
+                let Some(position) = projectile_point(projectile.caster, projectile.position)
+                else {
+                    continue;
+                };
                 if !self.seen_missiles.contains_key(&projectile.id) {
                     self.seen_missiles
                         .insert(projectile.id, self.now + projectile.remaining + 3.);
                     self.start_loop(
                         LoopKey::Missile(projectile.id),
                         self.spell(projectile.skill.definition().spell_id).missile,
-                        Some(point(projectile.position)),
+                        Some(position),
                         self.now + projectile.remaining,
                         None,
                     );
                 }
                 if let Some(voice) = self.loops.get(&LoopKey::Missile(projectile.id)) {
-                    self.engine
-                        .set_position(voice.voice, point(projectile.position));
+                    self.engine.set_position(voice.voice, position);
                 }
             }
         }
@@ -1395,6 +1445,18 @@ impl WowAudio {
                 }
             }
             match *event {
+                Event::TalentPetCast { skill, .. } if !ended => {
+                    if let Some(origin) = caster_origins[1] {
+                        let sounds = self.spell(skill.definition().spell_id);
+                        self.once(
+                            sounds.cast,
+                            origin,
+                            Some(crate::presentation::wow_actor_pose::TALENT_PET_OWNER),
+                        );
+                    }
+                    // The actual projectile ID owns the snapshot missile lane;
+                    // the actual Hit owns Impact. GO does not replay either stage.
+                }
                 Event::SummonMissile {
                     id,
                     summon,
@@ -1467,7 +1529,11 @@ impl WowAudio {
                     let sounds = self.spell(skill.definition().spell_id);
                     // Auto-spells have already been released; don't invent a
                     // pre-cast charging loop that extends their rule timing.
-                    self.once(sounds.cast, point(origin), Some(HERO_OWNER));
+                    self.once(
+                        sounds.cast,
+                        caster_origins[0].unwrap_or_else(|| point(origin)),
+                        Some(HERO_OWNER),
+                    );
                 }
                 Event::SpellApplied {
                     skill, position, ..
@@ -1693,6 +1759,7 @@ impl WowAudio {
             "source_cvars":self.source_config,"source_effective_gains":self.applied_gains,
             "source_window_focused":self.focused,"source_listener_position":self.listener,
             "source_listener_orientation":self.listener_orientation,
+            "source_caster_origins":{"hero":self.caster_origins[0],"talent_pet":self.caster_origins[1]},
             "source_model_events":self.model_sounds.stats(),"source_model_output":self.model_emitters.stats(),
             "source_snapshot":self.source.fingerprint,
             "supplemental_dependencies":self.source.provenance["supplemental_dependencies"],
@@ -1760,7 +1827,7 @@ pub(crate) fn verify(
     let manifest = &package.manifest;
     let region = verification_region(manifest)?;
     std::fs::create_dir_all(output)?;
-    let mut audio = WowAudio::new(data, manifest, false)?;
+    let mut audio = WowAudio::new(data, manifest, false, package.surface_ground.clone())?;
     // Background music must never make a missing SFX route appear audible.
     audio.music.set_automatic_enabled(&mut audio.engine, false);
     // sync resolves ADT zone changes on every call. Setting only the current
@@ -1789,7 +1856,8 @@ pub(crate) fn verify(
     let immutable = snapshot.clone();
     let source_behavior = verify_source_behavior(&mut audio, &snapshot, output)?;
     let combat_behavior = verify_combat_behavior(&mut audio, package, output)?;
-    let model_source_events = model_sounds_probe::verify(data, manifest, output)?;
+    let model_source_events =
+        model_sounds_probe::verify(data, manifest, package.surface_ground.clone(), output)?;
     let rune_audio = verify_rune_audio(&mut audio, region, output)?;
     // Isolate every route: a background bed must not make a missing spell pass.
     audio.ambience = 0;
@@ -2007,7 +2075,7 @@ pub(crate) fn verify(
     let mut device = Value::Null;
     let mut device_passed = !audible;
     if audible {
-        let mut live = WowAudio::new(data, manifest, true)?;
+        let mut live = WowAudio::new(data, manifest, true, package.surface_ground.clone())?;
         live.sync(&initial, &[], 0., [0.; 3], [0., 0., 0., 1.]);
         let events = [Event::Cast {
             skill: SkillId::Fireball,
@@ -2473,6 +2541,7 @@ fn verify_source_behavior(
     fixture
         .projectiles
         .push(survivors_core::ProjectileSnapshot {
+            caster: ProjectileCaster::Hero,
             id: 99103,
             skill,
             target: 99203,
@@ -2529,6 +2598,76 @@ fn verify_source_behavior(
     write_wav(&output.join("environment-resolved-impact.wav"), &hazard_pcm)?;
     fixture.phase = Phase::Playing;
     reset(audio, &mut fixture)?;
+    // Exercise the real pet receipt and snapshot lane without a hero Cast or
+    // synthetic arrival. Missing installed pet facts must not borrow hero Y.
+    let pet_spell = audio.spell(SkillId::Frostbolt.definition().spell_id);
+    let pet_cast_key = pet_spell.cast.context("Frostbolt cast kit")?.to_string();
+    let pet_missile_key = pet_spell
+        .missile
+        .context("Frostbolt missile kit")?
+        .to_string();
+    let pet_impact_key = pet_spell
+        .impact
+        .context("Frostbolt impact kit")?
+        .to_string();
+    let pet_before = [&pet_cast_key, &pet_missile_key, &pet_impact_key]
+        .map(|key| audio.plays.get(key).copied().unwrap_or(0));
+    fixture
+        .projectiles
+        .push(survivors_core::ProjectileSnapshot {
+            caster: ProjectileCaster::TalentPet,
+            id: 99301,
+            skill: SkillId::Frostbolt,
+            target: 99302,
+            origin: Vec2::ZERO,
+            total: 0.3,
+            position: Vec2::ZERO,
+            target_position: Vec2::new(0., -3.),
+            remaining: 0.3,
+        });
+    audio.source_caster_origin(ProjectileCaster::Hero, Some([0., 15., 0.]));
+    audio.source_caster_origin(ProjectileCaster::TalentPet, None);
+    audio.sync(&fixture, &[], 0., [0.; 3], [0., 0., 0., 1.]);
+    let missing_pet_does_not_borrow_hero = !audio.loops.contains_key(&LoopKey::Missile(99301));
+    audio.source_caster_origin(ProjectileCaster::TalentPet, Some([0.; 3]));
+    audio.sync(
+        &fixture,
+        &[Event::TalentPetCast {
+            skill: SkillId::Frostbolt,
+            projectile: 99301,
+            target_id: 99302,
+            origin: Vec2::ZERO,
+            target: Vec2::new(0., -3.),
+        }],
+        0.,
+        [0.; 3],
+        [0., 0., 0., 1.],
+    );
+    audio.sync(&fixture, &[], 0., [0.; 3], [0., 0., 0., 1.]);
+    fixture.projectiles.clear();
+    audio.sync(
+        &fixture,
+        &[Event::Hit {
+            skill: SkillId::Frostbolt,
+            target: 99302,
+            position: Vec2::new(0., -3.),
+            damage: 1.,
+            critical: false,
+        }],
+        0.,
+        [0.; 3],
+        [0., 0., 0., 1.],
+    );
+    let pet_stage_counts = [&pet_cast_key, &pet_missile_key, &pet_impact_key]
+        .map(|key| audio.plays.get(key).copied().unwrap_or(0))
+        .into_iter()
+        .zip(pet_before)
+        .map(|(after, before)| after - before)
+        .collect::<Vec<_>>();
+    let pet_pcm = audio.engine.render_offline_frames(48_000)?;
+    let pet_receipt_once = pet_stage_counts == [1, 1, 1] && peak(&pet_pcm) > 0.0001;
+    audio.caster_origins = [None; 2];
+    reset(audio, &mut fixture)?;
     let step_kit = audio.footsteps.kit_ids().into_iter().find(|id| {
         audio.kits.get(*id).is_some_and(|kit| {
             kit.files
@@ -2561,6 +2700,8 @@ fn verify_source_behavior(
         && no_late_replay
         && hazard_impact_count == 1
         && peak(&hazard_pcm) > 0.0001
+        && missing_pet_does_not_borrow_hero
+        && pet_receipt_once
         && peak(&step_pcm) > 0.0001;
     let report = json!({"passed":passed,"cache_case_slash_normalized":normalized_cache,
         "play_sound_file_two_slots":file_two_slot_gate,"ordinary_kit_voices":ordinary_kit_voices,
@@ -2575,6 +2716,9 @@ fn verify_source_behavior(
         "environment_resolved_impact_kit":hazard_impact_kit,
         "environment_resolved_impact_count":hazard_impact_count,
         "environment_resolved_impact_pcm_peak":peak(&hazard_pcm),
+        "pet_missing_root_does_not_borrow_hero":missing_pet_does_not_borrow_hero,
+        "pet_cast_missile_actual_hit_once":pet_receipt_once,
+        "pet_cast_missile_impact_counts":pet_stage_counts,"pet_pcm_peak":peak(&pet_pcm),
         "footstep_kit":step_kit,"footstep_pcm_peak":peak(&step_pcm)});
     std::fs::write(
         output.join("sfx-source-behavior.json"),
@@ -2750,6 +2894,25 @@ fn write_wav(path: &Path, frames: &[[f32; 2]]) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn fixture_surface_ground(
+        source: &WowSource,
+        manifest: &Value,
+    ) -> Arc<menilla_world::sound::footsteps::FootstepData> {
+        let adts = manifest["region"]["adts"]
+            .as_array()
+            .expect("fixture region ADTs")
+            .iter()
+            .map(|path| path.as_str().expect("fixture ADT path").to_owned())
+            .collect::<Vec<_>>();
+        Arc::new(
+            source
+                .with_chain(|chain| {
+                    menilla_world::sound::footsteps::FootstepData::read(chain, &adts)
+                })
+                .unwrap(),
+        )
+    }
+
     #[test]
     fn audio_verification_uses_explicit_selected_region_rules() {
         use survivors_core::{ClassId, Config, RegionId, Simulation, FIXED_DT};
@@ -2805,11 +2968,16 @@ mod tests {
         );
         let mut menu = elwynn.clone();
         menu["region"]["loaded"] = json!(false);
-        let mut audio = WowAudio::new(&data, &menu, false).unwrap();
+        let mut audio = WowAudio::new(&data, &menu, false, None).unwrap();
         let engine_before = format!("{:?}", audio.engine.status());
         let music_before = audio.music.evidence();
         let original_ambience = audio.ambience;
-        let prepared = WowAudio::prepare_region(&data, &duskwood).unwrap();
+        let prepared = WowAudio::prepare_region(
+            &source,
+            &duskwood,
+            Some(fixture_surface_ground(&source, &duskwood)),
+        )
+        .unwrap();
         assert_eq!(prepared.area_id, 10);
         assert!(!prepared.creatures.is_empty());
         assert!(prepared.creatures.keys().all(|id| (700..712).contains(id)));
@@ -2826,7 +2994,14 @@ mod tests {
         assert_eq!(audio.music.evidence(), music_before);
         assert_eq!(format!("{:?}", audio.engine.status()), engine_before);
         let duskwood_report = audio.evidence();
-        audio.install_region(WowAudio::prepare_region(&data, &elwynn).unwrap());
+        audio.install_region(
+            WowAudio::prepare_region(
+                &source,
+                &elwynn,
+                Some(fixture_surface_ground(&source, &elwynn)),
+            )
+            .unwrap(),
+        );
         assert_eq!(audio.area_id, 12);
         assert_eq!(audio.ambience, original_ambience);
         assert!(audio.creatures.keys().all(|id| (600..612).contains(id)));
@@ -2856,7 +3031,7 @@ mod tests {
         });
         let mut menu = full.clone();
         menu["region"]["loaded"] = json!(false);
-        let mut audio = WowAudio::new(&data, &menu, false).unwrap();
+        let mut audio = WowAudio::new(&data, &menu, false, None).unwrap();
         assert_eq!(audio.footsteps.evidence()["chunks"], 0);
         assert!(audio.footsteps.kit_ids().is_empty());
         let mut simulation = Simulation::new(6027);
@@ -2876,7 +3051,10 @@ mod tests {
         let run = audio.run;
         let played = audio.engine.stats().played;
         let hash = simulation.state_hash();
-        let worker = std::thread::spawn(move || WowAudio::prepare_region(&data, &full));
+        let worker = std::thread::spawn(move || {
+            let ground = fixture_surface_ground(&source, &full);
+            WowAudio::prepare_region(&source, &full, Some(ground))
+        });
         let prepared = worker.join().unwrap().unwrap();
         audio.install_region(prepared);
         assert!(audio.footsteps.evidence()["chunks"].as_u64().unwrap() > 0);

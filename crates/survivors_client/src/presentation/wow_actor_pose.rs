@@ -6,6 +6,16 @@ use serde_json::Value;
 use std::sync::Arc;
 use survivors_core::ClassId;
 
+/// Presentation namespace for the one authoritative talent pet. This is never
+/// a Core target/entity id and consumes no Core serial or gameplay RNG.
+pub(crate) const TALENT_PET_OWNER: u64 = u64::MAX - 2;
+pub(crate) fn caster_owner(caster: survivors_core::ProjectileCaster) -> Option<u64> {
+    match caster {
+        survivors_core::ProjectileCaster::Hero => None,
+        survivors_core::ProjectileCaster::TalentPet => Some(TALENT_PET_OWNER),
+    }
+}
+
 pub(crate) fn cast_alias(class: ClassId) -> Option<&'static str> {
     (class == ClassId::Warrior).then_some("melee")
 }

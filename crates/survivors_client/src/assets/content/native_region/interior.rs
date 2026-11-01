@@ -60,6 +60,7 @@ impl ConnectedGround {
 /// that Z than the ADT. No map identity or WMO filename determines the result.
 pub(super) fn adt_ground(
     chain: &mut Chain,
+    wmo_prepared: &mut BTreeMap<String, PreparedWmo>,
     placements: &BTreeMap<u32, WmoInstance>,
     center: [f32; 3],
     adt_spawn: f32,
@@ -73,13 +74,9 @@ pub(super) fn adt_ground(
     for placement in placements.values() {
         let position = local(placement.position, center);
         let rotation = placement_rotation(placement.rotation);
-        let bytes = chain.read(&placement.model)?;
-        let root = parse_wmo_root(&bytes)?;
-        let stem = placement
-            .model
-            .trim_end_matches(".wmo")
-            .trim_end_matches(".WMO");
-        for (group, info) in root.group_infos().iter().enumerate() {
+        let prepared = prepared_wmo(wmo_prepared, chain, &placement.model)?;
+        for group in 0..prepared.root.group_infos().len() {
+            let info = &prepared.root.group_infos()[group];
             let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
             for x in [info.bbox_min[0], info.bbox_max[0]] {
                 for y in [info.bbox_min[1], info.bbox_max[1]] {
@@ -93,13 +90,18 @@ pub(super) fn adt_ground(
             if lo.x > half || hi.x < -half || lo.z > half || hi.z < -half {
                 continue;
             }
-            let group_bytes = chain.read(&format!("{stem}_{group:03}.wmo"))?;
-            let header = benilla_formats::wmo_group_header(&group_bytes)
+            let wmo_id = benilla_formats::wmo_root_id(&prepared.root_bytes);
+            let prepared_group = prepared.ensure_group(chain, group)?;
+            let header = prepared_group
+                .header
+                .as_ref()
                 .context("source WMO group header missing")?;
-            let (mut points, mut faces) = (Vec::new(), Vec::new());
-            accumulate_wmo_group_collision(&group_bytes, &mut points, &mut faces);
-            let points: Vec<_> = points
-                .into_iter()
+            let faces = &prepared_group.physical.indices;
+            let points: Vec<_> = prepared_group
+                .physical
+                .positions
+                .iter()
+                .copied()
                 .map(|p| position + rotation * axis(p))
                 .collect();
             if header.flags & 0x8 == 0 && lo.y <= 0.1 && hi.y >= -0.1 {
@@ -123,7 +125,7 @@ pub(super) fn adt_ground(
                         seed = Some((
                             y,
                             json!({"source":placement.model,"unique_id":placement.unique_id,
-                            "wmo_id":benilla_formats::wmo_root_id(&bytes),"group_index":group,
+                            "wmo_id":wmo_id,"group_index":group,
                             "group_id":header.area_table_id,"group_flags":header.flags,
                             "original_spawn_wow_z":center[2],"adt_spawn_wow_z":adt_spawn+center[2],
                             "wmo_spawn_wow_z":y+center[2],
@@ -134,7 +136,7 @@ pub(super) fn adt_ground(
             }
             let first = positions.len() as u32;
             positions.extend(points);
-            indices.extend(faces.into_iter().map(|i| first + i));
+            indices.extend(faces.iter().map(|i| first + i));
         }
     }
     let Some((spawn, source)) = seed else {
@@ -155,21 +157,23 @@ pub(super) fn decode(
     identity: RegionIdentity,
     global: &GlobalWmo,
     progress: &mut impl FnMut(RegionLoadProgress),
+    surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
 ) -> Result<NativeRegion> {
     let center = identity.center_wow();
     let half = (identity.battlefield_radius() + 20.).ceil();
     let position = local(global.position, center);
     let rotation = placement_rotation(global.rotation);
-    let root_bytes = chain.read(&global.model)?;
-    let root = parse_wmo_root(&root_bytes)?;
-    let mut environment_model = environment_extract::model(&global.model, &root_bytes, &root);
+    let prepared = PreparedWmo::read(chain, &global.model)?;
+    let root = &prepared.root;
+    let root_bytes = &prepared.root_bytes;
+    let environment_model = prepared.environment.clone();
     let terrain_key = format!("terrain/{}", identity.key());
     progress(RegionLoadProgress {
         stage: "wmo_geometry",
         completed: 0,
         total: 1,
     });
-    let mut model = super::super::model::decode_static_model(chain, &global.model)?;
+    let mut model = prepared.decode_model(chain)?;
     // The base world node is identity-transformed. Apply the actual global WMO transform once.
     for mesh in &mut model.meshes {
         for p in &mut mesh.positions {
@@ -186,13 +190,13 @@ pub(super) fn decode(
         model_max = model_max.max(Vec3::from(*p));
     }
     model.metadata["bounds"] = json!({"min":model_min.to_array(),"max":model_max.to_array()});
-    let physical = read_wmo_collision(chain, &global.model, CollisionKind::Physical)?;
+    let physical = &prepared.physical;
     let positions: Vec<Vec3> = physical
         .positions
         .iter()
         .map(|&p| position + rotation * axis(p))
         .collect();
-    let camera = read_wmo_collision(chain, &global.model, CollisionKind::Camera)?;
+    let camera = &prepared.camera;
     let camera_positions: Vec<_> = camera
         .positions
         .iter()
@@ -435,14 +439,7 @@ pub(super) fn decode(
         position,
         rotation,
     };
-    append_wmo_groups(
-        chain,
-        &global.model,
-        &root,
-        Some(&mut environment_model),
-        &room_placement,
-        &mut wmo_rooms,
-    )?;
+    prepared.append_rooms(&room_placement, &mut wmo_rooms);
     let min_y = heights
         .iter()
         .flatten()
@@ -462,7 +459,6 @@ pub(super) fn decode(
         "projected_blockers":blockers,"limitations":limits});
     let lights = benilla_formats::LightCatalog::load(chain)?;
     let a = lights.sample_noon(identity.map_id(), center);
-    environment_extract::finish_model(&mut environment_model);
     let mut environment = RegionEnvironment::default();
     environment.wmo_models.push(environment_model);
     environment.wmo_placements.push(WmoPlacement {
@@ -482,7 +478,7 @@ pub(super) fn decode(
         "loading_texture":identity.loading_texture(),"heading":identity.heading(),"center_wow":center,"original_spawn_wow":center,
         "spawn_ground_wow_z":spawn+center[2],"source_encounter":identity.source_record(),"start_local":[0.,0.],
         "half_size":half,"render_half_size":half+80.,"adts":[],"chunks":[],"textures":[],
-        "instances":instances,"effect_doodads":effect_doodads,"wmo_rooms":wmo_rooms,"obstacles":blockers,"liquids":liquid_info,"playable_bounds":{"min":[-half,-half],"max":[half,half]},
+        "source_wmo_prepare":[prepared.diagnostics()],"instances":instances,"effect_doodads":effect_doodads,"wmo_rooms":wmo_rooms,"obstacles":blockers,"liquids":liquid_info,"playable_bounds":{"min":[-half,-half],"max":[half,half]},
         "gameplay_bounds":{"shape":"circle","origin":[0.,0.],"radius":identity.battlefield_radius(),"boundary_buffer":10.,"reentry_buffer":6.},
         "source_lighting":{"fog_end":a.fog_end,"fog_start_fraction":a.fog_start_frac,"fog_color":a.fog_color,
             "sun_diffuse":a.sun_diffuse,"sun_color":a.sun_color,"ambient":a.ambient,"sky":a.sky,"glow":a.glow,"cloud_density":a.cloud_density},
@@ -498,6 +494,13 @@ pub(super) fn decode(
         environment: Arc::new(environment),
         atmosphere: atmosphere_assets,
         lighting_catalog: Arc::new(lights),
+        surface_ground: match surface_ground {
+            Some(data) => data,
+            None => Arc::new(menilla_world::sound::footsteps::FootstepData::read(
+                chain,
+                &[],
+            )?),
+        },
     })
 }
 

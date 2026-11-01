@@ -41,6 +41,7 @@ pub struct WowPackage {
     pub atmosphere: Option<Arc<menilla_assets::environment::atmosphere_assets::EnvironmentAssets>>,
     pub native_effects: Arc<menilla_world::effects::native::NativeEffectAssets>,
     pub lighting_catalog: Option<Arc<benilla_formats::LightCatalog>>,
+    pub surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
     pub ground: Ground,
     pub config: Config,
     // A package can be reused with a different AssetServer in verification.
@@ -144,6 +145,7 @@ impl WowPackage {
             collision: json!({"schema":1,"ground":{"positions":[],"indices":[]},"static_meshes":[],"projected_blockers":[]}),
             camera_solids: None,
             body_solids: None,
+            surface_ground: None,
             source,
             models,
             terrain: Vec::new(),
@@ -206,6 +208,7 @@ impl WowPackage {
                 &mut progress,
             )
         })?;
+        let surface_ground = Some(native_region.surface_ground.clone());
         let terrain = native_region.terrain;
         let environment = Some(native_region.environment.clone());
         let atmosphere = Some(native_region.atmosphere.clone());
@@ -535,6 +538,7 @@ impl WowPackage {
             collision,
             camera_solids: None,
             body_solids: None,
+            surface_ground,
             source,
             models,
             terrain,

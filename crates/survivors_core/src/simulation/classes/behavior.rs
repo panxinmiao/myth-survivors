@@ -361,6 +361,7 @@ impl Simulation {
                 let delay = index as f32 * 0.12 + FIXED_DT;
                 let serial = self.serial();
                 self.projectiles.push(Projectile {
+                    caster: ProjectileCaster::Hero,
                     id: serial,
                     skill: id,
                     radius: 0.,
@@ -379,6 +380,7 @@ impl Simulation {
                 let delay = (point.distance(self.position) / s.projectile_speed).max(FIXED_DT);
                 let serial = self.serial();
                 self.projectiles.push(Projectile {
+                    caster: ProjectileCaster::Hero,
                     id: serial,
                     skill: id,
                     radius: s.radius,

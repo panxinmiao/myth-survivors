@@ -414,6 +414,7 @@ impl Simulation {
             let total = pet.position.distance(position) / 20.0;
             let id = self.serial();
             self.projectiles.push(Projectile {
+                caster: ProjectileCaster::TalentPet,
                 id,
                 skill: SkillId::Frostbolt,
                 radius: 0.35,
@@ -427,6 +428,9 @@ impl Simulation {
                 critical,
             });
             self.events.push(Event::TalentPetCast {
+                skill: SkillId::Frostbolt,
+                projectile: id,
+                target_id: target,
                 origin: pet.position,
                 target: position,
             });
@@ -468,6 +472,59 @@ mod tests {
         assert_eq!(frost.skill_order[0], SkillId::Frostbolt);
         assert!(frost.talent_snapshot().pet.is_some());
     }
+    #[test]
+    fn talent_pet_cast_publishes_the_existing_projectile_identity_without_extra_rule_work() {
+        let mut sim = prepared(2);
+        let victim = target(&mut sim, 10.);
+        sim.ticks = sim.talent_runtime.pet_ready;
+        sim.talent_runtime.next_nova = u64::MAX;
+        sim.events.clear();
+        let pet = sim.talent_snapshot().pet.unwrap();
+        let serial = sim.next_id;
+        let ticks = sim.ticks;
+        let raw = 50. * (1. + 0.03 * sim.level.saturating_sub(1) as f32 + sim.bonuses().damage);
+        let mut control = prepared(2);
+        target(&mut control, 10.);
+        let (expected_damage, expected_crit) = control.roll_damage(raw);
+        sim.step_talents(&mut Vec::new());
+        assert_eq!(sim.next_id, serial + 1);
+        assert_eq!(sim.ticks, ticks);
+        assert_eq!(sim.rng.0, control.rng.0);
+        let projectile = sim.projectiles.last().unwrap();
+        assert_eq!(
+            (projectile.id, projectile.caster, projectile.target),
+            (serial, ProjectileCaster::TalentPet, victim)
+        );
+        assert_eq!(
+            (projectile.damage, projectile.critical),
+            (expected_damage, expected_crit)
+        );
+        assert_eq!(
+            projectile.total,
+            pet.position.distance(projectile.target_position) / 20.
+        );
+        assert_eq!(projectile.remaining, projectile.total);
+        assert!(sim.events.iter().any(|event|matches!(event,Event::TalentPetCast {skill:SkillId::Frostbolt,projectile:id,target_id,..} if *id==serial&&*target_id==victim)));
+        assert!(
+            !sim.events
+                .iter()
+                .any(|event| matches!(event, Event::Cast { .. })),
+            "a pet GO is not a second hero cast"
+        );
+        let state = sim.state_hash();
+        let snapshot = sim.snapshot();
+        assert_eq!(sim.state_hash(), state);
+        assert_eq!(
+            snapshot
+                .projectiles
+                .iter()
+                .find(|p| p.id == serial)
+                .unwrap()
+                .caster,
+            ProjectileCaster::TalentPet
+        );
+    }
+
     #[test]
     fn echo_chain_rolls_only_fraction_above_guaranteed_repeats() {
         let mut sim = prepared(0);

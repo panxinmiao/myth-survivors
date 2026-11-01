@@ -98,8 +98,13 @@ mod tests {
             "source_m2":"Character\\Human\\Female\\HumanFemale.m2",
             "validation":{"animations":[]}}},
             "region":{"loaded":false,"center_wow":[0.,0.,0.]}});
-        let mut audio =
-            WowAudio::new(Path::new(r"Data"), &manifest, false).unwrap();
+        let mut audio = WowAudio::new(
+            Path::new(r"Data"),
+            &manifest,
+            false,
+            None,
+        )
+        .unwrap();
         audio.music.set_automatic_enabled(&mut audio.engine, false);
         let mut s = survivors_core::Simulation::new(76).snapshot();
         s.phase = Phase::Playing;

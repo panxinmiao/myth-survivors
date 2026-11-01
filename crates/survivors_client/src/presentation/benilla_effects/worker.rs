@@ -19,7 +19,6 @@ struct Header {
     blood_models: BTreeMap<u32, usize>,
     surface_prepared: menilla_world::runtime::source_surface_feedback::PreparedSurfaceFeedback,
     surface_textures: menilla_world::runtime::source_surface_feedback::SurfaceTextures,
-    surface_ground: Option<menilla_world::sound::footsteps::FootstepData>,
     model_count: usize,
     model_cache: BTreeMap<String, usize>,
     auto_shot_weapons: BTreeMap<u32, Spell>,
@@ -79,7 +78,6 @@ impl BenillaEffects {
                 blood_models: self.blood_models,
                 surface_prepared: self.surface_prepared,
                 surface_textures: self.surface_textures,
-                surface_ground: self.surface_ground,
                 model_count: self.models.len(),
                 model_cache: self.model_cache,
                 auto_shot_weapons: self.auto_shot_weapons,
@@ -281,7 +279,6 @@ impl WorkerReceiver {
         out.blood_models = header.blood_models;
         out.surface_prepared = header.surface_prepared;
         out.surface_textures = header.surface_textures;
-        out.surface_ground = header.surface_ground;
         out.models = self.models;
         out.model_cache = header.model_cache;
         out.auto_shot_weapons = header.auto_shot_weapons;

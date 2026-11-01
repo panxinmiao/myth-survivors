@@ -28,6 +28,7 @@ struct Header {
     camera_count: usize,
     body_count: usize,
     terrain_count: usize,
+    surface_required: bool,
 }
 
 pub(crate) struct PackagePart {
@@ -42,6 +43,12 @@ enum Part {
     #[cfg(target_arch = "wasm32")]
     TerrainFragment {
         tile: usize,
+        encoded: Arc<Vec<u8>>,
+        offset: usize,
+        end: usize,
+    },
+    #[cfg(target_arch = "wasm32")]
+    SurfaceFragment {
         encoded: Arc<Vec<u8>>,
         offset: usize,
         end: usize,
@@ -82,6 +89,16 @@ impl PackagePart {
                 end,
             } => (
                 "package_atmosphere",
+                offset.to_string(),
+                wire::encode(&(encoded.len(), offset, &encoded[offset..end]))?,
+            ),
+            #[cfg(target_arch = "wasm32")]
+            Part::SurfaceFragment {
+                encoded,
+                offset,
+                end,
+            } => (
+                "package_surface",
                 offset.to_string(),
                 wire::encode(&(encoded.len(), offset, &encoded[offset..end]))?,
             ),
@@ -133,6 +150,7 @@ impl WowPackage {
         // The same parser backs native camera collision, so transfer preserves
         // every source M2/WMO triangle and its order, not projected gameplay boxes.
         let camera = camera_triangles(&self.collision)?;
+        let surface_ground = self.surface_ground;
         let mut output = parts(
             self.manifest,
             self.ground,
@@ -140,7 +158,20 @@ impl WowPackage {
             camera,
             camera_body_flags(&self.collision)?,
             self.terrain.len(),
+            surface_ground.is_some(),
         );
+        if let Some(data) = surface_ground {
+            let encoded = Arc::new(wire::encode(data.as_ref())?);
+            for offset in (0..encoded.len()).step_by(BINARY_FRAGMENT_BYTES) {
+                output.push(PackagePart {
+                    data: Part::SurfaceFragment {
+                        end: (offset + BINARY_FRAGMENT_BYTES).min(encoded.len()),
+                        encoded: encoded.clone(),
+                        offset,
+                    },
+                });
+            }
+        }
         for (index, tile) in self.terrain.into_iter().enumerate() {
             let encoded = Arc::new(wire::encode(tile.as_ref())?);
             for offset in (0..encoded.len()).step_by(BINARY_FRAGMENT_BYTES) {
@@ -195,6 +226,7 @@ fn parts(
     camera: Vec<[Vec3; 3]>,
     body_flags: Vec<bool>,
     terrain_count: usize,
+    surface_required: bool,
 ) -> Vec<PackagePart> {
     let ground_triangles = std::mem::take(&mut ground.triangles);
     let bins = std::mem::take(&mut ground.bins);
@@ -216,6 +248,7 @@ fn parts(
         camera_count: camera.len(),
         body_count: body_flags.iter().filter(|&&body| body).count(),
         terrain_count,
+        surface_required,
     };
     let mut result = vec![PackagePart {
         data: Part::Header(header),
@@ -289,6 +322,8 @@ pub(crate) struct PackageReceiver {
     terrain_pending: Option<TerrainAssembly>,
     atmosphere: Option<Arc<menilla_assets::environment::atmosphere_assets::EnvironmentAssets>>,
     atmosphere_pending: Option<TerrainAssembly>,
+    surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
+    surface_pending: Option<TerrainAssembly>,
     #[cfg(target_arch = "wasm32")]
     native_effects: crate::assets::native_effect_assets::Receiver,
 }
@@ -441,6 +476,48 @@ impl PackageReceiver {
                     self.atmosphere = Some(Arc::new(atmosphere));
                 }
             }
+            "package_surface" => {
+                require(
+                    header.surface_required && self.surface_ground.is_none(),
+                    "unexpected/duplicate source surface data",
+                )?;
+                require(
+                    bytes.len() <= BIN_BYTES_PER_PART,
+                    "surface fragment exceeds transfer budget",
+                )?;
+                let (total, offset, data): (usize, usize, Vec<u8>) = wire::decode(bytes)?;
+                require(
+                    total > 0 && total <= wire::MAX_PAYLOAD && !data.is_empty(),
+                    "invalid surface byte count",
+                )?;
+                if self.surface_pending.is_none() {
+                    require(offset == 0, "first source surface fragment missing")?;
+                    self.surface_pending = Some(TerrainAssembly {
+                        expected_bytes: total,
+                        bytes: Vec::with_capacity(total),
+                    });
+                }
+                let pending = self
+                    .surface_pending
+                    .as_mut()
+                    .expect("source surface assembly");
+                require(
+                    pending.expected_bytes == total
+                        && pending.bytes.len() == offset
+                        && offset
+                            .checked_add(data.len())
+                            .is_some_and(|end| end <= total),
+                    "source surface fragment duplicate/out of order/too large",
+                )?;
+                pending.bytes.extend_from_slice(&data);
+                if pending.bytes.len() == total {
+                    let pending = self
+                        .surface_pending
+                        .take()
+                        .expect("complete source surface");
+                    self.surface_ground = Some(Arc::new(wire::decode(&pending.bytes)?));
+                }
+            }
             "package_environment" => {
                 require(self.environment.is_none(), "duplicate worker environment")?;
                 let (version, environment): (u32, benilla_formats::environment::RegionEnvironment) =
@@ -528,6 +605,7 @@ impl PackageReceiver {
         Arc<Vec<[Vec3; 3]>>,
         Arc<Vec<[Vec3; 3]>>,
         Vec<Arc<benilla_formats::source_terrain::TerrainTile>>,
+        Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
     )> {
         let header = self
             .header
@@ -543,6 +621,11 @@ impl PackageReceiver {
         require(
             self.terrain_pending.is_none() && self.terrain.len() == header.terrain_count,
             "worker source terrain is incomplete",
+        )?;
+        require(
+            self.surface_pending.is_none()
+                && self.surface_ground.is_some() == header.surface_required,
+            "source surface data incomplete",
         )?;
         let region = RegionId::from_raw(header.region)
             .ok_or_else(|| invalid("worker region identity is invalid"))?;
@@ -567,6 +650,7 @@ impl PackageReceiver {
             Arc::new(self.camera),
             Arc::new(self.body),
             self.terrain,
+            self.surface_ground,
         ))
     }
     #[cfg(target_arch = "wasm32")]
@@ -595,7 +679,7 @@ impl PackageReceiver {
                 .context("worker lighting catalog missing")?,
         );
         let native_effects = std::mem::take(&mut self.native_effects).finish()?;
-        let (header, config, camera, body, terrain) = self.complete()?;
+        let (header, config, camera, body, terrain, surface_ground) = self.complete()?;
         Ok(WowPackage {
             manifest: header.manifest,
             // Source JSON is only consumed by native comparison tests. The Web
@@ -603,6 +687,7 @@ impl PackageReceiver {
             collision: json!({"schema":1,"transport":"validated_binary_geometry"}),
             camera_solids: Some(camera),
             body_solids: Some(body),
+            surface_ground,
             source,
             models,
             terrain,
@@ -667,7 +752,7 @@ mod tests {
         let mut receiver = PackageReceiver::default();
         let mut camera_parts = 0;
         let flags = (0..camera.len()).map(|i| i % 2 == 0).collect();
-        for part in parts(manifest.clone(), ground, config, camera, flags, 0) {
+        for part in parts(manifest.clone(), ground, config, camera, flags, 0, false) {
             let (kind, _, bytes) = part.encode().unwrap();
             assert!(bytes.len() <= BIN_BYTES_PER_PART);
             if kind == "package_camera" {
@@ -676,7 +761,8 @@ mod tests {
             receiver.receive(kind, &bytes).unwrap();
         }
         assert!(camera_parts > 1);
-        let (header, config, camera, body, terrain) = receiver.complete().unwrap();
+        let (header, config, camera, body, terrain, surface_ground) = receiver.complete().unwrap();
+        assert!(surface_ground.is_none());
         assert_eq!(body.len() * 2, camera.len());
         assert_eq!(
             body.as_slice(),
@@ -701,7 +787,7 @@ mod tests {
     fn missing_duplicate_out_of_order_and_invalid_geometry_are_rejected() {
         let (manifest, ground, config, camera) = fixture();
         let flags = vec![false; camera.len()];
-        let encoded: Vec<_> = parts(manifest, ground, config, camera, flags, 0)
+        let encoded: Vec<_> = parts(manifest, ground, config, camera, flags, 0, false)
             .into_iter()
             .map(|p| p.encode().unwrap())
             .collect();
@@ -717,5 +803,28 @@ mod tests {
             wire::encode(&(0usize, vec![([Vec3::splat(f32::NAN); 3], true)])).unwrap();
         assert!(receiver.receive("package_camera", &invalid_camera).is_err());
         assert!(receiver.complete().is_err());
+    }
+
+    #[test]
+    fn required_shared_surface_payload_cannot_be_omitted_or_replayed() {
+        let (manifest, ground, config, camera) = fixture();
+        let flags = vec![false; camera.len()];
+        let encoded: Vec<_> = parts(manifest, ground, config, camera, flags, 0, true)
+            .into_iter()
+            .map(|p| p.encode().unwrap())
+            .collect();
+        let mut receiver = PackageReceiver::default();
+        for (kind, _, bytes) in &encoded {
+            receiver.receive(kind, bytes).unwrap();
+        }
+        assert!(receiver.complete().is_err());
+
+        let mut receiver = PackageReceiver::default();
+        receiver.receive(&encoded[0].0, &encoded[0].2).unwrap();
+        let late = wire::encode(&(4usize, 1usize, vec![1u8])).unwrap();
+        assert!(receiver.receive("package_surface", &late).is_err());
+        let first = wire::encode(&(4usize, 0usize, vec![1u8])).unwrap();
+        receiver.receive("package_surface", &first).unwrap();
+        assert!(receiver.receive("package_surface", &first).is_err());
     }
 }

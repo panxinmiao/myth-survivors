@@ -90,6 +90,7 @@ impl Simulation {
                     let t = (1.0 - p.remaining / p.total.max(FIXED_DT)).clamp(0.0, 1.0);
                     ProjectileSnapshot {
                         id: p.id,
+                        caster: p.caster,
                         skill: p.skill,
                         target: p.target,
                         origin: p.origin,

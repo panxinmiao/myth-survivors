@@ -182,6 +182,7 @@ fn due_projectiles_hit_once_and_death_drops_once_even_with_duplicate_targets() {
     s.enemies[0].hp = 1.0;
     for serial in 100..102 {
         s.projectiles.push(Projectile {
+            caster: ProjectileCaster::Hero,
             released: true,
             id: serial,
             skill: SkillId::Frostbolt,

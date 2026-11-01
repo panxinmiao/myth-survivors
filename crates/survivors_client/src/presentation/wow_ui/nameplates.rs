@@ -54,10 +54,9 @@ impl WowUi {
             .iter()
             .map(|enemy| {
                 let key = enemy.id + 100;
-                self.backend.script.set_unit_by_guid(
-                    key,
-                    Some(enemy_state(enemy, snapshot.hero.level, snapshot.region_id)),
-                );
+                self.backend
+                    .script
+                    .set_unit_by_guid(key, Some(enemy_state(enemy, snapshot.region_id)));
                 NameplateUnit {
                     key,
                     position: Vec3::ZERO,
@@ -97,6 +96,7 @@ impl WowUi {
         world: &crate::presentation::wow_world::WowWorld,
         library: &crate::presentation::wow_attachments::AttachmentLibrary,
         vp: &Mat4,
+        looking: bool,
     ) {
         for unit in &mut self.nameplate_units {
             let Some((feet, head, drawn)) =
@@ -120,7 +120,7 @@ impl WowUi {
                 player_level: self.nameplate_player_level,
                 target: self.selected_target.map(|id| id + 100),
                 hovered: None,
-                looking: self.nameplate_looking,
+                looking,
                 ground_targeting: false,
             },
             &self.nameplate_units,

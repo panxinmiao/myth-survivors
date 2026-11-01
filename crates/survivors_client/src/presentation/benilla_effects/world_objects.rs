@@ -53,27 +53,21 @@ impl WorldObjects {
 }
 
 impl BenillaEffects {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn bind_surface_ground(
+        &mut self,
+        data: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
+    ) {
+        self.surface_ground = data;
+    }
     pub fn load_region_doodads(
         &mut self,
         source: &crate::assets::content::WowSource,
         manifest: &Value,
+        surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
     ) -> Result<()> {
         self.world_objects.doodads.clear();
-        self.surface_ground = None;
-        if manifest["region"]["loaded"].as_bool() == Some(true) {
-            let adts = manifest["region"]["adts"]
-                .as_array()
-                .map(|paths| {
-                    paths
-                        .iter()
-                        .filter_map(|path| path.as_str().map(str::to_owned))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            self.surface_ground = Some(source.with_chain(|chain| {
-                menilla_world::sound::footsteps::FootstepData::read(chain, &adts)
-            })?);
-        }
+        self.surface_ground = surface_ground;
         if let Some(rows) = manifest["region"]["effect_doodads"].as_array() {
             source.with_chain(|chain| {
                 for row in rows {

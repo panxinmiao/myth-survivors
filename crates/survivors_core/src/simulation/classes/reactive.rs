@@ -279,6 +279,7 @@ impl Simulation {
                     let delay = (point.distance(self.position) / 24.).max(FIXED_DT);
                     let (damage, critical) = self.roll_damage(s.damage);
                     self.projectiles.push(Projectile {
+                        caster: ProjectileCaster::Hero,
                         id: serial,
                         skill: SkillId::SoulFire,
                         radius: 0.,

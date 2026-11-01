@@ -137,7 +137,11 @@ impl MapLoading {
                     total: 1,
                 }));
                 let audio = if audio {
-                    Some(WowAudio::prepare_region(&data, &package.manifest)?)
+                    Some(WowAudio::prepare_region(
+                        &package.source,
+                        &package.manifest,
+                        package.surface_ground.clone(),
+                    )?)
                 } else {
                     None
                 };
@@ -156,7 +160,11 @@ impl MapLoading {
                         &data,
                         &package.source,
                     )?;
-                effects.load_region_doodads(&package.source, &package.manifest)?;
+                effects.load_region_doodads(
+                    &package.source,
+                    &package.manifest,
+                    package.surface_ground.clone(),
+                )?;
                 let _ = send.send(Message::Progress(RegionLoadProgress {
                     stage: "region_fx",
                     completed: 1,
@@ -698,7 +706,11 @@ mod tests {
         )
         .unwrap();
         effects
-            .load_region_doodads(&package.source, &package.manifest)
+            .load_region_doodads(
+                &package.source,
+                &package.manifest,
+                package.surface_ground.clone(),
+            )
             .unwrap();
         let (tx, rx) = mpsc::channel();
         let mut gate = MapLoading {

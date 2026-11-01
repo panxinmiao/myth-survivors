@@ -19,7 +19,11 @@ fn all_region_native_models_and_rigs_publish_without_exports() {
         let now = Instant::now();
         let attempt = (|| -> Result<Value> {
             let package = menu.load_region_for(region, |_| {})?;
-            effects.load_region_doodads(&package.source, &package.manifest)?;
+            effects.load_region_doodads(
+                &package.source,
+                &package.manifest,
+                package.surface_ground.clone(),
+            )?;
             let mut published = 0;
             let mut rigs = 0;
             for (key, model) in &package.models {

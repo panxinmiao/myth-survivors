@@ -85,6 +85,7 @@ fn decode_selected_models_inner(
     only: Option<&[&str]>,
     wardrobe: Option<(menilla_assets::CharacterAppearanceRequest, u8)>,
     supplemental: Option<&SupplementalSource>,
+    creatures: Option<&benilla_formats::CreatureCatalog>,
 ) -> Result<BTreeMap<String, DecodedModel>> {
     let automatic;
     let supplemental = if let Some(snapshot) = supplemental {
@@ -101,7 +102,13 @@ fn decode_selected_models_inner(
         };
         &automatic
     };
-    let catalog = load_creature_catalog(chain)?;
+    let loaded_catalog;
+    let catalog = if let Some(catalog) = creatures {
+        catalog
+    } else {
+        loaded_catalog = load_creature_catalog(chain)?;
+        &loaded_catalog
+    };
     let create = benilla_formats::CharCreateCatalog::load(chain)?;
     if let Some((request, _)) = wardrobe {
         request.validate(&create)?;
@@ -409,14 +416,42 @@ pub fn decode_selected_models(
     chain: &mut Chain,
     only: Option<&[&str]>,
 ) -> Result<BTreeMap<String, DecodedModel>> {
-    decode_selected_models_inner(chain, only, None, None)
+    decode_selected_models_inner(chain, only, None, None, None)
 }
 pub fn decode_selected_models_with_supplemental(
     chain: &mut Chain,
     only: Option<&[&str]>,
     supplemental: &SupplementalSource,
 ) -> Result<BTreeMap<String, DecodedModel>> {
-    decode_selected_models_inner(chain, only, None, Some(supplemental))
+    decode_selected_models_inner(chain, only, None, Some(supplemental), None)
+}
+pub fn decode_selected_models_with_catalog(
+    chain: &mut Chain,
+    only: Option<&[&str]>,
+    supplemental: &SupplementalSource,
+    creatures: &benilla_formats::CreatureCatalog,
+) -> Result<BTreeMap<String, DecodedModel>> {
+    decode_selected_models_inner(chain, only, None, Some(supplemental), Some(creatures))
+}
+pub fn decode_character_appearance_with_catalog(
+    chain: &mut Chain,
+    class_id: u8,
+    request: menilla_assets::CharacterAppearanceRequest,
+    creatures: &benilla_formats::CreatureCatalog,
+) -> Result<DecodedModel> {
+    ensure!(
+        matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
+        "Unsupported character class {class_id}"
+    );
+    decode_selected_models_inner(
+        chain,
+        Some(&["mage"]),
+        Some((request, class_id)),
+        None,
+        Some(creatures),
+    )?
+    .remove("mage")
+    .context("decoded mage missing")
 }
 pub fn decode_mage_appearance(
     chain: &mut Chain,
@@ -440,9 +475,15 @@ pub fn decode_character_appearance_with_identity(
         matches!(class_id, 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 11),
         "Unsupported character class {class_id}"
     );
-    decode_selected_models_inner(chain, Some(&["mage"]), Some((request, class_id)), None)?
-        .remove("mage")
-        .context("decoded mage missing")
+    decode_selected_models_inner(
+        chain,
+        Some(&["mage"]),
+        Some((request, class_id)),
+        None,
+        None,
+    )?
+    .remove("mage")
+    .context("decoded mage missing")
 }
 pub fn decode_static_model(chain: &mut Chain, source: &str) -> Result<DecodedModel> {
     menilla_assets::model_prepare::decode_static_model(chain, &model_path(source))

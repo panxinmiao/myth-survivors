@@ -1,6 +1,6 @@
 //! Game-selected body/form facts over Menilla source footfall/audio queries.
 //! Source animation event crossing and room/surface laws are owned by Menilla.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use benilla_formats::{self as bf, Chain};
 use menilla_assets::source_wmo_portal::AudioEnvironmentFrame;
 use menilla_world::runtime::actor_pose::PreparedFootsteps;
@@ -8,14 +8,15 @@ use menilla_world::{
     runtime::source_footfall::{Display, FootfallFrame},
     sound::footsteps::FootstepData,
 };
-use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(super) use menilla_world::sound::footsteps::Cue as StepCue;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Footsteps {
-    data: FootstepData,
+    #[serde(skip)]
+    data: Option<Arc<FootstepData>>,
     displays: BTreeMap<u32, Display>,
     body_display: u32,
     body_source: String,
@@ -38,10 +39,14 @@ impl Footsteps {
         self.environment = frame;
     }
 
-    pub(super) fn new(data: &Path, manifest: &Value) -> Result<Self> {
+    pub(super) fn new(
+        data: &Path,
+        manifest: &Value,
+        ground: Option<Arc<FootstepData>>,
+        creatures: &bf::CreatureCatalog,
+    ) -> Result<Self> {
         let mut chain = Chain::open(data)?;
         let voices = bf::load_creature_voice_catalog(&mut chain)?;
-        let creatures = bf::load_creature_catalog(&mut chain)?;
         let model = &manifest["models"]["mage"];
         let body_display = model["display_id"].as_u64().unwrap_or(0) as u32;
         let mut displays = BTreeMap::new();
@@ -63,18 +68,12 @@ impl Footsteps {
             }
         }
         let loaded = manifest["region"]["loaded"].as_bool() != Some(false);
-        let paths = if loaded {
-            manifest["region"]["adts"]
-                .as_array()
-                .context("region ADTs missing")?
-                .iter()
-                .map(|path| path.as_str().map(str::to_owned).context("ADT path missing"))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+        anyhow::ensure!(
+            !loaded || ground.is_some(),
+            "loaded region audio requires shared source surface data"
+        );
         Ok(Self {
-            data: FootstepData::read(&mut chain, &paths)?,
+            data: ground,
             displays,
             body_display,
             body_source: model["source_m2"].as_str().unwrap_or_default().into(),
@@ -86,16 +85,23 @@ impl Footsteps {
         })
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn bind_surface_ground(&mut self, data: Option<Arc<FootstepData>>) {
+        self.data = data;
+    }
     pub(super) fn audio_location(&self) -> menilla_world::sound::rooms::AudioLocation {
-        self.data.audio_location(self.environment)
+        self.data.as_ref().map_or_else(Default::default, |data| {
+            data.audio_location(self.environment)
+        })
     }
 
     pub(super) fn kit_ids(&self) -> Vec<u32> {
         if !self.loaded {
             return Vec::new();
         }
-        self.data
-            .kit_ids_for_displays(self.displays.values().copied())
+        self.data.as_ref().map_or_else(Vec::new, |data| {
+            data.kit_ids_for_displays(self.displays.values().copied())
+        })
     }
 
     pub(super) fn sample_frame(&mut self, frame: FootfallFrame) -> Vec<StepCue> {
@@ -109,7 +115,10 @@ impl Footsteps {
             .get(&frame.native_display_id)
             .copied()
             .unwrap_or_default();
-        let cues = self.data.sample(frame, display, native);
+        let Some(data) = self.data.as_ref() else {
+            return Vec::new();
+        };
+        let cues = data.sample(frame, display, native);
         if !frame.gated() && !cues.iter().any(|cue| cue.footstep_lane) {
             self.unknown_surface += 1;
         }
@@ -120,12 +129,15 @@ impl Footsteps {
     }
 
     pub(super) fn evidence(&self) -> Value {
-        let source = self.data.evidence();
+        let source = self
+            .data
+            .as_ref()
+            .map_or(Value::Null, |data| data.evidence());
         json!({"source":"Menilla source $FSD crossings / surface / FootstepTerrainLookup",
             "clock":"canonical source event queue; no Game cadence or cursor",
             "body_display":self.body_display,"body_source":self.body_source,
             "footstep_class":self.displays.get(&self.body_display).map(|d|d.class),
-            "chunks":self.data.chunk_count(),"preloaded_kits":self.kit_ids(),
+            "chunks":self.data.as_ref().map_or(0,|data|data.chunk_count()),"preloaded_kits":self.kit_ids(),
             "emitted":self.emitted,"emitted_by_display":self.by_display,"unknown_surface":self.unknown_surface,
             "missing_tiles":source["missing_tiles"],"wmo_rooms":source["rooms"],
             "surface":source["surface"],"water":source["water"],"foley":source["foley"]})

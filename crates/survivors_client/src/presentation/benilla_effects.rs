@@ -202,6 +202,7 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
                 if frame >= release_frame && frame < release_frame + flight_frames {
                     let age = (frame - release_frame) as f32 * survivors_core::FIXED_DT;
                     snapshot.projectiles.push(ProjectileSnapshot {
+                        caster: survivors_core::ProjectileCaster::Hero,
                         id: PROJECTILE + u64::from(shot),
                         skill,
                         target: ENEMY,
@@ -226,6 +227,7 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
         SkillId::Frostbolt | SkillId::Fireball | SkillId::Pyroblast => {
             if time < 1. {
                 snapshot.projectiles.push(ProjectileSnapshot {
+                    caster: survivors_core::ProjectileCaster::Hero,
                     id: PROJECTILE,
                     skill,
                     target: ENEMY,
@@ -348,6 +350,7 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
             };
             if flight > 0. && time < flight {
                 snapshot.projectiles.push(ProjectileSnapshot {
+                    caster: survivors_core::ProjectileCaster::Hero,
                     id: PROJECTILE,
                     skill,
                     target: ENEMY,
@@ -498,7 +501,7 @@ pub struct BenillaEffects {
     blood_models: BTreeMap<u32, usize>,
     surface_prepared: menilla_world::runtime::source_surface_feedback::PreparedSurfaceFeedback,
     surface_textures: menilla_world::runtime::source_surface_feedback::SurfaceTextures,
-    surface_ground: Option<menilla_world::sound::footsteps::FootstepData>,
+    surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
     parent_frames: Option<BTreeMap<Option<u64>, menilla_world::effects::host::ParentFrame>>,
     aura_armed: BTreeSet<(Option<u64>, u32)>,
     models: Vec<Model>,
@@ -619,7 +622,8 @@ impl BenillaEffects {
         let mut chain = Chain::open(data_dir)?;
         let supplemental = crate::assets::content::SupplementalSource::from_environment(&chain)?;
         let catalog = Arc::new(SourceSpellCatalog::load(&mut chain)?);
-        Self::load_snapshot(data_dir, supplemental, catalog)
+        let creatures = Arc::new(bf::load_creature_catalog(&mut chain)?);
+        Self::load_snapshot(data_dir, supplemental, catalog, creatures)
     }
     /// Shared immutable source facts, including the cold Worker definition.
     /// No DBC read or second spell decoder runs on the render thread.
@@ -639,12 +643,14 @@ impl BenillaEffects {
             data_dir,
             source.supplemental_snapshot(),
             source.spell_visuals()?,
+            source.creatures()?,
         )
     }
     fn load_snapshot(
         data_dir: &Path,
         supplemental: crate::assets::content::SupplementalSource,
         catalog: Arc<SourceSpellCatalog>,
+        creatures: Arc<bf::CreatureCatalog>,
     ) -> Result<Self> {
         let mut chain = Chain::open(data_dir)?;
         let mut out = Self::empty();
@@ -652,14 +658,16 @@ impl BenillaEffects {
         out.shake_data = ShakeData::load(&mut chain)?;
         out.source_blob_texture =
             Some(out.load_texture(&mut chain, Some(r"textures\shadowblob.blp"))?);
-        out.blood_catalog = menilla_assets::source_blood::BloodCatalog::load(&mut chain)?;
+        out.blood_catalog = menilla_assets::source_blood::BloodCatalog::load_with_creatures(
+            &mut chain, &creatures,
+        )?;
         for effect in out.blood_catalog.models().cloned().collect::<Vec<_>>() {
             let model = out.load_model(&mut chain, &effect.path)?;
             out.blood_models.insert(effect.effect_id, model);
         }
         out.surface_prepared =
-            menilla_world::runtime::source_surface_feedback::PreparedSurfaceFeedback::read(
-                &mut chain,
+            menilla_world::runtime::source_surface_feedback::PreparedSurfaceFeedback::read_with_creatures(
+                &mut chain, &creatures,
             )?;
         out.surface_textures.ring =
             out.load_texture(&mut chain, Some(r"xtextures\splash\splash.blp"))?;
@@ -947,7 +955,7 @@ impl BenillaEffects {
         (
             &self.surface_prepared,
             &self.surface_textures,
-            self.surface_ground.as_ref(),
+            self.surface_ground.as_deref(),
         )
     }
     fn replace_slot(&mut self, host: menilla_world::effects::host::EffectHost<Option<u64>>) {
@@ -1599,20 +1607,23 @@ impl BenillaEffects {
                         Some(Some(*target)),
                     );
                 }
-                Event::TalentPetCast { origin, target } => {
+                Event::TalentPetCast {
+                    skill,
+                    origin,
+                    target,
+                    ..
+                } => {
+                    let owner = super::wow_actor_pose::caster_owner(
+                        survivors_core::ProjectileCaster::TalentPet,
+                    );
+                    // This is an accepted pet GO, never a second Hero Cast or an
+                    // impact. The true projectile/Hit own flight and arrival.
                     self.boss_stage(
-                        116,
+                        skill.definition().spell_id,
                         Stage::Cast,
                         placement(*origin, *target, ground),
                         0.,
-                        None,
-                    );
-                    self.boss_stage(
-                        116,
-                        Stage::Impact,
-                        Mat4::from_translation(at(*target, ground)),
-                        0.,
-                        None,
+                        Some(owner),
                     );
                 }
                 Event::RacialActivated {
@@ -1740,7 +1751,8 @@ impl BenillaEffects {
                     }
                     continue;
                 }
-                let launch = if let Some(m) = attachments(None, Endpoint::MissileLaunch) {
+                let caster = super::wow_actor_pose::caster_owner(p.caster);
+                let launch = if let Some(m) = attachments(caster, Endpoint::MissileLaunch) {
                     self.missile_height_samples += 1;
                     m.w_axis.truncate()
                 } else {
@@ -2567,6 +2579,119 @@ mod tests {
             ribbons: vec![],
         }
     }
+    #[test]
+    fn source_caster_pet_uses_own_launch_and_cast_host_with_one_confirmed_impact() {
+        let mut fx = BenillaEffects::empty();
+        fx.models.push(slot_model());
+        let skill = SkillId::Frostbolt;
+        fx.spells[index(skill)].bindings = vec![
+            Binding {
+                effect_id: 501,
+                stage: Stage::Cast,
+                model: 0,
+                attachment: 15,
+            },
+            Binding {
+                effect_id: 502,
+                stage: Stage::Missile,
+                model: 0,
+                attachment: u16::MAX,
+            },
+            Binding {
+                effect_id: 503,
+                stage: Stage::Impact,
+                model: 0,
+                attachment: 15,
+            },
+        ];
+        let (mut snapshot, _) =
+            preview_step(&survivors_core::Simulation::new(42).snapshot(), skill, 0.);
+        let target = snapshot.enemies[0].id;
+        let origin = Vec2::new(3., 0.);
+        let destination = snapshot.enemies[0].position;
+        snapshot.talents.pet = Some(survivors_core::TalentPetSnapshot {
+            position: origin,
+            facing: 0.,
+            display_id: 110,
+            scale: 0.55,
+        });
+        snapshot.projectiles = vec![survivors_core::ProjectileSnapshot {
+            id: 9001,
+            caster: survivors_core::ProjectileCaster::TalentPet,
+            skill,
+            target,
+            origin,
+            total: 1.,
+            position: origin,
+            target_position: destination,
+            remaining: 1.,
+        }];
+        let pet = super::super::wow_actor_pose::TALENT_PET_OWNER;
+        let pet_point = Vec3::new(7., 3., 0.);
+        let attachments = |owner: Option<u64>, _: Endpoint| {
+            Some(Mat4::from_translation(if owner == Some(pet) {
+                pet_point
+            } else if owner.is_none() {
+                Vec3::new(-10., 1., 0.)
+            } else {
+                Vec3::new(destination.x, 1., destination.z)
+            }))
+        };
+        fx.sync(
+            &snapshot,
+            &[Event::TalentPetCast {
+                skill,
+                projectile: 9001,
+                target_id: target,
+                origin,
+                target: destination,
+            }],
+            0.02,
+            &|_| 0.,
+            &attachments,
+            None,
+        );
+        assert_eq!(fx.flights.get(&9001).unwrap().launch, pet_point);
+        assert_eq!(
+            fx.instances
+                .iter()
+                .filter(|i| i.stage == Stage::Cast && i.host.parent == Some(Some(pet)))
+                .count(),
+            1
+        );
+        assert!(
+            !fx.instances.iter().any(|i| i.stage == Stage::Impact),
+            "accepted GO is not an invented impact"
+        );
+        assert_eq!(
+            fx.casts[index(skill)],
+            0,
+            "the pet GO never pretends to be a hero Cast"
+        );
+        snapshot.projectiles.clear();
+        fx.sync(
+            &snapshot,
+            &[Event::Hit {
+                target,
+                position: destination,
+                skill,
+                damage: 50.,
+                critical: false,
+            }],
+            0.02,
+            &|_| 0.,
+            &attachments,
+            None,
+        );
+        assert_eq!(
+            fx.instances
+                .iter()
+                .filter(|i| i.stage == Stage::Impact && i.host.parent == Some(Some(target)))
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn source_host_slot_replacement_retires_particles_owner_loss_frees_models_and_live_aura_does_not_rearm(
     ) {

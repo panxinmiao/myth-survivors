@@ -4,9 +4,9 @@ use benilla_formats::Chain;
 use menilla_world::sound::stream_source::StreamSource;
 use std::{path::Path, sync::Arc};
 
-pub(super) use menilla_world::sound::music::MusicController;
 #[cfg(target_arch = "wasm32")]
 pub(super) use menilla_world::sound::music::fetch_browser_audio;
+pub(super) use menilla_world::sound::music::MusicController;
 
 struct GameStreamSource(crate::assets::content::SupplementalSource);
 impl StreamSource for GameStreamSource {
@@ -28,7 +28,7 @@ pub(super) fn new_with_source(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use menilla_world::sound::music::{GLUE_THEME, OpenResult};
+    use menilla_world::sound::music::{OpenResult, GLUE_THEME};
     use myth_audio::{AudioEngine, Bus, Playback, PreparedStream};
     use serde_json::json;
     use std::{sync::mpsc, time::Duration};
@@ -75,13 +75,14 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let source = crate::assets::content::WowSource::open(Path::new(&data)).unwrap();
         let mage = source.actor("mage").unwrap();
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "models":{"mage":mage.metadata},
             "region":crate::assets::content::native_region::region_source_metadata(512.).unwrap(),
         });
+        manifest["region"]["loaded"] = json!(false);
         let output = root.join("artifacts/login-audio");
         std::fs::create_dir_all(&output).unwrap();
-        let mut audio = WowAudio::new(Path::new(&data), &manifest, false).unwrap();
+        let mut audio = WowAudio::new(Path::new(&data), &manifest, false, None).unwrap();
         let glue_lua = String::from_utf8(
             audio
                 .chain

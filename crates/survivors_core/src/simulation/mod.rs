@@ -84,6 +84,7 @@ struct Gem {
 #[derive(Clone, Debug)]
 struct Projectile {
     id: EntityId,
+    caster: ProjectileCaster,
     skill: SkillId,
     radius: f32,
     target: EntityId,

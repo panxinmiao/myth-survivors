@@ -1,20 +1,20 @@
 //! Myth view of the authoritative survivors snapshot using local WoW imports.
 //! Scene handles, animation choices and corpse lifetimes are presentation only.
-mod body;
 mod audio_host;
-mod model_events;
-mod contact;
-mod camera;
 mod blob_shadows;
-mod surface_feedback;
+mod body;
+mod camera;
 mod combat_text_binding;
+mod contact;
 mod environment;
 mod interaction;
 mod lighting;
 mod live_doodads;
 mod markers;
+mod model_events;
 mod movement;
 mod npc_spells;
+mod surface_feedback;
 use movement::SampledMovement;
 mod picking;
 mod source_sounds;
@@ -80,7 +80,6 @@ struct ModelAsset {
     prefab: PrefabHandle,
     decoded: Arc<menilla_assets::DecodedModel>,
     scale: f32,
-    min_y: f32,
     clips: BTreeMap<String, String>,
 }
 
@@ -279,6 +278,7 @@ impl WowWorld {
     fn source_kit_actor(&self, owner: Option<u64>) -> Option<&Actor> {
         match owner {
             None => self.hero_form.as_ref().or(self.hero.as_ref()),
+            Some(super::wow_actor_pose::TALENT_PET_OWNER) => self.talent_pet.as_ref(),
             Some(id) => self
                 .enemies
                 .get(&id)
@@ -291,6 +291,11 @@ impl WowWorld {
         self.source_kit_actor(None)
             .map(|_| None)
             .into_iter()
+            .chain(
+                self.talent_pet
+                    .as_ref()
+                    .map(|_| Some(super::wow_actor_pose::TALENT_PET_OWNER)),
+            )
             .chain(
                 self.enemies
                     .keys()
@@ -586,24 +591,31 @@ impl WowWorld {
         drop(_gpu_timing);
         let _interaction_timing =
             crate::presentation::loading_metrics::Stage::new("scene_interaction", "");
-        let source_scene = menilla_world::runtime::scene_state::SourceSceneState::new_with_body_geometry(
-            package.environment.clone(),
-            &package.manifest["region"],
-            &package.models,
-            &body_solids,
-        );
+        let source_scene =
+            menilla_world::runtime::scene_state::SourceSceneState::new_with_body_geometry(
+                package.environment.clone(),
+                &package.manifest["region"],
+                &package.models,
+                &body_solids,
+            );
         let interaction = interaction::InteractionFeedback::load(
-            &package.manifest, source_scene.decal_receivers(),
+            &package.manifest,
+            source_scene.decal_receivers(),
         )?;
         drop(_interaction_timing);
         let origin = array3(&package.manifest["region"]["center_wow"])
-            .map(menilla_assets::wow_to_myth).unwrap_or(Vec3::ZERO);
+            .map(menilla_assets::wow_to_myth)
+            .unwrap_or(Vec3::ZERO);
         let blob_shadows = menilla_world::runtime::source_blob_shadow::SourceBlobShadows::new(
-            source_scene.decal_receivers(), origin,
+            source_scene.decal_receivers(),
+            origin,
         );
-        let surface_feedback = menilla_world::runtime::source_surface_feedback::SurfaceFeedback::new(
-            source_scene.liquid_surfaces().unwrap_or(&[]), source_scene.decal_receivers(), origin,
-        );
+        let surface_feedback =
+            menilla_world::runtime::source_surface_feedback::SurfaceFeedback::new(
+                source_scene.liquid_surfaces().unwrap_or(&[]),
+                source_scene.decal_receivers(),
+                origin,
+            );
         let mut source_renderer = menilla_world::runtime::source_render::SourceRenderer::new();
         source_renderer.register_effect_statics(&package.manifest["region"]);
         let environment =
@@ -1111,8 +1123,7 @@ impl WowWorld {
                     {
                         self.load_error = Some(error.to_string());
                     }
-                    let position =
-                        hero_position(&snapshot.hero, pending.model.min_y, pending.model.scale);
+                    let position = hero_position(&snapshot.hero);
                     scene
                         .edit_node(root)
                         .set_position_vec(position)
@@ -1121,10 +1132,12 @@ impl WowWorld {
                             self.hero_locomotion.output().body_yaw,
                         ));
                     let body = if let Some(mut old) = self.hero.take() {
-                        old.body.unbind_model(scene,old.root);
+                        old.body.unbind_model(scene, old.root);
                         scene.remove_node(old.root);
                         old.body
-                    } else { Default::default() };
+                    } else {
+                        Default::default()
+                    };
                     self.hero = Some(Actor {
                         role: "mage".into(),
                         root,
@@ -1169,12 +1182,7 @@ impl WowWorld {
                 if let Err(error) = check_clips(scene, root, &self.mage_asset.clips) {
                     self.load_error = Some(error);
                 }
-                let position = grounded(
-                    &self.package,
-                    snapshot.hero.position,
-                    self.mage_asset.min_y,
-                    self.mage_asset.scale,
-                );
+                let position = grounded(&self.package, snapshot.hero.position);
                 scene
                     .edit_node(root)
                     .set_position_vec(position)
@@ -1325,7 +1333,7 @@ impl WowWorld {
                             ) {
                                 self.load_error = Some(error.to_string());
                             }
-                            let p = grounded(&self.package, position, model.min_y, model.scale);
+                            let p = grounded(&self.package, position);
                             scene
                                 .edit_node(root)
                                 .set_position_vec(p)
@@ -1346,8 +1354,7 @@ impl WowWorld {
                         });
                     if let Some(mut actor) = actor {
                         actor.body.set_slots(&[]);
-                        actor.position =
-                            grounded(&self.package, position, model.min_y, actor.scale);
+                        actor.position = grounded(&self.package, position);
                         scene.edit_node(actor.root).set_position_vec(actor.position);
                         if let Err(error) = sync_unit_animation(
                             scene,
@@ -1356,6 +1363,7 @@ impl WowWorld {
                             self.camera,
                             f64::from(self.clock),
                             visual_dt,
+                            None,
                             MovementState::default(),
                             None,
                             None,
@@ -1385,7 +1393,11 @@ impl WowWorld {
                 bind_equipment(scene, hero);
                 hero.body.set_slots(body_slots.get(None));
                 if self.hero_form.is_none()
-                    && crate::presentation::class_presentation::form_display(snapshot.hero.form_spell_id).is_none() {
+                    && crate::presentation::class_presentation::form_display(
+                        snapshot.hero.form_spell_id,
+                    )
+                    .is_none()
+                {
                     hero.body.set_model(&self.mage_asset.decoded);
                     hero.body.sync(scene, hero.root, driver, self.clock);
                 }
@@ -1436,7 +1448,7 @@ impl WowWorld {
                 }
                 pose.set_body_twist(self.hero_locomotion.output().yaw_gap);
             }
-            let position = hero_position(&snapshot.hero, self.mage_asset.min_y, hero.scale);
+            let position = hero_position(&snapshot.hero);
             hero.position = position;
             scene
                 .edit_node(hero.root)
@@ -1445,9 +1457,7 @@ impl WowWorld {
             freeze(scene, hero.root, !animate);
             self.position_samples += 1;
             self.max_ground_error = self.max_ground_error.max(
-                (hero.position.y + self.mage_asset.min_y * hero.scale
-                    - (snapshot.hero.ground_y + snapshot.hero.jump.height))
-                    .abs(),
+                (hero.position.y - (snapshot.hero.ground_y + snapshot.hero.jump.height)).abs(),
             );
         }
         let live: BTreeSet<_> = snapshot.enemies.iter().map(|e| e.id).collect();
@@ -1516,7 +1526,7 @@ impl WowWorld {
                     } else {
                         model.scale * (enemy.radius / 0.45).clamp(0.75, 2.2)
                     };
-                    let position = grounded(&self.package, enemy.position, model.min_y, scale);
+                    let position = grounded(&self.package, enemy.position);
                     scene
                         .edit_node(root)
                         .set_position_vec(position)
@@ -1578,7 +1588,7 @@ impl WowWorld {
                 } else if close || casting || attacked {
                     actor.facing = facing(snapshot.hero.position - enemy.position, actor.facing);
                 }
-                actor.position = grounded(&self.package, enemy.position, model.min_y, actor.scale);
+                actor.position = grounded(&self.package, enemy.position);
                 scene
                     .edit_node(actor.root)
                     .set_position_vec(actor.position)
@@ -1626,7 +1636,7 @@ impl WowWorld {
                 freeze(scene, actor.root, !animate);
                 self.position_samples += 1;
                 self.max_ground_error = self.max_ground_error.max(
-                    (actor.position.y + model.min_y * actor.scale
+                    (actor.position.y
                         - self
                             .package
                             .ground
@@ -1682,12 +1692,7 @@ impl WowWorld {
                             role: role.clone(),
                             root,
                             movement: SampledMovement::new(summon.position, snapshot.elapsed),
-                            position: grounded(
-                                &self.package,
-                                summon.position,
-                                model.min_y,
-                                summon.scale,
-                            ),
+                            position: grounded(&self.package, summon.position),
                             facing: summon.facing,
                             clip: String::new(),
                             scale: summon.scale,
@@ -1724,8 +1729,7 @@ impl WowWorld {
                             .and_then(|kit| kit.animation_intent())
                     })
                     .collect();
-                actor.position =
-                    grounded(&self.package, summon.position, model.min_y, summon.scale);
+                actor.position = grounded(&self.package, summon.position);
                 scene
                     .edit_node(actor.root)
                     .set_position_vec(actor.position)
@@ -1776,14 +1780,14 @@ impl WowWorld {
             Some(actor.role.as_str()) != form.map(|display| format!("display_{display}")).as_deref()
         }) {
             if let Some(mut actor) = self.hero_form.take() {
-                actor.body.unbind_model(scene,actor.root);
-                if let Some(hero)=&mut self.hero {
-                    hero.body=actor.body;
+                actor.body.unbind_model(scene, actor.root);
+                if let Some(hero) = &mut self.hero {
+                    hero.body = actor.body;
                     hero.body.set_slots(body_slots.get(None));
                     if form.is_none() {
                         hero.body.set_model(&self.mage_asset.decoded);
-                        if let Some(driver)=&mut self.hero_animation {
-                            hero.body.sync(scene,hero.root,driver,self.clock);
+                        if let Some(driver) = &mut self.hero_animation {
+                            hero.body.sync(scene, hero.root, driver, self.clock);
                         }
                     }
                 }
@@ -1811,11 +1815,15 @@ impl WowWorld {
                         {
                             self.load_error = Some(error.to_string());
                         }
-                        let body=if let Some(hero)=&mut self.hero {
-                            hero.body.unbind_model(scene,hero.root);
-                            if let Some(pose)=&self.hero_pose { pose.set_conform_carrier(None); }
+                        let body = if let Some(hero) = &mut self.hero {
+                            hero.body.unbind_model(scene, hero.root);
+                            if let Some(pose) = &self.hero_pose {
+                                pose.set_conform_carrier(None);
+                            }
                             std::mem::take(&mut hero.body)
-                        } else { Default::default() };
+                        } else {
+                            Default::default()
+                        };
                         self.hero_form = Some(Actor {
                             role,
                             root,
@@ -1843,7 +1851,7 @@ impl WowWorld {
                         Event::MeleeAttackStarted { attack_id, .. } => Some(*attack_id),
                         _ => None,
                     });
-                    actor.position = hero_position(&snapshot.hero, model.min_y, actor.scale);
+                    actor.position = hero_position(&snapshot.hero);
                     scene
                         .edit_node(actor.root)
                         .set_position_vec(actor.position)
@@ -1858,6 +1866,7 @@ impl WowWorld {
                         self.camera,
                         f64::from(self.clock),
                         visual_dt,
+                        Some(snapshot.hero.speed * (2.5 / 7.)),
                         MovementState {
                             speed: self.hero_locomotion.output().speed,
                             vertical_speed: snapshot.hero.jump.vertical_speed,
@@ -1905,7 +1914,7 @@ impl WowWorld {
                             role: "water_elemental".into(),
                             root,
                             movement: SampledMovement::new(pet.position, snapshot.elapsed),
-                            position: grounded(&self.package, pet.position, model.min_y, pet.scale),
+                            position: grounded(&self.package, pet.position),
                             facing: pet.facing,
                             clip: String::new(),
                             scale: pet.scale,
@@ -1919,31 +1928,52 @@ impl WowWorld {
                 if let Some(actor) = &mut self.talent_pet {
                     let velocity = actor.movement.observe(pet.position, snapshot.elapsed);
                     let speed = velocity.length();
-                    let cast = events
+                    let intents = events
                         .iter()
-                        .any(|e| matches!(e, Event::TalentPetCast { .. }));
-                    actor.position = grounded(&self.package, pet.position, model.min_y, pet.scale);
+                        .filter_map(|event| match event {
+                            Event::TalentPetCast { skill, .. } => self
+                                .spell_visual_definitions
+                                .get(&skill.definition().spell_id)
+                                .and_then(|definition| {
+                                    definition
+                                        .kit(menilla_assets::spell_visual::SpellVisualStage::Cast)
+                                })
+                                .and_then(|kit| kit.animation_intent()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    actor.position = grounded(&self.package, pet.position);
                     scene
                         .edit_node(actor.root)
                         .set_position_vec(actor.position)
                         .set_scale(pet.scale)
                         .set_rotation(Quat::from_rotation_y(pet.facing));
-                    if let Err(error) = sync_unit_animation(
+                    if let Err(error) = sync_unit_source_frame(
                         scene,
                         actor,
                         model,
                         self.camera,
                         f64::from(self.clock),
-                        visual_dt,
-                        MovementState {
-                            speed,
-                            flags: if speed > 0.001 { FORWARD } else { 0 },
-                            ..Default::default()
+                        CreatureFrame {
+                            entity: super::wow_actor_pose::TALENT_PET_OWNER,
+                            movement: MovementState {
+                                speed,
+                                flags: if speed > 0.001 { FORWARD } else { 0 },
+                                ..Default::default()
+                            },
+                            model_scale: pet.scale,
+                            walk_speed: 2.5,
+                            dead: false,
+                            engaged: !intents.is_empty(),
+                            wielded: Wielded::default(),
+                            cast_hold: None,
+                            melee_tick: None,
+                            melee_request: false,
+                            cast_request: None,
+                            dt: visual_dt,
                         },
                         None,
-                        cast.then_some("attack"),
-                        None,
-                        false,
+                        &intents,
                         &mut self.animation_rng,
                     ) {
                         self.load_error = Some(format!("source pet animation: {error}"));
@@ -1967,6 +1997,7 @@ impl WowWorld {
                 self.camera,
                 f64::from(self.clock),
                 visual_dt,
+                None,
                 MovementState::default(),
                 None,
                 None,
@@ -2077,8 +2108,8 @@ impl WowWorld {
                 {
                     continue;
                 }
-                let visible = prop.position.distance(eye)
-                    <= self.source_scene.view_distance() + prop.radius;
+                let visible =
+                    prop.position.distance(eye) <= self.source_scene.view_distance() + prop.radius;
                 if visible != prop.visible {
                     if let Some(root) = prop.node {
                         if let Some(inputs) =
@@ -2130,7 +2161,7 @@ impl WowWorld {
             minute,
             sky_density,
         );
-        self.sync_source_conform(scene,visual_dt);
+        self.sync_source_conform(scene, visual_dt);
         let doodad_camera = Affine3A::from_mat4(
             Mat4::look_at_rh(self.camera_eye, self.camera_target, Vec3::Y).inverse(),
         );
@@ -2267,7 +2298,7 @@ impl WowWorld {
         } else {
             0.75
         };
-        let position = grounded(&self.package, p, model.min_y, scale);
+        let position = grounded(&self.package, p);
         scene
             .edit_node(root)
             .set_position_vec(position)
@@ -2383,11 +2414,11 @@ impl WowWorld {
             "static_instances_requested":self.statics.len(),
             "encounter_markers":self.markers.stats(),
             "interaction_feedback":self.interaction_stats(),
-            "equipped_appearance":{"key":self.mage_appearance_key,"pending":self.pending_mage_appearance.as_ref().map(|p|&p.key),"error":self.mage_appearance_error,"body_anchor_y":self.mage_asset.min_y,"policy":"keep old actor until new prefab/clip/pose validation passes"},
+            "equipped_appearance":{"key":self.mage_appearance_key,"pending":self.pending_mage_appearance.as_ref().map(|p|&p.key),"error":self.mage_appearance_error,"body_bind_mesh_min_y":self.mage_asset.decoded.metadata["appearance"]["body_bind_min_y"],"unit_root_origin":"source_ground_plus_jump","policy":"keep old actor until new prefab/clip/pose validation passes"},
             "static_instances_within_view_distance":self.statics.iter().filter(|prop|prop.visible).count(),
             "outdoor_visibility":{"render_half_size":self.package.manifest["region"]["render_half_size"],"playable_half_size":self.package.config.arena_half_size,"farclip":self.source_scene.view_distance(),"fog":"same-frame source lighting; no additional fullscreen haze","active":self.inspection.is_none()},
             "camera":{"projection":"perspective","focus_height":self.camera_rig.stats()["pivot"][0],"inspection_override":self.inspection.is_some(),"fov_y_degrees":self.camera_fov_y,"rig":self.camera_rig.stats(),"target":self.camera_target.to_array(),"eye":self.camera_eye.to_array(),"collision_limited":self.camera_collision_limited,"source_collision_triangles":self.camera_collision.counts[0],"body_collision_triangles":self.camera_collision.counts[1],"water_collision_triangles":self.camera_collision.counts[2]},
-            "hero_loaded":self.hero.is_some(),"talent_pet":self.talent_pet.as_ref().map(|actor|json!({"role":actor.role,"scale":actor.scale,"clip":actor.clip,"position":actor.position.to_array()})),"live_monsters":self.enemies.len(),"visible_corpses":self.corpses.len(),"corpses_created":self.corpses_created,"gems":self.gems.len(),"animation_transitions":self.transitions,
+            "hero_loaded":self.hero.is_some(),"talent_pet":self.talent_pet.as_ref().map(|actor|json!({"role":actor.role,"scale":actor.scale,"clip":actor.clip,"position":actor.position.to_array(),"source_animation_id":actor.source_animation.as_ref().and_then(|(_,driver)|driver.active_anim())})),"live_monsters":self.enemies.len(),"visible_corpses":self.corpses.len(),"corpses_created":self.corpses_created,"gems":self.gems.len(),"animation_transitions":self.transitions,
             "encounter_models":self.enemy_assets.iter().map(|(role,model)| json!({"role":role,"display_id":self.package.manifest["models"][role]["display_id"],"scale":model.scale,"source_missing":self.package.manifest["models"][role]["source_missing"],"presentation_fallback":self.package.manifest["models"][role]["presentation_fallback"]})).collect::<Vec<_>>(),
             "live_actor_models":self.enemies.iter().map(|(id,actor)| json!({"entity_id":id,"role":actor.role,"scale":actor.scale,"clip":actor.clip,"movement_speed":actor.movement.speed(),"source_animation_id":actor.source_animation.as_ref().and_then(|(_,driver)|driver.active_anim())})).collect::<Vec<_>>(),
             "boss_animation_policy":{"windup":"actual spell-id Precast/Channel positive animation from shared Menilla definition","release":"accepted instant Cast, EnemyHazardTriggered or remembered ranged EnemyAttack; no timer-generated GO","charge":"actual core displacement keeps source gait; Charge clears cast hold","missing_cast_clip":"no authored animation intent means no substitute attack","smite_phase_weapon_meshes":false,"qualification":"presentation only; current NPC packages do not contain changing held-weapon attachments"},
@@ -2432,14 +2463,11 @@ impl WowWorld {
         frame.markers = events
             .iter()
             .filter(|event| [*b"$BWR", *b"$CSL", *b"$CSR", *b"$CST"].contains(&event.ident))
-            .filter_map(|event| {
-                self.hero_sound_event_point(engine, event.bone, event.offset)
-                    .map(Vec3::from_array)
-            })
+            .filter_map(|event| self.hero_event_point(engine, event).map(Vec3::from_array))
             .collect();
         frame.fallback = pose
             .missile_fallback_marker()
-            .and_then(|(bone, offset)| self.hero_sound_event_point(engine, bone, offset))
+            .and_then(|(bone, offset)| self.hero_bone_point(engine, bone, offset))
             .map(Vec3::from_array)
             .or_else(|| self.hero.as_ref().map(|hero| hero.position));
         frame
@@ -2465,14 +2493,39 @@ impl WowWorld {
         human
     }
 
-    /// Offset is already converted from M2 model space relative to this bone's
-    /// pivot, exactly like the spell attachment adapter. Never resample a pose.
-    pub fn hero_sound_event_point(
+    /// Complete source event frame, including the authored point on an unavailable bone.
+    pub(crate) fn hero_event_point(
         &self,
         engine: &Engine,
-        bone: u16,
-        offset: [f32; 3],
+        event: &menilla_world::runtime::actor_pose::CastAnimationEvent,
     ) -> Option<[f32; 3]> {
+        let scene = engine.scene_manager.active_scene()?;
+        let root = self.hero_form.as_ref().or(self.hero.as_ref())?.root;
+        menilla_assets::source_attachments::event_point(
+            scene,
+            root,
+            event.bone,
+            event.offset,
+            event.source_point,
+        )
+        .map(|point| point.to_array())
+    }
+    pub(crate) fn source_caster_origin(
+        &self,
+        engine: &Engine,
+        caster: survivors_core::ProjectileCaster,
+    ) -> Option<[f32; 3]> {
+        let actor = self.source_kit_actor(super::wow_actor_pose::caster_owner(caster))?;
+        let world = menilla_world::runtime::source_visibility::live_world(
+            engine.scene_manager.active_scene()?,
+            actor.root,
+        )?;
+        Some(Vec3::from(world.translation).to_array())
+    }
+
+    /// Offset is already converted from M2 model space relative to this bone's
+    /// pivot, exactly like the spell attachment adapter. Never resample a pose.
+    fn hero_bone_point(&self, engine: &Engine, bone: u16, offset: [f32; 3]) -> Option<[f32; 3]> {
         let scene = engine.scene_manager.active_scene()?;
         let root = self.hero_form.as_ref().or(self.hero.as_ref())?.root;
         menilla_assets::source_attachments::bone_point(scene, root, usize::from(bone), offset)
@@ -2487,14 +2540,7 @@ impl WowWorld {
         request: menilla_assets::source_attachments::Endpoint,
     ) -> Option<Mat4> {
         let scene = engine.scene_manager.active_scene()?;
-        let actor = match actor {
-            None => self.hero_form.as_ref().or(self.hero.as_ref()),
-            Some(id) => self
-                .enemies
-                .get(&id)
-                .or_else(|| self.summons.get(&id))
-                .or_else(|| self.corpses.get(&id).map(|c| &c.actor)),
-        }?;
+        let actor = self.source_kit_actor(actor)?;
         if actor.role == "mage" {
             if let Some(rig) = &self.mage_appearance_rig {
                 return rig.endpoint_frame(scene, actor.root, request);
@@ -2597,7 +2643,8 @@ impl WowWorld {
     }
 
     pub fn ground_triangles(&self, min: CoreVec2, max: CoreVec2) -> Vec<[[f32; 3]; 3]> {
-        self.source_scene.decal_triangles_in_rect(Vec2::new(min.x, min.z), Vec2::new(max.x, max.z))
+        self.source_scene
+            .decal_triangles_in_rect(Vec2::new(min.x, min.z), Vec2::new(max.x, max.z))
     }
     pub fn hero_facing(&self) -> f32 {
         self.hero.as_ref().map_or(0., |h| h.facing)
@@ -2678,38 +2725,30 @@ fn model_asset_from_value(
         .iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.into())))
         .collect();
-    let min_y = value["appearance"]["body_bind_min_y"]
-        .as_f64()
-        .or_else(|| value["bounds"]["min"][1].as_f64())
-        .unwrap_or(0.) as f32;
     Ok(ModelAsset {
         prefab,
         decoded,
         scale,
-        min_y,
         clips,
     })
 }
-fn hero_position(hero: &HeroSnapshot, min_y: f32, scale: f32) -> Vec3 {
+fn hero_position(hero: &HeroSnapshot) -> Vec3 {
     Vec3::new(
         hero.position.x,
-        hero.ground_y + hero.jump.height - min_y * scale,
+        hero.ground_y + hero.jump.height,
         hero.position.z,
     )
 }
-fn grounded(package: &WowPackage, p: CoreVec2, min_y: f32, scale: f32) -> Vec3 {
-    if !package.region_ready() {
-        return Vec3::new(p.x, -min_y * scale, p.z);
-    }
-    Vec3::new(
-        p.x,
+fn grounded(package: &WowPackage, p: CoreVec2) -> Vec3 {
+    let y = if package.region_ready() {
         package
             .ground
             .sample(p)
             .expect("validated playable terrain at authoritative actor position")
-            - min_y * scale,
-        p.z,
-    )
+    } else {
+        0.
+    };
+    Vec3::new(p.x, y, p.z)
 }
 fn facing(delta: CoreVec2, previous: f32) -> f32 {
     if delta.length_squared() > 1e-8 {
@@ -2727,6 +2766,7 @@ fn sync_unit_animation(
     camera: NodeHandle,
     now: f64,
     dt: f32,
+    player_walk_speed: Option<f32>,
     movement: MovementState,
     hold: Option<&str>,
     request: Option<&str>,
@@ -2752,7 +2792,7 @@ fn sync_unit_animation(
         entity: 0,
         movement,
         model_scale: actor.scale,
-        walk_speed: 2.5,
+        walk_speed: player_walk_speed.unwrap_or(2.5),
         dead,
         engaged: hold.is_some() || request.is_some(),
         wielded: Wielded::default(),
@@ -2931,11 +2971,30 @@ mod tests {
         hero.position = CoreVec2::new(12., -9.);
         hero.ground_y = 4.5;
         hero.jump.height = 1.65;
-        let root = hero_position(&hero, -0.2, 1.25);
-        assert!((root.y + -0.2 * 1.25 - 6.15).abs() < 1e-6);
+        // This unit-origin API accepts no mesh minimum, equipment or scale.
+        // A low staff/robe/bind vertex cannot become a unit position input.
+        let place: fn(&HeroSnapshot) -> Vec3 = hero_position;
+        let root = place(&hero);
+        assert!((root.y - 6.15).abs() < 1e-6);
         assert_eq!((root.x, root.z), (12., -9.));
+        let mut scene = Scene::new();
+        let unit = scene.create_node();
+        let equipment = scene.create_node();
+        scene.attach(equipment, unit);
+        scene.edit_node(unit).set_position_vec(root).set_scale(1.25);
+        scene
+            .edit_node(equipment)
+            .set_position_vec(Vec3::NEG_Y * 8.);
+        assert_eq!(
+            Vec3::from(
+                menilla_world::runtime::source_visibility::live_world(&scene, unit)
+                    .unwrap()
+                    .translation
+            ),
+            root
+        );
         hero.jump.height = 0.;
-        assert!((hero_position(&hero, -0.2, 1.25).y + -0.2 * 1.25 - 4.5).abs() < 1e-6);
+        assert_eq!(place(&hero).y, 4.5);
     }
 
     #[test]

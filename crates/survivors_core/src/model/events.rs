@@ -131,6 +131,9 @@ pub enum Event {
         gold: u32,
     },
     TalentPetCast {
+        skill: SkillId,
+        projectile: EntityId,
+        target_id: EntityId,
         origin: Vec2,
         target: Vec2,
     },
