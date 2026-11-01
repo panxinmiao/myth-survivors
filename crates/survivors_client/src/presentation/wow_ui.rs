@@ -12,6 +12,7 @@ mod minimap;
 mod nameplates;
 mod status;
 
+use crate::app::runtime_metrics::{self, Section};
 use benilla_formats::Chain;
 use benilla_ui::script::{
     ActionSlot, ActionState, CallHost, CallTail, ScriptCall, ScriptValue, UiScript, UnitState,
@@ -380,6 +381,8 @@ impl WowUi {
         }
     }
     pub fn update(&mut self, s: &Snapshot, dt: f32, size: (u32, u32)) {
+        // These disjoint child spans retain the host feed/tick/publication order.
+        let bindings_timing = runtime_metrics::section(Section::UiBindings);
         self.feed_nameplates(s);
         self.backend.begin_frame();
         if self.target_run != Some(s.run_id) {
@@ -556,12 +559,16 @@ impl WowUi {
                             .push(format!("MythSurvivorsRefreshBars: {e}"));
                     }
                 }
+                drop(bindings_timing);
+                let tick_timing = runtime_metrics::section(Section::StockUiTick);
                 script.tick(if s.phase == Phase::Playing && !s.waiting_for_movement {
                     dt.clamp(0., 0.25)
                 } else {
                     0.
                 });
+                drop(tick_timing);
             });
+        let bindings_timing = runtime_metrics::section(Section::UiBindings);
         self.status.sync(
             &mut self.backend.script,
             &mut self.backend.host,
@@ -576,7 +583,10 @@ impl WowUi {
         self.backend
             .errors
             .extend(self.backend.script.take_errors());
+        drop(bindings_timing);
+        let rebuild_timing = runtime_metrics::section(Section::StockUiRebuild);
         self.rebuild();
+        drop(rebuild_timing);
     }
     pub fn on_event(&mut self, event: &WindowEvent, scale: f64) -> bool {
         if !matches!(self.active_phase, Phase::Menu | Phase::Playing) {

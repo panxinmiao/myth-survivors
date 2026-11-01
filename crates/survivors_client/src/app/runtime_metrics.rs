@@ -55,12 +55,28 @@ struct Frame {
     presented: bool,
     renderer_frame: Option<u64>,
     vsync: bool,
-    sections_ms: [f64; 14],
+    sections_ms: [f64; 20],
     rdg_cpu_phase_ms: Vec<f64>,
     rdg_cpu_detail_ms: Vec<f64>,
     render_world: Option<RenderWorldSample>,
     mesh_submissions: Option<MeshSubmissionsSample>,
     mesh_cohorts: Option<MeshCohortsSample>,
+    scene_update: Option<SceneUpdateSample>,
+}
+
+#[derive(Serialize)]
+struct SceneUpdateSample {
+    sections_ms: [f64; 10],
+    behavior_instances: usize,
+    behavior_classes_sampled: bool,
+    behavior_classes: Vec<BehaviorClassSample>,
+}
+
+#[derive(Serialize)]
+struct BehaviorClassSample {
+    name: &'static str,
+    calls: u32,
+    elapsed_ms: f64,
 }
 
 #[derive(Serialize)]
@@ -157,8 +173,14 @@ pub(crate) enum Section {
     DoodadPosePublish,
     WorldSourceSync,
     SourceSoundGather,
+    SourceLightingSync,
+    SourceBodyVisibility,
+    SourceTerrainPublish,
+    UiBindings,
+    StockUiTick,
+    StockUiRebuild,
 }
-const SECTION_NAMES: [&str; 14] = [
+const SECTION_NAMES: [&str; 20] = [
     "core_step",
     "world_sync",
     "view_queue",
@@ -173,6 +195,12 @@ const SECTION_NAMES: [&str; 14] = [
     "doodad_pose_publish",
     "world_source_sync",
     "source_sound_gather",
+    "source_lighting_sync",
+    "source_body_visibility",
+    "source_terrain_publish",
+    "ui_bindings",
+    "stock_ui_tick",
+    "stock_ui_rebuild",
 ];
 
 pub(crate) struct SectionGuard {
@@ -358,12 +386,13 @@ pub(super) fn update(phase: Phase, loading: bool, size: (u32, u32), focused: boo
             presented: false,
             renderer_frame: None,
             vsync: m.vsync,
-            sections_ms: [0.; 14],
+            sections_ms: [0.; 20],
             rdg_cpu_phase_ms: Vec::new(),
             rdg_cpu_detail_ms: Vec::new(),
             render_world: None,
             mesh_submissions: None,
             mesh_cohorts: None,
+            scene_update: None,
         });
     });
     Guard {
@@ -446,6 +475,25 @@ pub(super) fn presented(engine: &mut Engine, playing: bool, loading: bool) {
             #[cfg(feature = "performance")]
             if let Some(d) = diagnostic {
                 use myth::renderer::graph::core::{RdgDetailPhase, RdgFramePhase};
+                frame.scene_update = engine
+                    .scene_manager
+                    .active_scene()
+                    .and_then(|scene| scene.latest_scene_update_timings())
+                    .map(|sample| SceneUpdateSample {
+                        sections_ms: sample.elapsed_ns.map(|ns| ns as f64 / 1_000_000.),
+                        behavior_instances: sample.behavior_instances,
+                        behavior_classes_sampled: sample.behavior_classes_sampled,
+                        behavior_classes: sample
+                            .behavior_classes
+                            .iter()
+                            .filter(|class| class.calls != 0)
+                            .map(|class| BehaviorClassSample {
+                                name: class.name,
+                                calls: class.calls,
+                                elapsed_ms: class.elapsed_ns as f64 / 1_000_000.,
+                            })
+                            .collect(),
+                    });
                 let cohorts = d.mesh_cohorts();
                 if cohorts.sampled {
                     frame.mesh_cohorts = Some(MeshCohortsSample {
@@ -598,6 +646,10 @@ impl Metrics {
         self.started.elapsed().as_secs_f64() * 1000.0
     }
     fn report(&self, raw: bool) -> Value {
+        #[cfg(feature = "performance")]
+        let scene_update_names = myth::scene::SceneUpdateTimings::SECTION_NAMES.as_slice();
+        #[cfg(not(feature = "performance"))]
+        let scene_update_names: &[&str] = &[];
         let focused: Vec<_> = self
             .frames
             .iter()
@@ -617,10 +669,11 @@ impl Metrics {
             "entry_to_present_ms":self.requested_ms.zip(self.presented_ms).map(|(a,b)|b-a),
             "entry_mode":if self.eager_region {"eager_prepared"} else {"dynamic_entry"},
             "section_names":SECTION_NAMES,"rdg_phase_names":self.rdg_phase_names,"rdg_detail_names":self.rdg_detail_names,
+            "scene_update_section_names":scene_update_names,
             "frames":self.frames.len(),"discarded_frames":self.discarded,
             "unfocused_frames":self.frames.iter().filter(|f|!f.focused).count(),
             "playing":summary(&focused),"stable_playing_after_2s":summary(&stable),
-            "scope":"Independent update intervals; update-to-render includes engine update. Presented marks surface API presentation, not GPU/compositor completion. Focused Playing samples exclude pause/menus. The first six CPU sections are non-overlapping subsets, not the entire Engine update. Sections 6-9 are children of source_after_animation; sections 10-12 are children of world_sync. Do not sum children with parents or assume they cover the whole parent. interval_ms ends at this update start and therefore describes the preceding frame plus scheduling delay.",
+            "scope":"Independent update intervals; update-to-render includes engine update. Presented marks surface API presentation, not GPU/compositor completion. Focused Playing samples exclude pause/menus. The first six CPU sections are non-overlapping subsets, not the entire Engine update. Sections 6-9 and 13 are children of source_after_animation; sections 10-12 are children of world_sync; sections 14-16 are children of world_source_sync; sections 17-19 are children of view_queue. scene_update sections are consecutive stages inside Engine scene update, already included in update_to_render. Do not sum children with parents or assume they cover the whole parent. interval_ms ends at this update start and therefore describes the preceding frame plus scheduling delay.",
             "observer":{"collect_ms":self.observer_collect_ms,"first_present_publish_ms":self.observer_publish_ms,"summary_schedule":"One lightweight first-present status; final summary after measurement stops. No per-second sorting/report serialization. Collection/timer overhead remains in wall intervals; collect_ms covers recorder bookkeeping, not every timer read."},
             "performance_feature":cfg!(feature="performance"),
             "gpu_supported":self.gpu_supported,"gpu_sampling_enabled":self.gpu_sampling,"last_gpu_renderer_frame":self.last_gpu_frame,

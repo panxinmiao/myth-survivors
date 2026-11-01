@@ -2194,8 +2194,15 @@ impl WowWorld {
         let source_timing = crate::app::runtime_metrics::section(
             crate::app::runtime_metrics::Section::WorldSourceSync,
         );
+        let lighting_timing = crate::app::runtime_metrics::section(
+            crate::app::runtime_metrics::Section::SourceLightingSync,
+        );
         self.source_renderer
             .sync(scene, &self.source_scene, visual_dt);
+        drop(lighting_timing);
+        let body_timing = crate::app::runtime_metrics::section(
+            crate::app::runtime_metrics::Section::SourceBodyVisibility,
+        );
         // The camera's existing self fade composes with the body's RenderAlpha
         // for the actual player model and its held/native particle owners.
         for actor in self.hero.iter().chain(self.hero_form.iter()) {
@@ -2208,7 +2215,12 @@ impl WowWorld {
             self.source_renderer
                 .sync_body_visibility(scene, &self.source_scene);
         }
+        drop(body_timing);
+        let terrain_timing = crate::app::runtime_metrics::section(
+            crate::app::runtime_metrics::Section::SourceTerrainPublish,
+        );
         self.source_scene.publish_terrain(scene);
+        drop(terrain_timing);
         drop(source_timing);
         self.environment.sync(
             scene,
