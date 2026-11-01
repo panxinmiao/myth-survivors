@@ -14,6 +14,7 @@ pub(crate) fn observe(
     captured: bool,
     drag_pixels: [f32; 2],
     yaw: f32,
+    handoff: (bool, Option<f32>, f32),
 ) {
     OBSERVER.with(|observer| {
         let Some(observer) = observer else { return };
@@ -24,6 +25,9 @@ pub(crate) fn observe(
             "captured": captured,
             "drag_pixels": drag_pixels,
             "yaw": yaw,
+            "handoff_edge": handoff.0,
+            "handoff_pitch": handoff.1,
+            "camera_movement_pitch": handoff.2,
         })
         .to_string();
         if let Ok(value) = js_sys::JSON::parse(&text) {

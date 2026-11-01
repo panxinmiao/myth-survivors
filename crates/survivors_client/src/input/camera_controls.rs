@@ -26,6 +26,7 @@ pub struct CameraControls {
     clock: Instant,
     look_rates: [f32; 2],
     skip_motion: bool,
+    cancelled: bool,
 }
 impl Default for CameraControls {
     fn default() -> Self {
@@ -42,6 +43,7 @@ impl Default for CameraControls {
             clock: Instant::now(),
             look_rates: LookConfig::default().rates(),
             skip_motion: false,
+            cancelled: false,
         }
     }
 }
@@ -50,6 +52,7 @@ impl CameraControls {
         self.regions = regions;
     }
     pub fn cancel(&mut self) {
+        self.cancelled = true;
         self.session.cancel();
         self.pending = CameraInput::default();
         self.click_origin = None;
@@ -110,6 +113,12 @@ impl CameraControls {
     }
     pub fn dual_button_forward(&self) -> bool {
         self.session.both()
+    }
+    pub fn take_both_engaged(&mut self) -> bool {
+        self.session.take_both_engaged()
+    }
+    pub fn take_cancelled(&mut self) -> bool {
+        std::mem::take(&mut self.cancelled)
     }
     pub fn mouse_look(&self) -> bool {
         self.session.body_looking()
@@ -206,6 +215,7 @@ impl CameraControls {
             WindowEvent::Focused(focused) => {
                 self.session.focus(*focused);
                 if !focused {
+                    self.cancelled = true;
                     self.pending = CameraInput::default();
                     self.click_origin = None;
                     self.gesture = None;
@@ -249,6 +259,30 @@ impl CameraControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zero_motion_both_press_hands_pitch_once_and_disabled_input_discards_it() {
+        let mut c = CameraControls::default();
+        c.pointer(Pos2::new(400., 300.), true);
+        c.button(MouseButton::Left, ElementState::Pressed, true);
+        c.button(MouseButton::Right, ElementState::Pressed, true);
+        assert_eq!(c.take(), CameraInput::default());
+        assert!(c.take_both_engaged());
+        assert!(!c.take_both_engaged());
+        c.button(MouseButton::Right, ElementState::Released, true);
+        c.button(MouseButton::Right, ElementState::Pressed, true);
+        c.event(&WindowEvent::Focused(false), true, 1.);
+        c.event(&WindowEvent::Focused(true), true, 1.);
+        assert!(!c.take_both_engaged());
+        assert!(c.take_cancelled());
+        assert!(!c.take_cancelled());
+        c.button(MouseButton::Right, ElementState::Released, true);
+        c.button(MouseButton::Right, ElementState::Pressed, true);
+        c.event(&WindowEvent::Focused(true), false, 1.);
+        assert!(!c.take_both_engaged());
+        assert!(!c.dual_button_forward());
+        assert!(c.take_cancelled());
+    }
+
     #[test]
     fn ui_press_cannot_turn_camera_or_activate_dual_mouse_movement() {
         let mut c = CameraControls::default();

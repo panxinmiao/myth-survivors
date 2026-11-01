@@ -502,6 +502,7 @@ impl AppHandler for Box<Game> {
             self.camera_controls.captured(),
             [0.; 2],
             self.world.camera_facing_yaw(),
+            (false, None, self.world.camera_movement_pitch()),
         );
         let _perf = runtime_metrics::enabled().then(|| {
             runtime_metrics::update(
@@ -592,6 +593,14 @@ impl AppHandler for Box<Game> {
             self.locomotion_controls.clear_source_pitch();
         }
         let smoke = self.options.smoke.is_some();
+        if self.camera_controls.take_cancelled() {
+            self.submit(Command::CancelPitchHandoff);
+        }
+        let both_engaged = self.camera_controls.take_both_engaged();
+        #[cfg(target_arch = "wasm32")]
+        let mut pitch_handoff_observed = (false, None);
+        #[cfg(target_arch = "wasm32")]
+        let input_camera_pitch = self.world.camera_movement_pitch();
         let mut locomotion_input_changed = false;
         if smoke {
             let label = match before.phase {
@@ -642,9 +651,14 @@ impl AppHandler for Box<Game> {
             self.submit(Command::Locomotion(input));
             let [pitch_up, pitch_down] = self.locomotion_controls.pitch_keys();
             let right_mouse = self.camera_controls.mouse_look();
-            let mouse_pitch = camera_action
-                .filter(|action| right_mouse && action.drag_pixels.iter().any(|v| *v != 0.))
-                .map(|_| self.world.camera_movement_pitch());
+            let mouse_motion = camera_action
+                .is_some_and(|action| right_mouse && action.drag_pixels.iter().any(|v| *v != 0.));
+            let mouse_pitch =
+                (both_engaged || mouse_motion).then(|| self.world.camera_movement_pitch());
+            #[cfg(target_arch = "wasm32")]
+            {
+                pitch_handoff_observed = (both_engaged, mouse_pitch);
+            }
             self.submit(Command::SwimControl(menilla_movement::swim::Control {
                 mouse_pitch,
                 right_mouse,
@@ -786,6 +800,11 @@ impl AppHandler for Box<Game> {
             self.camera_controls.captured(),
             camera_action.unwrap_or_default().drag_pixels,
             self.world.camera_facing_yaw(),
+            (
+                pitch_handoff_observed.0,
+                pitch_handoff_observed.1,
+                input_camera_pitch,
+            ),
         );
         if let Some(action) = camera_action {
             println!(

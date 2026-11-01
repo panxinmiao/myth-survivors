@@ -522,12 +522,19 @@ impl Simulation {
                     self.clear_held_movement();
                 }
             }
+            Command::CancelPitchHandoff => self.swim_control.mouse_pitch = None,
             Command::SwimControl(input) => {
                 if input.mouse_pitch.is_some_and(|pitch| !pitch.is_finite()) {
                     return Err(CommandError::InvalidMovement);
                 }
                 self.swim_control = if self.phase == Phase::Playing {
-                    input
+                    // Render input can arrive before the next fixed step. Held
+                    // controls update now; the latest handoff survives until
+                    // move_hero consumes it once, or clear_held_movement cancels.
+                    menilla_movement::swim::Control {
+                        mouse_pitch: input.mouse_pitch.or(self.swim_control.mouse_pitch),
+                        ..input
+                    }
                 } else {
                     Default::default()
                 };

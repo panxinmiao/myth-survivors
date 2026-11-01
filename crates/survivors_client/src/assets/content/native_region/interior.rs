@@ -340,12 +340,7 @@ pub(super) fn decode(
         } else if let Some(key) = assets.get(&d.model) {
             Some(key.clone())
         } else {
-            let lower = d.model.to_ascii_lowercase();
-            let source = if lower.ends_with(".mdx") || lower.ends_with(".mdl") {
-                format!("{}.m2", &d.model[..d.model.len() - 4])
-            } else {
-                d.model.clone()
-            };
+            let source = menilla_assets::model_prepare::model_file_name(&d.model);
             let bytes = chain.read(&source)?;
             let particles = benilla_formats::parse_m2_particle_emitters(&bytes)?.len();
             let ribbons = benilla_formats::parse_m2_ribbon_emitters(&bytes)?.len();

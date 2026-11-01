@@ -28,6 +28,8 @@ pub enum Command {
     Locomotion(MovementInput),
     /// Actual source pitch input; the authoritative mover owns its swim latch.
     SwimControl(menilla_movement::swim::Control),
+    /// Cancel an unconsumed host mouse-pitch handoff without changing held movement.
+    CancelPitchHandoff,
     /// A press edge, consumed once on the next fixed step; not a held auto-hop.
     Jump,
     ChooseEquipment {

@@ -100,6 +100,61 @@ fn capsule_support(sim: &Simulation) -> menilla_movement::collision::BodyHit {
 }
 
 #[test]
+fn pitch_handoff_survives_subfixed_input_then_consumes_once_and_pause_cancels() {
+    use menilla_movement::swim::Control;
+    let mut s = Simulation::with_config(42, empty_config());
+    s.command(Command::Start).unwrap();
+    s.command(Command::SwimControl(Control {
+        mouse_pitch: Some(0.7),
+        right_mouse: true,
+        ..Default::default()
+    }))
+    .unwrap();
+    s.step(FIXED_DT * 0.25);
+    assert_eq!(s.mover.mover_pitch, 0.);
+    s.command(Command::SwimControl(Control {
+        right_mouse: true,
+        ..Default::default()
+    }))
+    .unwrap();
+    s.step(FIXED_DT * 0.75);
+    assert_eq!(s.mover.mover_pitch, 0.7);
+    assert_eq!(s.swim_control.mouse_pitch, None);
+    // A later independent writer must not be overwritten by a held mouse.
+    s.mover.mover_pitch = -0.25;
+    s.command(Command::SwimControl(Control::default())).unwrap();
+    s.step(FIXED_DT);
+    assert_eq!(s.mover.mover_pitch, -0.25);
+    for pitch in [0.4, 0.6] {
+        s.command(Command::SwimControl(Control {
+            mouse_pitch: Some(pitch),
+            ..Default::default()
+        }))
+        .unwrap();
+    }
+    s.step(FIXED_DT);
+    assert_eq!(s.mover.mover_pitch, 0.6);
+    s.command(Command::SwimControl(Control {
+        mouse_pitch: Some(1.1),
+        ..Default::default()
+    }))
+    .unwrap();
+    s.command(Command::CancelPitchHandoff).unwrap();
+    s.step(FIXED_DT);
+    assert_eq!(s.mover.mover_pitch, 0.6);
+    s.command(Command::SwimControl(Control {
+        mouse_pitch: Some(1.1),
+        ..Default::default()
+    }))
+    .unwrap();
+    s.command(Command::TogglePause).unwrap();
+    s.command(Command::TogglePause).unwrap();
+    s.step(FIXED_DT);
+    assert_eq!(s.mover.mover_pitch, 0.6);
+    assert_eq!(s.swim_control.mouse_pitch, None);
+}
+
+#[test]
 fn ordinary_npc_level_is_captured_at_spawn_and_survives_player_level_changes() {
     let mut s = Simulation::with_config(42, empty_config());
     let spec = s.config.enemy_types[0].clone();

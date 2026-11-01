@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "provider_path": "../menilla",
-  "provider_commit": "857da2e7738410d1dbedbe4eabb7cb5a8d1809d4",
-  "previous_consumer_commit": "78d80107bc8e15d23d9e977ebe5364e85575414e",
+  "provider_commit": "f788377957705de0cf6e676c438f273f2337ea34",
+  "previous_consumer_commit": "527386ae7d7d3fa52ab1a66486a098f71d6982b1",
   "previous_ui_provider_commit": "3fa686a080224ad99dd09580576e1524f7564d46",
   "previous_lua_provider_commit": "4ed3b135fde9cf8c748ae45493c8efd38b1d4e7e",
   "upstream_revisions": {
@@ -1108,8 +1108,8 @@
     "crates/menilla-world/src/runtime/source_equipment.PROVENANCE.json": "4889e91e141134219186e2ad83d66313c9d1cf7e1c0aabe4f6315b95b1ac388c",
     "crates/menilla-world/src/runtime/source_equipment.rs": "922fc1525f6843e0c2901eac24c3f6dafc0f40f8eda0864d2be92f6139a02e03",
     "crates/menilla-world/src/runtime/source_footfall.rs": "94d7f655bb88982e375f01b868bb75ea6d66536bed1b66413398a5fcd41b8e63",
-    "crates/menilla-world/src/runtime/source_input.PROVENANCE.json": "db256beace6a0bf4ebcee7d83c14d5bd0acff1ecb4c8c62ec41fc5fc5f81f36c",
-    "crates/menilla-world/src/runtime/source_input.rs": "fc4b3a75ff8b4f2670af905c039670f97142589baed8e9d3c216bc4007c85629",
+    "crates/menilla-world/src/runtime/source_input.PROVENANCE.json": "3e5bcf730b7ddd2f7d248b7c497278a94a0f24e31cec07854b5b0d8a9cde1af9",
+    "crates/menilla-world/src/runtime/source_input.rs": "8ed87693b5268f5748d6c7da40d742d821a3423a29629f343d85eb079e03dad7",
     "crates/menilla-world/src/runtime/source_lighting.rs": "8863f0938a25e26ed09ba2527b825e0c5038e542953387638a1980221d482b5b",
     "crates/menilla-world/src/runtime/source_model_shakes.rs": "76c1f9d0faeccff8de1d2133c0731b80731ad9325f15aa9856a814278c0875aa",
     "crates/menilla-world/src/runtime/source_picking.PROVENANCE.json": "0e2ed752ce19a162b0fa7c8a5e3073c121f1b3816d0fc60bd7e47b1eb6f2bf89",
@@ -1345,5 +1345,6 @@
   "previous_main_promotion_provider_commit": "d5987f224d830ac67ca6db7deea18fd8d6c41ad8",
   "previous_remaining_consumers_provider_commit": "62485a8f3009d4b89834c24f12c5f6b10a9a9f98",
   "previous_post_capsule_provider_commit": "829aa5d545d8523e81ea033827bd0f95610ac41f",
-  "previous_post_swim_review_provider_commit": "61c877c65105d43a28e75bf211d5b9300ba443b2"
+  "previous_post_swim_review_provider_commit": "61c877c65105d43a28e75bf211d5b9300ba443b2",
+  "previous_input_path_provider_commit": "857da2e7738410d1dbedbe4eabb7cb5a8d1809d4"
 }
