@@ -1094,7 +1094,13 @@ impl AppHandler for Box<Game> {
         let cast_events = self.world.drain_hero_cast_events(engine);
         let npc_combat_events = self.world.drain_npc_combat_events(engine);
         let mut model_events = self.world.drain_source_sound_events(engine);
-        let mut model_owners = self.world.source_sound_owners(engine);
+        // Owner facts are consumed only by the audio pool. With audio present,
+        // keep the full live set every frame, including frames without markers.
+        let mut model_owners = if self.audio.is_some() {
+            self.world.source_sound_owners(engine)
+        } else {
+            Vec::new()
+        };
         let footfalls = self.world.drain_source_footfalls(engine);
         drop(sound_timing);
         let snapshot = self.simulation.snapshot();
