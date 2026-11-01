@@ -25,9 +25,19 @@ pub struct PointerRouting {
     egui_regions: Vec<Rect>,
     held: Vec<(MouseButton, Owner)>,
     stock_pointer_live: bool,
+    world_look: bool,
 }
 
 impl PointerRouting {
+    /// Relative look releases its physical pointer without releasing the world
+    /// button session. A refused lock/modal cancellation still clears its owner.
+    pub fn set_world_look(&mut self, looking: bool) {
+        if self.world_look && !looking {
+            self.held.retain(|(_, owner)| *owner != Owner::World);
+        }
+        self.world_look = looking;
+    }
+
     pub fn set_egui_regions(&mut self, regions: Vec<Rect>) {
         self.egui_regions = regions;
     }
@@ -47,7 +57,8 @@ impl PointerRouting {
                 let p = Pos2::new(position.x as f32 / scale, position.y as f32 / scale);
                 self.position = p.is_finite().then_some(p);
             }
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => self.position = None,
+            WindowEvent::Focused(false) => self.position = None,
+            WindowEvent::CursorLeft { .. } if !self.world_look => self.position = None,
             _ => {}
         }
     }
@@ -132,7 +143,11 @@ impl PointerRouting {
             self.stock_pointer_live = false;
         }
         match event {
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+            WindowEvent::Focused(false) => {
+                route.clear_stock |= self.cancel();
+                self.position = None;
+            }
+            WindowEvent::CursorLeft { .. } if !self.world_look => {
                 route.clear_stock |= self.cancel();
                 self.position = None;
             }
@@ -389,6 +404,36 @@ mod tests {
             true,
         );
         assert!(next.egui && !next.stock);
+    }
+
+    #[test]
+    fn relative_world_look_keeps_its_release_across_absolute_cursor_leave() {
+        let mut router = PointerRouting::default();
+        apply(&mut router, &movement(400., 300.), &[]);
+        assert!(
+            apply(
+                &mut router,
+                &button(MouseButton::Right, ElementState::Pressed),
+                &[]
+            )
+            .camera
+        );
+        router.set_world_look(true);
+        apply(
+            &mut router,
+            &WindowEvent::CursorLeft {
+                device_id: DeviceId::dummy(),
+            },
+            &[],
+        );
+        let release = apply(
+            &mut router,
+            &button(MouseButton::Right, ElementState::Released),
+            &[],
+        );
+        assert!(release.camera && !release.stock && !release.egui);
+        router.set_world_look(false);
+        assert!(!router.ui_captured());
     }
 
     #[test]

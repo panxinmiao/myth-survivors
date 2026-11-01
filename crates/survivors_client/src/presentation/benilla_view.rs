@@ -199,6 +199,24 @@ impl BenillaView {
         self.camera_looking = looking;
     }
 
+    pub(crate) fn source_audio_space<'a>(
+        &'a self,
+        engine: &'a Engine,
+        world: &'a WowWorld,
+    ) -> super::source_audio_space::WorldSoundSpace<'a> {
+        super::source_audio_space::WorldSoundSpace {
+            world,
+            engine,
+            attachments: &self.attachments,
+        }
+    }
+
+    pub(crate) fn take_missile_events(
+        &mut self,
+    ) -> Vec<menilla_world::effects::missile::SoundEvent> {
+        self.effects.take_missile_events()
+    }
+
     pub(crate) fn prepare_actor_animations(&mut self, world: &mut WowWorld) {
         world.set_source_environment_config(self.ui.source_environment_config());
         world.camera_cvars(|name| self.ui.cvar(name));

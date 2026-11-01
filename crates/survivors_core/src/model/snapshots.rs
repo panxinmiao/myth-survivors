@@ -36,6 +36,8 @@ pub struct HeroSnapshot {
     pub hp: f32,
     pub max_hp: f32,
     pub shield: f32,
+    /// Actual untimed absorb aura accepted by Core, separate from the total shield pool.
+    pub absorb_aura_spell_id: Option<u32>,
     pub speed: f32,
     pub level: u32,
     pub xp: f32,

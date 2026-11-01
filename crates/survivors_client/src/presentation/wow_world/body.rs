@@ -7,7 +7,7 @@ use menilla_assets::{
 };
 use myth::prelude::{Scene, Vec3};
 use std::{collections::BTreeMap, sync::Arc};
-use survivors_core::{Event, Phase, SkillId, Snapshot};
+use survivors_core::{Phase, Snapshot};
 
 impl WowWorld {
     pub(super) fn sync_source_conform(&mut self, scene: &mut Scene, dt: f32) {
@@ -60,45 +60,11 @@ impl WowWorld {
 }
 
 #[derive(Default)]
-pub(super) struct BodyAuras {
-    run: Option<u64>,
-    ice_barrier: bool,
-}
-impl BodyAuras {
-    pub fn slots(
-        &mut self,
-        snapshot: &Snapshot,
-        events: &[Event],
-        definitions: &BTreeMap<u32, Arc<SpellVisualDefinition>>,
-    ) -> BodySlots {
-        if self.run != Some(snapshot.run_id) {
-            self.run = Some(snapshot.run_id);
-            self.ice_barrier = false;
-        }
-        if snapshot.hero.shield <= 0. || snapshot.hero.hp <= 0. || snapshot.phase == Phase::Menu {
-            self.ice_barrier = false;
-        } else if events.iter().any(|e| {
-            matches!(
-                e,
-                Event::Cast {
-                    skill: SkillId::IceBarrier,
-                    ..
-                }
-            )
-        }) {
-            self.ice_barrier = true;
-        }
-        BodySlots::from_snapshot(snapshot, definitions, self.ice_barrier)
-    }
-}
-
-#[derive(Default)]
 pub(super) struct BodySlots(BTreeMap<Option<u64>, Vec<(u32, StateKit)>>);
 impl BodySlots {
-    fn from_snapshot(
+    pub(super) fn from_snapshot(
         snapshot: &Snapshot,
         definitions: &BTreeMap<u32, Arc<SpellVisualDefinition>>,
-        ice_barrier: bool,
     ) -> Self {
         let mut slots = Self::default();
         if snapshot.phase == Phase::Menu {
@@ -116,54 +82,10 @@ impl BodySlots {
                     .push((spell, StateKit::from_definition(kit)));
             }
         };
-        // Stable host collections are occupied slots, not a sort by spell id or
-        // a reconstructed aura timer. Menilla reaps before adding new slots.
-        for mark in &snapshot.class_marks {
-            if snapshot
-                .enemies
-                .iter()
-                .any(|e| e.id == mark.target && e.hp > 0.)
-            {
-                add(Some(mark.target), mark.skill.definition().spell_id);
-            }
-        }
-        for dot in &snapshot.dot_effects {
-            if dot.remaining > 0.
-                && snapshot
-                    .enemies
-                    .iter()
-                    .any(|e| e.id == dot.target && e.hp > 0.)
-            {
-                add(Some(dot.target), dot.skill.definition().spell_id);
-            }
-        }
-        for aura in &snapshot.enemy_auras {
-            if aura.remaining > 0.
-                && snapshot
-                    .enemies
-                    .iter()
-                    .any(|e| e.id == aura.owner && e.hp > 0.)
-            {
-                add(Some(aura.owner), aura.spell_id);
-            }
-        }
-        if snapshot.hero.hp > 0. {
-            for buff in &snapshot.class_buffs {
-                if buff.remaining > 0. {
-                    add(None, buff.skill.definition().spell_id);
-                }
-            }
-            if ice_barrier {
-                add(None, SkillId::IceBarrier.definition().spell_id);
-            }
-            if let Some(spell) = snapshot.hero.form_spell_id {
-                add(None, spell);
-            }
-        }
-        for enemy in &snapshot.enemies {
-            if enemy.hp > 0. && enemy.polymorph_remaining > 0. {
-                add(Some(enemy.id), SkillId::Polymorph.definition().spell_id);
-            }
+        // The common Game fact adapter preserves occupied-slot order; Menilla
+        // reaps removed slots before it applies StateKit nodes to new slots.
+        for aura in crate::presentation::wow_auras::occupied(snapshot) {
+            add(aura.owner, aura.spell_id);
         }
         slots
     }
@@ -177,11 +99,11 @@ mod tests {
     use super::*;
     use menilla_assets::spell_visual::KitDefinition;
     #[test]
-    fn shield_amount_alone_does_not_invent_an_ice_barrier_aura() {
+    fn source_body_reads_core_absorb_identity_instead_of_replaying_casts() {
         let mut snapshot = survivors_core::Simulation::new(17).snapshot();
         snapshot.phase = Phase::Playing;
         snapshot.hero.shield = 20.;
-        let spell = SkillId::IceBarrier.definition().spell_id;
+        let spell = survivors_core::SkillId::IceBarrier.definition().spell_id;
         let definitions = BTreeMap::from([(
             spell,
             Arc::new(SpellVisualDefinition {
@@ -198,34 +120,17 @@ mod tests {
                 ..Default::default()
             }),
         )]);
-        let mut state = BodyAuras::default();
-        assert!(state
-            .slots(&snapshot, &[], &definitions)
+        assert!(BodySlots::from_snapshot(&snapshot, &definitions)
             .get(None)
             .is_empty());
-        let cast = Event::Cast {
-            skill: SkillId::IceBarrier,
-            origin: survivors_core::Vec2::ZERO,
-            target: survivors_core::Vec2::ZERO,
-            radius: 0.,
-            duration: 0.,
-        };
+        snapshot.hero.absorb_aura_spell_id = Some(spell);
         assert_eq!(
-            state.slots(&snapshot, &[cast], &definitions).get(None)[0].0,
+            BodySlots::from_snapshot(&snapshot, &definitions).get(None)[0].0,
             spell
         );
-        assert_eq!(
-            state.slots(&snapshot, &[], &definitions).get(None)[0].0,
-            spell
-        );
-        snapshot.hero.shield = 0.;
-        assert!(state
-            .slots(&snapshot, &[], &definitions)
-            .get(None)
-            .is_empty());
-        snapshot.hero.shield = 20.;
-        assert!(state
-            .slots(&snapshot, &[], &definitions)
+        // An unrelated pool can remain after the named class shield is removed.
+        snapshot.hero.absorb_aura_spell_id = None;
+        assert!(BodySlots::from_snapshot(&snapshot, &definitions)
             .get(None)
             .is_empty());
     }

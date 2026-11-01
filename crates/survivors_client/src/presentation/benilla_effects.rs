@@ -15,6 +15,7 @@ mod model_events;
 #[path = "benilla_effects/world_objects.rs"]
 mod world_objects;
 
+use super::wow_auras;
 use anyhow::{Context, Result};
 use benilla_formats::{self as bf, Chain, ParticleEmitterDef};
 #[cfg(test)]
@@ -30,6 +31,7 @@ use menilla_world::effects::kernel::{
 use menilla_world::effects::kernel::{
     integrate_particle, sequence_time, Particle, ParticleStep, Ribbon,
 };
+use menilla_world::effects::missile::{CoreFrame, Flight, Runtime as MissileRuntime, SoundEvent};
 use menilla_world::effects::{lighting, pose, SourceEffectFrame};
 use menilla_world::{
     effects::weapon_trail::{UnitFrame as WeaponTrailUnit, WeaponTrailRuntime},
@@ -66,6 +68,8 @@ pub fn preview_step(base: &Snapshot, skill: SkillId, time: f32) -> (Snapshot, Ve
     } else {
         0.0
     };
+    snapshot.hero.absorb_aura_spell_id =
+        (skill == SkillId::IceBarrier && time < 4.).then_some(skill.definition().spell_id);
     snapshot.projectiles.clear();
     snapshot.areas.clear();
     snapshot.gems.clear();
@@ -432,7 +436,6 @@ struct Instance {
     ground_anchor: bool,
     attached: Option<(Option<u64>, u16)>,
     projectile: Option<u64>,
-    volley: Option<VolleyFlight>,
     area: Option<u64>,
     aura: Option<(SkillId, Option<u64>)>,
     source_aura: Option<u32>,
@@ -465,24 +468,6 @@ impl Instance {
             hold_birth: self.enemy_hazard.is_some(),
         }
     }
-}
-
-struct Flight {
-    launch: Vec3,
-    origin: Vec2,
-    initial_remaining: f32,
-    target_actor: Option<u64>,
-    target_tag: Option<u16>,
-    last_target: Vec3,
-}
-/// Presentation flight begins at the source GO, independently of its delayed damage receipt.
-struct VolleyFlight {
-    skill: Option<SkillId>,
-    position: Vec2,
-    target_position: Vec2,
-    remaining: f32,
-    source: Flight,
-    hold_first_frame: bool,
 }
 
 pub struct BenillaEffects {
@@ -518,7 +503,7 @@ pub struct BenillaEffects {
     instances: Vec<Instance>,
     known_projectiles: BTreeSet<u64>,
     visual_missiles: BTreeSet<u64>,
-    flights: BTreeMap<u64, Flight>,
+    flights: MissileRuntime<SkillId>,
     summon_flights: BTreeMap<(u64, u32, u64), Vec<f32>>,
     known_areas: BTreeSet<u64>,
     run_id: u64,
@@ -597,7 +582,7 @@ impl BenillaEffects {
             instances: Vec::new(),
             known_projectiles: BTreeSet::new(),
             visual_missiles: BTreeSet::new(),
-            flights: BTreeMap::new(),
+            flights: MissileRuntime::default(),
             summon_flights: BTreeMap::new(),
             known_areas: BTreeSet::new(),
             run_id: u64::MAX,
@@ -917,7 +902,6 @@ impl BenillaEffects {
             ground_anchor: projectile.is_none() && attached.is_none_or(|(_, tag)| tag == 0x13),
             attached,
             projectile,
-            volley: None,
             area,
             aura: None,
             source_aura: None,
@@ -1136,6 +1120,9 @@ impl BenillaEffects {
             instance.aura = Some((skill, actor));
         }
     }
+    pub(crate) fn take_missile_events(&mut self) -> Vec<SoundEvent> {
+        self.flights.take_sounds()
+    }
     pub(crate) fn set_missile_release_frame(
         &mut self,
         frame: menilla_world::runtime::actor_pose::MissileReleaseFrame,
@@ -1194,7 +1181,7 @@ impl BenillaEffects {
         // Source aura watch removes before adding. Its armed set outlives the
         // effect node: another spell replacing a slot must not rearm this aura.
         self.aura_armed
-            .retain(|&(owner, spell)| live_aura(snapshot, owner, spell));
+            .retain(|&(owner, spell)| wow_auras::contains(snapshot, owner, spell));
         for instance in &mut self.instances {
             let aura = instance
                 .aura
@@ -1203,7 +1190,7 @@ impl BenillaEffects {
                 .or(instance
                     .enemy_aura
                     .map(|(owner, spell)| (Some(owner), spell)));
-            if aura.is_some_and(|(owner, spell)| !live_aura(snapshot, owner, spell))
+            if aura.is_some_and(|(owner, spell)| !wow_auras::contains(snapshot, owner, spell))
                 && instance.decay_age.is_none()
                 && !instance.retiring
             {
@@ -1272,8 +1259,27 @@ impl BenillaEffects {
                 buff.remaining > 0. && snapshot.hero.hp > 0.,
             );
         }
+        if let Some(spell) = snapshot.hero.absorb_aura_spell_id {
+            let cast_now = events.iter().any(|event| matches!(event, Event::Cast { skill, .. } if skill.definition().spell_id == spell));
+            if !cast_now
+                && wow_auras::contains(snapshot, None, spell)
+                && self.aura_armed.insert((None, spell))
+            {
+                let start = self.instances.len();
+                self.boss_stage(
+                    spell,
+                    Stage::State,
+                    Mat4::from_translation(at(snapshot.hero.position, ground)),
+                    0.2,
+                    Some(None),
+                );
+                for instance in &mut self.instances[start..] {
+                    instance.source_aura = Some(spell);
+                }
+            }
+        }
         if let Some(spell) = snapshot.hero.form_spell_id {
-            if live_aura(snapshot, None, spell) && self.aura_armed.insert((None, spell)) {
+            if wow_auras::contains(snapshot, None, spell) && self.aura_armed.insert((None, spell)) {
                 let start = self.instances.len();
                 self.boss_stage(
                     spell,
@@ -1328,33 +1334,44 @@ impl BenillaEffects {
                     );
                     let source = Flight {
                         launch,
-                        origin: *origin,
+                        origin: [origin.x, origin.z],
                         initial_remaining: duration.max(0.001),
                         target_actor: Some(*target),
                         target_tag,
                         last_target: endpoint,
                     };
-                    let transform =
-                        missile_placement(*origin, *target_position, *duration, &source, endpoint);
+                    let transform = source.place(
+                        [origin.x, origin.z],
+                        [target_position.x, target_position.z],
+                        *duration,
+                        endpoint,
+                    );
+                    let sounds = self
+                        .boss_spells
+                        .get(spell_id)
+                        .or_else(|| {
+                            SkillId::RUNTIME
+                                .iter()
+                                .find(|skill| skill.definition().spell_id == *spell_id)
+                                .map(|skill| &self.spells[index(*skill)])
+                        })
+                        .and_then(|spell| spell.definition.as_deref())
+                        .map(|definition| definition.sounds)
+                        .unwrap_or_default();
+                    self.flights.start_visual(
+                        *id,
+                        source,
+                        [target_position.x, target_position.z],
+                        *duration,
+                        false,
+                        sounds.missile,
+                        None,
+                        None,
+                    );
                     let start = self.instances.len();
                     self.boss_stage(*spell_id, Stage::Missile, transform, *duration, None);
                     for instance in &mut self.instances[start..] {
                         instance.projectile = Some(*id);
-                        instance.volley = Some(VolleyFlight {
-                            skill: None,
-                            position: *origin,
-                            target_position: *target_position,
-                            remaining: *duration,
-                            hold_first_frame: false,
-                            source: Flight {
-                                launch,
-                                origin: *origin,
-                                initial_remaining: duration.max(0.001),
-                                target_actor: Some(*target),
-                                target_tag,
-                                last_target: endpoint,
-                            },
-                        });
                     }
                 }
                 Event::SummonHit {
@@ -1429,7 +1446,12 @@ impl BenillaEffects {
                     // persistent area is not an ongoing caster channel. Only the actual
                     // channeled Blizzard owns a hand-channel presentation here.
                     if *skill == SkillId::IceBarrier {
-                        self.aura(*skill, None, m, snapshot.hero.shield > 0.0);
+                        self.aura(
+                            *skill,
+                            None,
+                            m,
+                            wow_auras::contains(snapshot, None, skill.definition().spell_id),
+                        );
                     }
                     if self.spells[index(*skill)]
                         .definition
@@ -1487,17 +1509,36 @@ impl BenillaEffects {
                         Endpoint::MissileTarget(target_tag),
                         at(*target_position, ground),
                     );
-                    let start = self.instances.len();
                     let source = Flight {
                         launch,
-                        origin: *origin,
+                        origin: [origin.x, origin.z],
                         initial_remaining: duration.max(0.001),
                         target_actor: Some(*target),
                         target_tag,
                         last_target: endpoint,
                     };
-                    let transform =
-                        missile_placement(*origin, *target_position, *duration, &source, endpoint);
+                    let transform = source.place(
+                        [origin.x, origin.z],
+                        [target_position.x, target_position.z],
+                        *duration,
+                        endpoint,
+                    );
+                    let sounds = self.spells[index(*skill)]
+                        .definition
+                        .as_deref()
+                        .map(|definition| definition.sounds)
+                        .unwrap_or_default();
+                    let arrival = (*skill == SkillId::ArcaneMissiles).then_some(*skill);
+                    self.flights.start_visual(
+                        *id,
+                        source,
+                        [target_position.x, target_position.z],
+                        *duration,
+                        false,
+                        sounds.missile,
+                        arrival,
+                        arrival.and(sounds.impact),
+                    );
                     self.stage(
                         *skill,
                         Stage::Missile,
@@ -1507,23 +1548,6 @@ impl BenillaEffects {
                         Some(*id),
                         None,
                     );
-                    for instance in &mut self.instances[start..] {
-                        instance.volley = Some(VolleyFlight {
-                            skill: (*skill == SkillId::ArcaneMissiles).then_some(*skill),
-                            position: *origin,
-                            target_position: *target_position,
-                            remaining: *duration,
-                            hold_first_frame: false,
-                            source: Flight {
-                                launch,
-                                origin: *origin,
-                                initial_remaining: duration.max(0.001),
-                                target_actor: Some(*target),
-                                target_tag,
-                                last_target: endpoint,
-                            },
-                        });
-                    }
                 }
                 Event::DotApplied {
                     skill,
@@ -1771,16 +1795,25 @@ impl BenillaEffects {
                     Endpoint::MissileTarget(target_tag),
                     at(p.target_position, ground),
                 );
-                self.flights.insert(
+                self.flights.start_core(
                     p.id,
                     Flight {
                         launch,
-                        origin: p.origin,
+                        origin: [p.origin.x, p.origin.z],
                         initial_remaining: p.remaining.max(0.01),
                         target_actor,
                         target_tag,
                         last_target,
                     },
+                    CoreFrame {
+                        position: [p.position.x, p.position.z],
+                        target_position: [p.target_position.x, p.target_position.z],
+                        remaining: p.remaining,
+                    },
+                    self.spells[index(p.skill)]
+                        .definition
+                        .as_deref()
+                        .and_then(|definition| definition.sounds.missile),
                 );
                 let m = placement(p.position, p.target_position, ground);
                 self.stage(
@@ -1797,7 +1830,6 @@ impl BenillaEffects {
         ammunition::launch(self, snapshot, ground, attachments);
         self.known_projectiles
             .retain(|id| live_projectiles.contains(id));
-        self.flights.retain(|id, _| live_projectiles.contains(id));
         let live_areas = snapshot.areas.iter().map(|a| a.id).collect::<BTreeSet<_>>();
         for a in &snapshot.areas {
             if self.known_areas.insert(a.id) {
@@ -1866,7 +1898,41 @@ impl BenillaEffects {
                 .map(kernel::recursive::live_count)
                 .sum::<usize>(),
         );
-        let mut visual_arrivals = Vec::new();
+        let height_samples = std::cell::Cell::new(0u64);
+        let height_fallbacks = std::cell::Cell::new(0u64);
+        let visual_arrivals = self.flights.advance(
+            dt,
+            &|id| {
+                snapshot
+                    .projectiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| CoreFrame {
+                        position: [p.position.x, p.position.z],
+                        target_position: [p.target_position.x, p.target_position.z],
+                        remaining: p.remaining,
+                    })
+            },
+            &|id| {
+                snapshot
+                    .enemies
+                    .iter()
+                    .find(|enemy| enemy.id == id)
+                    .map(|enemy| [enemy.position.x, enemy.position.z])
+            },
+            &|actor, tag| {
+                let point = attachments(Some(actor), Endpoint::MissileTarget(tag))
+                    .map(|m| m.w_axis.truncate());
+                if point.is_some() {
+                    height_samples.set(height_samples.get() + 1);
+                } else {
+                    height_fallbacks.set(height_fallbacks.get() + 1);
+                }
+                point
+            },
+        );
+        self.missile_height_samples += height_samples.get();
+        self.missile_height_fallbacks += height_fallbacks.get();
         let routing = source.and_then(kernel::routing::RoutingFrame::new);
         for instance in &mut self.instances {
             let model = &self.models[instance.model];
@@ -1914,7 +1980,7 @@ impl BenillaEffects {
                         .enemy_aura
                         .map(|(owner, spell)| (Some(owner), spell)));
                 if let Some((owner, spell)) = aura {
-                    instance.duration = if live_aura(snapshot, owner, spell) {
+                    instance.duration = if wow_auras::contains(snapshot, owner, spell) {
                         instance.age + 0.1
                     } else {
                         instance.age
@@ -1932,76 +1998,10 @@ impl BenillaEffects {
                     }
                 }
                 hazards::update_instance(instance, snapshot, ground);
-                if let Some(volley) = &mut instance.volley {
-                    if volley.remaining > 0.0 {
-                        if let Some(enemy) = snapshot
-                            .enemies
-                            .iter()
-                            .find(|e| Some(e.id) == volley.source.target_actor)
-                        {
-                            volley.target_position = enemy.position;
-                        }
-                        let flight_dt = if std::mem::take(&mut volley.hold_first_frame) {
-                            0.
-                        } else {
-                            dt
-                        };
-                        let step = (flight_dt / volley.remaining.max(0.001)).clamp(0.0, 1.0);
-                        volley.position =
-                            volley.position + (volley.target_position - volley.position) * step;
-                        volley.remaining = (volley.remaining - flight_dt).max(0.0);
-                        let endpoint = if let Some(m) = volley.source.target_actor.and_then(|id| {
-                            attachments(Some(id), Endpoint::MissileTarget(volley.source.target_tag))
-                        }) {
-                            self.missile_height_samples += 1;
-                            m.w_axis.truncate()
-                        } else {
-                            self.missile_height_fallbacks += 1;
-                            volley.source.last_target
-                        };
-                        volley.source.last_target = endpoint;
-                        instance.transform = missile_placement(
-                            volley.position,
-                            volley.target_position,
-                            volley.remaining,
-                            &volley.source,
-                            endpoint,
-                        );
-                        instance.duration = instance.age + volley.remaining;
-                        if volley.remaining == 0.0 {
-                            if let Some(skill) = volley.skill {
-                                visual_arrivals.push((
-                                    skill,
-                                    volley.source.target_actor,
-                                    Mat4::from_translation(endpoint),
-                                ));
-                            }
-                        }
-                    }
-                } else if let Some(id) = instance.projectile {
-                    if let Some(p) = snapshot.projectiles.iter().find(|p| p.id == id) {
-                        // The core owner decides arrival. A render-frame clock must not terminate
-                        // a missile one tick early or during a long/stalled simulation frame.
-                        instance.duration = instance.age + p.remaining.max(0.001);
-                        if let Some(flight) = self.flights.get_mut(&id) {
-                            let endpoint = if let Some(m) = flight.target_actor.and_then(|actor| {
-                                attachments(Some(actor), Endpoint::MissileTarget(flight.target_tag))
-                            }) {
-                                self.missile_height_samples += 1;
-                                m.w_axis.truncate()
-                            } else {
-                                self.missile_height_fallbacks += 1;
-                                flight.last_target
-                            };
-                            flight.last_target = endpoint;
-                            instance.transform = missile_placement(
-                                p.position,
-                                p.target_position,
-                                p.remaining,
-                                flight,
-                                endpoint,
-                            );
-                        }
+                if let Some(id) = instance.projectile {
+                    if let Some(frame) = self.flights.get(&id) {
+                        instance.duration = instance.age + frame.remaining_for_parts();
+                        instance.transform = frame.transform;
                     } else {
                         instance.duration = instance.age;
                     }
@@ -2148,7 +2148,12 @@ impl BenillaEffects {
         });
         // Source CMissile arrival owns impact art. Damage log arrives separately and may be
         // offset by .12 * volley index; it creates only damage text, never another explosion.
-        for (skill, actor, transform) in visual_arrivals {
+        for arrival in visual_arrivals {
+            let (skill, actor, transform) = (
+                arrival.payload,
+                arrival.target_actor,
+                Mat4::from_translation(arrival.position),
+            );
             self.stage(
                 skill,
                 Stage::Impact,
@@ -2362,59 +2367,6 @@ impl BenillaEffects {
     }
 }
 
-/// Current authoritative Game aura facts; their slot-edge owner is separate
-/// from whether a particular effect model still occupies its replace slot.
-fn live_aura(snapshot: &Snapshot, owner: Option<u64>, spell: u32) -> bool {
-    if let Some(id) = owner {
-        if snapshot.phase != Phase::Menu
-            && snapshot.enemies.iter().any(|e| e.id == id && e.hp > 0.)
-            && snapshot
-                .enemy_auras
-                .iter()
-                .any(|a| a.owner == id && a.spell_id == spell && a.remaining > 0.)
-        {
-            return true;
-        }
-    } else if snapshot.hero.form_spell_id == Some(spell)
-        && snapshot.hero.hp > 0.
-        && snapshot.phase != Phase::Menu
-    {
-        return true;
-    }
-    let Some(skill) = SkillId::RUNTIME
-        .into_iter()
-        .find(|skill| skill.definition().spell_id == spell)
-    else {
-        return false;
-    };
-    match skill {
-        SkillId::IceBarrier => owner.is_none() && snapshot.hero.shield > 0.,
-        SkillId::Polymorph => snapshot
-            .enemies
-            .iter()
-            .any(|e| Some(e.id) == owner && e.polymorph_remaining > 0.),
-        SkillId::FaerieFire | SkillId::HuntersMark => {
-            snapshot.phase != Phase::Menu
-                && snapshot
-                    .class_marks
-                    .iter()
-                    .any(|mark| Some(mark.target) == owner && mark.skill == skill)
-                && snapshot
-                    .enemies
-                    .iter()
-                    .any(|e| Some(e.id) == owner && e.hp > 0.)
-        }
-        _ if owner.is_some() => snapshot
-            .dot_effects
-            .iter()
-            .any(|dot| Some(dot.target) == owner && dot.skill == skill && dot.remaining > 0.),
-        _ => snapshot
-            .class_buffs
-            .iter()
-            .any(|buff| buff.skill == skill && buff.remaining > 0.),
-    }
-}
-
 fn parent_verdict(
     host: &menilla_world::effects::host::EffectHost<Option<u64>>,
     parents: &Option<BTreeMap<Option<u64>, menilla_world::effects::host::ParentFrame>>,
@@ -2446,29 +2398,6 @@ fn placement(p: Vec2, target: Vec2, ground: &dyn Fn(Vec2) -> f32) -> Mat4 {
         Quat::IDENTITY
     };
     Mat4::from_rotation_translation(rotation, at(p, ground))
-}
-fn missile_placement(
-    p: Vec2,
-    target: Vec2,
-    remaining: f32,
-    flight: &Flight,
-    endpoint: Vec3,
-) -> Mat4 {
-    let progress = (1. - remaining / flight.initial_remaining).clamp(0., 1.);
-    // Core retains its XZ trajectory and hit/deadline authority. Only the
-    // source endpoint offsets are interpolated onto that presentation path.
-    let launch_offset = flight.launch - Vec3::new(flight.origin.x, 0., flight.origin.z);
-    let target_offset = endpoint - Vec3::new(target.x, 0., target.z);
-    let position = Vec3::new(p.x, 0., p.z) + launch_offset.lerp(target_offset, progress);
-    let delta = endpoint - position;
-    let rotation = if delta.length_squared() > 1e-8 {
-        let yaw = (-delta.x).atan2(-delta.z);
-        let pitch = delta.y.atan2(Vec3::new(delta.x, 0., delta.z).length());
-        Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
-    } else {
-        Quat::IDENTITY
-    };
-    Mat4::from_rotation_translation(rotation, position)
 }
 
 fn spatial_endpoint(
@@ -2518,6 +2447,91 @@ fn simulate_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invisible_source_missiles_keep_one_real_frame_and_only_arcane_arrival_impact() {
+        use menilla_assets::spell_visual::SpellSounds;
+        let simulation = survivors_core::Simulation::new(51);
+        let hash = simulation.state_hash();
+        let mut snapshot = simulation.snapshot();
+        snapshot.phase = Phase::Playing;
+        let mut fx = BenillaEffects::empty();
+        for skill in [SkillId::Frostbolt, SkillId::ArcaneMissiles] {
+            fx.spells[index(skill)].definition = Some(Arc::new(SpellVisualDefinition {
+                spell_id: skill.definition().spell_id,
+                sounds: SpellSounds {
+                    missile: Some(123),
+                    impact: Some(456),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }));
+        }
+        snapshot
+            .projectiles
+            .push(survivors_core::ProjectileSnapshot {
+                id: 600,
+                caster: survivors_core::ProjectileCaster::Hero,
+                skill: SkillId::Frostbolt,
+                target: 7,
+                origin: Vec2::ZERO,
+                total: 1.,
+                position: Vec2::new(2., 0.),
+                target_position: Vec2::new(10., 0.),
+                remaining: 0.5,
+            });
+        let attachments = |owner: Option<u64>, _: Endpoint| {
+            Some(Mat4::from_translation(if owner.is_none() {
+                Vec3::new(0., 3., 0.)
+            } else {
+                Vec3::new(10., 5., 0.)
+            }))
+        };
+        fx.sync(&snapshot, &[], 0.02, &|_| 0., &attachments, None);
+        assert!(
+            fx.instances.is_empty(),
+            "flight facts do not require a drawable model"
+        );
+        let frame = fx.flights.get(&600).unwrap().transform.w_axis.truncate();
+        let sounds = fx.take_missile_events();
+        assert_eq!(
+            sounds
+                .iter()
+                .filter(|event| matches!(event, SoundEvent::Start { .. }))
+                .count(),
+            1
+        );
+        assert!(sounds.iter().any(|event| matches!(event, SoundEvent::Move { id:600, position } if Vec3::from(*position)==frame)));
+        snapshot.projectiles.clear();
+        fx.sync(&snapshot, &[], 0.02, &|_| 0., &attachments, None);
+        assert_eq!(fx.take_missile_events(), [SoundEvent::Stop { id: 600 }]);
+        let visual = Event::MissileVisual {
+            id: 601,
+            skill: SkillId::ArcaneMissiles,
+            origin: Vec2::ZERO,
+            target: 7,
+            target_position: Vec2::new(10., 0.),
+            duration: 0.02,
+        };
+        fx.sync(&snapshot, &[visual], 0.02, &|_| 0., &attachments, None);
+        let sounds = fx.take_missile_events();
+        assert_eq!(
+            sounds
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    SoundEvent::Impact {
+                        kit: 456,
+                        position
+                    } if *position == [10., 5., 0.]
+                ))
+                .count(),
+            1
+        );
+        fx.sync(&snapshot, &[], 0.02, &|_| 0., &attachments, None);
+        assert!(fx.take_missile_events().is_empty());
+        assert_eq!(simulation.state_hash(), hash);
+    }
 
     fn slot_model() -> Model {
         let source = ParticleEmitterDef {
@@ -2652,7 +2666,7 @@ mod tests {
             &attachments,
             None,
         );
-        assert_eq!(fx.flights.get(&9001).unwrap().launch, pet_point);
+        assert_eq!(fx.flights.get(&9001).unwrap().source.launch, pet_point);
         assert_eq!(
             fx.instances
                 .iter()
@@ -3313,7 +3327,7 @@ mod tests {
                             missile.attached.is_none(),
                             "missile must follow its core owner, not a caster hand"
                         );
-                        assert!(missile.volley.is_some());
+                        assert!(fx.flights.get(&missile.projectile.unwrap()).is_some());
                         let travelled = (frame + 1) as f32 / 60.0 * 20.0;
                         assert!(
                             (missile.transform.w_axis.x - snapshot.hero.position.x).abs() < 1e-5
@@ -3483,26 +3497,6 @@ mod tests {
             rotation: Quat::IDENTITY,
             angular_velocity: Vec3::ZERO,
         }
-    }
-
-    #[test]
-    fn missile_keeps_core_trajectory_and_interpolates_source_endpoint_offsets() {
-        let flight = Flight {
-            launch: Vec3::new(1., 2., 0.),
-            origin: Vec2::ZERO,
-            initial_remaining: 1.,
-            target_actor: Some(7),
-            target_tag: None,
-            last_target: Vec3::new(3., 1., -9.),
-        };
-        let p = Vec2::new(3., -4.);
-        let target = Vec2::new(3., -8.);
-        let m = missile_placement(p, target, 0.5, &flight, Vec3::new(3., 1., -9.));
-        assert_eq!(m.w_axis.truncate(), Vec3::new(3.5, 1.5, -4.5));
-        let direction = Vec3::new(-0.5, -0.5, -4.5).normalize();
-        assert!(m
-            .transform_vector3(Vec3::NEG_Z)
-            .abs_diff_eq(direction, 1e-5));
     }
 
     #[test]

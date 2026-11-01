@@ -45,6 +45,7 @@ impl Simulation {
         self.config.race_id = race;
         self.racial = RacialRuntime::default();
         self.hero_shield = 0.0;
+        self.classes.absorb_aura = None;
         self.hp = self.max_hp();
         Ok(())
     }
@@ -104,6 +105,14 @@ impl Simulation {
         self.racial.shield_remaining -= own_absorbed;
         self.racial.class_shield_remaining =
             (self.racial.class_shield_remaining - (absorbed - own_absorbed)).max(0.0);
+        if self.hero_shield <= 0.
+            || (self.config.race_id.racial().effect == RacialEffect::AbsorbShield
+                && self.racial.class_shield_remaining <= 0.)
+        {
+            // Observe the existing pool/owner settlement before hurt procs can
+            // create an unrelated absorb pool in the same damage call.
+            self.classes.absorb_aura = None;
+        }
         if self.config.race_id.racial().effect == RacialEffect::AbsorbShield
             && self.racial.shield_remaining == 0.0
         {
@@ -207,6 +216,7 @@ impl Simulation {
             RacialEffect::AbsorbShield => {
                 // Source has one named absorb owner: Stoneform replaces the
                 // remaining class shield, preserving unrelated proc shields.
+                self.classes.absorb_aura = None;
                 self.hero_shield = (self.hero_shield
                     - self.racial.shield_remaining
                     - self.racial.class_shield_remaining)

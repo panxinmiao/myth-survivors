@@ -1151,7 +1151,7 @@ pub(super) fn capture(options: &Options) -> Result<(), Box<dyn std::error::Error
                     "go":frame == 96,"spell_id":116,"projectile_id":90_200,
                     "caster":"TalentPet","owner":owner,
                     "owner_registered":world.source_kit_owners().contains(&owner),
-                    "root":world.source_caster_origin(&engine,survivors_core::ProjectileCaster::TalentPet),
+                    "root":world.source_unit_origin(&engine,Some(crate::presentation::wow_actor_pose::TALENT_PET_OWNER)),
                     "animation_start_serial":world.source_animation_start_serial(owner),
                     "actor":world.stats()["talent_pet"],
                     "active_missiles":fx.as_ref().map(|v| &v["effects"]["active_missiles"]),

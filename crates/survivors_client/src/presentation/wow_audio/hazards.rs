@@ -12,9 +12,9 @@ impl WowAudio {
         &mut self,
         snapshot: &Snapshot,
         desired: &mut HashSet<LoopKey>,
+        space: &dyn SoundSpace,
     ) {
-        let y = snapshot.hero.ground_y + 1.;
-        let point = |p: Vec2| [p.x, y, p.z];
+        let point = |p: Vec2| space.ground_origin([p.x, p.z]);
         for hazard in snapshot.enemy_hazards.iter().filter(|h| live(snapshot, h)) {
             let sounds = self.spell(hazard.spell_id);
             let caster = snapshot
@@ -42,9 +42,14 @@ impl WowAudio {
                 desired.insert(key);
                 // start_loop respects SoundEntries::LOOPING. A one-shot source
                 // still holds its receipt until the hazard ends; it is not replayed.
-                self.start_loop(key, kit, Some(point(position)), f32::INFINITY, None);
+                let at = if stage == CHANNEL {
+                    space.at(Some(hazard.owner), [position.x, position.z])
+                } else {
+                    point(position)
+                };
+                self.start_loop(key, kit, Some(at), f32::INFINITY, None);
                 if let Some(voice) = self.loops.get(&key) {
-                    self.engine.set_position(voice.voice, point(position));
+                    self.engine.set_position(voice.voice, at);
                 }
             }
         }
@@ -60,9 +65,9 @@ impl WowAudio {
         position: Vec2,
         shape: HazardShape,
         remaining: f32,
+        space: &dyn SoundSpace,
     ) {
-        let y = snapshot.hero.ground_y + 1.;
-        let point = |p: Vec2| [p.x, y, p.z];
+        let point = |p: Vec2| space.ground_origin([p.x, p.z]);
         if !self.hazard_lifecycle.claim(id, self.now, remaining) {
             return;
         }
@@ -77,7 +82,11 @@ impl WowAudio {
                 .iter()
                 .find(|e| e.id == owner)
                 .map_or(position, |enemy| enemy.position);
-            self.once(sounds.cast, point(caster), None);
+            self.once(
+                sounds.cast,
+                space.at(Some(owner), [caster.x, caster.z]),
+                None,
+            );
         }
         // No owner cleanup may cut off the final hit when the caster dies in
         // this same drained batch. Held sources are cancelled by the snapshot.
@@ -159,7 +168,15 @@ mod tests {
             active_remaining: 5.,
         };
         let sync = |audio: &mut WowAudio, s: &Snapshot, events: &[Event]| {
-            audio.sync(s, events, 0.02, [0.; 3], [0., 0., 0., 1.]);
+            audio.sync(
+                s,
+                events,
+                0.02,
+                [0.; 3],
+                [0., 0., 0., 1.],
+                &crate::presentation::wow_audio::ProbeSpace::default(),
+                720,
+            );
         };
         sync(&mut audio, &s, std::slice::from_ref(&event));
         let key = LoopKey::Hazard(91, CAST);

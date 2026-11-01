@@ -243,246 +243,266 @@ impl AppHandler for Box<Game> {
     }
 
     fn on_event(&mut self, engine: &mut Engine, window: &dyn Window, event: &dyn Any) -> bool {
-        let Some(event) = event.downcast_ref::<winit::event::WindowEvent>() else {
-            return false;
-        };
-        self.wow_cursor.event(window, event);
-        self.pointer_routing
-            .observe_position(event, window.scale_factor());
-        if self.map_loading.active {
-            self.ui.handle_input(native(window), event);
-            self.camera_controls.cancel();
-            self.locomotion_controls.cancel();
-            if matches!(
-                event,
-                winit::event::WindowEvent::Resized(_)
-                    | winit::event::WindowEvent::ScaleFactorChanged { .. }
-            ) {
-                resize_ui(&mut self.ui, engine, window);
-                let (w, h) = engine.size();
-                self.world.resize(engine, w as f32 / h.max(1) as f32);
+        let consumed = (|| {
+            let Some(event) = event.downcast_ref::<winit::event::WindowEvent>() else {
+                return false;
+            };
+            self.wow_cursor.event(window, event);
+            self.pointer_routing
+                .set_world_look(self.camera_controls.dragging());
+            self.pointer_routing
+                .observe_position(event, window.scale_factor());
+            if self.map_loading.active {
+                self.ui.handle_input(native(window), event);
+                self.camera_controls.cancel();
+                self.locomotion_controls.cancel();
+                if matches!(
+                    event,
+                    winit::event::WindowEvent::Resized(_)
+                        | winit::event::WindowEvent::ScaleFactorChanged { .. }
+                ) {
+                    resize_ui(&mut self.ui, engine, window);
+                    let (w, h) = engine.size();
+                    self.world.resize(engine, w as f32 / h.max(1) as f32);
+                }
+                return !matches!(event, winit::event::WindowEvent::CloseRequested);
             }
-            return !matches!(event, winit::event::WindowEvent::CloseRequested);
-        }
-        if self.settings_ui.is_open() {
-            if self.pointer_routing.cancel() {
+            if self.settings_ui.is_open() {
+                if self.pointer_routing.cancel() {
+                    self.benilla.ui.on_event(
+                        &winit::event::WindowEvent::Focused(false),
+                        window.scale_factor() as f64,
+                    );
+                }
+                let capturing = self.settings_ui.is_capturing();
+                if !(capturing && matches!(event, winit::event::WindowEvent::KeyboardInput { .. }))
+                {
+                    self.ui.handle_input(native(window), event);
+                }
+                self.settings_ui.event(event);
+                self.camera_controls.cancel();
+                self.locomotion_controls.cancel();
+                if matches!(
+                    event,
+                    winit::event::WindowEvent::Resized(_)
+                        | winit::event::WindowEvent::ScaleFactorChanged { .. }
+                ) {
+                    resize_ui(&mut self.ui, engine, window);
+                    let (w, h) = engine.size();
+                    self.world.resize(engine, w as f32 / h.max(1) as f32);
+                }
+                return !matches!(event, winit::event::WindowEvent::CloseRequested);
+            }
+            // egui-winit consumes Tab for focus navigation. Gameplay bindings,
+            // including a remapped Tab, win when no widget already owns keyboard focus.
+            let gameplay_key = matches!(event,
+            winit::event::WindowEvent::KeyboardInput { event, .. }
+            if matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(code) if self.client_settings.bindings.action(code).is_some())
+                && self.simulation.snapshot().phase == Phase::Playing
+                && !self.ui.context().egui_wants_keyboard_input());
+            let camera_enabled = matches!(
+                self.simulation.snapshot().phase,
+                Phase::Menu | Phase::Playing
+            );
+            // The first press owns the whole gesture. A draggable egui HUD can
+            // overlap FrameXML, and moving out of its rectangle must not hand the
+            // release to a stock button or turn it into a world/camera gesture.
+            let route = self.pointer_routing.route(
+                event,
+                window.scale_factor(),
+                |point| self.benilla.ui.hit_test_pixel([point.x, point.y]),
+                camera_enabled,
+                self.simulation.snapshot().phase == Phase::Playing,
+            );
+            if route.clear_stock {
                 self.benilla.ui.on_event(
                     &winit::event::WindowEvent::Focused(false),
                     window.scale_factor() as f64,
                 );
             }
-            let capturing = self.settings_ui.is_capturing();
-            if !(capturing && matches!(event, winit::event::WindowEvent::KeyboardInput { .. })) {
-                self.ui.handle_input(native(window), event);
-            }
-            self.settings_ui.event(event);
-            self.camera_controls.cancel();
-            self.locomotion_controls.cancel();
-            if matches!(
-                event,
-                winit::event::WindowEvent::Resized(_)
-                    | winit::event::WindowEvent::ScaleFactorChanged { .. }
-            ) {
-                resize_ui(&mut self.ui, engine, window);
-                let (w, h) = engine.size();
-                self.world.resize(engine, w as f32 / h.max(1) as f32);
-            }
-            return !matches!(event, winit::event::WindowEvent::CloseRequested);
-        }
-        // egui-winit consumes Tab for focus navigation. Gameplay bindings,
-        // including a remapped Tab, win when no widget already owns keyboard focus.
-        let gameplay_key = matches!(event,
-            winit::event::WindowEvent::KeyboardInput { event, .. }
-            if matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(code) if self.client_settings.bindings.action(code).is_some())
-                && self.simulation.snapshot().phase == Phase::Playing
-                && !self.ui.context().egui_wants_keyboard_input());
-        let camera_enabled = matches!(
-            self.simulation.snapshot().phase,
-            Phase::Menu | Phase::Playing
-        );
-        // The first press owns the whole gesture. A draggable egui HUD can
-        // overlap FrameXML, and moving out of its rectangle must not hand the
-        // release to a stock button or turn it into a world/camera gesture.
-        let route = self.pointer_routing.route(
-            event,
-            window.scale_factor(),
-            |point| self.benilla.ui.hit_test_pixel([point.x, point.y]),
-            camera_enabled,
-            self.simulation.snapshot().phase == Phase::Playing,
-        );
-        if route.clear_stock {
-            self.benilla.ui.on_event(
-                &winit::event::WindowEvent::Focused(false),
-                window.scale_factor() as f64,
-            );
-        }
-        let consumed = !gameplay_key && route.egui && self.ui.handle_input(native(window), event);
-        if route.stock {
-            if let Some(motion) = self
-                .pointer_routing
-                .stock_pointer_event(event, window.scale_factor())
-            {
-                self.benilla
-                    .ui
-                    .on_event(&motion, window.scale_factor() as f64);
-            }
-        }
-        // Pointer ownership does not route keyboard events. Keep product game
-        // bindings ahead of stock WorldFrame bindings, but deliver other keys
-        // through the original UI walk. Releases/modifiers must reach its held
-        // state even if focus changed after the press.
-        let stock_keyboard = match event {
-            winit::event::WindowEvent::KeyboardInput { event, .. }
-                if event.state == winit::event::ElementState::Released =>
-            {
-                true
-            }
-            winit::event::WindowEvent::KeyboardInput { .. } => {
-                !gameplay_key && !consumed && !self.ui.context().egui_wants_keyboard_input()
-            }
-            winit::event::WindowEvent::ModifiersChanged(_) => true,
-            winit::event::WindowEvent::Ime(_) => {
-                !consumed
-                    && !self.ui.context().egui_wants_keyboard_input()
-                    && self.benilla.ui.script().has_keyboard_focus()
-            }
-            _ => false,
-        };
-        let stock_consumed = (route.stock || stock_keyboard)
-            && self
-                .benilla
-                .ui
-                .on_event(event, window.scale_factor() as f64);
-        let camera_consumed = (route.camera || !camera_enabled)
-            && self
-                .camera_controls
-                .event(event, camera_enabled, window.scale_factor() as f64);
-        if let Some(point) = self.camera_controls.take_click() {
-            if self.simulation.snapshot().phase == Phase::Playing && !stock_consumed && !consumed {
-                let scale = window.scale_factor();
-                let target = self.world.pick_enemy(
-                    engine,
-                    [point.x * scale, point.y * scale],
-                    engine.size(),
-                );
-                self.benilla.ui.select_target(target);
-                println!("selected_target={target:?}");
-            }
-        }
-        match event {
-            winit::event::WindowEvent::Resized(_)
-            | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
-                resize_ui(&mut self.ui, engine, window);
-                let (width, height) = engine.size();
-                self.world
-                    .resize(engine, width as f32 / height.max(1) as f32);
-            }
-            winit::event::WindowEvent::Focused(false) if self.options.smoke.is_none() => {
-                if self.simulation.snapshot().phase == Phase::Playing {
-                    self.submit(Command::TogglePause);
+            let consumed =
+                !gameplay_key && route.egui && self.ui.handle_input(native(window), event);
+            if route.stock {
+                if let Some(motion) = self
+                    .pointer_routing
+                    .stock_pointer_event(event, window.scale_factor())
+                {
+                    self.benilla
+                        .ui
+                        .on_event(&motion, window.scale_factor() as f64);
                 }
-                self.submit(Command::Move(RuleVec2::ZERO));
-                self.camera_controls.cancel();
-                self.locomotion_controls.cancel();
             }
-            // Egui sees every key, while Myth receives held movement and invalidates it on focus loss.
-            winit::event::WindowEvent::KeyboardInput { event, .. } => {
-                let s = self.simulation.snapshot();
-                self.locomotion_controls.sync_run(s.run_id);
-                if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
-                    let action = self.client_settings.bindings.action(code);
-                    if action == Some(settings::Action::NextTarget)
-                        && event.state == winit::event::ElementState::Pressed
-                        && !event.repeat
-                        && s.phase == Phase::Playing
-                        && !consumed
-                        && !stock_consumed
+            // Pointer ownership does not route keyboard events. Keep product game
+            // bindings ahead of stock WorldFrame bindings, but deliver other keys
+            // through the original UI walk. Releases/modifiers must reach its held
+            // state even if focus changed after the press.
+            let stock_keyboard = match event {
+                winit::event::WindowEvent::KeyboardInput { event, .. }
+                    if event.state == winit::event::ElementState::Released =>
+                {
+                    true
+                }
+                winit::event::WindowEvent::KeyboardInput { .. } => {
+                    !gameplay_key && !consumed && !self.ui.context().egui_wants_keyboard_input()
+                }
+                winit::event::WindowEvent::ModifiersChanged(_) => true,
+                winit::event::WindowEvent::Ime(_) => {
+                    !consumed
                         && !self.ui.context().egui_wants_keyboard_input()
-                    {
-                        let mut enemies =
-                            s.enemies.iter().filter(|e| e.hp > 0.).collect::<Vec<_>>();
-                        enemies.sort_by(|a, b| {
-                            (a.position - s.hero.position)
-                                .length_squared()
-                                .total_cmp(&(b.position - s.hero.position).length_squared())
-                        });
-                        let current = self.benilla.ui.selected_target();
-                        let next = enemies
-                            .iter()
-                            .position(|e| Some(e.id) == current)
-                            .map_or(0, |i| i + 1);
-                        let selected = if enemies.is_empty() {
-                            None
-                        } else {
-                            Some(enemies[next % enemies.len()].id)
-                        };
-                        self.benilla.ui.select_target(selected);
-                        println!("selected_target={selected:?}");
-                        return true;
+                        && self.benilla.ui.script().has_keyboard_focus()
+                }
+                _ => false,
+            };
+            let stock_consumed = (route.stock || stock_keyboard)
+                && self
+                    .benilla
+                    .ui
+                    .on_event(event, window.scale_factor() as f64);
+            let camera_consumed = (route.camera || !camera_enabled)
+                && self
+                    .camera_controls
+                    .event(event, camera_enabled, window.scale_factor() as f64);
+            if let Some(point) = self.camera_controls.take_click() {
+                if self.simulation.snapshot().phase == Phase::Playing
+                    && !stock_consumed
+                    && !consumed
+                {
+                    let scale = window.scale_factor();
+                    let target = self.world.pick_enemy(
+                        engine,
+                        [point.x * scale, point.y * scale],
+                        engine.size(),
+                    );
+                    self.benilla.ui.select_target(target);
+                    println!("selected_target={target:?}");
+                }
+            }
+            match event {
+                winit::event::WindowEvent::Resized(_)
+                | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                    resize_ui(&mut self.ui, engine, window);
+                    let (width, height) = engine.size();
+                    self.world
+                        .resize(engine, width as f32 / height.max(1) as f32);
+                }
+                winit::event::WindowEvent::Focused(false) if self.options.smoke.is_none() => {
+                    if self.simulation.snapshot().phase == Phase::Playing {
+                        self.submit(Command::TogglePause);
                     }
-                    if self.locomotion_controls.key_bound(
-                        code,
-                        event.state,
-                        event.repeat,
-                        s.phase == Phase::Playing && !consumed && !stock_consumed,
-                        &self.client_settings.bindings,
-                    ) {
-                        // The encounter gate consumes a valid movement press edge.
-                        // A press and release may both precede the next rendered
-                        // frame; sampling only held keys would lose that intent.
-                        if s.phase == Phase::Playing
-                            && s.waiting_for_movement
+                    self.submit(Command::Move(RuleVec2::ZERO));
+                    self.camera_controls.cancel();
+                    self.locomotion_controls.cancel();
+                }
+                // Egui sees every key, while Myth receives held movement and invalidates it on focus loss.
+                winit::event::WindowEvent::KeyboardInput { event, .. } => {
+                    let s = self.simulation.snapshot();
+                    self.locomotion_controls.sync_run(s.run_id);
+                    if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
+                        let action = self.client_settings.bindings.action(code);
+                        if action == Some(settings::Action::NextTarget)
                             && event.state == winit::event::ElementState::Pressed
+                            && !event.repeat
+                            && s.phase == Phase::Playing
+                            && !consumed
+                            && !stock_consumed
+                            && !self.ui.context().egui_wants_keyboard_input()
+                        {
+                            let mut enemies =
+                                s.enemies.iter().filter(|e| e.hp > 0.).collect::<Vec<_>>();
+                            enemies.sort_by(|a, b| {
+                                (a.position - s.hero.position)
+                                    .length_squared()
+                                    .total_cmp(&(b.position - s.hero.position).length_squared())
+                            });
+                            let current = self.benilla.ui.selected_target();
+                            let next = enemies
+                                .iter()
+                                .position(|e| Some(e.id) == current)
+                                .map_or(0, |i| i + 1);
+                            let selected = if enemies.is_empty() {
+                                None
+                            } else {
+                                Some(enemies[next % enemies.len()].id)
+                            };
+                            self.benilla.ui.select_target(selected);
+                            println!("selected_target={selected:?}");
+                            return true;
+                        }
+                        if self.locomotion_controls.key_bound(
+                            code,
+                            event.state,
+                            event.repeat,
+                            s.phase == Phase::Playing && !consumed && !stock_consumed,
+                            &self.client_settings.bindings,
+                        ) {
+                            // The encounter gate consumes a valid movement press edge.
+                            // A press and release may both precede the next rendered
+                            // frame; sampling only held keys would lose that intent.
+                            if s.phase == Phase::Playing
+                                && s.waiting_for_movement
+                                && event.state == winit::event::ElementState::Pressed
+                                && !event.repeat
+                                && !consumed
+                                && !stock_consumed
+                            {
+                                let input = self.locomotion_controls.movement(
+                                    self.camera_controls.mouse_look(),
+                                    self.camera_controls.dual_button_forward(),
+                                    self.world.camera_facing_yaw(),
+                                );
+                                if input.forward != 0. || input.strafe != 0. {
+                                    self.submit(Command::Locomotion(input));
+                                }
+                            }
+                            return true;
+                        }
+                        if event.state == winit::event::ElementState::Pressed
                             && !event.repeat
                             && !consumed
                             && !stock_consumed
                         {
-                            let input = self.locomotion_controls.movement(
-                                self.camera_controls.mouse_look(),
-                                self.camera_controls.dual_button_forward(),
-                                self.world.camera_facing_yaw(),
-                            );
-                            if input.forward != 0. || input.strafe != 0. {
-                                self.submit(Command::Locomotion(input));
+                            match action {
+                                Some(settings::Action::Character) if s.phase == Phase::Playing => {
+                                    self.benilla.ui.toggle_character()
+                                }
+                                Some(settings::Action::Character) if s.phase == Phase::Menu => {
+                                    self.survivors_ui.open_armory(0)
+                                }
+                                Some(settings::Action::Talents) if s.phase == Phase::Playing => {
+                                    self.submit(Command::TogglePause);
+                                    self.survivors_ui.open_run_talents();
+                                }
+                                Some(settings::Action::Talents) if s.phase == Phase::Menu => {
+                                    self.survivors_ui.open_armory(4)
+                                }
+                                Some(settings::Action::ResetCamera) if camera_enabled => {
+                                    self.camera_controls.reset()
+                                }
+                                _ => return false,
                             }
+                            return true;
                         }
-                        return true;
                     }
-                    if event.state == winit::event::ElementState::Pressed
-                        && !event.repeat
-                        && !consumed
-                        && !stock_consumed
-                    {
-                        match action {
-                            Some(settings::Action::Character) if s.phase == Phase::Playing => {
-                                self.benilla.ui.toggle_character()
-                            }
-                            Some(settings::Action::Character) if s.phase == Phase::Menu => {
-                                self.survivors_ui.open_armory(0)
-                            }
-                            Some(settings::Action::Talents) if s.phase == Phase::Playing => {
-                                self.submit(Command::TogglePause);
-                                self.survivors_ui.open_run_talents();
-                            }
-                            Some(settings::Action::Talents) if s.phase == Phase::Menu => {
-                                self.survivors_ui.open_armory(4)
-                            }
-                            Some(settings::Action::ResetCamera) if camera_enabled => {
-                                self.camera_controls.reset()
-                            }
-                            _ => return false,
-                        }
-                        return true;
-                    }
+                    return false;
                 }
-                return false;
+                _ => {}
             }
-            _ => {}
-        }
-        consumed || stock_consumed || camera_consumed || route.ui_owned
+            consumed || stock_consumed || camera_consumed || route.ui_owned
+        })();
+        self.camera_controls.sync_window(window);
+        consumed
     }
 
     fn update(&mut self, engine: &mut Engine, window: &dyn Window, frame: &FrameState) {
+        #[cfg(target_arch = "wasm32")]
+        crate::validation::source_input::observe(
+            self.phase,
+            self.map_loading.active,
+            self.camera_controls.dragging(),
+            self.camera_controls.captured(),
+            [0.; 2],
+            self.world.camera_facing_yaw(),
+        );
         let _perf = runtime_metrics::enabled().then(|| {
             runtime_metrics::update(
                 self.phase,
@@ -538,6 +558,21 @@ impl AppHandler for Box<Game> {
         }
         self.phase_age += frame.dt;
         self.world.camera_cvars(|name| self.benilla.ui.cvar(name));
+        let rate = |name, fallback| {
+            self.benilla
+                .ui
+                .cvar(name)
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(fallback)
+        };
+        self.camera_controls.look_rates(
+            rate("cameraYawMoveSpeed", 180.),
+            rate("cameraPitchMoveSpeed", 90.),
+            rate("mousespeed", 1.) * self.client_settings.camera.mouse_sensitivity,
+        );
+        self.camera_controls.sync_window(window);
+        self.camera_controls
+            .relative_motion(engine.input.relative_mouse_delta().to_array());
         let camera_action = if matches!(before.phase, Phase::Menu | Phase::Playing)
             && !self.settings_ui.is_open()
         {
@@ -685,12 +720,6 @@ impl AppHandler for Box<Game> {
         self.world.sync(engine, &snapshot, &events, presentation_dt);
         self.contacts.sync(&snapshot, &events);
         if let Some(audio) = &mut self.audio {
-            for caster in [
-                survivors_core::ProjectileCaster::Hero,
-                survivors_core::ProjectileCaster::TalentPet,
-            ] {
-                audio.source_caster_origin(caster, self.world.source_caster_origin(engine, caster));
-            }
             audio.sync_source_cvars(self.benilla.ui.script(), native(window).has_focus());
             audio.source_audio_environment(self.world.source_audio_environment(engine));
             let (eye, target, _) = self.world.view_frame(engine);
@@ -702,12 +731,15 @@ impl AppHandler for Box<Game> {
                     rotation: orientation,
                 },
             );
+            let space = self.benilla.source_audio_space(engine, &self.world);
             audio.sync(
                 &snapshot,
                 &events,
                 presentation_dt,
                 listener.position.to_array(),
                 listener.rotation.to_array(),
+                &space,
+                self.world.source_audio_minute(),
             );
         }
         if locomotion_input_changed {
@@ -728,6 +760,15 @@ impl AppHandler for Box<Game> {
             audio.ui_requests(sounds);
             audio.music_requests(music);
         }
+        #[cfg(target_arch = "wasm32")]
+        crate::validation::source_input::observe(
+            snapshot.phase,
+            self.map_loading.active,
+            self.camera_controls.dragging(),
+            self.camera_controls.captured(),
+            camera_action.unwrap_or_default().drag_pixels,
+            self.world.camera_facing_yaw(),
+        );
         if let Some(action) = camera_action {
             println!(
                 "camera_input={} camera={} phase={:?} hero=({:.3},{:.3})",
@@ -795,6 +836,7 @@ impl AppHandler for Box<Game> {
                     engine,
                     &regions,
                     self.camera_controls.dragging(),
+                    self.camera_controls.captured(),
                 );
                 (intent, settings_intent)
             });
@@ -964,6 +1006,7 @@ impl AppHandler for Box<Game> {
                 }
             }
         }
+        self.camera_controls.sync_window(window);
         self.exit |= intent.quit;
         let second = snapshot.elapsed as u32;
         if second / 10 != self.last_log_second / 10 || snapshot.phase != before.phase {
@@ -1002,12 +1045,14 @@ impl AppHandler for Box<Game> {
                     position,
                 ));
                 if let Some(audio) = &mut self.audio {
+                    let space = self.benilla.source_audio_space(engine, &self.world);
                     audio.animation_event(
                         &snapshot,
                         event.attack_id,
                         event.instance,
                         event.ident,
                         position,
+                        &space,
                     );
                 }
             }
@@ -1030,14 +1075,19 @@ impl AppHandler for Box<Game> {
         self.benilla
             .present_source_blood(&self.world.source_blood_requests(engine, &contacts));
         if let Some(audio) = &mut self.audio {
-            audio.npc_animation_events(&snapshot, npc_combat_events);
-            audio.source_contact_receipts(&snapshot, &contacts);
+            let space = self.benilla.source_audio_space(engine, &self.world);
+            audio.npc_animation_events(&snapshot, npc_combat_events, &space);
+            audio.source_contact_receipts(&snapshot, &contacts, &space);
             audio.source_footfall_events(&snapshot, footfalls);
         }
         if let Some(audio) = &mut self.audio {
             audio.source_model_events(model_events, &model_owners);
         }
         self.benilla.after_animation(engine, &mut self.world);
+        let missile_events = self.benilla.take_missile_events();
+        if let Some(audio) = &mut self.audio {
+            audio.source_missile_events(&missile_events);
+        }
         let preview_context = menilla_world::presentation::preview::PreviewContext::from_scene(
             self.world.source_scene(),
             |name| self.benilla.ui.cvar(name),

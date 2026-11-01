@@ -1,50 +1,128 @@
-//! Window input routing for presentation actions, separate from survivors rules.
-use menilla_world::runtime::camera::{follow_command, CameraInput};
-use myth::egui::egui::{Pos2, Rect};
+//! Survivors HUD/command binding over Menilla's source look session.
+use menilla_world::{
+    runtime::{
+        camera::{follow_command, CameraInput},
+        source_input::{LookButton, LookSession, PressGesture},
+    },
+    ui::cursor::CursorCapture,
+};
+use myth::{
+    app::Window,
+    egui::egui::{Pos2, Rect},
+};
+use web_time::Instant;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 
-#[derive(Default)]
 pub struct CameraControls {
     position: Option<Pos2>,
-    left: bool,
-    right: bool,
+    physical: Option<[f32; 2]>,
     regions: Vec<Rect>,
+    session: LookSession,
+    capture: CursorCapture,
     pending: CameraInput,
     click_origin: Option<Pos2>,
+    gesture: Option<PressGesture>,
     click: Option<Pos2>,
+    clock: Instant,
+    look_rates: [f32; 2],
+    skip_motion: bool,
 }
-
+impl Default for CameraControls {
+    fn default() -> Self {
+        Self {
+            position: None,
+            physical: None,
+            regions: Vec::new(),
+            session: LookSession::default(),
+            capture: CursorCapture::default(),
+            pending: CameraInput::default(),
+            click_origin: None,
+            gesture: None,
+            click: None,
+            clock: Instant::now(),
+            look_rates: [0.003; 2],
+            skip_motion: false,
+        }
+    }
+}
 impl CameraControls {
     pub fn set_regions(&mut self, regions: Vec<Rect>) {
         self.regions = regions;
     }
     pub fn cancel(&mut self) {
-        self.left = false;
-        self.right = false;
+        self.session.cancel();
         self.pending = CameraInput::default();
         self.click_origin = None;
+        self.gesture = None;
         self.click = None;
+    }
+    pub fn sync_window(&mut self, window: &dyn Window) {
+        let state = self.capture.sync(
+            window,
+            self.session.looking(),
+            self.session.focused(),
+            self.physical,
+        );
+        if state.lost {
+            self.cancel();
+        }
+        if state.just_acquired {
+            self.skip_motion = true;
+        }
+    }
+    /// Match source LookConfig rates only for the click travel budget. CameraRig
+    /// receives the unscaled raw units and applies those rates exactly once itself.
+    pub fn look_rates(&mut self, yaw_speed: f32, pitch_speed: f32, sensitivity: f32) {
+        if [yaw_speed, pitch_speed, sensitivity]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            self.look_rates = [
+                0.003 * yaw_speed / 180. * sensitivity,
+                0.003 * pitch_speed / 90. * sensitivity,
+            ];
+        }
+    }
+    pub fn relative_motion(&mut self, delta: [f32; 2]) {
+        if std::mem::take(&mut self.skip_motion)
+            || !self.capture.captured()
+            || !self.session.wants_capture()
+        {
+            return;
+        }
+        if delta.iter().any(|v| !v.is_finite()) {
+            return;
+        }
+        self.pending.drag_pixels[0] += delta[0];
+        self.pending.drag_pixels[1] += delta[1];
+        if let Some(gesture) = &mut self.gesture {
+            gesture.add_travel(
+                delta[0].abs() * self.look_rates[0],
+                delta[1].abs() * self.look_rates[1],
+            );
+        }
     }
     pub fn take_click(&mut self) -> Option<Pos2> {
         self.click.take()
     }
     pub fn dual_button_forward(&self) -> bool {
-        self.left && self.right
+        self.session.both()
     }
     pub fn mouse_look(&self) -> bool {
-        self.right
+        self.session.body_looking()
     }
     pub fn dragging(&self) -> bool {
-        self.left || self.right
+        self.session.looking()
     }
-    /// Only world-captured buttons reach the source auto-return command word.
-    /// A press on the HUD cannot arm or cancel a return by pretending to drag.
+    pub fn captured(&self) -> bool {
+        self.capture.captured()
+    }
     pub fn follow_command(&self) -> u32 {
-        (if self.left {
+        (if self.session.held(LookButton::Left) {
             follow_command::LEFT_MOUSE
         } else {
             0
-        }) | (if self.right {
+        }) | (if self.session.held(LookButton::Right) {
             follow_command::RIGHT_MOUSE
         } else {
             0
@@ -62,61 +140,59 @@ impl CameraControls {
     }
     fn button(&mut self, button: MouseButton, state: ElementState, enabled: bool) -> bool {
         let pressed = state == ElementState::Pressed;
-        if pressed && (!enabled || self.blocked()) {
+        if pressed && (!enabled || (!self.dragging() && self.blocked())) {
             return false;
         }
-        match button {
-            MouseButton::Left => {
-                let captured = self.left;
-                if pressed {
-                    self.click_origin = if self.right { None } else { self.position };
-                } else if captured && enabled {
-                    self.click = self.click_origin.take().and(self.position);
-                } else {
-                    self.click_origin = None;
+        let Some(button) = (match button {
+            MouseButton::Left => Some(LookButton::Left),
+            MouseButton::Right => Some(LookButton::Right),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let captured = self.session.held(button);
+        if button == LookButton::Left {
+            if pressed {
+                self.click_origin = (!self.session.held(LookButton::Right))
+                    .then_some(self.position)
+                    .flatten();
+                self.gesture = self
+                    .click_origin
+                    .map(|_| PressGesture::new(self.clock.elapsed().as_secs_f64()));
+            } else if captured && enabled {
+                if self
+                    .gesture
+                    .take()
+                    .is_some_and(|g| g.is_click(self.clock.elapsed().as_secs_f64()))
+                {
+                    self.click = self.click_origin.take();
                 }
-                self.left = pressed;
-                pressed || captured
-            }
-            MouseButton::Right => {
                 self.click_origin = None;
-                let captured = self.right;
-                self.right = pressed;
-                pressed || captured
+            } else {
+                self.click_origin = None;
+                self.gesture = None;
             }
-            _ => false,
+        } else {
+            self.click_origin = None;
+            self.gesture = None;
         }
+        self.session.button(button, pressed);
+        pressed || captured
     }
     fn pointer(&mut self, p: Pos2, enabled: bool) -> bool {
         if !p.x.is_finite() || !p.y.is_finite() {
             return false;
         }
-        let previous = self.position.replace(p);
-        if self
-            .click_origin
-            .is_some_and(|origin| origin.distance(p) > 5.)
-        {
-            self.click_origin = None;
+        // The stored pointer remains the original pick while locked; warped or
+        // synthetic CursorMoved events must not charge the camera a second time.
+        if !self.capture.captured() {
+            self.position = Some(p);
         }
-        let dragging = enabled && (self.left || self.right);
-        if dragging {
-            if let Some(previous) = previous {
-                let delta = p - previous;
-                self.pending.drag_pixels[0] += delta.x;
-                self.pending.drag_pixels[1] += delta.y;
-            }
-        }
-        dragging
+        enabled && self.dragging()
     }
     pub fn event(&mut self, event: &WindowEvent, enabled: bool, scale: f64) -> bool {
-        // Releases are processed even after a modal opens, so a world gesture
-        // cannot remain held when UI consumes the release or focus changes.
         if !enabled {
-            self.left = false;
-            self.right = false;
-            self.pending = CameraInput::default();
-            self.click_origin = None;
-            self.click = None;
+            self.cancel();
         }
         let scale = if scale.is_finite() && scale > 0. {
             scale as f32
@@ -124,15 +200,33 @@ impl CameraControls {
             1.
         };
         match event {
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
-                self.cancel();
-                self.position = None;
+            WindowEvent::Focused(focused) => {
+                self.session.focus(*focused);
+                if !focused {
+                    self.pending = CameraInput::default();
+                    self.click_origin = None;
+                    self.gesture = None;
+                    self.position = None;
+                    self.physical = None;
+                }
                 false
             }
-            WindowEvent::CursorMoved { position, .. } => self.pointer(
-                Pos2::new(position.x as f32 / scale, position.y as f32 / scale),
-                enabled,
-            ),
+            WindowEvent::CursorLeft { .. } => {
+                if !self.session.looking() {
+                    self.position = None;
+                    self.physical = None;
+                }
+                false
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if !self.capture.captured() {
+                    self.physical = Some([position.x as f32, position.y as f32]);
+                }
+                self.pointer(
+                    Pos2::new(position.x as f32 / scale, position.y as f32 / scale),
+                    enabled,
+                )
+            }
             WindowEvent::MouseInput { button, state, .. } => self.button(*button, *state, enabled),
             WindowEvent::MouseWheel { delta, .. } if enabled && !self.blocked() => {
                 let steps = match delta {
@@ -152,53 +246,6 @@ impl CameraControls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn click_selects_but_camera_drag_or_dual_mouse_never_selects() {
-        let mut c = CameraControls::default();
-        c.pointer(Pos2::new(400., 300.), true);
-        c.button(MouseButton::Left, ElementState::Pressed, true);
-        c.pointer(Pos2::new(403., 301.), true);
-        c.button(MouseButton::Left, ElementState::Released, true);
-        assert_eq!(c.take_click(), Some(Pos2::new(403., 301.)));
-        assert_eq!(c.take_click(), None);
-        c.button(MouseButton::Left, ElementState::Pressed, true);
-        c.pointer(Pos2::new(450., 301.), true);
-        c.pointer(Pos2::new(403., 301.), true);
-        c.button(MouseButton::Left, ElementState::Released, true);
-        assert_eq!(
-            c.take_click(),
-            None,
-            "returning to press point does not undo a drag"
-        );
-        c.button(MouseButton::Left, ElementState::Pressed, true);
-        c.button(MouseButton::Right, ElementState::Pressed, true);
-        c.button(MouseButton::Left, ElementState::Released, true);
-        assert_eq!(c.take_click(), None);
-        c.button(MouseButton::Right, ElementState::Released, true);
-        c.button(MouseButton::Right, ElementState::Pressed, true);
-        c.button(MouseButton::Left, ElementState::Pressed, true);
-        c.button(MouseButton::Left, ElementState::Released, true);
-        assert_eq!(
-            c.take_click(),
-            None,
-            "right-first dual movement is not a click either"
-        );
-    }
-    #[test]
-    fn world_drag_survives_crossing_hud_and_releases_once() {
-        let mut c = CameraControls::default();
-        c.set_regions(vec![Rect::from_min_max(Pos2::ZERO, Pos2::new(200., 100.))]);
-        c.pointer(Pos2::new(400., 300.), true);
-        assert!(c.button(MouseButton::Left, ElementState::Pressed, true));
-        assert_eq!(c.follow_command(), follow_command::LEFT_MOUSE);
-        c.pointer(Pos2::new(100., 50.), true);
-        assert_eq!(c.take().drag_pixels, [-300., -250.]);
-        assert_eq!(c.take(), CameraInput::default());
-        assert!(c.button(MouseButton::Left, ElementState::Released, false));
-        assert_eq!(c.follow_command(), 0);
-        c.pointer(Pos2::new(200., 150.), true);
-        assert_eq!(c.take().drag_pixels, [0., 0.]);
-    }
     #[test]
     fn ui_press_cannot_turn_camera_or_activate_dual_mouse_movement() {
         let mut c = CameraControls::default();

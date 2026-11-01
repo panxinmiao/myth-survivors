@@ -116,6 +116,8 @@ struct PlayerStatusKey {
 /// supplies their game data and converts their extracted draw list to Myth.
 pub struct WowUi {
     backend: StockUi<OfflineHost>,
+    classes: benilla_formats::ChrClasses,
+    races: benilla_formats::ChrRaces,
     selected_target: Option<u64>,
     nameplate_units: Vec<menilla_world::ui::nameplates::NameplateUnit>,
     nameplate_player_level: u32,
@@ -162,7 +164,10 @@ impl WowUi {
     }
 
     pub fn new(data: &Path, size: (u32, u32)) -> UiResult<Self> {
-        let chain = Arc::new(Chain::open(data)?);
+        let mut chain = Chain::open(data)?;
+        let classes = benilla_formats::load_chr_classes(&mut chain)?;
+        let races = benilla_formats::load_chr_races(&mut chain)?;
+        let chain = Arc::new(chain);
         let font_atlas = fonts::load(data)?;
         let mut backend = StockUi::load_with_host(
             chain,
@@ -179,7 +184,7 @@ impl WowUi {
                     ("uiScale", "1"),
                     ("useUiScale", "0"),
                 ]);
-                script.set_unit("player", Some(player_state(None)));
+                script.set_unit("player", Some(player_state(None, &classes, &races)));
                 Ok(())
             },
             |script, host| {
@@ -233,6 +238,8 @@ impl WowUi {
         }
         let mut ui = Self {
             backend,
+            classes,
+            races,
             selected_target: None,
             nameplate_units: Vec::new(),
             nameplate_player_level: 1,
@@ -455,7 +462,7 @@ impl WowUi {
                     self.backend.map_origin[1] - s.hero.position.x,
                 )));
                 script.set_minimap_player_facing(self.backend.facing);
-                let mut player = player_state(Some(s));
+                let mut player = player_state(Some(s), &self.classes, &self.races);
                 player.sex = self.player_sex + 2;
                 script.set_unit("player", Some(player));
                 script.set_player_xp(s.hero.xp as u32, s.hero.xp_to_next as u32);
@@ -713,7 +720,17 @@ fn enemy_state(e: &survivors_core::EnemySnapshot, region: survivors_core::Region
         ..Default::default()
     }
 }
-fn player_state(s: Option<&Snapshot>) -> UnitState {
+fn player_state(
+    s: Option<&Snapshot>,
+    classes: &benilla_formats::ChrClasses,
+    races: &benilla_formats::ChrRaces,
+) -> UnitState {
+    let class = u32::from(
+        s.map_or(survivors_core::ClassId::Mage, |s| s.class_id)
+            .raw(),
+    );
+    let race = u32::from(s.map_or(survivors_core::RaceId::Human, |s| s.race_id).raw());
+    let race_names = races.names(race);
     UnitState {
         exists: true,
         has_object: true,
@@ -727,32 +744,10 @@ fn player_state(s: Option<&Snapshot>) -> UnitState {
         max_power: s.map_or(100, |s| s.hero.max_power.max(1.).round() as u32),
         power_type: s.map_or(0, |s| s.hero.power_type),
         level: s.map_or(1, |s| s.hero.level),
-        class: Some(s.map_or("法师", |s| s.class_id.name_zh()).into()),
-        class_file: Some(
-            s.map_or("MAGE", |s| {
-                crate::presentation::class_presentation::class_file(s.class_id)
-            })
-            .into(),
-        ),
-        race: Some(
-            crate::ui::content_text::race_name(
-                s.map_or(survivors_core::RaceId::Human, |s| s.race_id),
-            )
-            .into(),
-        ),
-        race_file: Some(
-            match s.map_or(survivors_core::RaceId::Human, |s| s.race_id) {
-                survivors_core::RaceId::Human => "Human",
-                survivors_core::RaceId::Orc => "Orc",
-                survivors_core::RaceId::Dwarf => "Dwarf",
-                survivors_core::RaceId::NightElf => "NightElf",
-                survivors_core::RaceId::Undead => "Scourge",
-                survivors_core::RaceId::Tauren => "Tauren",
-                survivors_core::RaceId::Gnome => "Gnome",
-                survivors_core::RaceId::Troll => "Troll",
-            }
-            .into(),
-        ),
+        class: classes.name(class).map(str::to_owned),
+        class_file: classes.file(class).map(str::to_owned),
+        race: race_names.map(|(name, _)| name.to_owned()),
+        race_file: race_names.map(|(_, file)| file.to_owned()),
         sex: 3,
         guid: 1,
         dead: s.is_some_and(|s| s.hero.hp <= 0.),
@@ -813,6 +808,27 @@ mod preview_tests {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+    #[test]
+    fn unit_identity_uses_source_locale_names_and_tokens_without_guessed_rows() {
+        let classes = benilla_formats::ChrClasses::from_rows([(8, "Source Mage", "SOURCE_MAGE")]);
+        let races = benilla_formats::ChrRaces::from_rows([(1, "Source Human", "SourceHuman")]);
+        let sim = survivors_core::Simulation::new(42);
+        let before = sim.state_hash();
+        let state = player_state(Some(&sim.snapshot()), &classes, &races);
+        assert_eq!(state.class.as_deref(), Some("Source Mage"));
+        assert_eq!(state.class_file.as_deref(), Some("SOURCE_MAGE"));
+        assert_eq!(state.race.as_deref(), Some("Source Human"));
+        assert_eq!(state.race_file.as_deref(), Some("SourceHuman"));
+        assert_eq!(sim.state_hash(), before);
+        let absent = player_state(
+            None,
+            &benilla_formats::ChrClasses::default(),
+            &benilla_formats::ChrRaces::default(),
+        );
+        assert!(absent.class.is_none() && absent.class_file.is_none());
+        assert!(absent.race.is_none() && absent.race_file.is_none());
+    }
+
     #[test]
     #[ignore = "reads installed original FrameXML and local fonts"]
     fn source_hud_keeps_living_health_and_core_resource_labels_across_all_classes_and_forms() {

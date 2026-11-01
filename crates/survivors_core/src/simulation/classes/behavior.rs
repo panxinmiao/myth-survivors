@@ -177,6 +177,7 @@ impl Simulation {
             if !self.racial_replace_class_shield(s.absorb) {
                 self.hero_shield = s.absorb;
             }
+            self.classes.absorb_aura = (contract == CastContract::AbsorbOnly).then_some(id);
             self.amulet_shield_created(s.absorb);
             if contract == CastContract::AbsorbOnly {
                 self.emit_behavior_cast(id, self.position, 0., s.duration);

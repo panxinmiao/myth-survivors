@@ -9,6 +9,7 @@ use menilla_world::sound::combat::{
     self, CombatAnimationEvent, CombatCatalog, WeaponFacts, WeaponRoute,
 };
 use menilla_world::sound::contact::{AttackOwner, ContactReceipt};
+use menilla_world::sound::space::SoundSpace;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use survivors_core::{ClassId, Event, Phase, Snapshot};
@@ -76,6 +77,7 @@ struct Attack {
     swing: u32,
     contacts: Vec<(u64, WeaponRoute, CreatureSounds, bool, [f32; 3])>,
     swung: bool,
+    missed: bool,
 }
 pub(super) struct Melee {
     routes: Routes,
@@ -152,6 +154,7 @@ impl Melee {
         events: &[Event],
         creatures: &HashMap<u32, CreatureSounds>,
         rng: &mut u32,
+        space: &dyn SoundSpace,
     ) {
         if self.run != Some(snapshot.run_id) {
             self.reset();
@@ -187,7 +190,7 @@ impl Melee {
                 continue;
             };
             let route = catalog.weapon(None);
-            let at = [position.x, snapshot.hero.ground_y + 1., position.z];
+            let at = space.at(Some(*id), [position.x, position.z]);
             if *damage > 0. {
                 if let Some(cue) = combat::exertion(voice, false, false, at, rng) {
                     self.start_cues.push(cue);
@@ -222,11 +225,7 @@ impl Melee {
                         self.player_voice,
                         true,
                         hit.critical,
-                        [
-                            snapshot.hero.position.x,
-                            snapshot.hero.ground_y + 1.,
-                            snapshot.hero.position.z,
-                        ],
+                        space.at(None, [snapshot.hero.position.x, snapshot.hero.position.z]),
                         rng,
                     ) {
                         self.start_cues.push(cue);
@@ -254,7 +253,7 @@ impl Melee {
                                 .copied()
                                 .unwrap_or_default(),
                             hit.critical,
-                            [hit.position.x, snapshot.hero.ground_y + 1., hit.position.z],
+                            space.at(Some(hit.target), [hit.position.x, hit.position.z]),
                         )
                     })
                     .collect();
@@ -263,6 +262,7 @@ impl Melee {
                     swing,
                     contacts,
                     swung: false,
+                    missed: hits.is_empty(),
                 }
             });
         }
@@ -280,6 +280,7 @@ impl Melee {
         ident: [u8; 4],
         position: [f32; 3],
         _rng: &mut u32,
+        space: &dyn SoundSpace,
     ) -> Vec<Cue> {
         if self.run != Some(snapshot.run_id)
             || snapshot.phase != Phase::Playing
@@ -299,8 +300,15 @@ impl Melee {
             self.swung += 1;
             return vec![Cue::new(
                 attack.swing,
-                position,
-                if attack.contacts.is_empty() { 0 } else { 6 },
+                if attack.missed {
+                    space
+                        .attachment(None, 1)
+                        .or_else(|| space.unit_origin(None))
+                        .unwrap_or(position)
+                } else {
+                    position
+                },
+                if attack.missed { 0 } else { 6 },
             )];
         }
         Vec::new()
@@ -342,7 +350,13 @@ impl Melee {
             rng,
         )
     }
-    pub fn hero_injury(&self, snapshot: &Snapshot, damage: f32, rng: &mut u32) -> Option<Cue> {
+    pub fn hero_injury(
+        &self,
+        snapshot: &Snapshot,
+        damage: f32,
+        rng: &mut u32,
+        space: &dyn SoundSpace,
+    ) -> Option<Cue> {
         if damage <= 0. {
             return None;
         }
@@ -352,11 +366,7 @@ impl Melee {
             true,
             false,
             false,
-            [
-                snapshot.hero.position.x,
-                snapshot.hero.ground_y + 1.,
-                snapshot.hero.position.z,
-            ],
+            space.at(None, [snapshot.hero.position.x, snapshot.hero.position.z]),
             rng,
         )
     }
@@ -366,7 +376,12 @@ impl Melee {
     pub fn take_start_cues(&mut self) -> Vec<Cue> {
         std::mem::take(&mut self.start_cues)
     }
-    pub fn npc_event(&mut self, snapshot: &Snapshot, event: CombatAnimationEvent) -> Vec<Cue> {
+    pub fn npc_event(
+        &mut self,
+        snapshot: &Snapshot,
+        event: CombatAnimationEvent,
+        space: &dyn SoundSpace,
+    ) -> Vec<Cue> {
         if self.run != Some(snapshot.run_id)
             || snapshot.phase != Phase::Playing
             || snapshot.waiting_for_movement
@@ -384,7 +399,15 @@ impl Melee {
         if event.ident == *b"$CSS" && !attack.swung {
             attack.swung = true;
             self.swung += 1;
-            let cues = combat::swing(attack.route, attack.damage > 0., false, event.position)
+            let position = if attack.damage <= 0. {
+                space
+                    .attachment(Some(event.attacker), 1)
+                    .or_else(|| space.unit_origin(Some(event.attacker)))
+                    .unwrap_or(event.position)
+            } else {
+                event.position
+            };
+            let cues = combat::swing(attack.route, attack.damage > 0., false, position)
                 .into_iter()
                 .collect::<Vec<_>>();
             self.npc_cues += cues.len() as u64;
@@ -397,6 +420,7 @@ impl Melee {
         snapshot: &Snapshot,
         receipt: ContactReceipt,
         rng: &mut u32,
+        space: &dyn SoundSpace,
     ) -> Vec<Cue> {
         if self.run != Some(snapshot.run_id) {
             return Vec::new();
@@ -431,9 +455,15 @@ impl Melee {
                     cues.push(cue);
                 }
                 if receipt.result.injury_vocal() {
-                    if let Some(cue) =
-                        combat::injury(victim, false, false, critical, false, at, rng)
-                    {
+                    if let Some(cue) = combat::injury(
+                        victim,
+                        false,
+                        false,
+                        critical,
+                        false,
+                        space.unit_origin(Some(receipt.result.victim)).unwrap_or(at),
+                        rng,
+                    ) {
                         cues.push(cue);
                     }
                 }
@@ -466,11 +496,7 @@ impl Melee {
                         true,
                         false,
                         false,
-                        [
-                            snapshot.hero.position.x,
-                            snapshot.hero.ground_y + snapshot.hero.jump.height,
-                            snapshot.hero.position.z,
-                        ],
+                        space.at(None, [snapshot.hero.position.x, snapshot.hero.position.z]),
                         rng,
                     ) {
                         cues.push(cue);
@@ -538,6 +564,50 @@ mod tests {
         }
     }
     #[test]
+    fn source_space_keeps_actor_height_and_miss_attachment_distinct_from_marker() {
+        struct Space;
+        impl SoundSpace for Space {
+            fn unit_origin(&self, owner: Option<u64>) -> Option<[f32; 3]> {
+                Some(if owner.is_none() {
+                    [1., 10., 2.]
+                } else {
+                    [3., 30., 4.]
+                })
+            }
+            fn ground_origin(&self, p: [f32; 2]) -> [f32; 3] {
+                [p[0], -7., p[1]]
+            }
+            fn attachment(&self, owner: Option<u64>, tag: u32) -> Option<[f32; 3]> {
+                (owner.is_none() && tag == 1).then_some([5., 12., 6.])
+            }
+        }
+        let s = fixture();
+        let mut miss = resolved(1, false);
+        if let Event::MeleeAttackResolved { hits, .. } = &mut miss {
+            hits.clear();
+        }
+        let mut m = Melee::with_routes(routes());
+        m.ingest(
+            &s,
+            &[miss, resolved(2, false)],
+            &HashMap::new(),
+            &mut 42,
+            &Space,
+        );
+        let marker = [8., 9., 10.];
+        assert_eq!(
+            m.event(&s, 1, 7, *b"$CSS", marker, &mut 42, &Space)[0].position,
+            [5., 12., 6.]
+        );
+        assert_eq!(
+            m.event(&s, 2, 8, *b"$CSS", marker, &mut 42, &Space)[0].position,
+            marker
+        );
+        // Retained confirmed hits use the actual victim's source root, not the hero's floor.
+        assert_eq!(m.attacks[&2].contacts[0].4, [3., 30., 4.]);
+    }
+
+    #[test]
     fn actual_keys_only_aoe_whoosh_once_and_dead_target_retained() {
         let s = fixture();
         let mut e = resolved(1, false);
@@ -548,14 +618,48 @@ mod tests {
             hits.push(h);
         }
         let mut m = Melee::with_routes(routes());
-        m.ingest(&s, &[e.clone()], &HashMap::new(), &mut 42);
+        m.ingest(
+            &s,
+            &[e.clone()],
+            &HashMap::new(),
+            &mut 42,
+            &crate::presentation::wow_audio::ProbeSpace::default(),
+        );
         let mut host = crate::presentation::source_contact::ContactHost::default();
         host.sync(&s, &[e.clone()]);
         assert!(host.hero_marker(1, 7, *b"$FSD", [0.; 3]).is_empty());
         assert!(host.hero_marker(1, 7, *b"$CSS", [0.; 3]).is_empty());
-        assert_eq!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42).len(), 1);
-        m.ingest(&s, &[e], &HashMap::new(), &mut 42);
-        assert!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42).is_empty());
+        assert_eq!(
+            m.event(
+                &s,
+                1,
+                7,
+                *b"$CSS",
+                [0.; 3],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .len(),
+            1
+        );
+        m.ingest(
+            &s,
+            &[e],
+            &HashMap::new(),
+            &mut 42,
+            &crate::presentation::wow_audio::ProbeSpace::default(),
+        );
+        assert!(m
+            .event(
+                &s,
+                1,
+                7,
+                *b"$CSS",
+                [0.; 3],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
         let receipts = host.hero_marker(1, 7, *b"$CAH", [0.; 3]);
         assert_eq!(
             receipts.iter().map(|r| r.result.victim).collect::<Vec<_>>(),
@@ -570,13 +674,25 @@ mod tests {
         );
         let cues = receipts
             .iter()
-            .flat_map(|&r| m.contact(&s, r, &mut 42))
+            .flat_map(|&r| {
+                m.contact(
+                    &s,
+                    r,
+                    &mut 42,
+                    &crate::presentation::wow_audio::ProbeSpace::default(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(cues.iter().map(|c| c.kit).collect::<Vec<_>>(), vec![30, 31]);
         assert!(host.hero_marker(1, 7, *b"$CAH", [0.; 3]).is_empty());
         assert!(receipts
             .into_iter()
-            .flat_map(|r| m.contact(&s, r, &mut 42))
+            .flat_map(|r| m.contact(
+                &s,
+                r,
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            ))
             .next()
             .is_none());
     }
@@ -585,25 +701,93 @@ mod tests {
         let mut s = fixture();
         let mut m = Melee::with_routes(routes());
         let mut host = crate::presentation::source_contact::ContactHost::default();
-        m.ingest(&s, &[resolved(1, true)], &HashMap::new(), &mut 42);
+        m.ingest(
+            &s,
+            &[resolved(1, true)],
+            &HashMap::new(),
+            &mut 42,
+            &crate::presentation::wow_audio::ProbeSpace::default(),
+        );
         host.sync(&s, &[resolved(1, true)]);
         s.gear.equipped[8] = GearId::from_parts_for_class(ClassId::Warrior, 8, 4);
-        m.ingest(&s, &[resolved(2, false)], &HashMap::new(), &mut 42);
+        m.ingest(
+            &s,
+            &[resolved(2, false)],
+            &HashMap::new(),
+            &mut 42,
+            &crate::presentation::wow_audio::ProbeSpace::default(),
+        );
         host.sync(&s, &[resolved(2, false)]);
         s.phase = Phase::Paused;
-        assert!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42).is_empty());
+        assert!(m
+            .event(
+                &s,
+                1,
+                7,
+                *b"$CSS",
+                [0.; 3],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
         s.phase = Phase::Playing;
-        assert_eq!(m.event(&s, 1, 7, *b"$CSS", [0.; 3], &mut 42)[0].kit, 21);
+        assert_eq!(
+            m.event(
+                &s,
+                1,
+                7,
+                *b"$CSS",
+                [0.; 3],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )[0]
+            .kit,
+            21
+        );
         host.hero_marker(1, 7, *b"$CSS", [0.; 3]);
         assert!(host.hero_marker(1, 8, *b"$CAH", [0.; 3]).is_empty());
         let first = host.hero_marker(1, 7, *b"$CAH", [0.; 3]);
-        assert_eq!(m.contact(&s, first[0], &mut 42)[0].kit, 31);
+        assert_eq!(
+            m.contact(
+                &s,
+                first[0],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )[0]
+            .kit,
+            31
+        );
         let second = host.hero_marker(2, 8, *b"$CAH", [0.; 3]);
-        assert_eq!(m.contact(&s, second[0], &mut 42)[0].kit, 40);
+        assert_eq!(
+            m.contact(
+                &s,
+                second[0],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )[0]
+            .kit,
+            40
+        );
         s.run_id += 1;
-        m.ingest(&s, &[], &HashMap::new(), &mut 42);
+        m.ingest(
+            &s,
+            &[],
+            &HashMap::new(),
+            &mut 42,
+            &crate::presentation::wow_audio::ProbeSpace::default(),
+        );
         host.sync(&s, &[]);
-        assert!(m.event(&s, 2, 8, *b"$CSS", [0.; 3], &mut 42).is_empty());
+        assert!(m
+            .event(
+                &s,
+                2,
+                8,
+                *b"$CSS",
+                [0.; 3],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
     }
     fn npc_attack() -> NpcAttack {
         NpcAttack {
@@ -635,10 +819,30 @@ mod tests {
             ident: *b"$CSS",
             position: [1., 2., 3.],
         };
-        assert!(m.npc_event(&s, event.clone()).is_empty());
+        assert!(m
+            .npc_event(
+                &s,
+                event.clone(),
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
         m.npc.insert(7, npc_attack());
-        assert_eq!(m.npc_event(&s, event.clone())[0].kit, 20);
-        assert!(m.npc_event(&s, event.clone()).is_empty());
+        assert_eq!(
+            m.npc_event(
+                &s,
+                event.clone(),
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )[0]
+            .kit,
+            20
+        );
+        assert!(m
+            .npc_event(
+                &s,
+                event.clone(),
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
         let mut host = Contacts::default();
         host.accept(
             AttackOwner::Creature(7),
@@ -658,10 +862,32 @@ mod tests {
             .marker(AttackOwner::Creature(7), 2, *b"$AH0", event.position)
             .is_empty());
         let r = host.marker(AttackOwner::Creature(7), 1, *b"$AH0", event.position);
-        assert_eq!(m.contact(&s, r[0], &mut 42)[0].kit, 40);
-        assert!(m.contact(&s, r[0], &mut 42).is_empty());
+        assert_eq!(
+            m.contact(
+                &s,
+                r[0],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )[0]
+            .kit,
+            40
+        );
+        assert!(m
+            .contact(
+                &s,
+                r[0],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
         m.reset();
-        assert!(m.npc_event(&s, event).is_empty());
+        assert!(m
+            .npc_event(
+                &s,
+                event,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
     }
     #[test]
     fn npc_direct_result_waits_for_real_contact_and_other_outcomes_do_not_wound() {
@@ -687,7 +913,12 @@ mod tests {
         let receipt = host.marker(owner, 1, *b"$CAH", [1., 2., 3.])[0];
         assert!(receipt.result.damaging_melee());
         // RNG=0 takes the real class-2 chance arm: pain is delayed to contact.
-        let cues = m.contact(&s, receipt, &mut 0);
+        let cues = m.contact(
+            &s,
+            receipt,
+            &mut 0,
+            &crate::presentation::wow_audio::ProbeSpace::default(),
+        );
         assert!(cues.iter().any(|c| c.kit == 55 && c.bus == 8));
         assert!(host.marker(owner, 1, *b"$CAH", [1., 2., 3.]).is_empty());
         for result in [
@@ -713,7 +944,15 @@ mod tests {
             m.npc.insert(7, npc_attack());
             let r = host.marker(owner, 2, *b"$CAH", [1., 2., 3.])[0];
             assert!(!r.result.injury_vocal());
-            assert!(!m.contact(&s, r, &mut 0).iter().any(|c| c.bus == 8));
+            assert!(!m
+                .contact(
+                    &s,
+                    r,
+                    &mut 0,
+                    &crate::presentation::wow_audio::ProbeSpace::default()
+                )
+                .iter()
+                .any(|c| c.bus == 8));
         }
     }
     #[test]
@@ -739,13 +978,43 @@ mod tests {
             ],
             &HashMap::new(),
             &mut 42,
+            &crate::presentation::wow_audio::ProbeSpace::default(),
         );
         assert_eq!(
-            m.event(&s, 1, 2, *b"$CSS", [0.; 3], &mut 42)[0].kit,
+            m.event(
+                &s,
+                1,
+                2,
+                *b"$CSS",
+                [0.; 3],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )[0]
+            .kit,
             MISS_2H,
         );
-        assert!(m.event(&s, 1, 2, *b"$CAH", [0.; 3], &mut 42).is_empty());
-        assert!(m.event(&s, 2, 3, *b"$CSS", [0.; 3], &mut 42).is_empty());
+        assert!(m
+            .event(
+                &s,
+                1,
+                2,
+                *b"$CAH",
+                [0.; 3],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
+        assert!(m
+            .event(
+                &s,
+                2,
+                3,
+                *b"$CSS",
+                [0.; 3],
+                &mut 42,
+                &crate::presentation::wow_audio::ProbeSpace::default()
+            )
+            .is_empty());
         assert_eq!(
             [
                 creature_slot(0),

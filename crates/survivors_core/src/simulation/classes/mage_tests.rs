@@ -377,6 +377,37 @@ fn cone_uses_hero_facing_and_excludes_flanks_and_targets_behind() {
 }
 
 #[test]
+fn ice_barrier_identity_comes_from_real_cast_and_ends_at_the_actual_absorb_owner() {
+    let mut s = fixture(SkillId::IceBarrier);
+    let mut hits = vec![];
+    let spell = SkillId::IceBarrier.definition().spell_id;
+    // A proc pool blocks the original recast gate, but does not invent a class aura.
+    s.hero_shield = 20.;
+    s.cast_skills(&mut hits);
+    assert_eq!(s.snapshot().hero.absorb_aura_spell_id, None);
+    s.hero_shield = 0.;
+    s.cast_skills(&mut hits);
+    assert_eq!(s.snapshot().hero.absorb_aura_spell_id, Some(spell));
+    let shield = s.hero_shield;
+    s.receive_damage(shield + 1., 0);
+    assert_eq!(s.snapshot().hero.absorb_aura_spell_id, None);
+    s.hero_shield = 20.;
+    assert_eq!(s.snapshot().hero.absorb_aura_spell_id, None);
+
+    // The existing Dwarf named-owner rule replaces class absorb with Stoneform
+    // while unrelated proc shield remains. No aggregate-zero heuristic can see it.
+    let mut dwarf = fixture(SkillId::IceBarrier);
+    dwarf.config.race_id = RaceId::Dwarf; // Config retains legacy class/race fixtures.
+    dwarf.cast_skills(&mut hits);
+    assert_eq!(dwarf.snapshot().hero.absorb_aura_spell_id, Some(spell));
+    dwarf.hero_shield += 20.;
+    dwarf.ticks = 30;
+    dwarf.step_racial();
+    assert!(dwarf.hero_shield > 20.);
+    assert_eq!(dwarf.snapshot().hero.absorb_aura_spell_id, None);
+}
+
+#[test]
 fn shield_absorbs_overflow_and_waits_for_its_existing_cooldown() {
     let mut s = fixture(SkillId::IceBarrier);
     let mut hits = vec![];

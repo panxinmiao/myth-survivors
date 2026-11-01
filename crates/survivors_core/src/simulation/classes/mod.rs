@@ -84,6 +84,8 @@ struct PetMotion {
 #[derive(Clone, Debug, Default)]
 pub(super) struct ClassRuntime {
     pub(super) form: Option<u32>,
+    /// Readback identity only; the original shared absorb pool still owns settlement.
+    pub(super) absorb_aura: Option<SkillId>,
     pub(super) proc_guard: bool,
     dots: Vec<Dot>,
     pending_dots: Vec<PendingDot>,

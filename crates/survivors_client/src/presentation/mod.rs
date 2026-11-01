@@ -10,6 +10,8 @@ pub(crate) mod unit_portrait;
 pub(crate) mod wow_actor_pose;
 pub(crate) mod wow_attachments;
 pub(crate) mod wow_audio;
+pub(crate) mod wow_auras;
+pub(crate) mod source_audio_space;
 pub(crate) mod source_contact;
 pub(crate) mod wow_ui;
 pub(crate) mod wow_world;

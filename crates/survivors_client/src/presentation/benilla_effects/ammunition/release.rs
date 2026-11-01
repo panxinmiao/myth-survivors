@@ -80,22 +80,39 @@ pub(in super::super) fn launch(
         );
         let position = Vec2::new(origin.x, origin.z);
         let target_position = Vec2::new(endpoint.x, endpoint.z);
+        let source = Flight {
+            launch: origin,
+            origin: [position.x, position.z],
+            initial_remaining: duration,
+            target_actor: Some(pending.target),
+            target_tag: pending.target_tag,
+            last_target: endpoint,
+        };
+        let transform = source.place(
+            [position.x, position.z],
+            [target_position.x, target_position.z],
+            duration,
+            endpoint,
+        );
+        let sound = fx.spells[index(SkillId::AutoShot)]
+            .definition
+            .as_deref()
+            .and_then(|definition| definition.sounds.missile);
+        fx.flights.start_visual(
+            pending.id,
+            source,
+            [target_position.x, target_position.z],
+            duration,
+            true,
+            sound,
+            None,
+            None,
+        );
         for binding in pending
             .bindings
             .into_iter()
             .filter(|binding| binding.stage == Stage::Missile)
         {
-            let source = Flight {
-                launch: origin,
-                origin: position,
-                initial_remaining: duration,
-                target_actor: Some(pending.target),
-                target_tag: pending.target_tag,
-                last_target: endpoint,
-            };
-            let transform =
-                missile_placement(position, target_position, duration, &source, endpoint);
-            let before = fx.instances.len();
             fx.spawn(
                 binding.model,
                 Stage::Missile,
@@ -105,16 +122,6 @@ pub(in super::super) fn launch(
                 Some(pending.id),
                 None,
             );
-            if let Some(instance) = fx.instances.get_mut(before) {
-                instance.volley = Some(VolleyFlight {
-                    skill: None,
-                    position,
-                    target_position,
-                    remaining: duration,
-                    source,
-                    hold_first_frame: true,
-                });
-            }
         }
     }
 }
@@ -292,10 +299,10 @@ mod tests {
         assert_eq!(fx.instances.len(), 2);
         let mut targets = Vec::new();
         for instance in &fx.instances {
-            let flight = instance.volley.as_ref().unwrap();
+            let flight = fx.flights.get(&instance.projectile.unwrap()).unwrap();
             targets.push(flight.source.target_actor.unwrap());
             assert_eq!(instance.transform.w_axis.truncate(), Vec3::new(1., 3., 0.));
-            assert_eq!(flight.target_position, Vec2::new(10., 0.));
+            assert_eq!(flight.target_position, [10., 0.]);
             assert_eq!(flight.source.last_target, Vec3::new(10., 2., 0.));
             assert!((flight.remaining - 0.3).abs() < 1e-6);
         }

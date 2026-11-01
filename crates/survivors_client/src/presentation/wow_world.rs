@@ -196,7 +196,6 @@ pub struct WowWorld {
         BTreeMap<u32, Arc<menilla_assets::spell_visual::SpellVisualDefinition>>,
     spell_visual_definitions_ready: bool,
     npc_spells: npc_spells::NpcSpells,
-    body_auras: body::BodyAuras,
     hero_jump: JumpPresentation,
     hero_locomotion: BodyFacing,
     enemies: BTreeMap<u64, Actor>,
@@ -673,7 +672,6 @@ impl WowWorld {
             spell_visual_definitions: BTreeMap::new(),
             spell_visual_definitions_ready: false,
             npc_spells: Default::default(),
-            body_auras: Default::default(),
             hero_jump: JumpPresentation::default(),
             hero_locomotion: BodyFacing::default(),
             enemies: BTreeMap::new(),
@@ -709,6 +707,10 @@ impl WowWorld {
 
     pub(crate) fn configure_source_environment(&mut self, minute: u32, weather: Option<&str>) {
         self.environment.configure(minute, weather);
+    }
+
+    pub(crate) fn source_audio_minute(&self) -> u32 {
+        self.environment.light_inputs().0 as u32
     }
 
     /// Queue a source-dressed actor. The current hero stays visible until its
@@ -894,9 +896,7 @@ impl WowWorld {
         self.live_doodads.advance(dt);
         self.clock += visual_dt;
         self.material_clock.advance(visual_dt);
-        let body_slots = self
-            .body_auras
-            .slots(snapshot, events, &self.spell_visual_definitions);
+        let body_slots = body::BodySlots::from_snapshot(snapshot, &self.spell_visual_definitions);
         let assets = engine.assets.clone();
         let Some(scene) = engine.scene_manager.active_scene_mut() else {
             return;
@@ -2510,12 +2510,12 @@ impl WowWorld {
         )
         .map(|point| point.to_array())
     }
-    pub(crate) fn source_caster_origin(
+    pub(crate) fn source_unit_origin(
         &self,
         engine: &Engine,
-        caster: survivors_core::ProjectileCaster,
+        owner: Option<u64>,
     ) -> Option<[f32; 3]> {
-        let actor = self.source_kit_actor(super::wow_actor_pose::caster_owner(caster))?;
+        let actor = self.source_kit_actor(owner)?;
         let world = menilla_world::runtime::source_visibility::live_world(
             engine.scene_manager.active_scene()?,
             actor.root,

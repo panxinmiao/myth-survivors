@@ -29,6 +29,11 @@ impl Simulation {
                 hp: self.hp,
                 max_hp: self.max_hp(),
                 shield: self.hero_shield,
+                absorb_aura_spell_id: self
+                    .classes
+                    .absorb_aura
+                    .filter(|_| self.hero_shield > 0.)
+                    .map(|skill| skill.definition().spell_id),
                 speed: self.hero_speed(),
                 level: self.level,
                 xp: self.xp,

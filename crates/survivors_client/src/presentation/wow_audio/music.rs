@@ -42,7 +42,15 @@ mod tests {
 
         fn sync(audio: &mut WowAudio, sim: &Simulation) {
             let hash = sim.state_hash();
-            audio.sync(&sim.snapshot(), &[], 0.01, [0.; 3], [0., 0., 0., 1.]);
+            audio.sync(
+                &sim.snapshot(),
+                &[],
+                0.01,
+                [0.; 3],
+                [0., 0., 0., 1.],
+                &crate::presentation::wow_audio::ProbeSpace::default(),
+                720,
+            );
             assert_eq!(sim.state_hash(), hash, "audio must not mutate the core");
         }
         fn render(engine: &mut AudioEngine, frames: usize) -> Vec<[f32; 2]> {

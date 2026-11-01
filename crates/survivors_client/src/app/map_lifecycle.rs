@@ -544,7 +544,16 @@ impl Game {
         // Loading is a presentation state. The core and login transport remain in Menu.
         let snapshot = self.simulation.snapshot();
         if let Some(audio) = &mut self.audio {
-            audio.sync(&snapshot, &[], dt, [0., 0., 0.], Quat::IDENTITY.to_array());
+            let space = self.benilla.source_audio_space(engine, &self.world);
+            audio.sync(
+                &snapshot,
+                &[],
+                dt,
+                [0., 0., 0.],
+                Quat::IDENTITY.to_array(),
+                &space,
+                self.world.source_audio_minute(),
+            );
         }
         self.benilla.queue(&snapshot, &[], dt, engine.size());
         let input = self.ui.begin_frame(native(window));
@@ -556,6 +565,7 @@ impl Game {
                 &self.world,
                 engine,
                 &[root.ctx().content_rect()],
+                false,
                 false,
             );
             intent

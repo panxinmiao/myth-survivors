@@ -10,7 +10,7 @@ use std::{
     sync::OnceLock,
 };
 use survivors_core::{
-    ClassId, Command, GearId, RegionId, Snapshot, TalentProfile, talents_for_class,
+    talents_for_class, ClassId, Command, GearId, RegionId, Snapshot, TalentProfile,
 };
 mod appearance;
 
@@ -22,6 +22,7 @@ const BLUE: Color32 = Color32::from_rgb(111, 208, 241);
 pub struct ArmoryUi {
     pub(crate) appearance: crate::profile::AppearanceProfile,
     appearance_catalog: Option<benilla_formats::CharCreateCatalog>,
+    talent_catalog: Option<benilla_formats::TalentCatalog>,
     bound_content: Option<(ClassId, RegionId)>,
     open: bool,
     tab: usize,
@@ -55,6 +56,7 @@ impl ArmoryUi {
         Self {
             appearance: Default::default(),
             appearance_catalog: None,
+            talent_catalog: None,
             bound_content: None,
             open: false,
             tab: 0,
@@ -127,19 +129,21 @@ impl ArmoryUi {
                 )?;
             }
         }
-        for tree in ClassId::ALL
-            .into_iter()
-            .flat_map(crate::presentation::class_presentation::trees)
-            .map(|(_, base)| base)
-        {
-            for corner in ["TopLeft", "TopRight", "BottomLeft", "BottomRight"] {
-                out.load(
-                    ctx,
-                    &chain,
-                    &format!("Interface\\TalentFrame\\{tree}-{corner}"),
-                )?;
+        let talent_catalog = benilla_formats::load_talent_catalog(&mut chain)?;
+        for class in ClassId::ALL {
+            for race in survivors_core::RaceId::ALL {
+                for page in talent_catalog.tabs_for_class(race.raw(), class.raw()) {
+                    for corner in ["TopLeft", "TopRight", "BottomLeft", "BottomRight"] {
+                        out.load(
+                            ctx,
+                            &chain,
+                            &format!("Interface\\TalentFrame\\{}-{corner}", page.background),
+                        )?;
+                    }
+                }
             }
         }
+        out.talent_catalog = Some(talent_catalog);
         Ok(out)
     }
     fn load(
@@ -1330,8 +1334,13 @@ impl ArmoryUi {
         self.talent_hover.resize_with(nodes.len(), || {
             Tween::new(0., 0., 0., 0., Easing::EaseOutCubic)
         });
-        let trees = crate::presentation::class_presentation::trees(state.class_id);
-        let tree_names = trees.map(|(name, _)| name);
+        // Stock tab names, art and file order come from TalentTab.dbc. The
+        // Survivors nodes and their tree indices remain Core-owned.
+        let pages = self
+            .talent_catalog
+            .as_ref()
+            .map(|catalog| catalog.tabs_for_class(state.race_id.raw(), state.class_id.raw()))
+            .unwrap_or_default();
         let profile = TalentProfile::from_snapshot(state.talents.profile.clone())
             .expect("validated core talents");
         let now = ui.input(|input| input.time);
@@ -1379,7 +1388,9 @@ impl ArmoryUi {
                 }
             }
         }
-        for (tree, name) in tree_names.iter().enumerate() {
+        for tree in 0..state.talents.tree_points.len() {
+            let page = pages.get(tree).copied();
+            let name = page.map_or("", |page| page.name.as_str());
             let x = 40. + tree as f32 * 402.;
             panel(&p, box_at(o, s, x, 110., 383., 770.), s);
             label(
@@ -1399,7 +1410,7 @@ impl ArmoryUi {
                 Align2::RIGHT_CENTER,
             );
             let bg = box_at(o, s, x + 12., 160., 359., 520.);
-            let base = trees[tree].1;
+            let base = page.map_or("", |page| page.background.as_str());
             // Original 300 x 331 image stored in four power-of-two BLPs.
             // The right 44 columns and bottom 75 rows exclude transparent padding.
             for (corner, x, y, w, h, u, v) in [
@@ -1669,7 +1680,7 @@ impl ArmoryUi {
             } else {
                 format!(
                     "需要在{}前置层投入 {} 点",
-                    tree_names[node.tree],
+                    pages.get(node.tree).map_or("", |page| page.name.as_str()),
                     node.row as u32 * 5
                 )
             };
