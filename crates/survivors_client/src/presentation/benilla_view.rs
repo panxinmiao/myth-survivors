@@ -1,7 +1,10 @@
 //! Composition boundary: rules -> benilla presentation -> Myth, with no rule writes.
 use crate::{
-    assets::wow_assets::WowPackage, presentation::benilla_effects::BenillaEffects,
-    presentation::wow_attachments::AttachmentLibrary, presentation::wow_ui::WowUi,
+    app::runtime_metrics::{self, Section},
+    assets::wow_assets::WowPackage,
+    presentation::benilla_effects::BenillaEffects,
+    presentation::wow_attachments::AttachmentLibrary,
+    presentation::wow_ui::WowUi,
     presentation::wow_world::WowWorld,
 };
 use menilla_assets::effects::{FxFrame, FxTexture, WowEffectPass};
@@ -253,7 +256,10 @@ impl BenillaView {
     /// Native calls this during render, after Myth advanced its animation and world matrices.
     /// Headless calls it after each manual Engine::update, through the same API.
     pub fn after_animation(&mut self, engine: &mut Engine, world: &mut WowWorld) {
+        let world_timing = runtime_metrics::section(Section::SourceWorldPublish);
         world.after_animation(engine);
+        drop(world_timing);
+        let fx_timing = runtime_metrics::section(Section::SourceFxBuild);
         self.effects
             .set_parent_frames(world.source_effect_parents(engine));
         let (base_eye, body_yaw, now, suspended) = world.source_camera_shake_frame();
@@ -330,6 +336,8 @@ impl BenillaView {
             self.effects
                 .weapon_trail_frame((now * 1000.) as u32, trail_units, eye, target);
         merge_native_frame(&mut near, trails, 0);
+        drop(fx_timing);
+        let native_timing = runtime_metrics::section(Section::NativeModelFx);
         for assets in world.take_native_effect_assets() {
             let textures = self
                 .native_effects
@@ -358,6 +366,7 @@ impl BenillaView {
             )
             .expect("prepared native model effect frame");
         let (native_far, native_near) = self.native_effects.take_frames();
+        drop(native_timing);
         merge_native_frame(&mut far, native_far, self.native_texture_base);
         merge_native_frame(&mut near, native_near, self.native_texture_base);
         frame.batches.extend(near.batches);
@@ -367,10 +376,12 @@ impl BenillaView {
             .set_source_light(light.as_ref().map(|l| &l.header), eye, target);
         self.far_pass.set_frame(far, vp.to_cols_array_2d());
         self.pass.set_frame(frame, vp.to_cols_array_2d());
+        let ui_timing = runtime_metrics::section(Section::SourceUiPrepare);
         self.ui.prepare_combat_text(&mut self.combat_text, &vp);
         self.ui
             .prepare_nameplates(engine, world, &self.attachments, &vp, self.camera_looking);
         self.ui.prepare_render(engine);
+        drop(ui_timing);
     }
 
     pub(crate) fn frame_parts(&mut self) -> (&mut WowEffectPass, &mut WowEffectPass, &mut WowUi) {

@@ -952,6 +952,9 @@ impl WowWorld {
             }
         }
         for prop in &mut self.statics {
+            if prop.node.is_some() {
+                continue;
+            }
             #[cfg(target_arch = "wasm32")]
             if static_started.elapsed().as_secs_f64() >= 0.004 {
                 break;

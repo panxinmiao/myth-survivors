@@ -351,6 +351,7 @@ pub(crate) struct PackageReceiver {
     surface_pending: Option<TerrainAssembly>,
     body_geometry_pending: Option<TerrainAssembly>,
     body_geometry: Option<Arc<menilla_movement::BodyGeometry>>,
+    prepared_body_world: Option<Arc<menilla_movement::BodyWorld>>,
     #[cfg(target_arch = "wasm32")]
     native_effects: crate::assets::native_effect_assets::Receiver,
 }
@@ -448,7 +449,16 @@ impl PackageReceiver {
                         geometry.resident,
                         "ready package has incomplete body geometry",
                     )?;
-                    self.body_geometry = Some(Arc::new(geometry));
+                    let geometry = Arc::new(geometry);
+                    let world = {
+                        let _timing = crate::presentation::loading_metrics::Stage::new(
+                            "body_world_prepare",
+                            "",
+                        );
+                        menilla_movement::BodyWorld::shared(&geometry)?
+                    };
+                    self.body_geometry = Some(geometry);
+                    self.prepared_body_world = Some(world);
                 }
             }
             #[cfg(target_arch = "wasm32")]
@@ -756,6 +766,10 @@ impl PackageReceiver {
                 .context("worker lighting catalog missing")?,
         );
         let native_effects = std::mem::take(&mut self.native_effects).finish()?;
+        let prepared_body_world = self
+            .prepared_body_world
+            .take()
+            .context("worker body query index missing")?;
         let (header, config, camera, body, terrain, surface_ground) = self.complete()?;
         Ok(WowPackage {
             manifest: header.manifest,
@@ -774,6 +788,7 @@ impl PackageReceiver {
             lighting_catalog,
             ground: header.ground,
             config,
+            prepared_body_world: Some(prepared_body_world),
             prefabs: Arc::new(Mutex::new(Vec::new())),
             region_ready: true,
         })

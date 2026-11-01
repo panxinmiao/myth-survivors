@@ -706,7 +706,9 @@ fn decode_region_impl(
                 .unwrap_or("prop");
             let file = identity.static_asset_key("props", decoded_models.len(), stem);
             let decoded = menilla_assets::model_prepare::decode_placed_model(chain, &d.model)?;
-            let stats = decoded.metadata.clone();
+            // Placements consume bounds; the canonical model retains its full
+            // validation/animation metadata without copying it per occurrence.
+            let stats = json!({"bounds": decoded.metadata["bounds"]});
             models.insert(file.clone(), Arc::new(decoded));
             decoded_models.insert(d.model.clone(), (file.clone(), stats.clone()));
             (file, stats)
@@ -803,7 +805,7 @@ fn decode_region_impl(
                 .unwrap_or("building");
             let file = identity.static_asset_key("buildings", building_models.len(), stem);
             let decoded = prepared.decode_model(chain)?;
-            let validation = decoded.metadata.clone();
+            let validation = json!({"bounds": decoded.metadata["bounds"]});
             models.insert(file.clone(), Arc::new(decoded));
             building_models.insert(w.model.clone(), (file.clone(), validation.clone()));
             (file, validation)

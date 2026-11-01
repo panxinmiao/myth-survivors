@@ -54,7 +54,7 @@ struct Frame {
     presented: bool,
     renderer_frame: Option<u64>,
     vsync: bool,
-    sections_ms: [f64; 6],
+    sections_ms: [f64; 10],
     rdg_cpu_phase_ms: Vec<f64>,
     rdg_cpu_detail_ms: Vec<f64>,
     render_world: Option<RenderWorldSample>,
@@ -109,28 +109,36 @@ struct GpuSample {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Section {
+pub(crate) enum Section {
     CoreStep,
     WorldSync,
     ViewQueue,
     UiLayout,
     SourceAfterAnimation,
     PreviewRender,
+    SourceWorldPublish,
+    SourceFxBuild,
+    NativeModelFx,
+    SourceUiPrepare,
 }
-const SECTION_NAMES: [&str; 6] = [
+const SECTION_NAMES: [&str; 10] = [
     "core_step",
     "world_sync",
     "view_queue",
     "ui_layout",
     "source_after_animation",
     "preview_render",
+    "source_world_publish",
+    "source_fx_build",
+    "native_model_fx",
+    "source_ui_prepare",
 ];
 
-pub(super) struct SectionGuard {
+pub(crate) struct SectionGuard {
     section: Section,
     started: Instant,
 }
-pub(super) fn section(section: Section) -> Option<SectionGuard> {
+pub(crate) fn section(section: Section) -> Option<SectionGuard> {
     enabled().then(|| SectionGuard {
         section,
         started: Instant::now(),
@@ -239,8 +247,16 @@ pub(super) fn configured(engine: &mut Engine, eager_region: bool) {
         {
             use myth::renderer::graph::core::{RdgDetailPhase, RdgFramePhase};
             m.gpu_supported = Some(engine.renderer.rdg_gpu_timings_supported());
-            m.gpu_sampling = m.gpu_supported == Some(true)
-                && engine.renderer.set_rdg_gpu_timing_sample_interval(1);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                m.gpu_sampling = m.gpu_supported == Some(true)
+                    && engine.renderer.set_rdg_gpu_timing_sample_interval(1);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                engine.renderer.set_rdg_gpu_timing_sample_interval(0);
+                m.gpu_sampling = false;
+            }
             m.rdg_phase_names = RdgFramePhase::ALL
                 .iter()
                 .map(|p| format!("{p:?}"))
@@ -290,7 +306,7 @@ pub(super) fn update(phase: Phase, loading: bool, size: (u32, u32), focused: boo
             presented: false,
             renderer_frame: None,
             vsync: m.vsync,
-            sections_ms: [0.; 6],
+            sections_ms: [0.; 10],
             rdg_cpu_phase_ms: Vec::new(),
             rdg_cpu_detail_ms: Vec::new(),
             render_world: None,
@@ -386,7 +402,7 @@ pub(super) fn presented(engine: &mut Engine, playing: bool, loading: bool) {
                     .collect();
             }
         }
-        #[cfg(feature = "performance")]
+        #[cfg(all(feature = "performance", not(target_arch = "wasm32")))]
         if let Some(sample) = engine.renderer.latest_rdg_gpu_timings().filter(|s| {
             m.last_gpu_frame
                 .is_none_or(|last| s.renderer_frame() > last)
@@ -520,13 +536,13 @@ impl Metrics {
             "frames":self.frames.len(),"discarded_frames":self.discarded,
             "unfocused_frames":self.frames.iter().filter(|f|!f.focused).count(),
             "playing":summary(&focused),"stable_playing_after_2s":summary(&stable),
-            "scope":"Independent update intervals; update-to-render includes engine update. Presented marks surface API presentation, not GPU/compositor completion. Focused Playing samples exclude pause/menus. CPU section timers are non-overlapping subsets, not the entire Engine update.",
+            "scope":"Independent update intervals; update-to-render includes engine update. Presented marks surface API presentation, not GPU/compositor completion. Focused Playing samples exclude pause/menus. The first six CPU sections are non-overlapping subsets, not the entire Engine update. The last four are child spans inside source_after_animation: do not sum them with that parent, and do not assume they cover the whole parent.",
             "observer":{"collect_ms":self.observer_collect_ms,"first_present_publish_ms":self.observer_publish_ms,"summary_schedule":"One lightweight first-present status; final summary after measurement stops. No per-second sorting/report serialization. Collection/timer overhead remains in wall intervals; collect_ms covers recorder bookkeeping, not every timer read."},
             "performance_feature":cfg!(feature="performance"),
             "gpu_supported":self.gpu_supported,"gpu_sampling_enabled":self.gpu_sampling,"last_gpu_renderer_frame":self.last_gpu_frame,
-            "gpu_ms":if self.gpu_supported==Some(true) {Some(gpu_summary(&self.gpu_samples,&stable))} else {None},
+            "gpu_ms":if self.gpu_supported==Some(true) && !self.gpu_samples.is_empty() {Some(gpu_summary(&self.gpu_samples,&stable))} else {None},
             "discarded_gpu_samples":self.discarded_gpu_samples,
-            "gpu_note":"Performance feature only. Asynchronous samples are deduplicated by renderer_frame and summary is matched to stable main-surface frames; missing samples are explicit. Total covers unified encoder staging prefix and live RDG passes, excludes queue uploads outside it and later readback. Preview attempts may appear in raw samples and are not summed into main-surface GPU time. No GPU wait is added.",
+            "gpu_note":if cfg!(target_arch="wasm32") {"Web performance feature collects CPU RDG diagnostics only. GPU timestamp sampling is disabled and gpu_ms is null; gpu_supported reports device capability, not sampling activity."} else {"Performance feature only. Asynchronous samples are deduplicated by renderer_frame and summary is matched to stable main-surface frames; missing samples are explicit. Total covers unified encoder staging prefix and live RDG passes, excludes queue uploads outside it and later readback. Preview attempts may appear in raw samples and are not summed into main-surface GPU time. No GPU wait is added; gpu_ms is null when no GPU samples were collected."},
             "draw_calls":null,"draw_call_note":"RDG pass/submission counts are not drawcall counts. No full-frame drawcall counter is provided by this bridge."
             ,"capture_policy":"Automatic smoke PNG/readback requests are skipped while this observer is active; gameplay, input driver and fixed steps are unchanged."
         });

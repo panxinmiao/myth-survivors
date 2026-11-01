@@ -15,6 +15,19 @@ if ($LASTEXITCODE -ne 0 -or $taskActual -ne "wasm-bindgen $taskVersion") { throw
 $taskLock = Get-Content -LiteralPath (Join-Path $taskRoot 'Cargo.lock') -Raw
 if ($taskLock -notmatch '(?m)^name = "wasm-bindgen"\r?\nversion = "0\.2\.122"\r?$') { throw 'Cargo.lock does not match the pinned wasm-bindgen CLI.' }
 $taskTarget = Join-Path $taskRoot 'target'
+# Rust's atomic output renames must use the physical volume of a redirected
+# target. Preserve the repo path for readers while Cargo writes to its real root.
+$taskWasmTarget = Join-Path $taskTarget 'wasm32-unknown-unknown'
+if (Test-Path -LiteralPath $taskWasmTarget) {
+    $taskWasmTargetItem = Get-Item -LiteralPath $taskWasmTarget
+    if ($taskWasmTargetItem.LinkType -in @('Junction', 'SymbolicLink')) {
+        $taskPhysicalTarget = [IO.Path]::GetFullPath(@($taskWasmTargetItem.Target)[0])
+        if ((Split-Path -Leaf $taskPhysicalTarget) -ne 'wasm32-unknown-unknown') {
+            throw 'Redirected WASM target must retain its target-triple directory name.'
+        }
+        $taskTarget = Split-Path -Parent $taskPhysicalTarget
+    }
+}
 $taskWasm = Join-Path $taskTarget 'wasm32-unknown-unknown\release\survivors_client.wasm'
 $taskDist = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $taskRoot 'web\dist' }
 $taskProviderPin = Get-Content -LiteralPath (Join-Path $taskRoot 'MENILLA.lock.json') -Raw | ConvertFrom-Json

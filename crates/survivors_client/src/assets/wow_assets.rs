@@ -44,6 +44,9 @@ pub struct WowPackage {
     pub surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
     pub ground: Ground,
     pub config: Config,
+    // The bounded map package retains the original query index from preparation
+    // through simulation installation; BodyWorld's global cache stays weak.
+    prepared_body_world: Option<Arc<menilla_movement::BodyWorld>>,
     // A package can be reused with a different AssetServer in verification.
     // Handles are scoped to the server's prefab storage, not just the source key.
     prefabs: Arc<Mutex<Vec<NativePrefabCache>>>,
@@ -164,12 +167,22 @@ impl WowPackage {
                 ..Config::default()
             },
             prefabs: Arc::new(Mutex::new(Vec::new())),
+            prepared_body_world: None,
             region_ready: false,
         })
     }
 
     pub fn region_ready(&self) -> bool {
         self.region_ready
+    }
+
+    pub(crate) fn prepare_body_world(&self) -> Result<Arc<menilla_movement::BodyWorld>> {
+        if let Some(world) = &self.prepared_body_world {
+            return Ok(world.clone());
+        }
+        Ok(menilla_movement::BodyWorld::shared(
+            &self.config.body_geometry,
+        )?)
     }
 
     pub fn camera_solids(&self) -> Result<Arc<Vec<[Vec3; 3]>>> {
@@ -540,6 +553,12 @@ impl WowPackage {
             completed: 1,
             total: 1,
         });
+        // Native owns this work on its loader thread. Web prepares the same
+        // index once, on receipt of complete geometry in the consuming instance.
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepared_body_world = Some(menilla_movement::BodyWorld::shared(&config.body_geometry)?);
+        #[cfg(target_arch = "wasm32")]
+        let prepared_body_world = None;
         Ok(Self {
             manifest,
             collision,
@@ -555,6 +574,7 @@ impl WowPackage {
             lighting_catalog,
             ground,
             config,
+            prepared_body_world,
             // The two-map CPU cache also bounds published GPU assets. A live
             // world retains its own package; other views retain model leases.
             prefabs: Arc::new(Mutex::new(Vec::new())),

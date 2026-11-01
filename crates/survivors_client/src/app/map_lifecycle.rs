@@ -328,6 +328,10 @@ impl Game {
                 .then(|| crate::presentation::loading_metrics::Stage::new("selection_config", ""));
             self.options.selection.config(&prepared.package.config)
         };
+        let prepared_body_world = prepared
+            .package
+            .prepare_body_world()
+            .map_err(|error| error.to_string())?;
         let mut simulation = {
             let _timing = observe.then(|| {
                 crate::presentation::loading_metrics::Stage::new("simulation_construct", "")
@@ -336,6 +340,7 @@ impl Game {
                 observe.then(|| crate::presentation::loading_metrics::Stage::new(name, ""))
             })
         };
+        drop(prepared_body_world);
         {
             let _timing = observe
                 .then(|| crate::presentation::loading_metrics::Stage::new("restore_profile", ""));

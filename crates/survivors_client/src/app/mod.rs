@@ -8,7 +8,7 @@ mod map_lifecycle;
 #[cfg(target_arch = "wasm32")]
 mod map_publication;
 mod runtime;
-mod runtime_metrics;
+pub(crate) mod runtime_metrics;
 #[cfg(not(target_arch = "wasm32"))]
 pub use launch::run;
 #[cfg(target_arch = "wasm32")]
