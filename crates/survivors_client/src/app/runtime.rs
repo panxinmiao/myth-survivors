@@ -633,9 +633,11 @@ impl AppHandler for Box<Game> {
                     }
                 }
             }
+            // Playing input is owned by the fixed-step driver below. A second
+            // render-frame driver would switch local movement back to world
+            // steering and change facing even when no simulation tick runs.
             match before.phase {
                 Phase::Menu if self.phase_age > 1.0 => verify::autopilot(&mut self.simulation),
-                Phase::Playing => verify::autopilot(&mut self.simulation),
                 Phase::LevelUp | Phase::EquipmentChoice if self.phase_age > 0.35 => {
                     verify::autopilot(&mut self.simulation)
                 }

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "provider_path": "../menilla",
-  "provider_commit": "69241a96b055903f7235adb1b0c450d352861952",
-  "previous_consumer_commit": "3b8e726920fcb4b34f10e5dd4c895b60741e9678",
+  "provider_commit": "c13cc36864175afad986089f10bbf733ab33e3ff",
+  "previous_consumer_commit": "c7841d8e54f2c5f7e10c032daa0e39b2484bcf10",
   "previous_ui_provider_commit": "3fa686a080224ad99dd09580576e1524f7564d46",
   "previous_lua_provider_commit": "4ed3b135fde9cf8c748ae45493c8efd38b1d4e7e",
   "upstream_revisions": {
@@ -797,7 +797,7 @@
     "crates/benilla-wmo/src/lib.rs": "7aaf738c6192c68eb6b10deeff25e09dbad323e63fd7ac725b7ce2c70b23db63",
     "crates/menilla-assets/Cargo.toml": "83c9a96b2e411f3369fa28caffe1edfe81c8679d7e9cae9dc422540a6701f33b",
     "crates/menilla-assets/src/ENVIRONMENT-PROVENANCE.json": "1463c7810907d5e987813ed75cae04c5546c48b66e90c3f5b14456428dd88127",
-    "crates/menilla-assets/src/PROVENANCE.json": "01e6574b7c04055d87c78990f9fea9770c5ccc96d0ad5767f710765157bec022",
+    "crates/menilla-assets/src/PROVENANCE.json": "7480d7a1f777c0acc22e134387c169cfb5a48ea1d8211a31744d161b31df13e8",
     "crates/menilla-assets/src/appearance.rs": "83247e903397a66c1eb8af860a26c5b8833fcdfedd12970e29046e037a09390e",
     "crates/menilla-assets/src/appearance/equipment.rs": "8846e3639eef393970fe01d70fbe7d447a0ca99fc42ef11421c94026250cf4b0",
     "crates/menilla-assets/src/appearance/npc.rs": "65c91666646d0316b13113aa5e7f2aacc1c4ff4dcd0aee198564dbb1b4bd01f0",
@@ -828,7 +828,7 @@
     "crates/menilla-assets/src/lib.rs": "2543b1aa9e782eefe692c1f8a31e4987e5ad5025e31ea4bdf1264b4672b4d63a",
     "crates/menilla-assets/src/material_animation.rs": "5e9f07ad8837cfb0506919f18d410b699a717e3a295ddda20a0d2548459a8218",
     "crates/menilla-assets/src/material_contract.rs": "6671c37ae633677bb2698e1900ee0a5e000a6d5f36dc91be2bcc181ae56376e8",
-    "crates/menilla-assets/src/model.rs": "d59f8ae464ae2f9597027712e90b6a06d404cf5dbe85ca5ac3a363dbddeba300",
+    "crates/menilla-assets/src/model.rs": "d68274514748015680b8448236bf12088a4ab20bdc570fe9a84fc291dbe8367f",
     "crates/menilla-assets/src/model_lighting.rs": "7f4527dd5a629f7aabebe7fa1c3f0adae62942cde3b9dcb35433cc27a2bf4e7f",
     "crates/menilla-assets/src/model_lighting/daynight.rs": "3d1e70d6fa636ac5ee7a722b04efa99379a51393e23720afe400d277949ed628",
     "crates/menilla-assets/src/model_material.rs": "d161caa0bd7e608b2d9d2613b016107a2a423f317f0ef52183a76d22b770fcce",
