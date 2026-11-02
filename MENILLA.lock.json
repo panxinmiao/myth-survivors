@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "provider_path": "../menilla",
-  "provider_commit": "c13cc36864175afad986089f10bbf733ab33e3ff",
-  "previous_consumer_commit": "c7841d8e54f2c5f7e10c032daa0e39b2484bcf10",
+  "provider_commit": "7f5d745c8b4ebe569f37e7116e382ff32a8f8950",
+  "previous_consumer_commit": "bec547899e27cc4b3a4ca18ff53585f4bf7b41f5",
   "previous_ui_provider_commit": "3fa686a080224ad99dd09580576e1524f7564d46",
   "previous_lua_provider_commit": "4ed3b135fde9cf8c748ae45493c8efd38b1d4e7e",
   "upstream_revisions": {
@@ -1320,8 +1320,8 @@
     "web/runtime/README.md": "4d21b2f16476f0b297a1a0893b74b324ee306825e2da4477dd001435be0c09bb",
     "web/runtime/asset-bridge.js": "388a4dbf27c2daddfbe2f600eed2d9a9b336de1b8450482a8090951dcd725a1e",
     "web/runtime/asset-cache.test.mjs": "20d921796814f6514a41f3beff89210ef01eaf1c0254df3d9a2bd5b3778074a0",
-    "web/runtime/asset-prefetch.js": "b4dc93889ad9917a9fff879c426801ee00ac3e218096cccd4c7324895d1173a4",
-    "web/runtime/asset-prefetch.test.mjs": "e48dae3ed4616e57970e60e06d3bd5825884effc0b18bc6934f9dfa559ca17b4",
+    "web/runtime/asset-prefetch.js": "99f0d7ca269ecf327b27ef6177127e7dd84d8f8057228be4265c514979cb8438",
+    "web/runtime/asset-prefetch.test.mjs": "0310944e95b1f54e9080902074cb4d5214a6231e2b0236957c8da551476f5e0c",
     "web/runtime/asset-receive.test.mjs": "34ab21dad3ec1b1a4e29b5ac6e9b62dda86ce714762b0553706c706d5b2cbc2a",
     "web/runtime/asset-worker.js": "1cbc7ecb96102da3fac1eadf8e2e8280c75dbd90ad53824ac09c0d98746bab43",
     "web/runtime/audio-bridge.js": "8e26966d3cd3430a478a95cde6e0643e0a7aee901a1c0189113284220e54fd75",
