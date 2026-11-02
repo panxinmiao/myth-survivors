@@ -242,6 +242,9 @@ pub(crate) struct WowAudio {
     run: Option<u64>,
     phase: Phase,
     world_running: bool,
+    world_entry_pending: bool,
+    world_entry_cue_pending: bool,
+    world_entry_voice: Option<VoiceId>,
     now: f32,
     listener: [f32; 3],
     listener_orientation: [f32; 4],
@@ -542,6 +545,9 @@ impl WowAudio {
             run: None,
             phase: Phase::Menu,
             world_running: false,
+            world_entry_pending: false,
+            world_entry_cue_pending: false,
+            world_entry_voice: None,
             now: 0.,
             listener: [0.; 3],
             listener_orientation: [0., 0., 0., 1.],
@@ -949,6 +955,7 @@ impl WowAudio {
 
     pub(crate) fn accepted_command(&mut self, command: &Command) {
         match command {
+            Command::Start => self.begin_world_entry(),
             // Choices themselves have core events; don't sound twice here.
             Command::RerollUpgrade { .. }
             | Command::RerollEquipment { .. }
@@ -964,6 +971,70 @@ impl WowAudio {
                 "igMainMenuOpen"
             }),
             _ => {}
+        }
+    }
+
+    /// Accepted character-select entry precedes map loading while Core stays Menu.
+    pub(crate) fn begin_world_entry(&mut self) {
+        if self.phase != Phase::Menu || self.world_entry_pending {
+            return;
+        }
+        self.world_entry_pending = true;
+        self.world_entry_cue_pending = true;
+        self.world_entry_voice = None;
+        // Keep the shared source-authored glue fade, but start it at the click.
+        // No zone music is eligible until the real scene commits Core Start.
+        self.music.set_automatic_enabled(&mut self.engine, false);
+        self.try_world_entry_cue();
+    }
+
+    pub(crate) fn cancel_world_entry(&mut self) {
+        if !self.world_entry_pending {
+            return;
+        }
+        self.world_entry_pending = false;
+        self.world_entry_cue_pending = false;
+        if let Some(voice) = self.world_entry_voice.take() {
+            self.engine.stop_voice(voice);
+        }
+        self.music.set_automatic_enabled(&mut self.engine, true);
+    }
+
+    fn try_world_entry_cue(&mut self) {
+        if !self.world_entry_cue_pending {
+            return;
+        }
+        let Some((id, paths)) = self
+            .kits
+            .interface_sound("gsCharacterSelectionEnterWorld")
+            .map(|kit| {
+                (
+                    kit.id,
+                    kit.files
+                        .iter()
+                        .map(|(path, _)| path.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+        else {
+            self.world_entry_cue_pending = false;
+            return;
+        };
+        // This one accepted UI request may await the existing Web decoder.
+        // Do not replay generic hits or advance variation RNG on every poll.
+        let mut waiting = false;
+        for path in paths {
+            if self.clip(&path).is_none() {
+                if self.failures.contains_key(&sound_path_key(&path)) {
+                    self.world_entry_cue_pending = false;
+                    return;
+                }
+                waiting = true;
+            }
+        }
+        if !waiting {
+            self.world_entry_cue_pending = false;
+            self.world_entry_voice = self.play_kit(id, None, Bus::Ui, None, false);
         }
     }
 
@@ -1130,21 +1201,29 @@ impl WowAudio {
             }
         }
         self.model_dt = dt.max(0.);
-        let entering_world =
-            self.run.is_some() && self.phase == Phase::Menu && snapshot.phase != Phase::Menu;
+        let entry_committed = self.world_entry_pending && snapshot.phase != Phase::Menu;
         if self.run != Some(snapshot.run_id) {
             self.model_sounds.release_all();
             self.stopped_on_reset += self.loops.len() as u64;
-            // The music controller owns its streams and source-authored fades.
-            // Start increments run_id too: stopping Music here would truncate
-            // the login theme before its 3-second world-entry handoff.
-            for bus in [Bus::Ui, Bus::Sfx, Bus::Ambience] {
+            // A cached scene can commit in the same frame as the entry click.
+            // Keep that accepted cue alive while removing other old UI voices.
+            if entry_committed {
+                for channel in &self.channels {
+                    if Some(channel.voice) != self.world_entry_voice {
+                        self.engine.stop_voice(channel.voice);
+                    }
+                }
+            } else {
+                self.engine.stop_bus(Bus::Ui);
+            }
+            for bus in [Bus::Sfx, Bus::Ambience] {
                 self.engine.stop_bus(bus);
             }
             self.loops.clear();
             self.reset_spell_sounds();
             self.area_owners.clear();
-            self.channels.clear();
+            self.channels
+                .retain(|channel| entry_committed && Some(channel.voice) == self.world_entry_voice);
             self.barks.clear();
             self.hero_death = Default::default();
             self.summon_flights.clear();
@@ -1152,6 +1231,10 @@ impl WowAudio {
             self.choice_ack = None;
             self.choice_sound_pending = false;
             self.run = Some(snapshot.run_id);
+        }
+        if entry_committed {
+            self.world_entry_pending = false;
+            self.music.set_automatic_enabled(&mut self.engine, true);
         }
         self.now = snapshot.elapsed;
         self.hazard_lifecycle.retain(snapshot);
@@ -1193,6 +1276,7 @@ impl WowAudio {
         #[cfg(target_arch = "wasm32")]
         self.admit_browser_clips();
         self.engine.update(dt.max(0.));
+        self.try_world_entry_cue();
         self.barks
             .retain(|_, slot| slot.live(|voice| self.engine.is_playing(voice)));
         self.summon_flights.retain(|_, times| {
@@ -1230,11 +1314,6 @@ impl WowAudio {
             snapshot.phase != Phase::Menu,
             dt,
         );
-        if entering_world {
-            // CharacterSelect_EnterWorld in the original MPQ GlueXML. Emit
-            // after run cleanup, exactly once on the committed transition.
-            self.ui("gsCharacterSelectionEnterWorld");
-        }
         self.channels.retain(|s| self.engine.is_playing(s.voice));
         let point = |p: Vec2| space.ground_origin([p.x, p.z]);
         let unit = |owner, p: Vec2| space.at(owner, [p.x, p.z]);
@@ -1671,6 +1750,7 @@ impl WowAudio {
             "supplemental_dependencies":self.source.provenance["supplemental_dependencies"],
             "loaded_clips":self.clips.len(),"failed_files":self.failures,"active_loops":self.loops.len(),
             "music":self.music.evidence(),"footsteps":self.footsteps.evidence(),"melee":self.melee.evidence(),"region_installs":self.region_installs,
+            "world_entry_pending":self.world_entry_pending,"world_entry_cue_pending":self.world_entry_cue_pending,
             "active_missile_voices":self.loops.keys().filter(|key| matches!(key, LoopKey::Missile(_))).count(),
             "spell_stage_kits":bindings,"decoded_resources":clips,"ambience_kit":self.ambience,"area_id":self.area_id,
             "creature_voice_ids":self.creatures.keys().copied().collect::<std::collections::BTreeSet<_>>(),
@@ -3267,6 +3347,7 @@ mod tests {
         }
         assert_eq!(audio.plays.get(&cue), None);
         simulation.command(Command::Start).unwrap();
+        audio.accepted_command(&Command::Start);
         audio.sync(
             &simulation.snapshot(),
             &[],

@@ -275,6 +275,9 @@ impl Game {
                 || self.world.class_id != self.options.selection.class_id
                 || !self.appearance_ready_for_run())
         {
+            if let Some(audio) = &mut self.audio {
+                audio.begin_world_entry();
+            }
             runtime_metrics::map_requested();
             self.map_loading
                 .remember(self.options.package.as_ref().unwrap().clone());
@@ -486,6 +489,9 @@ impl Game {
     }
 
     pub(super) fn restore_menu_scene(&mut self, engine: &mut Engine) {
+        if let Some(audio) = &mut self.audio {
+            audio.cancel_world_entry();
+        }
         if let Some(mut fallback) = self.map_fallback.take() {
             if let (Some(audio), Some(previous)) = (&mut self.audio, fallback.audio.take()) {
                 audio.install_region(previous);
@@ -560,9 +566,12 @@ impl Game {
                 self.map_ready_frames += 1;
             }
         }
-        // Loading is a presentation state. The core and login transport remain in Menu.
+        // Core stays Menu while the accepted entry's audio handoff has begun.
         let snapshot = self.simulation.snapshot();
         if let Some(audio) = &mut self.audio {
+            if self.map_loading.error.is_some() {
+                audio.cancel_world_entry();
+            }
             let space = self.benilla.source_audio_space(engine, &self.world);
             audio.sync(
                 &snapshot,
@@ -608,6 +617,9 @@ impl Game {
             );
         } else if intent.retry {
             self.appearance.retry_failed();
+            if let Some(audio) = &mut self.audio {
+                audio.begin_world_entry();
+            }
             self.map_loading
                 .remember(self.options.package.as_ref().unwrap().clone());
             self.map_loading.begin_region(

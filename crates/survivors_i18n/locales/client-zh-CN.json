@@ -1,7 +1,6 @@
 {
   "client.appearance.load": "角色外观加载失败：{error}",
   "client.gear.restore": "装备恢复失败：{error}",
-  "client.load.back": "返回角色选择",
   "client.load.battlefield": "正在准备战场…",
   "client.load.display": "准备场景显示…",
   "client.load.fx_not_ready": "地图特效尚未完成准备",

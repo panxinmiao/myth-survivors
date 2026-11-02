@@ -8,7 +8,8 @@ const COPY = {
     noGpu: '当前浏览器未提供 WebGPU。请使用已启用 WebGPU 的兼容浏览器。',
     noLocks: '当前浏览器不支持安全使用本地存档所需的 Web Locks。请使用兼容浏览器。',
     busy: '另一个标签页正在使用这个游戏存档。请先关闭那个游戏标签页，再重新加载。',
-    downloaded: '已接收', warm: '后台准备界面资源', readyToStart: '资源已准备，正在进入游戏…',
+    downloaded: '已接收', warm: '后台准备界面资源', ready: '加载完成', start: '开始',
+    readyToStart: '点击“开始”进入游戏并启用声音。', entering: '正在进入游戏…',
     errorDetail: '未能启动游戏，请检查连接后重新加载。',
     stopped: '游戏已退出', restart: '点击重新加载可再次进入游戏。',
   },
@@ -20,7 +21,8 @@ const COPY = {
     noGpu: 'WebGPU is unavailable. Use a compatible browser with WebGPU enabled.',
     noLocks: 'This browser lacks Web Locks, which are required to protect the local game profile.',
     busy: 'Another tab is using this game profile. Close that game tab before reloading.',
-    downloaded: 'Received', warm: 'Preparing interface resources in the background', readyToStart: 'Assets ready. Entering the game…',
+    downloaded: 'Received', warm: 'Preparing interface resources in the background', ready: 'Loading complete', start: 'Start',
+    readyToStart: 'Select Start to enter the game and enable sound.', entering: 'Entering the game…',
     errorDetail: 'The game could not start. Check the connection and reload.',
     stopped: 'Game closed', restart: 'Reload the page to play again.',
   },
@@ -55,17 +57,45 @@ let failed = false;
 let ready = false;
 let menuPrefetch = null;
 let cancelBackground = null;
+let startRequested = false;
+const startButton = element('boot-start');
 element('boot-stage').textContent = copy.preparing;
 element('wasm-label').textContent = copy.client;
 element('asset-label').textContent = copy.assets;
 element('boot-reload').textContent = copy.reload;
 element('boot-reload').addEventListener('click', () => location.reload());
+startButton.textContent = copy.start;
+
+function offerStart(start) {
+  if (failed) return;
+  element('boot-stage').textContent = copy.ready;
+  element('boot-detail').textContent = copy.readyToStart;
+  element('wasm-row').hidden = true;
+  element('asset-row').hidden = true;
+  startButton.hidden = false;
+  startButton.disabled = false;
+  startButton.focus({ preventScroll: true });
+  startButton.addEventListener('click', () => {
+    if (failed || startRequested) return;
+    startRequested = true;
+    startButton.disabled = true;
+    startButton.hidden = true;
+    element('boot-stage').textContent = copy.starting;
+    element('boot-detail').textContent = copy.entering;
+    // Menilla's capture-phase pointerdown/keydown hook resumes the exact output
+    // context before this button activation. Start on this same user event;
+    // do not defer output creation behind another resource or WASM await.
+    try { start(); } catch (error) { failure(error); }
+  }, {once: true});
+}
 
 function failure(error) {
   if (failed) return;
   cancelBackground?.();
   failed = true;
   overlay.hidden = false;
+  startButton.hidden = true;
+  startButton.disabled = true;
   element('boot-stage').textContent = copy.failed;
   element('boot-detail').textContent = copy.errorDetail;
   element('boot-error').hidden = false;
@@ -85,6 +115,8 @@ window.__myth_survivors_boot = (stage, detail) => {
     cancelBackground?.();
     ready = false;
     overlay.hidden = false;
+    startButton.hidden = true;
+    startButton.disabled = true;
     element('boot-stage').textContent = copy.stopped;
     element('boot-detail').textContent = copy.restart;
     element('boot-reload').hidden = false;
@@ -314,7 +346,7 @@ async function boot() {
     readSetsPromise,
   ]);
   element('boot-stage').textContent = copy.starting;
-  element('boot-detail').textContent = copy.readyToStart;
+  element('boot-detail').textContent = '';
   await bindings.default({ module_or_path: module });
   window.__myth_wasm_module = module;
   installAssetWorkers(module, undefined, readSets);
@@ -342,9 +374,9 @@ async function boot() {
       install: (url, data) => bindings.install_asset_file(url, data), progress: assetProgress,
     });
     element('boot-stage').textContent = copy.starting;
-    element('boot-detail').textContent = copy.readyToStart;
+    element('boot-detail').textContent = '';
   }
   menuPrefetch = prepareMenuPrefetch(base, warmup.afterStart, bindings, publishedBundles(readSets, {data: base}));
-  bindings.start_web(base);
+  offerStart(() => bindings.start_web(base));
 }
 boot().catch(failure);

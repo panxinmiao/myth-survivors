@@ -1,7 +1,6 @@
 {
   "client.appearance.load": "Could not load character appearance: {error}",
   "client.gear.restore": "Could not restore equipment: {error}",
-  "client.load.back": "Back to character selection",
   "client.load.battlefield": "Preparing battlefield…",
   "client.load.display": "Preparing scene display…",
   "client.load.fx_not_ready": "Map effects are not ready yet.",

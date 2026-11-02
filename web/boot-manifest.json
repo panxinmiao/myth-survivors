@@ -1,6 +1,7 @@
 {
   "files": [
     "Sound\\Music\\GlueScreenMusic\\wow_main_theme.mp3",
+    "Sound\\Interface\\iEnterWorldA.wav",
     "Interface\\Icons\\INV_Sword_27.blp",
     "Interface\\Icons\\Spell_Holy_HolyBolt.blp",
     "Interface\\Icons\\INV_Weapon_Bow_07.blp",

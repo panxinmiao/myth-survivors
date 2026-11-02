@@ -1,5 +1,16 @@
 -- Myth's game-specific layer over unmodified client FrameXML. No game API stubs.
 -- SPDX-License-Identifier: MIT OR Apache-2.0
+-- Keep UIParent.lua's ToggleGameMenu cancellation/window-close order. Its final
+-- menu open belongs to the offline Game, which owns pause and platform settings.
+local sourceShowUIPanel=ShowUIPanel
+function ShowUIPanel(frame,force)
+  if frame==GameMenuFrame then
+    MythSurvivorsPanelRequest="pause"
+    return
+  end
+  return sourceShowUIPanel(frame,force)
+end
+
 local hidden = {"MainMenuBarBackpackButton", "CharacterBag0Slot", "CharacterBag1Slot", "CharacterBag2Slot", "CharacterBag3Slot", "CharacterMicroButton", "SpellbookMicroButton", "TalentMicroButton", "QuestLogMicroButton", "SocialsMicroButton", "WorldMapMicroButton", "MainMenuMicroButton", "HelpMicroButton", "MainMenuBarPageNumber", "ActionBarUpButton", "ActionBarDownButton", "MainMenuBarPerformanceBar", "MainMenuBarPerformanceBarFrame", "MainMenuBarMaxLevelBar", "KeyRingButton", "ReputationWatchBar", "ExhaustionTick", "ExhaustionLevelFillBar", "PlayerFrameManaBar", "PlayerFrameManaBarText", "PlayerFrameGroupIndicator", "MiniMapTrackingFrame", "MiniMapMailFrame", "MiniMapBattlefieldFrame", "MiniMapMeetingStoneFrame", "GameTimeFrame", "TutorialFrame", "DurabilityFrame", "CastingBarFrame"}
 
 -- Six spells, a separated racial slot, and the original character/talent

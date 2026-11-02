@@ -183,15 +183,48 @@ mod tests {
         );
         assert_eq!(audio.music.audit().played[GLUE_THEME], 1);
 
-        let menu_run = sim.snapshot().run_id;
-        sim.command(Command::Start).unwrap();
-        assert_ne!(sim.snapshot().run_id, menu_run);
         let before_cue = audio.plays.get(&cue_id.to_string()).copied().unwrap_or(0);
-        sync(&mut audio, &sim);
+        let menu_hash = sim.state_hash();
+        audio.begin_world_entry();
+        assert_eq!(sim.state_hash(), menu_hash);
+        assert_eq!(sim.snapshot().phase, survivors_core::Phase::Menu);
         assert!(audio.music.audit().glue.is_none());
         assert_eq!(audio.plays[&cue_id.to_string()] - before_cue, 1);
-        sync(&mut audio, &sim);
+        for _ in 0..3 {
+            audio.begin_world_entry();
+            sync(&mut audio, &sim);
+        }
+        assert!(audio.music.audit().glue.is_none());
+        assert_eq!(audio.music.evidence()["automatic_enabled"], false);
         assert_eq!(audio.plays[&cue_id.to_string()] - before_cue, 1);
+        audio.cancel_world_entry();
+        wait_theme(&mut audio, &sim);
+        assert_eq!(sim.state_hash(), menu_hash);
+        assert!(audio.music.audit().glue.is_some());
+        assert_eq!(audio.music.evidence()["automatic_enabled"], true);
+        assert!(!audio.world_entry_pending);
+        let glue_plays_after_cancel = audio.music.audit().played[GLUE_THEME];
+        assert_eq!(glue_plays_after_cancel, 2);
+        // Finish the cancelled request's old source fade before checking the
+        // next request's single remaining stream.
+        render(&mut audio.engine, 148_800);
+        audio.begin_world_entry();
+        let entry_voice = audio.world_entry_voice.expect("entry cue was admitted");
+        let cue_at_click = audio.plays[&cue_id.to_string()];
+        assert_eq!(cue_at_click - before_cue, 2);
+        let menu_run = sim.snapshot().run_id;
+        sim.command(Command::Start).unwrap();
+        audio.accepted_command(&Command::Start);
+        assert_ne!(sim.snapshot().run_id, menu_run);
+        sync(&mut audio, &sim);
+        assert!(audio.music.audit().glue.is_none());
+        assert!(
+            audio.engine.is_playing(entry_voice),
+            "cached commit cut off the entry cue"
+        );
+        assert_eq!(audio.plays[&cue_id.to_string()], cue_at_click);
+        sync(&mut audio, &sim);
+        assert_eq!(audio.plays[&cue_id.to_string()], cue_at_click);
         // Isolate the already-armed glue fade from a possible area music open.
         // This does not stop the fading glue voice (its handle was released).
         audio.music.set_automatic_enabled(&mut audio.engine, false);
@@ -211,8 +244,12 @@ mod tests {
         audio.music.set_automatic_enabled(&mut audio.engine, true);
         sim.command(Command::ReturnToMenu).unwrap();
         wait_theme(&mut audio, &sim);
-        assert_eq!(audio.music.audit().played[GLUE_THEME], 2);
+        assert_eq!(
+            audio.music.audit().played[GLUE_THEME],
+            glue_plays_after_cancel + 1
+        );
         sim.command(Command::Start).unwrap();
+        audio.accepted_command(&Command::Start);
         sync(&mut audio, &sim);
         // Control worker delivery so this is a deterministic late-open test,
         // independent of MPQ cache/disk speed and worker scheduling.
@@ -225,6 +262,7 @@ mod tests {
         sync(&mut audio, &sim); // queued archive request
         let delayed = request_receive.try_recv().unwrap();
         sim.command(Command::Start).unwrap();
+        audio.accepted_command(&Command::Start);
         sync(&mut audio, &sim); // invalidate before the result can land
         result_send
             .send(OpenResult {
@@ -243,7 +281,7 @@ mod tests {
         assert!(!audio.music.audit().glue_requested);
         assert_eq!(
             audio.music.audit().played[GLUE_THEME],
-            2,
+            glue_plays_after_cancel + 1,
             "stale menu open landed in world"
         );
         audio.engine.stop_all();
@@ -294,6 +332,9 @@ mod tests {
             "enter_world_file":cue_path,"enter_world_volume":cue_volume,
             "initial_menu":true,"same_menu_does_not_restart":true,"music_mute_and_resume":true,
             "world_pause_keeps_music":true,"real_start_run_id_handoff":true,"world_entry_cue_once":true,
+            "accepted_entry_precedes_core_start":true,"loading_keeps_core_menu":true,
+            "pending_entry_does_not_repeat_cue":true,"cached_commit_preserves_cue":true,
+            "cancel_restores_login_theme":true,
             "return_to_menu_restarts":true,"stale_menu_request_discarded":true,
             "temporary_stream_capacity_retries_same_menu":true,
             "stop_releases_streams":true,"music":audio.music.evidence(),"human_listening_verified":false});

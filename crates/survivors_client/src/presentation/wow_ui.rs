@@ -856,6 +856,63 @@ mod preview_tests {
 mod target_tests {
     use super::*;
     #[test]
+    #[ignore = "requires the generated standalone WoW bundle"]
+    fn stock_escape_closes_source_panels_before_requesting_the_game_menu() {
+        let data =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/packs/myth-survivors.mpq");
+        let mut ui = WowUi::new(&data, (1280, 720)).unwrap();
+        let mut simulation = survivors_core::Simulation::new(42);
+        simulation.command(survivors_core::Command::Start).unwrap();
+        let snapshot = simulation.snapshot();
+        ui.update(&snapshot, 0., (1280, 720));
+        let initial_errors = ui.backend.errors.len();
+
+        let escape = |ui: &mut WowUi| {
+            ui.backend
+                .script
+                .hosted(&mut ui.backend.host, |script| {
+                    script.execute_binding("TOGGLEGAMEMENU", true)
+                })
+                .unwrap();
+            assert!(!ui
+                .script()
+                .eval::<bool>("return not not GameMenuFrame:IsShown()")
+                .unwrap());
+        };
+        escape(&mut ui);
+        assert_eq!(ui.take_panel_request().as_deref(), Some("pause"));
+        assert_eq!(ui.take_panel_request(), None, "consume the request once");
+
+        ui.toggle_character();
+        assert!(ui
+            .script()
+            .eval::<bool>("return not not CharacterFrame:IsShown()")
+            .unwrap());
+        escape(&mut ui);
+        assert_eq!(ui.take_panel_request(), None);
+        assert!(!ui
+            .script()
+            .eval::<bool>("return not not CharacterFrame:IsShown()")
+            .unwrap());
+        escape(&mut ui);
+        assert_eq!(ui.take_panel_request().as_deref(), Some("pause"));
+
+        ui.backend
+            .script
+            .hosted(&mut ui.backend.host, |script| {
+                script.run("ToggleGameMenu(1)")
+            })
+            .unwrap();
+        assert_eq!(ui.take_panel_request().as_deref(), Some("pause"));
+        assert!(!ui
+            .script()
+            .eval::<bool>("return not not GameMenuFrame:IsShown()")
+            .unwrap());
+        assert!(ui.backend.script.take_errors().is_empty());
+        assert_eq!(ui.backend.errors.len(), initial_errors);
+    }
+
+    #[test]
     fn typed_binding_inputs_keep_hosted_and_unheld_call_order() {
         use benilla_ui::script::{BindingInput, HeldInput};
         let mut script = UiScript::new().unwrap();

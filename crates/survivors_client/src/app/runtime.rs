@@ -311,6 +311,21 @@ impl AppHandler for Box<Game> {
                 self.simulation.snapshot().phase,
                 Phase::Menu | Phase::Playing
             );
+            // Stock Escape owns its cancellation/close walk while playing.
+            // The Game addon routes only its final menu-open action back to
+            // pause; do not also queue the same press into egui's pause handler.
+            let stock_escape = self.simulation.snapshot().phase == Phase::Playing
+                && !self.ui.context().egui_wants_keyboard_input()
+                && matches!(event, winit::event::WindowEvent::KeyboardInput { event, .. }
+                    if event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape));
+            if stock_escape {
+                self.benilla
+                    .ui
+                    .on_event(event, window.scale_factor() as f64);
+                // Repeats/releases retain this owner even when the source walk
+                // declines them; egui never received the corresponding down.
+                return true;
+            }
             // The first press owns the whole gesture. A draggable egui HUD can
             // overlap FrameXML, and moving out of its rectangle must not hand the
             // release to a stock button or turn it into a world/camera gesture.
@@ -547,13 +562,19 @@ impl AppHandler for Box<Game> {
             }
             return;
         }
-        if self.benilla.ui.take_panel_request().as_deref() == Some("talents") {
-            if self.simulation.snapshot().phase == Phase::Playing {
+        match self.benilla.ui.take_panel_request().as_deref() {
+            Some("pause") if self.simulation.snapshot().phase == Phase::Playing => {
                 self.submit(Command::TogglePause);
-                self.survivors_ui.open_run_talents();
-            } else if self.simulation.snapshot().phase == Phase::Menu {
-                self.survivors_ui.open_armory(4);
             }
+            Some("talents") => {
+                if self.simulation.snapshot().phase == Phase::Playing {
+                    self.submit(Command::TogglePause);
+                    self.survivors_ui.open_run_talents();
+                } else if self.simulation.snapshot().phase == Phase::Menu {
+                    self.survivors_ui.open_armory(4);
+                }
+            }
+            _ => {}
         }
         let before = self.simulation.snapshot();
         self.locomotion_controls.sync_run(before.run_id);

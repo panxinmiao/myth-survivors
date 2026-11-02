@@ -476,7 +476,6 @@ impl LoadingUi {
             Pos2::new(screen.center().x, rect.bottom() - fit.y * 0.15),
             Vec2::new(fit.x * 0.8, 54. * scale),
         );
-        painter.rect_filled(caption, 5., Color32::from_black_alpha(205));
         let galley = painter.layout(
             text.into(),
             FontId::proportional(17. * scale),
@@ -489,16 +488,13 @@ impl LoadingUi {
             Color32::WHITE,
         );
         let mut intent = LoadIntent::default();
-        egui::Area::new(egui::Id::new("load-controls"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0., -12. * scale))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if state.error.is_some() {
-                        intent.retry = ui.button(tr("client.load.retry")).clicked();
-                    }
-                    intent.cancel = ui.button(tr("client.load.back")).clicked();
+        if state.error.is_some() {
+            egui::Area::new(egui::Id::new("load-controls"))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0., -12. * scale))
+                .show(ctx, |ui| {
+                    intent.retry = ui.button(tr("client.load.retry")).clicked();
                 });
-            });
+        }
         intent.cancel |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
         intent
     }

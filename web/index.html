@@ -30,6 +30,7 @@
       color: #f1d28a; padding: 8px 16px; font: inherit; cursor: pointer; }
     button:hover, button:focus-visible { background: #3a2d19; outline: 2px solid #b79950; outline-offset: 2px; }
     #boot-reload { margin-top: 14px; }
+    #boot-start { margin-top: 14px; min-width: 124px; padding: 11px 32px; font-size: 18px; font-weight: 600; }
     #web-controls { position: fixed; right: 12px; bottom: 12px; z-index: 5; opacity: 0;
       transition: opacity .2s; pointer-events: none; }
     #web-controls:hover, #web-controls:focus-within, #web-controls.revealed { opacity: 1; }
@@ -54,6 +55,7 @@
       </div>
       <p id="boot-detail"></p>
       <pre id="boot-error" hidden></pre>
+      <button id="boot-start" type="button" hidden disabled>开始</button>
       <button id="boot-reload" type="button" hidden>重新加载</button>
     </section>
   </main>
