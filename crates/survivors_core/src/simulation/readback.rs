@@ -2,11 +2,34 @@
 use super::*;
 
 impl Simulation {
+    fn applied_debuffs(&self) -> Vec<ClassDebuffSnapshot> {
+        let mut rows = self.warrior_debuffs();
+        for enemy in self.enemies.iter().filter(|e| e.hp > 0.) {
+            for aura in &enemy.control_auras {
+                let active = match aura.kind {
+                    ControlKind::Slow => enemy.slow,
+                    ControlKind::Root => enemy.root,
+                };
+                let remaining =
+                    (aura.until.saturating_sub(self.ticks) as f32 * FIXED_DT).min(active);
+                if remaining > 0. {
+                    rows.push(ClassDebuffSnapshot {
+                        spell_id: aura.spell_id,
+                        target: enemy.id,
+                        remaining,
+                    });
+                }
+            }
+        }
+        rows.extend(self.racial_debuffs());
+        rows
+    }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             summons: self.class_summons(),
             class_buffs: self.class_buffs(),
             class_marks: self.class_marks(),
+            class_debuffs: self.applied_debuffs(),
             dot_effects: self.dot_effects(),
             class_id: self.config.class_id,
             race_id: self.config.race_id,

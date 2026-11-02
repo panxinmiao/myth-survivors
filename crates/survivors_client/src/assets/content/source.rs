@@ -464,6 +464,82 @@ mod tests {
         assert!(source
             .character_appearance_with_identity(6, request)
             .is_err());
+
+        // The starter Hunter bow keeps a live item palette after the authored
+        // body. Exercise the same preparation and canonical Worker payload as
+        // entering the game, for its drawn world and sheathed adjacent state.
+        for weapon_sheathed in [false, true] {
+            let hunter = source
+                .character_appearance_with_identity(
+                    3,
+                    menilla_assets::CharacterAppearanceRequest {
+                        race_id: survivors_core::default_race_for_class(
+                            survivors_core::ClassId::Hunter,
+                        )
+                        .raw(),
+                        weapon_sheathed,
+                        ..request
+                    },
+                )
+                .unwrap();
+            let body_count = hunter
+                .decoded
+                .source_rig
+                .as_ref()
+                .unwrap()
+                .skeleton
+                .bones
+                .len();
+            let palette_count = hunter.decoded.bones.len();
+            let bow = hunter.model["appearance"]["attachments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["display_id"] == 2786)
+                .expect("source Hunter starter bow");
+            assert_eq!(bow["requires_live_palette"], true);
+            assert!(palette_count > body_count);
+            let rig = crate::presentation::wow_actor_pose::prepare_appearance_rig(
+                &source,
+                survivors_core::ClassId::Hunter,
+                &hunter,
+            )
+            .unwrap();
+            let model_wire = menilla_assets::wire::encode(hunter.decoded.as_ref()).unwrap();
+            let decoded: DecodedModel = menilla_assets::wire::decode(&model_wire).unwrap();
+            let copied = NativeAppearance {
+                key: hunter.key.clone(),
+                model: decoded.metadata.clone(),
+                decoded: Arc::new(decoded),
+            };
+            let rig_wire = rig.encode_worker().unwrap();
+            let returned = crate::presentation::wow_actor_pose::PreparedAppearanceRig::
+                decode_worker_with_model(&rig_wire, &copied).unwrap();
+            returned.validate(&copied).unwrap();
+            assert_eq!(returned.pose().skeleton.bones.len(), body_count);
+            assert_eq!(copied.decoded.bones.len(), palette_count);
+
+            let mut missing_item = copied.clone();
+            let decoded = Arc::make_mut(&mut missing_item.decoded);
+            decoded.bones.pop();
+            decoded.metadata["validation"]["bones"] = json!(decoded.bones.len());
+            missing_item.model = decoded.metadata.clone();
+            assert!(
+                returned.validate(&missing_item).is_err(),
+                "missing bow palette accepted"
+            );
+
+            let mut wrong_body = copied;
+            let decoded = Arc::make_mut(&mut wrong_body.decoded);
+            Arc::make_mut(decoded.source_rig.as_mut().unwrap())
+                .skeleton
+                .bones
+                .pop();
+            assert!(crate::presentation::wow_actor_pose::PreparedAppearanceRig::
+                decode_worker_with_model(&rig_wire, &wrong_body).is_err(),
+                "changed authored body accepted");
+            eprintln!("Hunter default bow: sheathed={weapon_sheathed} body_bones={body_count} palette_bones={palette_count}; canonical model/rig Worker roundtrip retained both");
+        }
     }
 
     #[test]

@@ -111,12 +111,13 @@ impl WowUi {
             .then(|| world.nameplate_pose(engine, library, None))
             .flatten()
             .map(|(feet, _, _)| (1, feet));
+        let selected_target = self.selected_target();
         self.backend.sync_nameplates(
             NameplateView {
                 view_projection: *vp,
                 camera_unit: centre,
                 player_level: self.nameplate_player_level,
-                target: self.selected_target.map(|id| id + 100),
+                target: selected_target.map(|id| id + 100),
                 hovered: self.hovered_unit,
                 looking,
                 ground_targeting: false,

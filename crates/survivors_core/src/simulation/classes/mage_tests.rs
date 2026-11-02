@@ -32,6 +32,60 @@ fn close(actual: f32, expected: f32) {
     assert!((actual - expected).abs() < 0.001, "{actual} != {expected}");
 }
 
+#[test]
+fn accepted_slow_and_root_hits_publish_only_their_actual_control_lifetimes() {
+    let mut sim = fixture(SkillId::Frostbolt);
+    let victim = target(&mut sim, Vec2::new(2., 0.));
+    for skill in [SkillId::Frostbolt, SkillId::ThunderClap, SkillId::FrostNova] {
+        sim.apply_hit(Hit {
+            attack_id: None,
+            target: victim,
+            skill,
+            damage: 0.,
+            critical: false,
+        });
+    }
+    let snapshot = sim.snapshot();
+    for skill in [SkillId::Frostbolt, SkillId::ThunderClap, SkillId::FrostNova] {
+        let aura = snapshot
+            .class_debuffs
+            .iter()
+            .find(|a| a.spell_id == skill.definition().spell_id)
+            .unwrap();
+        assert_eq!(aura.target, victim);
+        assert!(aura.remaining > 0.);
+    }
+    // Presentation provenance is deliberately not a causal rule/fingerprint input.
+    let before = sim.state_hash();
+    let held = std::mem::take(&mut sim.enemies[0].control_auras);
+    assert_eq!(before, sim.state_hash());
+    sim.enemies[0].control_auras = held;
+    // A real control clear must hide the identity immediately. A different
+    // subsequent slow cannot resurrect the cleared Frostbolt attribution.
+    sim.enemies[0].slow = 0.;
+    assert!(!sim
+        .snapshot()
+        .class_debuffs
+        .iter()
+        .any(|a| a.spell_id == SkillId::Frostbolt.definition().spell_id));
+    sim.apply_hit(Hit {
+        attack_id: None,
+        target: victim,
+        skill: SkillId::ThunderClap,
+        damage: 0.,
+        critical: false,
+    });
+    assert!(!sim
+        .snapshot()
+        .class_debuffs
+        .iter()
+        .any(|a| a.spell_id == SkillId::Frostbolt.definition().spell_id));
+    sim.ticks += seconds_to_ticks(4.);
+    assert!(sim.snapshot().class_debuffs.is_empty());
+    sim.command(Command::Restart).unwrap();
+    assert!(sim.snapshot().class_debuffs.is_empty());
+}
+
 const TARGETED_SPELLS: [SkillId; 5] = [
     SkillId::Fireball,
     SkillId::Frostbolt,

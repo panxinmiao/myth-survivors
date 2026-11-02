@@ -240,6 +240,7 @@ impl Simulation {
             root: 0.0,
             slow: 0.0,
             slow_mult: 1.0,
+            control_auras: Vec::new(),
             polymorph_until: 0,
         });
         id
@@ -273,6 +274,7 @@ impl Simulation {
             root: 0.0,
             slow: 0.0,
             slow_mult: 1.0,
+            control_auras: Vec::new(),
             polymorph_until: 0,
         });
         id

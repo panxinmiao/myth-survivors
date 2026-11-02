@@ -73,7 +73,43 @@ struct Enemy {
     root: f32,
     slow: f32,
     slow_mult: f32,
+    /// Noncausal presentation provenance, never used by settlement or fingerprint.
+    control_auras: Vec<ControlAura>,
     polymorph_until: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlKind {
+    Slow,
+    Root,
+}
+#[derive(Clone, Copy, Debug)]
+struct ControlAura {
+    spell_id: u32,
+    kind: ControlKind,
+    until: u64,
+}
+impl Enemy {
+    fn note_control(&mut self, now: u64, spell_id: u32, kind: ControlKind, duration: f32) {
+        if self.hp <= 0. || duration <= 0. {
+            return;
+        }
+        self.control_auras.retain(|a| a.until > now);
+        let until = now + seconds_to_ticks(duration);
+        if let Some(aura) = self
+            .control_auras
+            .iter_mut()
+            .find(|a| a.spell_id == spell_id && a.kind == kind)
+        {
+            aura.until = aura.until.max(until);
+        } else {
+            self.control_auras.push(ControlAura {
+                spell_id,
+                kind,
+                until,
+            });
+        }
+    }
 }
 #[derive(Clone, Debug)]
 struct Gem {

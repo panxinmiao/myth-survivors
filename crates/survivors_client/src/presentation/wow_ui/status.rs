@@ -1,6 +1,112 @@
 //! Snapshot-to-FrameXML feeds. Buff expiry and cast progress never advance here.
 use super::*;
-use benilla_ui::script::{AuraKey, AuraState, AuraTooltipView};
+use benilla_ui::script::{AuraKey, AuraState, AuraTooltipView, KeyedArg, TextPart, TooltipText};
+
+type AuraSignature = Vec<(u32, u8, bool)>;
+fn aura_signature(auras: impl IntoIterator<Item = AuraState>) -> AuraSignature {
+    auras
+        .into_iter()
+        .map(|a| (a.spell_id, a.count, a.helpful))
+        .collect()
+}
+
+/// Only already-applied, still occupied Core facts become unit auras. A generic
+/// slow/root remainder has no spell identity and cannot be labelled as a spell.
+fn target_auras(
+    s: &Snapshot,
+    selected: Option<u64>,
+    spells: &benilla_formats::SpellCatalog,
+) -> Vec<AuraState> {
+    let Some(enemy) = s
+        .enemies
+        .iter()
+        .find(|e| Some(e.id) == selected && e.hp > 0. && s.phase != Phase::Menu)
+    else {
+        return Vec::new();
+    };
+    let mut auras = Vec::<AuraState>::new();
+    let mut add = |spell_id: u32, helpful: bool, count: u32, level: u32| {
+        if auras
+            .iter()
+            .any(|a| a.spell_id == spell_id && a.helpful == helpful)
+        {
+            return;
+        }
+        let d = spells.get(spell_id);
+        let skill = SkillId::ALL
+            .iter()
+            .find(|skill| skill.definition().spell_id == spell_id);
+        auras.push(AuraState {
+            spell_id,
+            helpful,
+            name: skill
+                .map(|id| crate::ui::content_text::skill_name(*id).into())
+                .or_else(|| d.map(|d| d.name.clone())),
+            icon: d
+                .and_then(|d| d.icon.clone())
+                .or_else(|| skill.map(|id| format!(r"Interface\Icons\{}", id.definition().icon))),
+            count: count.clamp(1, u8::MAX.into()) as u8,
+            level: level.min(u8::MAX.into()) as u8,
+            debuff_type: d.and_then(|d| spells.dispel_name(d)).map(str::to_owned),
+            // 1.12 target auras do not expose player duration stamps.
+            ..Default::default()
+        });
+    };
+    for aura in s
+        .enemy_auras
+        .iter()
+        .filter(|a| a.owner == enemy.id && a.remaining > 0.)
+    {
+        add(aura.spell_id, true, 1, enemy.level);
+    }
+    for dot in s
+        .dot_effects
+        .iter()
+        .filter(|d| d.target == enemy.id && d.remaining > 0.)
+    {
+        add(
+            dot.skill.definition().spell_id,
+            false,
+            dot.stacks,
+            s.hero.level,
+        );
+    }
+    for mark in s.class_marks.iter().filter(|m| m.target == enemy.id) {
+        add(mark.skill.definition().spell_id, false, 1, s.hero.level);
+    }
+    for debuff in s
+        .class_debuffs
+        .iter()
+        .filter(|d| d.target == enemy.id && d.remaining > 0.)
+    {
+        add(debuff.spell_id, false, 1, s.hero.level);
+    }
+    if enemy.polymorph_remaining > 0. {
+        add(
+            SkillId::Polymorph.definition().spell_id,
+            false,
+            1,
+            s.hero.level,
+        );
+    }
+    // The host has no server descriptor slots. Preserve its occupied fact order
+    // within the source's 32-helpful/16-harmful ranges rather than sorting IDs.
+    let (mut helpful, mut harmful) = (0u8, 32u8);
+    auras.retain_mut(|a| {
+        let (next, limit) = if a.helpful {
+            (&mut helpful, 32)
+        } else {
+            (&mut harmful, 48)
+        };
+        if *next >= limit {
+            return false;
+        }
+        a.slot = *next;
+        *next += 1;
+        true
+    });
+    auras
+}
 
 #[derive(Clone, Debug)]
 struct PlayerAura {
@@ -201,20 +307,101 @@ fn current_cast(s: &Snapshot, selected: Option<u64>) -> Option<CastDisplay> {
 
 pub(super) struct StatusFeed {
     spells: benilla_formats::SpellCatalog,
+    durations: benilla_formats::SpellDurationCatalog,
+    radii: benilla_formats::SpellRadiusCatalog,
     names: HashMap<String, String>,
-    aura_ids: Vec<u32>,
+    aura_ids: AuraSignature,
     auras: Vec<PlayerAura>,
+    target: Option<u64>,
+    target_auras: Vec<AuraState>,
     cast: Option<CastDisplay>,
 }
 
 impl StatusFeed {
     pub(super) fn new(data: &Path) -> UiResult<Self> {
+        let mut chain = Chain::open(data)?;
         Ok(Self {
-            spells: benilla_formats::load_spell_catalog(&mut Chain::open(data)?)?,
+            spells: benilla_formats::load_spell_catalog(&mut chain)?,
+            durations: benilla_formats::load_spell_durations(&mut chain)?,
+            radii: benilla_formats::load_spell_radii(&mut chain)?,
             names: serde_json::from_str(include_str!("cast-names-zh-CN.json"))?,
             aura_ids: Vec::new(),
             auras: Vec::new(),
+            target: None,
+            target_auras: Vec::new(),
             cast: None,
+        })
+    }
+
+    /// Fixed benilla ui_tooltip::spell_view::build_aura_view inputs, over the
+    /// existing shared token engine. Aura points are unmodified, not cast text.
+    fn source_aura_tooltip(&self, aura: &AuraState) -> Option<AuraTooltipView> {
+        use benilla_formats::{TokenNumber, TokenPart};
+        let spell = self.spells.get(aura.spell_id)?;
+        let ctx = benilla_formats::TokenContext {
+            durations: &self.durations,
+            radii: &self.radii,
+            ranges: None,
+            level: &|d| d.skill_level(0),
+            lookup: &|id| self.spells.get(id),
+            mods: None,
+            power_cost: &|_| -1,
+            power_per_second: &|_| -1,
+            unmodified_points: true,
+            gender: &|| 0,
+            home_area: &|| None,
+            // Deferred GlobalStrings parts are resolved by the stock tooltip.
+            global: &|_| None,
+            printf: &|_, _| unreachable!("substitute_parts defers formatting"),
+        };
+        let parts = spell
+            .aura_description
+            .as_deref()
+            .map(|text| {
+                benilla_formats::substitute_parts(
+                    text,
+                    spell,
+                    &ctx,
+                    benilla_formats::ExpandAt {
+                        level: aura.level.into(),
+                        stack: if spell.stack_amount > 1 {
+                            aura.count.into()
+                        } else {
+                            1
+                        },
+                    },
+                )
+            })
+            .unwrap_or_default();
+        Some(AuraTooltipView {
+            name: aura.name.clone().unwrap_or_else(|| spell.name.clone()),
+            dispel_type: self.spells.dispel_label(spell).map(str::to_owned),
+            description: TooltipText(
+                parts
+                    .into_iter()
+                    .map(|part| match part {
+                        TokenPart::Text(text) => TextPart::Text(text),
+                        TokenPart::Keyed {
+                            key,
+                            ordinal,
+                            args,
+                            raw,
+                        } => TextPart::Keyed {
+                            key,
+                            ordinal: ordinal.and_then(|n| u32::try_from(n).ok()),
+                            args: Some(
+                                args.into_iter()
+                                    .map(|arg| match arg {
+                                        TokenNumber::Int(n) => KeyedArg::D(n),
+                                        TokenNumber::Float(n) => KeyedArg::F(n),
+                                    })
+                                    .collect(),
+                            ),
+                            or: raw,
+                        },
+                    })
+                    .collect(),
+            ),
         })
     }
 
@@ -244,7 +431,10 @@ impl StatusFeed {
                 description: spell.name.clone(),
             });
         }
-        let aura_ids: Vec<_> = self.auras.iter().map(|a| a.state.spell_id).collect();
+        for (slot, aura) in self.auras.iter_mut().enumerate() {
+            aura.state.slot = slot as u8;
+        }
+        let aura_ids = aura_signature(self.auras.iter().map(|a| a.state.clone()));
         let changed = aura_ids != self.aura_ids;
         self.aura_ids = aura_ids;
         script.set_player_auras(self.auras.iter().map(|a| a.state.clone()).collect());
@@ -263,7 +453,7 @@ impl StatusFeed {
                 AuraKey {
                     spell_id: aura.state.spell_id,
                     level: aura.state.level,
-                    stack: 1,
+                    stack: aura.state.count,
                 },
                 AuraTooltipView {
                     name: aura.state.name.clone().unwrap_or_default(),
@@ -271,6 +461,35 @@ impl StatusFeed {
                     ..Default::default()
                 },
             );
+        }
+        let target_auras = target_auras(s, selected, &self.spells);
+        let target = selected.filter(|id| {
+            s.phase != Phase::Menu && s.enemies.iter().any(|e| e.id == *id && e.hp > 0.)
+        });
+        let target_changed = target != self.target
+            || aura_signature(target_auras.iter().cloned())
+                != aura_signature(self.target_auras.iter().cloned());
+        if target != self.target {
+            if let Some(old) = self.target {
+                script.set_unit_auras(old + 100, None);
+            }
+        }
+        self.target = target;
+        self.target_auras = target_auras;
+        if let Some(target) = target {
+            script.set_unit_auras(target + 100, Some(self.target_auras.clone().into()));
+        }
+        for aura in &self.target_auras {
+            if let Some(view) = self.source_aura_tooltip(aura) {
+                script.set_aura_tooltip(
+                    AuraKey {
+                        spell_id: aura.spell_id,
+                        level: aura.level,
+                        stack: aura.count,
+                    },
+                    view,
+                );
+            }
         }
         self.cast = current_cast(s, selected);
         let command = match &self.cast {
@@ -298,6 +517,10 @@ impl StatusFeed {
         script.hosted(host, |script| {
             if changed {
                 script.fire_event("PLAYER_AURAS_CHANGED", vec![]);
+                script.fire_event("UNIT_AURA", vec![ScriptValue::Str("player".into())]);
+            }
+            if target_changed {
+                script.fire_event("UNIT_AURA", vec![ScriptValue::Str("target".into())]);
             }
             if let Err(error) =
                 script.run(&format!("MythSurvivorsRefreshBuffDurations(); {command}"))
@@ -308,13 +531,172 @@ impl StatusFeed {
     }
 
     pub(super) fn stats(&self) -> Value {
-        json!({"buff_backend":"original BuffFrame.xml/lua and GetPlayerBuff API", "buffs":self.auras.iter().map(|a| json!({"spell":a.state.spell_id,"name":a.state.name,"timed":a.state.duration>0.,"duration":a.state.duration})).collect::<Vec<_>>(), "cast":self.cast.as_ref().map(|c|json!({"owner":c.owner,"spell":c.spell,"remaining":c.remaining,"total":c.total,"fraction":1.-c.remaining/c.total})),"clock":"core snapshot remaining; no presentation countdown","shield_duration":"until shield breaks; no invented expiry"})
+        json!({"buff_backend":"original BuffFrame.xml/lua and GetPlayerBuff API", "buffs":self.auras.iter().map(|a| json!({"spell":a.state.spell_id,"name":a.state.name,"timed":a.state.duration>0.,"duration":a.state.duration})).collect::<Vec<_>>(), "target":self.target,"target_auras":self.target_auras.iter().map(|a| json!({"spell":a.spell_id,"helpful":a.helpful,"stacks":a.count})).collect::<Vec<_>>(), "cast":self.cast.as_ref().map(|c|json!({"owner":c.owner,"spell":c.spell,"remaining":c.remaining,"total":c.total,"fraction":1.-c.remaining/c.total})),"clock":"core snapshot remaining; no presentation countdown","shield_duration":"until shield breaks; no invented expiry","target_duration":"1.12 UnitDebuff has no duration return; expiry follows Core occupancy"})
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    pub(crate) fn applied_warrior_rend() -> (
+        survivors_core::DotEffectSnapshot,
+        Snapshot,
+        survivors_core::Simulation,
+    ) {
+        use survivors_core::{
+            ClassId, Command, Config, EnemyArchetype, Simulation, Vec2, FIXED_DT,
+        };
+        let mut config = Config::for_content(ClassId::Warrior, survivors_core::RegionId::Elwynn);
+        config.bosses.clear();
+        config.obstacles.clear();
+        config.max_enemies = 8;
+        config.spawn_radius = 2.;
+        config.hero_hp = 1_000_000.;
+        config.xp_rate = 1000.;
+        config.skip_unlocked = true;
+        config.enemy_types = vec![EnemyArchetype {
+            hp: 1.,
+            damage: 0.,
+            speed: 0.,
+            ..Default::default()
+        }];
+        let mut sim = Simulation::with_config(42, config);
+        sim.command(Command::Start).unwrap();
+        sim.command(Command::Move(Vec2::new(0.1, 0.))).unwrap();
+        sim.step(FIXED_DT);
+        sim.command(Command::Move(Vec2::ZERO)).unwrap();
+        let mut applied = None;
+        for _ in 0..7200 {
+            let s = sim.snapshot();
+            if let Some(dot) = s
+                .dot_effects
+                .iter()
+                .find(|d| d.skill == SkillId::Rend && d.remaining > 0.)
+            {
+                applied = Some((dot.clone(), s));
+                break;
+            }
+            if let Some(offer) = &s.offer {
+                let index = offer
+                    .choices
+                    .iter()
+                    .position(|c| c.kind == survivors_core::UpgradeKind::Skill(SkillId::Rend))
+                    .or_else(|| {
+                        offer.choices.iter().position(|c| {
+                            c.kind == survivors_core::UpgradeKind::Skill(SkillId::Cleave)
+                        })
+                    });
+                let command = if let Some(index) = index {
+                    Command::ChooseUpgrade {
+                        index,
+                        offer_revision: offer.revision,
+                    }
+                } else {
+                    Command::SkipUpgrade {
+                        offer_revision: offer.revision,
+                    }
+                };
+                sim.command(command).unwrap();
+            } else if s.phase == Phase::Playing {
+                if let Some(enemy) = s.enemies.iter().min_by(|a, b| {
+                    a.position
+                        .distance(s.hero.position)
+                        .total_cmp(&b.position.distance(s.hero.position))
+                }) {
+                    let delta = enemy.position - s.hero.position;
+                    sim.command(Command::Locomotion(survivors_core::MovementInput {
+                        facing: Some((-delta.x).atan2(-delta.z)),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+                }
+                sim.step(FIXED_DT);
+            } else {
+                panic!("unexpected real simulation phase {:?}", s.phase);
+            }
+        }
+        let (dot, s) = applied.expect("real Warrior automatic casts must apply Rend");
+        (dot, s, sim)
+    }
+
+    #[test]
+    fn actual_warrior_dot_reaches_stock_unit_debuff_and_clears_on_core_removal() {
+        use survivors_core::Command;
+        let (dot, s, mut sim) = applied_warrior_rend();
+        let mut script = UiScript::new().unwrap();
+        script.run("function MythSurvivorsRefreshBuffDurations() end; function MythSurvivorsCast() end; AuraWrites=0; local f=CreateFrame('Frame'); f:RegisterEvent('UNIT_AURA'); f:SetScript('OnEvent',function() if arg1=='target' then AuraWrites=AuraWrites+1 end end)").unwrap();
+        let mut unit_notifications = Notifications::default();
+        unit_notifications.publish_unit(
+            &mut script,
+            "player",
+            Some(UnitState {
+                guid: 1,
+                ..Default::default()
+            }),
+        );
+        unit_notifications.publish_unit(
+            &mut script,
+            "target",
+            Some(enemy_state(
+                s.enemies.iter().find(|e| e.id == dot.target).unwrap(),
+                s.region_id,
+            )),
+        );
+        let mut feed = StatusFeed {
+            spells: benilla_formats::SpellCatalog::from_displays(HashMap::new()),
+            durations: Default::default(),
+            radii: Default::default(),
+            names: HashMap::new(),
+            aura_ids: Vec::new(),
+            auras: Vec::new(),
+            target: None,
+            target_auras: Vec::new(),
+            cast: None,
+        };
+        let mut host = OfflineHost::default();
+        let mut errors = Vec::new();
+        feed.sync(&mut script, &mut host, &s, Some(dot.target), &mut errors);
+        let (icon, stacks): (String, u8) = script.eval("return UnitDebuff('target',1)").unwrap();
+        assert_eq!(
+            icon,
+            format!(r"Interface\Icons\{}", SkillId::Rend.definition().icon)
+        );
+        assert_eq!(u32::from(stacks), dot.stacks);
+        assert_eq!(script.eval::<u32>("return AuraWrites").unwrap(), 1);
+        let before = sim.state_hash();
+        feed.sync(&mut script, &mut host, &s, Some(dot.target), &mut errors);
+        assert_eq!(
+            sim.state_hash(),
+            before,
+            "UI cannot change combat settlement"
+        );
+        assert_eq!(script.eval::<u32>("return AuraWrites").unwrap(), 1);
+        // Pause has no UI-side expiry. Actual Core restart removes the aura.
+        sim.command(Command::TogglePause).unwrap();
+        feed.sync(
+            &mut script,
+            &mut host,
+            &sim.snapshot(),
+            Some(dot.target),
+            &mut errors,
+        );
+        assert!(script
+            .eval::<bool>("return UnitDebuff('target',1) ~= nil")
+            .unwrap());
+        sim.command(Command::Restart).unwrap();
+        feed.sync(
+            &mut script,
+            &mut host,
+            &sim.snapshot(),
+            Some(dot.target),
+            &mut errors,
+        );
+        assert!(script
+            .eval::<bool>("return UnitDebuff('target',1) == nil")
+            .unwrap());
+        assert_eq!(script.eval::<u32>("return AuraWrites").unwrap(), 2);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
     fn snapshot() -> Snapshot {
         let mut sim = survivors_core::Simulation::new(42);
         sim.command(survivors_core::Command::Start).unwrap();

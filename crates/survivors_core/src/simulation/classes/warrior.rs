@@ -71,6 +71,27 @@ impl WarriorRuntime {
     }
 }
 impl Simulation {
+    pub(in crate::simulation) fn warrior_debuffs(&self) -> Vec<ClassDebuffSnapshot> {
+        if self.warrior.shouts.is_empty() {
+            return Vec::new();
+        }
+        let live: std::collections::HashSet<_> = self
+            .enemies
+            .iter()
+            .filter(|enemy| enemy.hp > 0.)
+            .map(|enemy| enemy.id)
+            .collect();
+        self.warrior
+            .shouts
+            .iter()
+            .filter(|shout| shout.until > self.ticks && live.contains(&shout.target))
+            .map(|shout| ClassDebuffSnapshot {
+                spell_id: SkillId::DemoralizingShout.definition().spell_id,
+                target: shout.target,
+                remaining: shout.until.saturating_sub(self.ticks) as f32 * FIXED_DT,
+            })
+            .collect()
+    }
     pub(super) fn warrior_rend_layers(&self, target: EntityId) -> usize {
         self.warrior
             .bleeds

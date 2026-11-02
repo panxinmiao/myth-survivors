@@ -127,6 +127,28 @@ fn rend_uses_source_level_layer_cap_and_snapshot_aura() {
     assert!(s.snapshot().dot_effects.is_empty());
 }
 
+#[test]
+fn applied_demoralizing_shout_exports_the_same_active_rule_deadline() {
+    let mut sim = fixture(SkillId::DemoralizingShout);
+    let victim = target(&mut sim, Vec2::new(2., 0.));
+    let mut hits = Vec::new();
+    assert!(sim.cast_class_skill(SkillId::DemoralizingShout, &mut hits));
+    sim.apply_queued_hits(hits);
+    assert!(sim.warrior_enemy_multiplier(victim) < 1.);
+    let aura = sim.snapshot().class_debuffs[0];
+    assert_eq!(
+        (aura.target, aura.spell_id),
+        (victim, SkillId::DemoralizingShout.definition().spell_id)
+    );
+    near(
+        aura.remaining,
+        sim.skill(SkillId::DemoralizingShout).status_duration,
+    );
+    sim.ticks += seconds_to_ticks(aura.remaining);
+    assert_eq!(sim.warrior_enemy_multiplier(victim), 1.);
+    assert!(sim.snapshot().class_debuffs.is_empty());
+}
+
 fn fixture(skill: SkillId) -> Simulation {
     let mut c = Config::for_content(ClassId::Warrior, RegionId::Elwynn);
     c.max_enemies = 0;

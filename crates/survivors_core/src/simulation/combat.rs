@@ -151,16 +151,34 @@ impl Simulation {
         enemy.hp = (enemy.hp - hit.damage).max(0.0);
         let definition = hit.skill.definition();
         if !pet && definition.status == 1 {
+            if enemy.slow <= 0. {
+                enemy.control_auras.retain(|a| a.kind != ControlKind::Slow);
+            }
             enemy.slow = enemy.slow.max(definition.status_duration);
             enemy.slow_mult = enemy.slow_mult.min(if enemy.boss {
                 0.75
             } else {
                 1.0 - definition.status_amount
             });
+            enemy.note_control(
+                self.ticks,
+                definition.spell_id,
+                ControlKind::Slow,
+                definition.status_duration,
+            );
         } else if !pet && definition.status == 2 {
+            if enemy.root <= 0. {
+                enemy.control_auras.retain(|a| a.kind != ControlKind::Root);
+            }
             enemy.root = enemy
                 .root
                 .max(definition.status_amount * if enemy.boss { 0.3 } else { 1.0 });
+            enemy.note_control(
+                self.ticks,
+                definition.spell_id,
+                ControlKind::Root,
+                definition.status_amount * if enemy.boss { 0.3 } else { 1.0 },
+            );
         }
         self.damage_done += f64::from(hit.damage);
         self.events

@@ -35,6 +35,28 @@ impl Default for RacialRuntime {
 }
 
 impl Simulation {
+    pub(in crate::simulation) fn racial_debuffs(&self) -> Vec<ClassDebuffSnapshot> {
+        let definition = self.config.race_id.racial();
+        if self.racial.controls.is_empty() || definition.effect != RacialEffect::AreaControl {
+            return Vec::new();
+        }
+        let live: std::collections::HashSet<_> = self
+            .enemies
+            .iter()
+            .filter(|e| e.hp > 0.)
+            .map(|e| e.id)
+            .collect();
+        self.racial
+            .controls
+            .iter()
+            .filter(|c| c.until > self.ticks && live.contains(&c.target))
+            .map(|c| ClassDebuffSnapshot {
+                spell_id: definition.spell_id,
+                target: c.target,
+                remaining: c.until.saturating_sub(self.ticks) as f32 * FIXED_DT,
+            })
+            .collect()
+    }
     /// Menu transaction only. Appearance memory belongs to the client/profile.
     /// Config itself accepts legacy race/class combinations for replay compatibility.
     pub fn select_race(&mut self, race: RaceId) -> Result<(), CommandError> {
@@ -850,6 +872,14 @@ mod tests {
         sim.enemies[0].damage = 50.;
         sim.ticks = 30;
         sim.apply_racial_control(id, 2.);
+        let aura = sim
+            .snapshot()
+            .class_debuffs
+            .into_iter()
+            .find(|a| a.target == id)
+            .unwrap();
+        assert_eq!(aura.spell_id, RaceId::Tauren.racial().spell_id);
+        near(aura.remaining, sim.racial_control_remaining(id));
         let hp = sim.hp;
         sim.move_enemies();
         near(sim.hp, hp);

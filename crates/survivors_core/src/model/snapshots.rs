@@ -282,12 +282,22 @@ pub struct ClassMarkSnapshot {
     pub target: EntityId,
 }
 
+/// A timed debuff which has already reached its target. No client timer
+/// or cast event is needed to reconstruct whether its rule is still active.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassDebuffSnapshot {
+    pub spell_id: u32,
+    pub target: EntityId,
+    pub remaining: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub enemy_auras: Vec<EnemyAuraSnapshot>,
     pub summons: Vec<SummonSnapshot>,
     pub class_buffs: Vec<ClassBuffSnapshot>,
     pub class_marks: Vec<ClassMarkSnapshot>,
+    pub class_debuffs: Vec<ClassDebuffSnapshot>,
     pub dot_effects: Vec<DotEffectSnapshot>,
     pub class_id: ClassId,
     pub race_id: RaceId,

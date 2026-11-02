@@ -49,6 +49,8 @@ fn spell_binding(skill: SkillId) -> (u32, &'static str, &'static str) {
 #[derive(Default)]
 struct OfflineHost {
     source: menilla_world::ui::nameplates::SourceHostState,
+    selected_target: Option<u64>,
+    target_notifications: Notifications,
     unavailable: HashSet<String>,
     action_uses: u64,
     binding_input: Vec<benilla_ui::script::BindingInput>,
@@ -80,6 +82,12 @@ impl benilla_ui::script::UnitRelations for CombatRelations {
 impl CallHost for OfflineHost {
     fn apply(&mut self, script: &mut UiScript, call: ScriptCall) -> Option<CallTail> {
         if self.source.apply(&call) {
+            return Some(Box::new(|_| {}));
+        }
+        if matches!(call, ScriptCall::ClearTarget) {
+            self.selected_target = None;
+            self.target_notifications
+                .publish_unit(script, "target", None);
             return Some(Box::new(|_| {}));
         }
         if let ScriptCall::Input(input) = call {
@@ -124,7 +132,6 @@ pub struct WowUi {
     backend: StockUi<OfflineHost>,
     classes: benilla_formats::ChrClasses,
     races: benilla_formats::ChrRaces,
-    selected_target: Option<u64>,
     hovered_unit: Option<u64>,
     nameplate_units: Vec<menilla_world::ui::nameplates::NameplateUnit>,
     nameplate_player_level: u32,
@@ -255,7 +262,6 @@ impl WowUi {
             backend,
             classes,
             races,
-            selected_target: None,
             hovered_unit: None,
             nameplate_units: Vec::new(),
             nameplate_player_level: 1,
@@ -347,7 +353,7 @@ impl WowUi {
         true
     }
     pub fn selected_target(&self) -> Option<u64> {
-        self.selected_target
+        self.backend.host.selected_target
     }
     pub fn sync_world_hover(
         &mut self,
@@ -377,10 +383,10 @@ impl WowUi {
         }));
     }
     pub fn select_target(&mut self, target: Option<u64>) {
-        if self.selected_target != target {
+        if self.selected_target() != target {
             self.backend.target_portrait_ready = false;
         }
-        self.selected_target = target;
+        self.backend.host.selected_target = target;
     }
     pub fn set_target_portrait_ready(&mut self, ready: bool) {
         if self.backend.target_portrait_ready != ready {
@@ -400,17 +406,33 @@ impl WowUi {
         self.feed_nameplates(s);
         self.backend.begin_frame();
         if self.target_run != Some(s.run_id) {
+            // Publish the deselect while the previous target notification still
+            // exists. Resetting first loses the edge that hides TargetFrame.
+            self.select_target(None);
+            self.hovered_unit = None;
+            self.nameplate_flashes.clear();
+            self.backend.sync_world_hover(None);
+            self.backend.script.host_out(|script| {
+                self.backend
+                    .host
+                    .target_notifications
+                    .publish_unit(script, "target", None);
+            });
+            self.backend.script.hosted(&mut self.backend.host, |_| ());
+            if let Err(error) = self.backend.script.run("MythSurvivorsPanelRequest=nil") {
+                self.backend.errors.push(error.to_string());
+            }
             self.notifications.reset();
         }
         if self.target_run != Some(s.run_id) || s.phase == Phase::Menu {
-            self.selected_target = None;
+            self.select_target(None);
             self.target_run = Some(s.run_id);
         }
         let target = s
             .enemies
             .iter()
-            .find(|e| Some(e.id) == self.selected_target && e.hp > 0.);
-        self.selected_target = target.map(|e| e.id);
+            .find(|e| Some(e.id) == self.selected_target() && e.hp > 0.);
+        self.select_target(target.map(|e| e.id));
         let guardian = s
             .guardians
             .lairs
@@ -419,7 +441,7 @@ impl WowUi {
             .filter_map(|l| s.enemies.iter().find(|e| Some(e.id) == l.entity_id))
             .min_by(|a, b| {
                 let distance = |e: &survivors_core::EnemySnapshot| {
-                    if Some(e.id) == self.selected_target {
+                    if Some(e.id) == self.selected_target() {
                         0.
                     } else {
                         (e.position - s.hero.position).length_squared() + 1.
@@ -438,18 +460,20 @@ impl WowUi {
         } else {
             "MythSurvivorsGuardian(nil,0,1)".into()
         };
+        self.backend.script.host_out(|script| {
+            script.set_unit_relations(Some(Rc::new(CombatRelations {
+                target: target.map(|e| e.id + 100),
+                enemies: s.enemies.iter().map(|enemy| enemy.id + 100).collect(),
+            })));
+            self.backend.host.target_notifications.publish_unit(
+                script,
+                "target",
+                target.map(|e| enemy_state(e, s.region_id)),
+            );
+        });
         self.backend
             .script
             .hosted(&mut self.backend.host, |script| {
-                script.set_unit_relations(Some(Rc::new(CombatRelations {
-                    target: target.map(|e| e.id + 100),
-                    enemies: s.enemies.iter().map(|enemy| enemy.id + 100).collect(),
-                })));
-                self.notifications.publish_unit(
-                    script,
-                    "target",
-                    target.map(|e| enemy_state(e, s.region_id)),
-                );
                 if let Err(e) = script.run(&guardian_command) {
                     self.backend.errors.push(e.to_string());
                 }
@@ -591,11 +615,12 @@ impl WowUi {
                 drop(tick_timing);
             });
         let bindings_timing = runtime_metrics::section(Section::UiBindings);
+        let selected_target = self.selected_target();
         self.status.sync(
             &mut self.backend.script,
             &mut self.backend.host,
             s,
-            self.selected_target,
+            selected_target,
             &mut self.backend.errors,
         );
         self.sync_character(s);
@@ -671,7 +696,7 @@ impl WowUi {
             "unavailable_offline_host_calls":self.backend.host.unavailable,
             "status_feed":self.status.stats(),
             "active_cooldown_models":self.backend.script.visible_model_panes().iter().filter(|p|p.play.is_some_and(|h|h.anim_id==0)).count(),
-            "selected_target":self.selected_target,"guardian_bar":self.guardian_bar,"gamma_blending":true,"gameplay_authority":"survivors_core"})
+            "selected_target":self.selected_target(),"guardian_bar":self.guardian_bar,"gamma_blending":true,"gameplay_authority":"survivors_core"})
     }
 }
 
@@ -908,6 +933,95 @@ mod target_tests {
             .script()
             .eval::<bool>("return not not GameMenuFrame:IsShown()")
             .unwrap());
+
+        simulation
+            .command(survivors_core::Command::Move(survivors_core::Vec2::new(
+                1., 0.,
+            )))
+            .unwrap();
+        for _ in 0..120 {
+            simulation.step(survivors_core::FIXED_DT);
+        }
+        let state = simulation.snapshot();
+        let id = state.enemies.first().expect("real spawned creature").id;
+        ui.backend
+            .script
+            .run(
+                r#"
+            MythTargetChanges=0
+            local frame=CreateFrame('Frame')
+            frame:RegisterEvent('PLAYER_TARGET_CHANGED')
+            frame:SetScript('OnEvent',function() MythTargetChanges=MythTargetChanges+1 end)
+        "#,
+            )
+            .unwrap();
+        ui.update(&state, 0., (1280, 720));
+        ui.select_target(Some(id));
+        ui.update(&state, 0., (1280, 720));
+        assert_eq!(ui.selected_target(), Some(id));
+        assert!(ui.script().frame_visible("TargetFrame"));
+        assert_eq!(
+            ui.script().eval::<u32>("return MythTargetChanges").unwrap(),
+            1
+        );
+
+        // Panels still close before selection. A selected target consumes one
+        // Escape, then the next reaches the Game menu, as in source UIParent.
+        ui.toggle_character();
+        escape(&mut ui);
+        assert_eq!(ui.selected_target(), Some(id));
+        assert_eq!(ui.take_panel_request(), None);
+        escape(&mut ui);
+        assert_eq!(ui.selected_target(), None);
+        assert_eq!(ui.take_panel_request(), None);
+        assert!(ui
+            .script()
+            .eval::<bool>("return not UnitExists('target') and not TargetFrame:IsShown()")
+            .unwrap());
+        assert_eq!(
+            ui.script().eval::<u32>("return MythTargetChanges").unwrap(),
+            2
+        );
+        ui.update(&state, 0., (1280, 720));
+        assert_eq!(
+            ui.selected_target(),
+            None,
+            "the snapshot must not revive selection"
+        );
+        assert_eq!(
+            ui.script().eval::<u32>("return MythTargetChanges").unwrap(),
+            2
+        );
+        escape(&mut ui);
+        assert_eq!(ui.take_panel_request().as_deref(), Some("pause"));
+
+        // Restart takes the same run-id boundary after a loss or from pause.
+        // The target edge must reach Lua before the notification feed resets.
+        ui.select_target(Some(id));
+        ui.update(&state, 0., (1280, 720));
+        ui.set_target_portrait_ready(true);
+        assert!(ui.script().frame_visible("TargetFrame"));
+        simulation
+            .command(survivors_core::Command::Restart)
+            .unwrap();
+        let restarted = simulation.snapshot();
+        assert_ne!(restarted.run_id, state.run_id);
+        ui.update(&restarted, 0., (1280, 720));
+        assert_eq!(ui.selected_target(), None);
+        assert!(!ui.backend.target_portrait_ready);
+        assert!(ui
+            .script()
+            .eval::<bool>("return not UnitExists('target') and not TargetFrame:IsShown()")
+            .unwrap());
+        assert_eq!(
+            ui.script().eval::<u32>("return MythTargetChanges").unwrap(),
+            4
+        );
+        ui.update(&restarted, 0., (1280, 720));
+        assert_eq!(
+            ui.script().eval::<u32>("return MythTargetChanges").unwrap(),
+            4
+        );
         assert!(ui.backend.script.take_errors().is_empty());
         assert_eq!(ui.backend.errors.len(), initial_errors);
     }
@@ -1261,6 +1375,44 @@ mod target_tests {
         );
         state.enemies.clear();
         ui.update(&state, 0., (1600, 900));
+        assert!(ui
+            .backend
+            .script
+            .eval::<bool>("return not TargetFrame:IsShown()")
+            .unwrap());
+        // This is a real settled Warrior cast, reused from the CPU contract.
+        // Original MPQ TargetFrame.lua must turn the UnitDebuff into an icon.
+        let (dot, applied, mut warrior) = status::tests::applied_warrior_rend();
+        ui.update(&applied, 0., (1600, 900));
+        ui.select_target(Some(dot.target));
+        ui.update(&applied, 0., (1600, 900));
+        assert!(ui.backend.script.eval::<bool>(
+            "return TargetFrame:IsShown() and TargetFrameDebuff1:IsShown() and not TargetFrameDebuff2:IsShown()"
+        ).unwrap());
+        let (source_icon, stacks): (String, u8) = ui
+            .backend
+            .script
+            .eval("return UnitDebuff('target',1)")
+            .unwrap();
+        assert_eq!(u32::from(stacks), dot.stacks);
+        let visible_icon: String = ui
+            .backend
+            .script
+            .eval("return TargetFrameDebuff1Icon:GetTexture()")
+            .unwrap();
+        assert_eq!(
+            visible_icon.to_ascii_lowercase(),
+            source_icon.to_ascii_lowercase()
+        );
+        ui.backend.script.run("GameTooltip:SetOwner(TargetFrameDebuff1,'ANCHOR_RIGHT'); GameTooltip:SetUnitDebuff('target',1)").unwrap();
+        assert!(!ui
+            .backend
+            .script
+            .eval::<String>("return GameTooltipTextLeft1:GetText()")
+            .unwrap()
+            .is_empty());
+        warrior.command(survivors_core::Command::Restart).unwrap();
+        ui.update(&warrior.snapshot(), 0., (1600, 900));
         assert!(ui
             .backend
             .script
