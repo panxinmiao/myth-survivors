@@ -30,7 +30,7 @@ const copy = COPY[language];
 document.documentElement.lang = language;
 import { installAudioBridge } from './audio-bridge.js';
 import { installAssetWorkers } from './asset-bridge.js';
-import { indexAssets, commonAssets, selectAssets, splitAssetWarmup, prefetchAssets, normalizeAsset, publishedHints } from './asset-prefetch.js';
+import { indexAssets, commonAssets, selectAssets, splitAssetWarmup, prefetchAssets, normalizeAsset, publishedHints, publishedBundles } from './asset-prefetch.js';
 installAudioBridge();
 
 const element = (id) => document.getElementById(id);
@@ -223,7 +223,7 @@ async function publishedReadSets(release) {
   if (!response.ok) throw new Error(`Asset read-set HTTP ${response.status}`);
   return response.json();
 }
-async function startupAssets(base) {
+async function startupAssets(base, bundles) {
   const response = await fetch(new URL('__index', base));
   if (!response.ok) throw new Error(`Asset index HTTP ${response.status}`);
   const indexBytes = new Uint8Array(await response.arrayBuffer());
@@ -253,7 +253,7 @@ async function startupAssets(base) {
   progress.max = Math.max(1, selected.length); progress.value = 0;
   const entries = [[new URL('__index', base).href, indexBytes]];
   let uiFont = null;
-  const stats = await prefetchAssets(selected, {base,
+  const stats = await prefetchAssets(selected, {base, bundles,
     install: async (url, data, file) => {
       if (file.url) {
         const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', data)), b => b.toString(16).padStart(2, '0')).join('');
@@ -272,7 +272,7 @@ async function startupAssets(base) {
   return {entries, files, uiFont, selected};
 }
 
-function prepareMenuPrefetch(base, selected, bindings) {
+function prepareMenuPrefetch(base, selected, bindings, bundles) {
   let started = false;
   return () => {
     if (started || !selected.length) return;
@@ -284,7 +284,7 @@ function prepareMenuPrefetch(base, selected, bindings) {
     status.id = 'asset-warmup';
     status.style.cssText = 'position:fixed;left:12px;bottom:8px;pointer-events:none;color:#aca797;background:#080d13cc;padding:4px 8px;font:12px system-ui;z-index:4';
     document.body.append(status);
-    prefetchAssets(selected, {base, signal: controller.signal,
+    prefetchAssets(selected, {base, bundles, signal: controller.signal,
       install: (url, data) => bindings.install_asset_file(url, data),
       progress: ({done, total}) => { status.textContent = `${copy.warm}: ${done}/${total}`; },
     }).then(stats => { window.__myth_prefetch_stats.menu = stats; })
@@ -307,8 +307,11 @@ async function boot() {
   const base = new URL(release.data_base.replace(/\/?$/, '/'), document.baseURI).href;
   if (new URL(base).origin !== location.origin || staticBase.origin !== location.origin) throw new Error('Release source must be same-origin');
   element('boot-stage').textContent = copy.downloading;
+  const readSetsPromise = publishedReadSets(release);
   const [module, bindings, prepared, readSets] = await Promise.all([
-    clientModule(), import('./myth_survivors.js'), startupAssets(base), publishedReadSets(release),
+    clientModule(), import('./myth_survivors.js'),
+    readSetsPromise.then(readSets => startupAssets(base, publishedBundles(readSets, {data: base}))),
+    readSetsPromise,
   ]);
   element('boot-stage').textContent = copy.starting;
   element('boot-detail').textContent = copy.readyToStart;
@@ -335,12 +338,13 @@ async function boot() {
     element('boot-detail').textContent = '';
     assetProgress({done: 0, total: warmup.beforeStart.length, bytes: 0});
     window.__myth_prefetch_stats.menu_startup = await prefetchAssets(warmup.beforeStart, {base,
+      bundles: publishedBundles(readSets, {data: base}),
       install: (url, data) => bindings.install_asset_file(url, data), progress: assetProgress,
     });
     element('boot-stage').textContent = copy.starting;
     element('boot-detail').textContent = copy.readyToStart;
   }
-  menuPrefetch = prepareMenuPrefetch(base, warmup.afterStart, bindings);
+  menuPrefetch = prepareMenuPrefetch(base, warmup.afterStart, bindings, publishedBundles(readSets, {data: base}));
   bindings.start_web(base);
 }
 boot().catch(failure);

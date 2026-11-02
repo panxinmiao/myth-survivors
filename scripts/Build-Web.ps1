@@ -3,7 +3,8 @@ param(
     [switch]$Offline,
     [string]$BindgenPath = '',
     [string]$OutputDirectory = '',
-    [string]$Features = ''
+    [string]$Features = '',
+    [string]$AssetReadSets = ''
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -42,9 +43,15 @@ try {
     New-Item -ItemType Directory -Force -Path $taskDist | Out-Null
     & $BindgenPath --target web --out-name myth_survivors --out-dir $taskDist $taskWasm
     if ($LASTEXITCODE -ne 0) { throw 'wasm-bindgen generation failed.' }
-    foreach ($taskName in @('index.html', 'boot.js', 'wasm-api.js', 'asset-readsets.json')) {
+    foreach ($taskName in @('index.html', 'boot.js', 'wasm-api.js')) {
         Copy-Item -LiteralPath (Join-Path $taskRoot "web\$taskName") -Destination (Join-Path $taskDist $taskName) -Force
     }
+    # CDN preparation may enrich the existing hints with bounded immutable
+    # bundles. Ordinary local builds retain the same per-file fallback path.
+    $taskReadSets = if ($AssetReadSets) { [IO.Path]::GetFullPath($AssetReadSets) } else { Join-Path $taskRoot 'web\asset-readsets.json' }
+    $taskReadSetsValue = Get-Content -LiteralPath $taskReadSets -Raw | ConvertFrom-Json
+    if ($taskReadSetsValue.schema_version -ne 1 -or $taskReadSetsValue.asset_version -notmatch '^[a-f0-9]{64}$') { throw 'Invalid published asset read-set manifest.' }
+    Copy-Item -LiteralPath $taskReadSets -Destination (Join-Path $taskDist 'asset-readsets.json') -Force
     foreach ($taskName in @('audio-bridge.js', 'audio-worklet.js', 'audio-worker.js', 'audio-decode-worker.js', 'asset-worker.js', 'asset-bridge.js', 'asset-prefetch.js')) {
         Copy-Item -LiteralPath (Join-Path $taskSharedRuntime $taskName) -Destination (Join-Path $taskDist $taskName) -Force
     }
