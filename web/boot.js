@@ -30,7 +30,7 @@ const copy = COPY[language];
 document.documentElement.lang = language;
 import { installAudioBridge } from './audio-bridge.js';
 import { installAssetWorkers } from './asset-bridge.js';
-import { indexAssets, commonAssets, selectAssets, prefetchAssets, normalizeAsset } from './asset-prefetch.js';
+import { indexAssets, commonAssets, selectAssets, splitAssetWarmup, prefetchAssets, normalizeAsset, publishedHints } from './asset-prefetch.js';
 installAudioBridge();
 
 const element = (id) => document.getElementById(id);
@@ -210,6 +210,19 @@ const fallbackCjkFont = {
   name: 'fonts/MythSurvivorsSansSC-Regular.ttf', size: 7486820,
   sha256: 'add58b3f5d50b7e40129a37f1a9a88e4b5d5648c2001af4d7cc4f450fa1209dc',
 };
+function assetProgress({done, total, bytes}) {
+  if (failed) return;
+  const progress = element('asset-progress');
+  progress.max = Math.max(1, total); progress.value = done;
+  element('asset-label').textContent = `${copy.assets}: ${done} / ${total} ${copy.files} · ${mib(bytes)}`;
+}
+async function publishedReadSets(release) {
+  // Older verified releases omit the optimization instead of issuing a 404.
+  if (!release.files?.['asset-readsets.json']) return null;
+  const response = await fetch(new URL('./asset-readsets.json', import.meta.url));
+  if (!response.ok) throw new Error(`Asset read-set HTTP ${response.status}`);
+  return response.json();
+}
 async function startupAssets(base) {
   const response = await fetch(new URL('__index', base));
   if (!response.ok) throw new Error(`Asset index HTTP ${response.status}`);
@@ -252,26 +265,21 @@ async function startupAssets(base) {
         window.__myth_audio_preload(url, data);
       } else entries.push([url, data]);
     },
-    progress: ({done, total, bytes}) => {
-      if (failed) return;
-      progress.value = done;
-      element('asset-label').textContent = `${copy.assets}: ${done} / ${total} ${copy.files} · ${mib(bytes)}`;
-    },
+    progress: assetProgress,
   });
   progress.value = progress.max;
   window.__myth_prefetch_stats = {startup: stats};
-  return {entries, files, uiFont};
+  return {entries, files, uiFont, selected};
 }
 
-function prepareMenuPrefetch(base, files, bindings) {
+function prepareMenuPrefetch(base, selected, bindings) {
   let started = false;
   return () => {
-    if (started) return;
+    if (started || !selected.length) return;
     started = true;
     const controller = new AbortController();
     cancelBackground = () => controller.abort();
     window.__myth_cancel_background_prefetch = cancelBackground;
-    const selected = selectAssets(commonAssets(files, 'interface'), {bytes: 32 * 1024 * 1024, count: 768});
     const status = document.createElement('div');
     status.id = 'asset-warmup';
     status.style.cssText = 'position:fixed;left:12px;bottom:8px;pointer-events:none;color:#aca797;background:#080d13cc;padding:4px 8px;font:12px system-ui;z-index:4';
@@ -299,14 +307,14 @@ async function boot() {
   const base = new URL(release.data_base.replace(/\/?$/, '/'), document.baseURI).href;
   if (new URL(base).origin !== location.origin || staticBase.origin !== location.origin) throw new Error('Release source must be same-origin');
   element('boot-stage').textContent = copy.downloading;
-  const [module, bindings, prepared] = await Promise.all([
-    clientModule(), import('./myth_survivors.js'), startupAssets(base),
+  const [module, bindings, prepared, readSets] = await Promise.all([
+    clientModule(), import('./myth_survivors.js'), startupAssets(base), publishedReadSets(release),
   ]);
   element('boot-stage').textContent = copy.starting;
   element('boot-detail').textContent = copy.readyToStart;
   await bindings.default({ module_or_path: module });
   window.__myth_wasm_module = module;
-  installAssetWorkers(module);
+  installAssetWorkers(module, undefined, readSets);
   // Seed the real format reader, not only the browser HTTP cache. Yield between
   // small installs so a large DBC does not combine with the next font/UI upload.
   let installedAt = performance.now();
@@ -319,7 +327,20 @@ async function boot() {
   }
   prepared.entries.length = 0;
   if (prepared.uiFont) bindings.install_ui_font(prepared.uiFont);
-  menuPrefetch = prepareMenuPrefetch(base, prepared.files, bindings);
+  const startupReads = publishedHints(readSets, {data: base, kind: 'startup'})
+    .map(name => prepared.files.get(normalizeAsset(name))).filter(Boolean);
+  const warmup = splitAssetWarmup(startupReads, commonAssets(prepared.files, 'interface'), prepared.selected);
+  if (warmup.beforeStart.length) {
+    element('boot-stage').textContent = copy.assets;
+    element('boot-detail').textContent = '';
+    assetProgress({done: 0, total: warmup.beforeStart.length, bytes: 0});
+    window.__myth_prefetch_stats.menu_startup = await prefetchAssets(warmup.beforeStart, {base,
+      install: (url, data) => bindings.install_asset_file(url, data), progress: assetProgress,
+    });
+    element('boot-stage').textContent = copy.starting;
+    element('boot-detail').textContent = copy.readyToStart;
+  }
+  menuPrefetch = prepareMenuPrefetch(base, warmup.afterStart, bindings);
   bindings.start_web(base);
 }
 boot().catch(failure);

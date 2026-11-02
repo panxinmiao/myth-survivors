@@ -1,4 +1,5 @@
 //! Local WebGPU host: immutable owned MPQ reads and exact static-file serving.
+pub mod export;
 mod http;
 mod release;
 mod routing;

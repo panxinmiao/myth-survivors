@@ -8,6 +8,10 @@ license.workspace = true
 name = "survivors-web-host"
 path = "src/main.rs"
 
+[[bin]]
+name = "survivors-web-export"
+path = "src/bin/export.rs"
+
 [dependencies]
 anyhow.workspace = true
 benilla-formats.workspace = true

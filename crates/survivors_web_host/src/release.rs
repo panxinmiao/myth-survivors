@@ -27,6 +27,12 @@ struct Entry {
 }
 
 impl StaticRelease {
+    pub(crate) fn contents(&self) -> impl Iterator<Item = (&Path, &[u8])> {
+        self.entries
+            .iter()
+            .map(|(path, entry)| (path.as_path(), entry.bytes.as_ref()))
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         let manifest: Value = serde_json::from_slice(
             &fs::read(root.join("release-manifest.json"))
