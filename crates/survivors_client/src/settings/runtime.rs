@@ -97,6 +97,7 @@ mod tests {
                 Bus::Sfx => settings.sfx = gain,
                 Bus::Ambience => settings.ambience = gain,
                 Bus::Ui => settings.ui = gain,
+                Bus::Uncategorized => unreachable!("no independent settings gain"),
             }
         }
         fn energy(engine: &mut AudioEngine) -> f64 {

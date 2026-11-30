@@ -30,13 +30,13 @@ fn with_body_floor(mut config: Config) -> Config {
         meshes: vec![BodyMesh {
             source_id: 0,
             audience: BodyAudience::Terrain,
-            shape: BodyShape::Triangles(
+            shape: BodyShape::Triangles(Arc::new(
                 config
                     .ground_triangles
                     .iter()
                     .map(|t| [t[0], t[2], t[1]])
                     .collect(),
-            ),
+            )),
         }],
         resident: true,
         resident_bounds: None,
@@ -61,7 +61,7 @@ fn with_box_obstacles(mut config: Config) -> Config {
         geometry.meshes.push(BodyMesh {
             source_id: geometry.meshes.len() as u64,
             audience: BodyAudience::M2,
-            shape: BodyShape::ConvexHull(
+            shape: BodyShape::ConvexHull(Arc::new(
                 x.into_iter()
                     .flat_map(|x| {
                         [0., 10.]
@@ -69,7 +69,7 @@ fn with_box_obstacles(mut config: Config) -> Config {
                             .flat_map(move |y| z.into_iter().map(move |z| [x, y, z]))
                     })
                     .collect(),
-            ),
+            )),
         });
     }
     config

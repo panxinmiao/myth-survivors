@@ -832,7 +832,7 @@ mod tests {
             meshes: vec![menilla_movement::BodyMesh {
                 source_id: 42,
                 audience: menilla_movement::BodyAudience::M2,
-                shape: menilla_movement::BodyShape::Triangles(
+                shape: menilla_movement::BodyShape::Triangles(Arc::new(
                     camera
                         .iter()
                         .copied()
@@ -840,7 +840,7 @@ mod tests {
                         .take(10_000)
                         .map(|tri| tri.map(|p| p.to_array()))
                         .collect(),
-                ),
+                )),
             }],
             resident: true,
             ..Default::default()
