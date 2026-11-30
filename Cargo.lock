@@ -261,14 +261,14 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "benilla-adt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-bytes",
 ]
 
 [[package]]
 name = "benilla-blp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-bytes",
  "texpresso",
@@ -276,18 +276,18 @@ dependencies = [
 
 [[package]]
 name = "benilla-bytes"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "benilla-dbc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-bytes",
 ]
 
 [[package]]
 name = "benilla-formats"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "benilla-adt",
@@ -309,43 +309,66 @@ dependencies = [
 
 [[package]]
 name = "benilla-lua"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "web-time",
 ]
 
 [[package]]
 name = "benilla-m2"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-bytes",
 ]
 
 [[package]]
 name = "benilla-mlua"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-lua",
 ]
 
 [[package]]
 name = "benilla-movie"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-bytes",
 ]
 
 [[package]]
 name = "benilla-mpq"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-bytes",
  "flate2",
 ]
 
 [[package]]
+name = "benilla-protocol"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "benilla-srp",
+ "clap",
+ "flate2",
+ "libc",
+ "rand 0.8.6",
+ "sha1",
+ "strum",
+]
+
+[[package]]
+name = "benilla-srp"
+version = "0.3.0"
+dependencies = [
+ "num-bigint",
+ "rand 0.8.6",
+ "sha1",
+]
+
+[[package]]
 name = "benilla-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-mlua",
  "benilla-movie",
@@ -358,11 +381,11 @@ dependencies = [
 
 [[package]]
 name = "benilla-wdt"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "benilla-wmo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-bytes",
 ]
@@ -569,7 +592,7 @@ checksum = "6f8d983286843e49675a4b7a2d174efe136dc93a18d69130dd18198a6c167601"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
- "rand_core",
+ "rand_core 0.10.0",
 ]
 
 [[package]]
@@ -848,6 +871,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -1463,7 +1505,7 @@ dependencies = [
  "js-sys",
  "libc",
  "r-efi 6.0.0",
- "rand_core",
+ "rand_core 0.10.0",
  "wasip2",
  "wasip3",
  "wasm-bindgen",
@@ -2131,7 +2173,7 @@ checksum = "38d1115007560874e373613744c6fba374c17688327a71c1476d1a5954cc857b"
 
 [[package]]
 name = "menilla-assets"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "benilla-blp",
@@ -2156,12 +2198,13 @@ dependencies = [
 
 [[package]]
 name = "menilla-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "js-sys",
  "kira",
  "mint",
+ "rtrb",
  "serde",
  "serde_json",
  "symphonia",
@@ -2171,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "menilla-ffx"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2181,35 +2224,42 @@ dependencies = [
 
 [[package]]
 name = "menilla-movement"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "benilla-formats",
  "glam 0.32.1",
  "parry3d",
+ "rayon",
  "serde",
 ]
 
 [[package]]
 name = "menilla-world"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "benilla-blp",
  "benilla-dbc",
  "benilla-formats",
  "benilla-m2",
+ "benilla-protocol",
  "benilla-ui",
  "bytemuck",
+ "getrandom 0.2.17",
  "js-sys",
  "log",
  "menilla-assets",
  "menilla-audio",
  "menilla-ffx",
+ "menilla-movement",
  "myth-engine",
  "parking_lot",
  "parry3d",
+ "rayon",
+ "rustc-hash 2.1.2",
  "serde",
  "serde_json",
+ "smallvec",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -2409,9 +2459,11 @@ dependencies = [
  "myth_gizmos",
  "myth_resources",
  "myth_scene",
+ "naga",
  "parking_lot",
  "paste",
- "rand",
+ "pollster",
+ "rand 0.10.1",
  "raw-window-handle",
  "rust-embed",
  "rustc-hash 2.1.2",
@@ -2439,7 +2491,7 @@ dependencies = [
  "myth_macros",
  "parking_lot",
  "paste",
- "rand",
+ "rand 0.10.1",
  "rustc-hash 2.1.2",
  "serde",
  "slotmap",
@@ -2535,6 +2587,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
+name = "num-bigint"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-complex"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2552,6 +2614,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "num-integer"
+version = "0.1.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7969661fd2958a5cb096e56c8e1ad0444ac2bbcd0061bd28660485a44879858f"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -3163,6 +3234,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ppv-lite86"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
+dependencies = [
+ "zerocopy",
+]
+
+[[package]]
 name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3246,13 +3326,43 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rand"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ca0ecfa931c29007047d1bc58e623ab12e5590e8c7cc53200d5202b69266d8a"
+dependencies = [
+ "libc",
+ "rand_chacha",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2e8e8bcc7961af1fdac401278c6a831614941f6164ee3bf4ce61b7edb162207"
 dependencies = [
  "chacha20",
  "getrandom 0.4.2",
- "rand_core",
+ "rand_core 0.10.0",
+]
+
+[[package]]
+name = "rand_chacha"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand_core"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+dependencies = [
+ "getrandom 0.2.17",
 ]
 
 [[package]]
@@ -3289,6 +3399,26 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
+]
+
+[[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -3601,6 +3731,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3825,6 +3966,28 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "strum"
+version = "0.26.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fec0f0aef304996cf250b31b5a10dee7980c85da9d759361292b8bca5a18f06"
+dependencies = [
+ "strum_macros",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c6bee85a5a24955dc440386795aa378cd9cf82acd5f764469152d2270e581be"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "rustversion",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "survivors_client"
@@ -4317,7 +4480,7 @@ checksum = "ddd74a9687298c6858e9b88ec8935ec45d22e8fd5e6394fa1bd4e99a87789c76"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
- "rand",
+ "rand 0.10.1",
  "sha1_smol",
  "wasm-bindgen",
 ]

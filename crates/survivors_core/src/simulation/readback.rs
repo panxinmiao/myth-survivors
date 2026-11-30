@@ -348,7 +348,8 @@ impl Simulation {
             }
             h.u64(u64::from(self.mover.wedge_still));
             h.u64(self.mover.rest.is_some() as u64);
-            if let Some((position, ground)) = self.mover.rest {
+            if let Some(rest) = self.mover.rest {
+                let (position, ground) = rest.position_and_ground();
                 for value in position.to_array() {
                     h.f32(value);
                 }

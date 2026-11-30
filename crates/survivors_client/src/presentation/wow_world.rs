@@ -1428,6 +1428,7 @@ impl WowWorld {
                     model_scale: hero.scale,
                     walk_speed: snapshot.hero.speed * (2.5 / 7.),
                     dead: snapshot.hero.hp <= 0.,
+                    looting: false,
                     engaged: cast_request.is_some(),
                     wielded: super::wow_actor_pose::wielded(
                         snapshot,
@@ -1630,6 +1631,7 @@ impl WowWorld {
                         model_scale,
                         walk_speed: 2.5,
                         dead: false,
+                        looting: false,
                         engaged: spell_frame.casting
                             || spell_frame.melee
                             || !spell_frame.intents.is_empty(),
@@ -1760,6 +1762,7 @@ impl WowWorld {
                     model_scale: summon.scale,
                     walk_speed: 2.5,
                     dead: false,
+                    looting: false,
                     engaged: !attacks.is_empty(),
                     wielded: Wielded::default(),
                     cast_hold: None,
@@ -1979,6 +1982,7 @@ impl WowWorld {
                             model_scale: pet.scale,
                             walk_speed: 2.5,
                             dead: false,
+                            looting: false,
                             engaged: !intents.is_empty(),
                             wielded: Wielded::default(),
                             cast_hold: None,
@@ -2825,6 +2829,7 @@ fn sync_unit_animation(
         model_scale: actor.scale,
         walk_speed: player_walk_speed.unwrap_or(2.5),
         dead,
+        looting: false,
         engaged: hold.is_some() || request.is_some(),
         wielded: Wielded::default(),
         cast_hold: hold.and_then(animation_id),

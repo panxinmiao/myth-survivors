@@ -70,6 +70,7 @@ pub(crate) fn wielded(
             .filter(|weapon| weapon.item_class == 2 && matches!(weapon.subclass, 2 | 3 | 16 | 18))
             .and_then(facts),
         disarmed: false,
+        ..Default::default()
     }
 }
 

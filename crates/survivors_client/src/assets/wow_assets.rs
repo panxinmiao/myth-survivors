@@ -725,7 +725,7 @@ fn prepare_body_geometry(
                 .into_iter()
                 .map(|tri| tri.map(|p| p.to_array()))
                 .collect();
-            shapes.push(menilla_movement::BodyShape::Triangles(triangles));
+            shapes.push(menilla_movement::BodyShape::Triangles(Arc::new(triangles)));
         }
     }
     menilla_assets::scene::movement::prepare_geometry(

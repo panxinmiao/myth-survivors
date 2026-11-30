@@ -801,6 +801,7 @@ impl WowAudio {
             max_distance: parameters.max_distance,
             playback_rate: parameters.playback_rate,
             looped: parameters.looped,
+            spatial_attenuation: true,
         };
         match self.engine.play(clip, playback) {
             Ok(voice) => {

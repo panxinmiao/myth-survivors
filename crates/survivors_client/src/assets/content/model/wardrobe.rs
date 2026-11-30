@@ -14,6 +14,7 @@ use benilla_formats::{
 use glam::Vec3;
 #[cfg(test)]
 use menilla_assets::appearance::equipment::helmet_model;
+use menilla_assets::appearance::virtual_items::VirtualItem;
 use menilla_assets::appearance::{dress_loadout as dress_source_loadout, EquipmentPolicy};
 use serde_json::json;
 #[cfg(test)]
@@ -58,10 +59,37 @@ pub(in crate::assets::content::model) fn dress_loadout(
         } else {
             (None, None)
         };
+    let held_items: [VirtualItem; 2] = std::array::from_fn(|hand| {
+        let display = effective_displays[8 + hand];
+        starter_weapons.get(hand).map_or_else(
+            || VirtualItem::display(display),
+            |weapon| VirtualItem {
+                display,
+                class: weapon.item_class.try_into().ok(),
+                subclass: weapon.subclass.try_into().ok(),
+                inventory_type: weapon.inventory_type.try_into().ok(),
+                material: weapon.material.try_into().ok(),
+                sheath: None,
+            },
+        )
+    });
+    // Keep the Survivors wardrobe mounting, including the visible stowed bow.
+    let main_attachment = if request.weapon_sheathed {
+        30
+    } else if held_items[0].inventory_type == Some(15) {
+        2
+    } else {
+        1
+    };
+    let off_attachment = if held_items[1].inventory_type == Some(14) {
+        0
+    } else {
+        2
+    };
     let policy = EquipmentPolicy {
         effective_display_ids: effective_displays,
-        main_inventory_type: starter_weapons.first().map(|weapon| weapon.inventory_type),
-        off_inventory_type: starter_weapons.get(1).map(|weapon| weapon.inventory_type),
+        held_items,
+        held_attachment_overrides: [Some(main_attachment), Some(off_attachment)],
         ranged_weapon_visual: class_id == 3,
         helmet_visibility_override,
         helmet_visibility_repair,

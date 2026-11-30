@@ -90,11 +90,12 @@ root,out,cargo=map(pathlib.Path,sys.argv[1:4]); licenses=out/'licenses'; sibling
 def copy_notice(src,dest):
     if src.is_file():
         dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,dest)
-for name,base in [('game',root),('menilla',sibling/'menilla'),('myth-engine',sibling/'myth-engine'),('kira',sibling/'menilla/third_party/kira')]:
+engine=sibling/'myth-engine-game-support'
+for name,base in [('game',root),('menilla',sibling/'menilla'),('myth-engine',engine),('kira',sibling/'menilla/third_party/kira')]:
     for src in base.glob('LICENSE*'):copy_notice(src,licenses/name/src.name)
 copy_notice(sibling/'menilla/crates/menilla-movement/LICENSE-AVIAN-MIT',licenses/'menilla/LICENSE-AVIAN-MIT')
 for name in ['internal','ltc']:
-    copy_notice(sibling/f'myth-engine/crates/myth_render/assets/{name}/LICENSE.txt',licenses/f'renderer-{name}/LICENSE.txt')
+    copy_notice(engine/f'crates/myth_render/assets/{name}/LICENSE.txt',licenses/f'renderer-{name}/LICENSE.txt')
 (licenses/'Microsoft-VCRT-NOTICE.txt').write_text('Microsoft Visual C++ Runtime vcruntime140.dll\nApp-local x64 DLL from the installed Visual Studio VC/Redist directory.\nMicrosoft component; not covered by the game MIT/Apache licenses.\nRuntime terms: https://visualstudio.microsoft.com/license-terms/vs2019-cruntime/\nWindows/UCRT/graphics-driver components are supplied by Windows and the installed driver.\n',encoding='utf-8')
 lock=tomllib.loads((root/'Cargo.lock').read_text(encoding='utf-8')); cache=list((cargo/'registry/src').glob('*')); inventory=[]
 for package in lock['package']:
