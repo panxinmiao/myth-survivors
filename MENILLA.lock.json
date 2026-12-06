@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "provider_path": "../menilla",
+  "provider_path": "../myth-survivors-deps/menilla",
   "provider_commit": "46245cbdfd8a4f79879b28dfc317725a6dd376b9",
   "previous_consumer_commit": "b3b829d38a60c43e3849fae0e440bd07775d1760",
   "previous_ui_provider_commit": "3fa686a080224ad99dd09580576e1524f7564d46",

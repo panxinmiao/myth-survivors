@@ -86,14 +86,17 @@ $identity=[ordered]@{
 [IO.File]::WriteAllText((Join-Path $OutputDirectory 'release.json'),($identity | ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
 $finish=@'
 import pathlib,sys,tomllib,shutil,json,hashlib,zipfile
-root,out,cargo=map(pathlib.Path,sys.argv[1:4]); licenses=out/'licenses'; sibling=root.parent
+root,out,cargo=map(pathlib.Path,sys.argv[1:4]); licenses=out/'licenses'
+provider_pin=json.loads((root/'MENILLA.lock.json').read_text(encoding='utf-8-sig'))
+provider=(root/provider_pin['provider_path']).resolve()
+workspace=tomllib.loads((root/'Cargo.toml').read_text(encoding='utf-8'))
+engine=(root/workspace['workspace']['dependencies']['myth']['path']).resolve()
 def copy_notice(src,dest):
     if src.is_file():
         dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,dest)
-engine=sibling/'myth-engine-game-support'
-for name,base in [('game',root),('menilla',sibling/'menilla'),('myth-engine',engine),('kira',sibling/'menilla/third_party/kira')]:
+for name,base in [('game',root),('menilla',provider),('myth-engine',engine),('kira',provider/'third_party/kira')]:
     for src in base.glob('LICENSE*'):copy_notice(src,licenses/name/src.name)
-copy_notice(sibling/'menilla/crates/menilla-movement/LICENSE-AVIAN-MIT',licenses/'menilla/LICENSE-AVIAN-MIT')
+copy_notice(provider/'crates/menilla-movement/LICENSE-AVIAN-MIT',licenses/'menilla/LICENSE-AVIAN-MIT')
 for name in ['internal','ltc']:
     copy_notice(engine/f'crates/myth_render/assets/{name}/LICENSE.txt',licenses/f'renderer-{name}/LICENSE.txt')
 (licenses/'Microsoft-VCRT-NOTICE.txt').write_text('Microsoft Visual C++ Runtime vcruntime140.dll\nApp-local x64 DLL from the installed Visual Studio VC/Redist directory.\nMicrosoft component; not covered by the game MIT/Apache licenses.\nRuntime terms: https://visualstudio.microsoft.com/license-terms/vs2019-cruntime/\nWindows/UCRT/graphics-driver components are supplied by Windows and the installed driver.\n',encoding='utf-8')
