@@ -24,7 +24,7 @@ menilla-world.workspace = true
 menilla-movement.workspace = true
 myth.workspace = true
 # Enable only renderer diagnostics, without the engine's Gaussian asset-validation tier.
-myth_render = { path = "../../../myth-survivors-deps/myth-engine-game-support/crates/myth_render", version = "=0.3.0", default-features = false, features = ["rdg_bench_support"], optional = true }
+myth_render = { version = "=0.4.0", default-features = false, features = ["rdg_bench_support"], optional = true }
 winit.workspace = true
 pollster.workspace = true
 image.workspace = true
@@ -57,7 +57,3 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graph
 
 [dev-dependencies]
 menilla-world = { workspace = true, features = ["test-support"] }
-
-[build-dependencies]
-sha2 = "0.10.9"
-serde_json = "1"

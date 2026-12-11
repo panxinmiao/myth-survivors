@@ -9,4 +9,6 @@
 __pycache__/
 *.py[cod]
 
-/out/releases/
+/out/
+*.[mM][pP][qQ]
+/profile/

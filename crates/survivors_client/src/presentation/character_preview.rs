@@ -208,6 +208,7 @@ mod tests {
         let idle = benilla_formats::ModelAnimation {
             anim_id: 0,
             seq_index: 0,
+            variation_next: None,
             start_ms: 0,
             end_ms: 1000,
             duration: 1.,

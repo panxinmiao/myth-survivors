@@ -34,6 +34,7 @@ if(-not $RustCopyright){
     $RustCopyright=Join-Path $rustSysroot 'share\doc\rust\COPYRIGHT-library.html'
 }
 if(-not (Test-Path -LiteralPath $RustCopyright -PathType Leaf)){throw 'Rust standard-library copyright/license notice file is missing.'}
+$dependencies = & (Join-Path $PSScriptRoot 'Get-GameDependencyPaths.ps1') -Target 'x86_64-pc-windows-msvc' -Offline -CargoHome $CargoHome
 New-Item -ItemType Directory -Path (Join-Path $OutputDirectory 'bin'),(Join-Path $OutputDirectory 'licenses') -Force | Out-Null
 Copy-Item -LiteralPath $RustCopyright -Destination (Join-Path $OutputDirectory 'licenses\Rust-COPYRIGHT-library.html')
 Copy-Item -LiteralPath $Executable -Destination (Join-Path $OutputDirectory 'bin\myth-survivors.exe')
@@ -87,10 +88,7 @@ $identity=[ordered]@{
 $finish=@'
 import pathlib,sys,tomllib,shutil,json,hashlib,zipfile
 root,out,cargo=map(pathlib.Path,sys.argv[1:4]); licenses=out/'licenses'
-provider_pin=json.loads((root/'MENILLA.lock.json').read_text(encoding='utf-8-sig'))
-provider=(root/provider_pin['provider_path']).resolve()
-workspace=tomllib.loads((root/'Cargo.toml').read_text(encoding='utf-8'))
-engine=(root/workspace['workspace']['dependencies']['myth']['path']).resolve()
+provider,engine,renderer=map(pathlib.Path,sys.argv[4:7])
 def copy_notice(src,dest):
     if src.is_file():
         dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,dest)
@@ -98,7 +96,7 @@ for name,base in [('game',root),('menilla',provider),('myth-engine',engine),('ki
     for src in base.glob('LICENSE*'):copy_notice(src,licenses/name/src.name)
 copy_notice(provider/'crates/menilla-movement/LICENSE-AVIAN-MIT',licenses/'menilla/LICENSE-AVIAN-MIT')
 for name in ['internal','ltc']:
-    copy_notice(engine/f'crates/myth_render/assets/{name}/LICENSE.txt',licenses/f'renderer-{name}/LICENSE.txt')
+    copy_notice(renderer/f'assets/{name}/LICENSE.txt',licenses/f'renderer-{name}/LICENSE.txt')
 (licenses/'Microsoft-VCRT-NOTICE.txt').write_text('Microsoft Visual C++ Runtime vcruntime140.dll\nApp-local x64 DLL from the installed Visual Studio VC/Redist directory.\nMicrosoft component; not covered by the game MIT/Apache licenses.\nRuntime terms: https://visualstudio.microsoft.com/license-terms/vs2019-cruntime/\nWindows/UCRT/graphics-driver components are supplied by Windows and the installed driver.\n',encoding='utf-8')
 lock=tomllib.loads((root/'Cargo.lock').read_text(encoding='utf-8')); cache=list((cargo/'registry/src').glob('*')); inventory=[]
 for package in lock['package']:
@@ -133,5 +131,5 @@ result={'archive':str(archive),'bytes':archive.stat().st_size,'sha256':digest(ar
 archive.with_suffix('.zip.sha256').write_text(result['sha256']+'  '+archive.name+'\n',encoding='ascii')
 archive.with_suffix('.package.json').write_text(json.dumps(result,indent=2),encoding='utf-8');print(json.dumps(result))
 '@
-& python -c $finish $gameRoot $OutputDirectory $CargoHome
+& python -c $finish $gameRoot $OutputDirectory $CargoHome $dependencies.Menilla $dependencies.Engine $dependencies.Renderer
 if($LASTEXITCODE -ne 0){throw 'Release assembly failed; partial output retained for diagnosis.'}

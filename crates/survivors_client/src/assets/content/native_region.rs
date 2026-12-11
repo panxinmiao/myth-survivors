@@ -408,14 +408,19 @@ fn decode_region_impl(
     )
     .read()?;
     if wdt.is_one_object() {
-        return interior::decode(
-            chain,
-            identity,
-            wdt.global_wmo()
-                .context("one-object WDT has no global WMO")?,
-            progress,
-            None,
-        );
+        let global = wdt
+            .global_wmo()
+            .context("one-object WDT has no global WMO")?;
+        let placement = WmoInstance {
+            model: global.model.clone(),
+            position: global.position,
+            rotation: global.rotation,
+            unique_id: u32::MAX,
+            doodad_set: global.doodad_set,
+            name_set: global.name_set,
+            bounds: benilla_formats::modf_world_box(global.extents, 0.0),
+        };
+        return interior::decode(chain, identity, &placement, progress, None);
     }
     let play_half = PLAY_HALF.max((identity.battlefield_radius() + 20.).ceil());
     let center = identity.center_wow();
@@ -463,18 +468,10 @@ fn decode_region_impl(
         .is_some_and(|c| c.layer_textures.is_empty());
     if spawn_untextured && (spawn_ground_wow - center_z).abs() > 10. && wmos.len() == 1 {
         let source = wmos.values().next().unwrap();
-        let global = benilla_formats::GlobalWmo {
-            model: source.model.clone(),
-            position: source.position,
-            rotation: source.rotation,
-            doodad_set: source.doodad_set,
-            name_set: source.name_set,
-        };
         let surface_ground = Arc::new(menilla_world::sound::footsteps::FootstepData::from_chunks(
             chain, &chunks,
         )?);
-        let mut region =
-            interior::decode(chain, identity, &global, progress, Some(surface_ground))?;
+        let mut region = interior::decode(chain, identity, source, progress, Some(surface_ground))?;
         region.metadata["terrain_source"] = json!("adt_wmo");
         region.metadata["adts"] = json!(adts);
         region.metadata["world_placement_source"] = json!({"kind":"ADT MODF","unique_id":source.unique_id,

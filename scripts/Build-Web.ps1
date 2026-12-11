@@ -15,7 +15,11 @@ $taskActual = (& $BindgenPath --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $taskActual -ne "wasm-bindgen $taskVersion") { throw "Expected wasm-bindgen $taskVersion, got $taskActual" }
 $taskLock = Get-Content -LiteralPath (Join-Path $taskRoot 'Cargo.lock') -Raw
 if ($taskLock -notmatch '(?m)^name = "wasm-bindgen"\r?\nversion = "0\.2\.122"\r?$') { throw 'Cargo.lock does not match the pinned wasm-bindgen CLI.' }
-$taskTarget = Join-Path $taskRoot 'target'
+$taskTarget = if ($env:CARGO_TARGET_DIR) {
+    [IO.Path]::GetFullPath([IO.Path]::Combine($taskRoot, $env:CARGO_TARGET_DIR))
+} else {
+    Join-Path $taskRoot 'target'
+}
 # Rust's atomic output renames must use the physical volume of a redirected
 # target. Preserve the repo path for readers while Cargo writes to its real root.
 $taskWasmTarget = Join-Path $taskTarget 'wasm32-unknown-unknown'
@@ -31,8 +35,6 @@ if (Test-Path -LiteralPath $taskWasmTarget) {
 }
 $taskWasm = Join-Path $taskTarget 'wasm32-unknown-unknown\release\survivors_client.wasm'
 $taskDist = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $taskRoot 'web\dist' }
-$taskProviderPin = Get-Content -LiteralPath (Join-Path $taskRoot 'MENILLA.lock.json') -Raw | ConvertFrom-Json
-$taskSharedRuntime = Join-Path ([IO.Path]::GetFullPath((Join-Path $taskRoot $taskProviderPin.provider_path))) 'web\runtime'
 Push-Location -LiteralPath $taskRoot
 try {
     $taskArgs = @('build', '--release', '--locked', '--target', 'wasm32-unknown-unknown', '--target-dir', $taskTarget, '-p', 'survivors_client', '--lib')
@@ -40,6 +42,8 @@ try {
     if ($Offline) { $taskArgs += '--offline' }
     & cargo @taskArgs
     if ($LASTEXITCODE -ne 0) { throw 'Web/WASM client build failed.' }
+    $dependencies = & (Join-Path $PSScriptRoot 'Get-GameDependencyPaths.ps1') -Target 'wasm32-unknown-unknown' -Offline:$Offline
+    $taskSharedRuntime = Join-Path $dependencies.Menilla 'web/runtime'
     New-Item -ItemType Directory -Force -Path $taskDist | Out-Null
     & $BindgenPath --target web --out-name myth_survivors --out-dir $taskDist $taskWasm
     if ($LASTEXITCODE -ne 0) { throw 'wasm-bindgen generation failed.' }

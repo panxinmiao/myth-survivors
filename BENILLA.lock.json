@@ -1,10 +1,9 @@
 {
   "repository": "https://github.com/samwhosung/benilla",
   "commit": "7a403d0506fc4958f9aedb1f358d8032e3720240",
-  "checkout": "../benilla-myth-reference",
-  "active_dependency_scope": "third_party/kira only; formats, parsers, UI and Lua are pinned separately by MENILLA.lock.json",
   "license": "MIT OR Apache-2.0",
   "game_data": "local WoW 1.12.1 build 5875; read-only; not redistributed",
-  "community_reference": "../azeroth-survivors-re",
-  "community_commit": "dd5e330d7dbdcd25e0989535d71c49198a31819b"
+  "community_reference": "https://github.com/OutThisLife/azeroth-survivors-re",
+  "community_commit": "dd5e330d7dbdcd25e0989535d71c49198a31819b",
+  "scope": "Historical source reference. Cargo.lock records the production dependencies supplied by Menilla."
 }

@@ -1,6 +1,5 @@
 //! WDT one-object maps. Retain actual WMO floors and walls; never synthesize an ADT plane.
 use super::*;
-use benilla_formats::GlobalWmo;
 use std::collections::VecDeque;
 
 /// One navigable sheet selected from authored ADT and physical WMO triangles.
@@ -155,7 +154,7 @@ fn source_floor_preferred(wmo: f32, adt: f32) -> bool {
 pub(super) fn decode(
     chain: &mut Chain,
     identity: RegionIdentity,
-    global: &GlobalWmo,
+    global: &WmoInstance,
     progress: &mut impl FnMut(RegionLoadProgress),
     surface_ground: Option<Arc<menilla_world::sound::footsteps::FootstepData>>,
 ) -> Result<NativeRegion> {

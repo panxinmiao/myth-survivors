@@ -1,9 +1,6 @@
 use std::{env, io, path::PathBuf, process::Command};
 
-mod menilla_pin;
-
 fn main() {
-    menilla_pin::verify();
     embed_windows_icon();
 }
 
