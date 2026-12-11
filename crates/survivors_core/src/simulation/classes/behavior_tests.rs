@@ -197,6 +197,11 @@ fn pre_race_snapshot_debug(snapshot: &Snapshot) -> String {
         snapshot.projectiles.len()
     );
     text = text.replace("caster: Hero, ", "");
+    // The debuff UI readback was added after the cast goldens. Its spell,
+    // target and lifetime are checked in the per-class control tests.
+    let debuffs = format!("class_debuffs: {:?}, ", snapshot.class_debuffs);
+    assert_eq!(text.matches(&debuffs).count(), 1);
+    text = text.replace(&debuffs, "");
     assert_eq!(text.matches("class_marks: [], ").count(), 1);
     text = text.replace("class_marks: [], ", "");
     assert_eq!(text.matches("race_id: Human, ").count(), 2);
