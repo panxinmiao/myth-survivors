@@ -10,8 +10,8 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 survivors_core = { path = "crates/survivors_core" }
 survivors_i18n = { path = "crates/survivors_i18n" }
-menilla-movement = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535" }
-myth_audio = { package = "menilla-audio", git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535" }
+menilla-movement = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4" }
+myth_audio = { package = "menilla-audio", git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4" }
 myth_ui_native = { path = "crates/myth_ui_native" }
 myth = { package = "myth-engine", version = "=0.4.0", default-features = false, features = ["winit", "egui"] }
 winit = "0.30.13"
@@ -24,15 +24,15 @@ glam = { version = "0.32.1", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 bincode = "1.3.3"
 # All shared Menilla crates use the same public Git revision.
-benilla-formats = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535", default-features = false }
-benilla-m2 = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535" }
-benilla-blp = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535" }
-benilla-adt = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535" }
-benilla-wmo = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535" }
-benilla-dbc = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535" }
-benilla-ui = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535" }
-menilla-assets = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535", default-features = false, features = ["ui"] }
-menilla-world = { git = "https://github.com/panxinmiao/menilla.git", rev = "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535", default-features = false, features = ["ui", "audio"] }
+benilla-formats = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4", default-features = false }
+benilla-m2 = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4" }
+benilla-blp = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4" }
+benilla-adt = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4" }
+benilla-wmo = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4" }
+benilla-dbc = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4" }
+benilla-ui = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4" }
+menilla-assets = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4", default-features = false, features = ["ui"] }
+menilla-world = { git = "https://github.com/panxinmiao/menilla.git", rev = "c8eacf648ba8035b48328fd0156b41547388e2f4", default-features = false, features = ["ui", "audio"] }
 wgpu = "29.0.4"
 fontdue = "0.9"
 web-time = "1.1"

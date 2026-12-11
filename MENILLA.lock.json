@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
   "provider_repository": "https://github.com/panxinmiao/menilla.git",
-  "provider_commit": "3e7129c51d7b6bf7ea65bff52fa8ac5a1788f535",
+  "provider_commit": "c8eacf648ba8035b48328fd0156b41547388e2f4",
   "myth_engine_version": "0.4.0"
 }
